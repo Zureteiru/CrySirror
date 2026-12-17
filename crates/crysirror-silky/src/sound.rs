@@ -498,7 +498,13 @@ pub(crate) mod tests {
         let mut host = AudioHost::default();
         let mut sound = Sound::default();
         let path = Some("silky/voice/TEST.OGG");
-        sound.voice_at(&mut host, ClientId(1), path, &Settings::default(), Some(4567))?;
+        sound.voice_at(
+            &mut host,
+            ClientId(1),
+            path,
+            &Settings::default(),
+            Some(4567),
+        )?;
         sound.voice(&mut host, ClientId(1), path, &Settings::default())?;
         assert_eq!(host.positions, [Some(4567), None]);
         Ok(())
@@ -509,10 +515,26 @@ pub(crate) mod tests {
         let mut sound = Sound::default();
         let settings = Settings::default();
         let client = ClientId(1);
-        sound.voice_at(&mut host, client, Some("silky/voice/KT_A0001.OGG"), &settings, Some(4567))?;
+        sound.voice_at(
+            &mut host,
+            client,
+            Some("silky/voice/KT_A0001.OGG"),
+            &settings,
+            Some(4567),
+        )?;
         sound.bgm(&mut host, client, Some(21))?;
-        sound.background_voices(&mut host, client, [(0, Some("silky/voice/KT_B0001.OGG".into()))], &settings)?;
-        sound.voice(&mut host, client, Some("silky/voice/KT_C0001.OGG"), &settings)?;
+        sound.background_voices(
+            &mut host,
+            client,
+            [(0, Some("silky/voice/KT_B0001.OGG".into()))],
+            &settings,
+        )?;
+        sound.voice(
+            &mut host,
+            client,
+            Some("silky/voice/KT_C0001.OGG"),
+            &settings,
+        )?;
         assert_eq!(host.positions, [Some(4567), None]);
         assert_eq!(host.music.len(), 1);
         assert_eq!(host.music[0].start_frame, None);

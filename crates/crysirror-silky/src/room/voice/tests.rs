@@ -369,7 +369,8 @@ fn overdue_fades_cannot_disappear_or_rewind_a_reachable_chain() -> Result<()> {
 }
 
 #[test]
-fn failed_message_exit_can_retry_without_losing_the_track_or_reapplying_the_surface() -> Result<()> {
+fn failed_message_exit_can_retry_without_losing_the_track_or_reapplying_the_surface() -> Result<()>
+{
     let bytes = member(&[background(b"New.akb", 1, -1, 10)]);
     let mut r = room(&bytes)?;
     for i in 0..512 {
@@ -410,6 +411,9 @@ fn failed_link_write_keeps_the_fade_and_defers_its_successor() -> Result<()> {
     assert!(r.tick_voice_track(12)?);
     assert_eq!(layer(&r), Some(("silky/layer/LAST.AKB", 22)));
     r.finish_voice_track()?;
-    assert_eq!(r.gallery_requests, ["silky/layer/FIRST.AKB", "silky/layer/LAST.AKB"]);
+    assert_eq!(
+        r.gallery_requests,
+        ["silky/layer/FIRST.AKB", "silky/layer/LAST.AKB"]
+    );
     Ok(())
 }
