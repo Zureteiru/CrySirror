@@ -222,6 +222,52 @@ fn voice_can_replace_the_visible_message_banks_while_the_page_is_waiting() -> Re
 }
 
 #[test]
+fn voice_message_preparation_does_not_advance_or_rebind_the_saved_face() -> Result<()> {
+    let data = message_fade_event();
+    let (mut live, _, _) = recorded_message(&data)?;
+    let target = [
+        "silky/data/INCOMINGA.PSB".into(),
+        "silky/data/INCOMINGB.PSB".into(),
+    ];
+    live.bind_message_face(["silky/data/A.PSB".into(), "silky/data/B.PSB".into()])?;
+    live.message_face.as_mut().unwrap().visible = true;
+    assert!(!live.tick_voice_track(100)?);
+    assert!(!live.tick_voice_track(129)?);
+    cold(&mut live, &data)?;
+    let snapshot = live.checkpoint()?;
+    assert_eq!(live.voice_message_banks()?, Some(target.clone()));
+    assert_eq!(live.checkpoint()?, snapshot);
+    assert!(!live.tick_voice_track(900)?);
+    assert!(live.tick_voice_track(901)?);
+    assert_eq!(live.voice_message_banks()?, None);
+    assert_eq!(live.outgoing_face.as_ref().unwrap().generation, 1);
+    assert_eq!(live.message_face.as_ref().unwrap().models.banks(), &target);
+    assert_eq!(live.voice_track.as_ref().unwrap().message_alpha(), Some(31));
+    live.finish_voice_track()?;
+    assert_eq!(live.voice_message_banks()?, None);
+    Ok(())
+}
+
+#[test]
+fn voice_message_preparation_skips_disabled_and_consumed_records() -> Result<()> {
+    let mut data = message_fade_event();
+    data[8..12].copy_from_slice(&0_i32.to_le_bytes());
+    let (live, _, _) = recorded_message(&data)?;
+    assert_eq!(live.voice_message_banks()?, None);
+    data[8..12].copy_from_slice(&1_i32.to_le_bytes());
+    let (mut live, _, _) = recorded_message(&data)?;
+    let target = live.voice_message_banks()?.unwrap();
+    live.bind_message_face(target.clone())?;
+    live.message_face.as_mut().unwrap().visible = true;
+    assert!(!live.tick_voice_track(100)?);
+    assert_eq!(live.voice_message_banks()?, Some(target));
+    assert!(live.tick_voice_track(130)?);
+    assert!(live.outgoing_face.is_none());
+    assert_eq!(live.voice_message_banks()?, None);
+    Ok(())
+}
+
+#[test]
 fn voice_prefetch_tracks_only_the_current_standing_pair_across_a_cold_switch() -> Result<()> {
     let mut a = message_fade_event()[4..].to_vec();
     a[0] = 3;

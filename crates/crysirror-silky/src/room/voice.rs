@@ -428,6 +428,32 @@ fn is_voice_load(script: &super::Module, pc: usize, end: usize) -> Result<bool> 
 }
 
 impl Room {
+    // Type 4 uses two message players. Inspect only the next enabled cue.
+    // In particular, preparing it must not allocate a VM generation, follow
+    // a pending link, or move the saved expression before its timestamp.
+    pub(crate) fn voice_message_banks(&self) -> Result<Option<[String; 2]>> {
+        let Some(track) = &self.voice_track else {
+            return Ok(None);
+        };
+        if track.message_fade.is_some() {
+            return Ok(None);
+        }
+        let enabled = crate::voice_events::enabled(&track.events, &track.applied);
+        track
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, event)| {
+                let Effect::Portrait(cue) = &event.effect else {
+                    return None;
+                };
+                (enabled[i] && !track.applied[i] && cue.message_window).then_some((event.time, cue))
+            })
+            .min_by_key(|(time, _)| *time)
+            .map(|(_, cue)| cue.model_banks())
+            .transpose()
+    }
+
     // A type-3 expression can change the PSB on the same plane. Warm only
     // the other bank of this pair. The event still owns the actual switch.
     pub(crate) fn voice_standing_bank(&self, shown: Option<&str>) -> Option<&str> {

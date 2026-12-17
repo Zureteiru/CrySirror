@@ -993,12 +993,16 @@ impl Play {
         self.sound.update_gains(host, client, &self.settings)?;
         // The original keeps the waiting message's event controller live behind
         // reading panels. Only the investigation screen presents that scene.
-        if self.new_speech.is_none() && self.screen.runs_investigation_events(self.parent)
-            && let Some(room) = &mut self.room && room.page.is_some()
-            && room.tick_voice_track(now)? && self.screen == Screen::Investigation
+        let voice_changed = if self.new_speech.is_none()
+            && self.screen.runs_investigation_events(self.parent)
+            && let Some(room) = &mut self.room
+            && room.page.is_some()
         {
-            self.dirty = true;
-        }
+            room.tick_voice_track(now)? && self.screen == Screen::Investigation
+        } else {
+            false
+        };
+        self.dirty |= voice_changed;
         if let Some(room) = &mut self.room {
             room.alternate_cg_data = title.alternate_cg_data;
             room.display_speed = self.settings.effects;
@@ -1059,7 +1063,23 @@ impl Play {
         let last_screen = self.screen;
         if let Some(io) = self.io.as_mut() {
             let result = match io.try_take() {
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    // A progress write can outlast an entire VO fade. Its two
+                    // prepared message players still owe this tick to the host.
+                    if voice_changed && self.room.as_ref().is_some_and(|r| r.message_face.is_some())
+                    {
+                        self.message_faces.update(
+                            self.room.as_ref(),
+                            !self.message_hidden,
+                            self.settings.stand_animation,
+                            true,
+                            host,
+                            client,
+                            pool,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 Ok(Some(done)) => Ok(done),
                 Err(e) => Err(e),
             };
