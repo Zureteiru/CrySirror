@@ -96,11 +96,34 @@ impl VoiceTrack {
             "VO checkpoint source mismatch"
         );
         let enabled = crate::voice_events::enabled(&source.events, &self.applied);
+        // An applied forward link activates its target within the same scan.
+        // A target earlier in the table may still be waiting for the next tick.
+        let mut scanned: Vec<_> = source.events.iter().map(|event| event.enabled).collect();
         for (i, &done) in self.applied.iter().enumerate() {
-            ensure!(
-                !done || enabled[i] && u64::from(source.events[i].time) <= self.elapsed_ms,
-                "invalid consumed VO record {i}"
-            );
+            let event = &source.events[i];
+            let due = self.elapsed_ms >= u64::from(event.time);
+            if done && let Some(next) = event.next {
+                scanned[next] = true;
+            }
+            // History can capture an unstarted track before its first tick.
+            if !done && scanned[i] && due && self.elapsed_ms != 0 {
+                ensure!(
+                    self.fades.contains_key(&i)
+                        || self
+                            .message_fade
+                            .as_ref()
+                            .is_some_and(|fade| fade.event == i),
+                    "missing VO progress at record {i}"
+                );
+            }
+            ensure!(!done || enabled[i] && due, "invalid consumed VO record {i}");
+            if done && matches!(event.effect, Effect::Background { .. }) {
+                // Twelve distinct ticks are required, even at 1 ms intervals.
+                ensure!(
+                    self.elapsed_ms - u64::from(event.time) >= 11,
+                    "premature VO background completion at record {i}"
+                );
+            }
         }
         for (&i, &alpha) in &self.fades {
             let event = source
@@ -114,7 +137,8 @@ impl VoiceTrack {
                     && u64::from(event.time) <= self.elapsed_ms
                     && alpha > 0
                     && alpha < 255
-                    && alpha % 22 == 0,
+                    && alpha % 22 == 0
+                    && u64::from(alpha / 22 - 1) <= self.elapsed_ms - u64::from(event.time),
                 "invalid saved VO fade at record {i}"
             );
         }
@@ -131,7 +155,8 @@ impl VoiceTrack {
                     && u64::from(event.time) <= self.elapsed_ms
                     && matches!(fade.steps, 8 | 16)
                     && fade.step > 0
-                    && fade.step < fade.steps,
+                    && fade.step < fade.steps
+                    && u64::from(fade.step - 1) <= self.elapsed_ms - u64::from(event.time),
                 "invalid saved VO portrait fade"
             );
         }
@@ -155,16 +180,17 @@ impl VoiceTrack {
     }
 
     fn apply(&mut self, room: &mut Room, i: usize, finish: bool, events: &[Event]) -> Result<()> {
+        let record = finish || events[i].next.is_some();
         match &events[i].effect {
             Effect::Background { asset, .. } => {
-                let alpha = self.fades.entry(i).or_default();
-                *alpha = if finish {
-                    255
-                } else {
-                    alpha.saturating_add(22)
-                };
-                if *alpha < 255 {
+                let alpha = self.fades.get(&i).copied().unwrap_or(0).saturating_add(22);
+                if !finish && alpha < 255 {
+                    self.fades.insert(i, alpha);
                     return Ok(());
+                }
+                // Commit fallible LIB writes before publishing a one-shot effect.
+                if record {
+                    Self::record(room, i, events)?;
                 }
                 room.gallery_requests.push(asset.clone());
                 room.scene.background = asset.clone();
@@ -180,11 +206,22 @@ impl VoiceTrack {
                     });
                 }
                 cue.show(room)?;
-                if let Some(fade) = self.message_fade.as_mut().filter(|fade| fade.event == i) {
+                if let Some(fade) = self.message_fade.as_mut()
+                    && fade.event == i
+                    && !finish
+                    && fade.step + 1 < fade.steps
+                {
                     fade.step += 1;
-                    if !finish && fade.step < fade.steps {
-                        return Ok(());
-                    }
+                    return Ok(());
+                }
+                if record {
+                    Self::record(room, i, events)?;
+                }
+                if self
+                    .message_fade
+                    .as_ref()
+                    .is_some_and(|fade| fade.event == i)
+                {
                     room.outgoing_face = None;
                     self.message_fade = None;
                 }
@@ -194,7 +231,7 @@ impl VoiceTrack {
         Ok(())
     }
 
-    fn record(&self, room: &mut Room, i: usize, events: &[Event]) -> Result<()> {
+    fn record(room: &mut Room, i: usize, events: &[Event]) -> Result<()> {
         match &events[i].effect {
             Effect::Background { member, .. } => {
                 room.vm.vars.clear_record_group(3);
@@ -217,10 +254,8 @@ impl VoiceTrack {
             |i, done, exit| {
                 if !done {
                     self.apply(room, i, exit, &events)?;
-                }
-                let linked = events[i].next.is_some();
-                if (exit && (!done || !linked)) || (!exit && self.applied[i] && linked) {
-                    self.record(room, i, &events)?;
+                } else if exit && events[i].next.is_none() {
+                    Self::record(room, i, &events)?;
                 }
                 Ok(self.applied[i])
             },
@@ -367,7 +402,82 @@ impl PortraitCue {
     }
 }
 
+// Match the argument suffix of 29/1007/0, including the compiled group sum.
+fn is_voice_load(script: &super::Module, pc: usize, end: usize) -> Result<bool> {
+    let (mode, at) = script.fetch(pc)?;
+    if !mode.int(0) || at >= end {
+        return Ok(false);
+    }
+    let (group, at) = script.fetch(at)?;
+    let at = if group.int(1007) {
+        at
+    } else {
+        let (delta, at) = script.fetch(at)?;
+        let (add, at) = script.fetch(at)?;
+        if group.op != 0x32
+            || delta.op != 0x32
+            || add.op != 0x34
+            || group.integer.wrapping_add(delta.integer) != 1007
+        {
+            return Ok(false);
+        }
+        at
+    };
+    let (id, at) = script.fetch(at)?;
+    Ok(id.int(29) && at < end && script.fetch(at)?.0.op == 0x18)
+}
+
 impl Room {
+    // The reviewed Kimaten messages bind a literal VO and matching OGG in
+    // the same straight-line label before SYS 22. Neither name in SK02 is
+    // authoritative. Do not infer a track across branches or library calls.
+    pub(super) fn validate_message_track(
+        &self,
+        script: &super::Module,
+        library: &super::Library,
+    ) -> Result<()> {
+        let mut expected = None;
+        if self.vm.module_name(script, library) == script.name()
+            && let Some(label) = self.vm.label
+        {
+            let mut pc = script.label(usize::try_from(label)?)?;
+            while pc < self.vm.pc {
+                let (ins, next) = script.fetch(pc)?;
+                if matches!(ins.op, 0x00 | 0x01 | 0x14..=0x16 | 0x1b) {
+                    expected = None;
+                    break;
+                }
+                if ins.op == 0x33
+                    && ins
+                        .string
+                        .last_chunk::<3>()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b".VO"))
+                    && is_voice_load(script, next, self.vm.pc)?
+                {
+                    expected = Some(resource_name(ins.string, "data", ".VO")?);
+                }
+                pc = next;
+            }
+        }
+        ensure!(
+            self.voice_track.as_ref().map(VoiceTrack::member) == expected.as_deref(),
+            "VO does not match the saved message"
+        );
+        if let Some(member) = expected {
+            let stem = member
+                .strip_prefix("silky/data/")
+                .and_then(|m| m.strip_suffix(".VO"))
+                .context("invalid VO member")?;
+            let voice = self.page.as_ref().and_then(|page| page.voice.as_deref());
+            let recording = format!("silky/voice/{stem}.OGG");
+            ensure!(
+                voice == Some(recording.as_str()),
+                "VO does not match the saved recording"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn suspend_voice_clock(&mut self) {
         if let Some(track) = &mut self.voice_track {
             track.last_tick = None;
@@ -401,8 +511,11 @@ impl Room {
         changed
     }
     pub(super) fn finish_voice_track(&mut self) -> Result<()> {
-        if let Some(mut track) = self.voice_track.take() {
-            track.advance(self, true)?;
+        if let Some(mut track) = self.voice_track.take()
+            && let Err(error) = track.advance(self, true)
+        {
+            self.voice_track = Some(track);
+            return Err(error);
         }
         Ok(())
     }

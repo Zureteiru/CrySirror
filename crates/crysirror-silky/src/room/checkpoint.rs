@@ -300,6 +300,9 @@ impl Room {
                 );
             }
         }
+        if self.wait == Wait::Message {
+            self.validate_message_track(scenario, library)?;
+        }
         let track = self.voice_track.as_ref();
         ensure!(
             self.outgoing_face.is_some() == track.is_some_and(|t| t.has_message_crossfade()),

@@ -287,3 +287,129 @@ fn installed_members_parse_or_identify_the_two_unreviewed_layouts() -> Result<()
     assert_eq!((accepted, backgrounds), (123, 10));
     Ok(())
 }
+
+#[test]
+fn restored_track_must_belong_to_the_suspended_message() -> Result<()> {
+    use crate::room::tests::message_services::call;
+    let mut body = b"\x32\0\0\0\0\x33test.ogg\0".to_vec();
+    call(&mut body, &[5, 18]);
+    body.extend(b"\x33test.vo\0");
+    for value in [0_i32, 10, 997] {
+        body.push(0x32);
+        body.extend(value.to_be_bytes());
+    }
+    body.push(0x34);
+    call(&mut body, &[29]);
+    body.extend(b"\x0bTest\0");
+    call(&mut body, &[3, 22]);
+    let script = scenario(body)?;
+    let library = Library::load(Module::parse("TEST.LIB", vec![0; 9])?)?;
+    let data = member(&[background(b"Test.akb", 1, -1, 10)]);
+    let mut live = Room::enter(
+        &script,
+        &library,
+        &Scene {
+            background: "silky/layer/OLD.AKB".into(),
+            ..Default::default()
+        },
+    )?;
+    live.voice_loaded(&script, &library, source(&data)?)?;
+    let good = live.checkpoint()?;
+    let mut staged = Room::decode_checkpoint(&good)?;
+    staged.validate(&script, &library)?;
+    // A different, valid VO and its own digest also pass the file-level checks.
+    let mut other = source(&data)?;
+    other.member = "silky/data/OTHER.VO".into();
+    staged.voice_track = Some(other);
+    let mut wrong_clip = Room::decode_checkpoint(&good)?;
+    wrong_clip.page.as_mut().unwrap().voice = Some("silky/voice/OTHER.OGG".into());
+    assert!(wrong_clip.validate(&script, &library).is_err());
+    assert!(staged.validate(&script, &library).is_err());
+    staged.page.as_mut().unwrap().voice = Some("silky/voice/OTHER.OGG".into());
+    assert!(staged.validate(&script, &library).is_err());
+    staged.voice_track = None;
+    assert!(staged.validate(&script, &library).is_err());
+    assert_eq!(good, live.checkpoint()?);
+    Ok(())
+}
+
+#[test]
+fn overdue_fades_cannot_disappear_or_rewind_a_reachable_chain() -> Result<()> {
+    let data = member(&[
+        background(b"First.akb", 1, 1, 10),
+        background(b"Last.akb", 0, -1, 20),
+    ]);
+    let mut t = source(&data)?;
+    t.elapsed_ms = 40;
+    assert!(t.bind_source(source(&data)?).is_err());
+    t.applied[1] = true;
+    assert!(t.bind_source(source(&data)?).is_err());
+    t.applied = vec![true, false];
+    t.elapsed_ms = 10; // A completed surface needs more than its first tick.
+    assert!(t.bind_source(source(&data)?).is_err());
+    t.elapsed_ms = 40;
+    assert!(t.bind_source(source(&data)?).is_err());
+    t.fades.insert(1, 22);
+    t.bind_source(source(&data)?)?;
+    t.elapsed_ms = 21;
+    t.fades.insert(1, 66);
+    assert!(t.bind_source(source(&data)?).is_err());
+    // A backwards link can legitimately be pending until the next pass.
+    let backward = member(&[
+        background(b"Last.akb", 0, -1, 10),
+        background(b"First.akb", 1, 0, 10),
+    ]);
+    let mut r = room(&backward)?;
+    for tick in 0..=21 {
+        r.tick_voice_track(tick)?;
+    }
+    cold(&mut r, &backward)?;
+    assert_eq!(layer(&r), Some(("silky/layer/LAST.AKB", 0)));
+    Ok(())
+}
+
+#[test]
+fn failed_message_exit_can_retry_without_losing_the_track_or_reapplying_the_surface() -> Result<()> {
+    let bytes = member(&[background(b"New.akb", 1, -1, 10)]);
+    let mut r = room(&bytes)?;
+    for i in 0..512 {
+        r.vm.vars.replace_record(9, i, Some(vec![Value::Int(1)]))?;
+    }
+    let error = r.finish_voice_track().unwrap_err();
+    assert!(error.to_string().contains("record capacity"));
+    assert!(r.voice_track.as_ref().is_some_and(|t| t.events.len() == 1));
+    r.vm.vars.clear_record_group(9);
+    r.finish_voice_track()?;
+    assert!(r.voice_track.is_none());
+    assert_eq!(r.gallery_requests, ["silky/layer/NEW.AKB"]);
+    let vars = serde_json::to_value(&r.vm.vars)?;
+    assert_eq!(
+        vars["records"][&((3_u32) << 16).to_string()],
+        serde_json::to_value(vec![Value::Bytes(b"New.akb".to_vec())])?
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_link_write_keeps_the_fade_and_defers_its_successor() -> Result<()> {
+    let data = member(&[
+        background(b"First.akb", 1, 1, 0),
+        background(b"Last.akb", 0, -1, 0),
+    ]);
+    let mut r = room(&data)?;
+    for i in 0..512 {
+        r.vm.vars.replace_record(9, i, Some(vec![Value::Int(1)]))?;
+    }
+    for i in 0..11 {
+        assert!(r.tick_voice_track(i)?);
+    }
+    assert!(r.tick_voice_track(11).is_err());
+    assert_eq!(layer(&r), Some(("silky/layer/FIRST.AKB", 242)));
+    assert!(r.gallery_requests.is_empty());
+    r.vm.vars.clear_record_group(9);
+    assert!(r.tick_voice_track(12)?);
+    assert_eq!(layer(&r), Some(("silky/layer/LAST.AKB", 22)));
+    r.finish_voice_track()?;
+    assert_eq!(r.gallery_requests, ["silky/layer/FIRST.AKB", "silky/layer/LAST.AKB"]);
+    Ok(())
+}

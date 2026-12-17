@@ -164,7 +164,12 @@ mod tests {
         bytes.resize(BYTE_LIMIT, 0);
         assert_eq!(parse(&bytes, payload)?.len(), 1);
         bytes.push(0);
-        for invalid in [bytes, words(&[-1]), words(&[i32::MAX]), words(&[2, 1, 1, -1, 0])] {
+        for invalid in [
+            bytes,
+            words(&[-1]),
+            words(&[i32::MAX]),
+            words(&[2, 1, 1, -1, 0]),
+        ] {
             assert!(parse::<()>(&invalid, |_, _| panic!("invalid framing")).is_err());
         }
         Ok(())
@@ -180,13 +185,17 @@ mod tests {
     #[test]
     fn delayed_forward_link_and_backward_link_share_a_single_terminal() -> Result<()> {
         // Two roots at 10 ms. The first is fading, the second points backwards.
-        let bytes = words(&[
-            4, 1, 1, 3, 10, 1, 0, 3, 10, 1, 1, 1, 10, 1, 0, -1, 10,
-        ]);
+        let bytes = words(&[4, 1, 1, 3, 10, 1, 0, 3, 10, 1, 1, 1, 10, 1, 0, -1, 10]);
         let events = parse(&bytes, |_, _| Ok(()))?;
         let mut done = [false; 4];
         assert!(schedule(&events, &[], 10, false, |_, _, _| unreachable!()).is_err());
-        assert!(!schedule(&events, &done, 9, false, |_, _, _| unreachable!())?);
+        assert!(!schedule(
+            &events,
+            &done,
+            9,
+            false,
+            |_, _, _| unreachable!()
+        )?);
         for expected in [&[0, 2][..], &[0, 1, 3][..], &[]] {
             let mut visited = Vec::new();
             let previous = done;
