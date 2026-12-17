@@ -428,6 +428,39 @@ fn is_voice_load(script: &super::Module, pc: usize, end: usize) -> Result<bool> 
 }
 
 impl Room {
+    // A type-3 expression can change the PSB on the same plane. Warm only
+    // the other bank of this pair. The event still owns the actual switch.
+    pub(crate) fn voice_standing_bank(&self, shown: Option<&str>) -> Option<&str> {
+        let track = self.voice_track.as_ref()?;
+        let (plane, model) = self.model.as_ref()?;
+        let banks = model.banks();
+        let active = model.active_bank();
+        if self.scene.cg_load_pc.is_some() || self.scene.portrait.as_ref()? != &banks[active] {
+            return None;
+        }
+        // Do not evict a just-loaded model before its first publication.
+        let shown = shown?;
+        let switching = shown == banks[1 - active];
+        if !switching && shown != banks[active] {
+            return None;
+        }
+        let target = if switching { active } else { 1 - active };
+        let enabled = crate::voice_events::enabled(&track.events, &track.applied);
+        track.events.iter().enumerate().find_map(|(i, event)| {
+            let Effect::Portrait(cue) = &event.effect else {
+                return None;
+            };
+            (enabled[i]
+                && track.applied[i] == switching
+                && !cue.message_window
+                && cue.plane == *plane
+                && cue.face >= 0
+                && usize::from(cue.face >= 8) == target
+                && cue.model_banks().as_ref().is_ok_and(|pair| pair == banks))
+            .then_some(banks[target].as_str())
+        })
+    }
+
     // The reviewed Kimaten messages bind a literal VO and matching OGG in
     // the same straight-line label before SYS 22. Neither name in SK02 is
     // authoritative. Do not infer a track across branches or library calls.

@@ -234,7 +234,16 @@ impl Portrait {
         let cg_generation = scene.and_then(|scene| scene.cg_load_pc);
         let replacing_cg = self.cg_generation.is_some() && self.cg_generation != cg_generation;
         let rebind = self.shown.as_deref() != wanted || replacing_cg;
-        if self.layer_present && (rebind || self.sample_only) {
+        // An in-place VO bank switch can overtake its asynchronous prefetch.
+        // Retain the previous layer and its textures until we can replace it
+        // in the same update. Explicit hides and CG changes remain immediate.
+        let switching = rebind
+            && !replacing_cg
+            && !self.sample_only
+            && self.layer_present
+            && wanted.is_some()
+            && wanted == prefetch;
+        if self.layer_present && !switching && (rebind || self.sample_only) {
             host.submit_engine(
                 client,
                 1,
@@ -243,7 +252,9 @@ impl Portrait {
             self.layer_changed = true;
             self.layer_present = false;
         }
-        if rebind { self.shown = None; }
+        if rebind && !switching {
+            self.shown = None;
+        }
         if replacing_cg {
             self.pending.take();
             for model in std::mem::take(&mut self.cache).into_values() {
@@ -278,8 +289,7 @@ impl Portrait {
             let permit = match pool.reserve() {
                 Ok(permit) => permit,
                 Err(e)
-                    if wanted.is_none()
-                        && self.fixed_origin.is_some()
+                    if (switching || (wanted.is_none() && self.fixed_origin.is_some()))
                         && e.is::<crysirror_tasks::CapacityExceeded>() =>
                 {
                     return Ok(());
@@ -323,7 +333,7 @@ impl Portrait {
             return Ok(());
         };
         let scene = scene.context("portrait scene missing")?;
-        let changed = self.shown.is_none();
+        let changed = rebind || self.shown.is_none();
         let create_layer = !self.sample_only && !self.layer_present;
         let (now, elapsed) = playback_sample(
             self.last_ms,
@@ -577,6 +587,38 @@ mod texture_publication_tests {
             self.retired.push(path.to_owned());
             Ok(())
         }
+    }
+
+    #[test]
+    fn voice_bank_miss_keeps_the_visible_layer_until_the_replacement_is_ready() -> anyhow::Result<()>
+    {
+        let pool = crysirror_tasks::TaskPool::new("voice-bank", 1, 1)?;
+        let _held = pool.reserve()?;
+        let mut host = TextureHost::default();
+        let mut plane = Portrait {
+            shown: Some("silky/data/A.PSB".into()),
+            layer_present: true,
+            ..Default::default()
+        };
+        let scene = crate::story::Scene {
+            portrait: Some("silky/data/B.PSB".into()),
+            ..Default::default()
+        };
+        plane.sync(
+            &mut host,
+            ClientId(1),
+            &pool,
+            Some(&scene),
+            None,
+            None,
+            true,
+            Some("silky/data/B.PSB"),
+            true,
+        )?;
+        assert_eq!(plane.active(), Some("silky/data/A.PSB"));
+        assert!(plane.layer_present && !plane.layer_changed);
+        assert!(plane.pending.is_none());
+        Ok(())
     }
 
     #[test]

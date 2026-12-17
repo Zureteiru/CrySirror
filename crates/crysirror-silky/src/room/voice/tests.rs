@@ -222,6 +222,40 @@ fn voice_can_replace_the_visible_message_banks_while_the_page_is_waiting() -> Re
 }
 
 #[test]
+fn voice_prefetch_tracks_only_the_current_standing_pair_across_a_cold_switch() -> Result<()> {
+    let mut a = message_fade_event()[4..].to_vec();
+    a[0] = 3;
+    a[8..12].copy_from_slice(&1_i32.to_le_bytes());
+    a[28..32].copy_from_slice(&8_i32.to_le_bytes());
+    let mut b = a.clone();
+    b[4..8].copy_from_slice(&0_i32.to_le_bytes());
+    b[8..12].copy_from_slice(&(-1_i32).to_le_bytes());
+    b[12..16].copy_from_slice(&60_i32.to_le_bytes());
+    b[28..32].copy_from_slice(&0_i32.to_le_bytes());
+    let bytes = member(&[a, b]);
+    let mut r = room(&bytes)?;
+    let first = "silky/data/INCOMINGA.PSB";
+    let other = "silky/data/INCOMINGB.PSB";
+    let pair = crate::story::StandingModels::new([first.into(), other.into()]);
+    pair.publish(&mut r.scene);
+    r.model = Some((0, pair));
+    assert!(!r.tick_voice_track(100)?);
+    assert_eq!(r.voice_standing_bank(None), None);
+    assert_eq!(r.voice_standing_bank(Some("unrelated")), None);
+    assert_eq!(r.voice_standing_bank(Some(first)), Some(other));
+    assert_eq!(r.scene.portrait.as_deref(), Some(first));
+    assert!(r.tick_voice_track(130)?);
+    assert_eq!(r.voice_standing_bank(Some(first)), Some(other));
+    cold(&mut r, &bytes)?;
+    assert_eq!(r.voice_standing_bank(Some(other)), Some(first));
+    assert!(!r.tick_voice_track(200)?);
+    assert!(r.tick_voice_track(230)?);
+    assert_eq!(r.voice_standing_bank(Some(other)), Some(first));
+    assert_eq!(r.voice_standing_bank(Some(first)), None);
+    Ok(())
+}
+
+#[test]
 fn portrait_records_share_the_clock_with_an_independent_background() -> Result<()> {
     let mut portrait: Vec<_> = [3_i32, 1, -1, 30, 2, 2, 80, 1, 1, 0, 12, 7, -1]
         .into_iter()

@@ -1151,6 +1151,18 @@ impl Play {
                 .filter_map(|next| next.scene.portrait.as_deref())
                 .find(|name| Some(*name) != page.scene.portrait.as_deref())
         });
+        let prefetch = if self.screen == Screen::Investigation && model.is_some() {
+            self.room
+                .as_ref()
+                .and_then(|room| room.voice_standing_bank(self.portrait.active()))
+                .filter(|bank| {
+                    let tasks = pool.stats();
+                    Some(*bank) == model.and_then(|p| p.scene.portrait.as_deref())
+                        || tasks.outstanding + 1 < tasks.capacity
+                })
+        } else {
+            prefetch
+        };
         if let Some(page) = self.previous_recall_page.and_then(|i| self.recall_pages.get(i)) {
             self.previous_portrait.sync(host, client, pool, Some(&page.scene), None, None, true, None, false)?;
         }
