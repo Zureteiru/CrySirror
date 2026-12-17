@@ -15,6 +15,7 @@ mod ui;
 mod viewer;
 use play::{Play, Screen};
 mod profile;
+mod voice_events;
 pub use profile::verify_executable;
 
 use anyhow::{Result, ensure};
