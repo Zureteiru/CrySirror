@@ -143,3 +143,72 @@ pub(crate) fn schedule<T>(
     }
     Ok(changed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(fields: &[i32]) -> Vec<u8> {
+        fields.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn byte_limit_is_inclusive_and_counts_are_bounded_before_decoding() -> Result<()> {
+        let mut bytes = words(&[1, 9, 1, -1, 0]);
+        let size = BYTE_LIMIT - bytes.len();
+        let payload = |kind, cursor: &mut &[u8]| {
+            ensure!(kind == 9 && cursor.len() == size, "unexpected payload");
+            *cursor = &[];
+            Ok(())
+        };
+        bytes.resize(BYTE_LIMIT, 0);
+        assert_eq!(parse(&bytes, payload)?.len(), 1);
+        bytes.push(0);
+        for invalid in [bytes, words(&[-1]), words(&[i32::MAX]), words(&[2, 1, 1, -1, 0])] {
+            assert!(parse::<()>(&invalid, |_, _| panic!("invalid framing")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn even_unreachable_link_cycles_are_invalid() {
+        let bytes = words(&[3, 1, 1, -1, 0, 1, 0, 2, 0, 1, 0, 1, 0]);
+        let err = parse(&bytes, |_, _| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("cyclic VO link"));
+    }
+
+    #[test]
+    fn delayed_forward_link_and_backward_link_share_a_single_terminal() -> Result<()> {
+        // Two roots at 10 ms. The first is fading, the second points backwards.
+        let bytes = words(&[
+            4, 1, 1, 3, 10, 1, 0, 3, 10, 1, 1, 1, 10, 1, 0, -1, 10,
+        ]);
+        let events = parse(&bytes, |_, _| Ok(()))?;
+        let mut done = [false; 4];
+        assert!(schedule(&events, &[], 10, false, |_, _, _| unreachable!()).is_err());
+        assert!(!schedule(&events, &done, 9, false, |_, _, _| unreachable!())?);
+        for expected in [&[0, 2][..], &[0, 1, 3][..], &[]] {
+            let mut visited = Vec::new();
+            let previous = done;
+            let changed = schedule(&events, &previous, 10, false, |i, old, exit| {
+                assert!(!old && !exit && !done[i]);
+                visited.push(i);
+                done[i] = i != 0 || done[2];
+                Ok(done[i])
+            })?;
+            assert_eq!(visited, expected);
+            assert_eq!(changed, !expected.is_empty());
+        }
+        for finished in [false, true] {
+            let mut visited = Vec::new();
+            let changed = schedule(&events, &[finished; 4], 0, true, |i, old, exit| {
+                assert!(exit && old == finished);
+                visited.push(i);
+                Ok(true)
+            })?;
+            assert_eq!(changed, !finished);
+            assert_eq!(visited, if finished { [0, 3, 1, 2] } else { [0, 3, 2, 1] });
+        }
+        Ok(())
+    }
+}

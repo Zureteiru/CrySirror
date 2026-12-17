@@ -504,6 +504,25 @@ pub(crate) mod tests {
         Ok(())
     }
     #[test]
+    fn a_voice_offset_never_leaks_into_music_background_or_the_next_speaker() -> Result<()> {
+        let mut host = AudioHost::default();
+        let mut sound = Sound::default();
+        let settings = Settings::default();
+        let client = ClientId(1);
+        sound.voice_at(&mut host, client, Some("silky/voice/KT_A0001.OGG"), &settings, Some(4567))?;
+        sound.bgm(&mut host, client, Some(21))?;
+        sound.background_voices(&mut host, client, [(0, Some("silky/voice/KT_B0001.OGG".into()))], &settings)?;
+        sound.voice(&mut host, client, Some("silky/voice/KT_C0001.OGG"), &settings)?;
+        assert_eq!(host.positions, [Some(4567), None]);
+        assert_eq!(host.music.len(), 1);
+        assert_eq!(host.music[0].start_frame, None);
+        assert_eq!(host.background.len(), 1);
+        assert_eq!(host.background[0].2.start_frame, None);
+        assert_eq!(host.released, [1]);
+        Ok(())
+    }
+
+    #[test]
     fn story_replay_arms_one_retained_voice_without_restarting_it_on_each_poll() -> Result<()> {
         use crate::play::{Play, Screen};
         let mut host = AudioHost::default();
