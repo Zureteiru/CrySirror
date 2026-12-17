@@ -181,16 +181,22 @@ fn cold_binding_rejects_another_resource_or_impossible_fade() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn voice_can_replace_the_visible_message_banks_while_the_page_is_waiting() -> Result<()> {
+fn message_fade_event() -> Vec<u8> {
     let mut event: Vec<_> = [4_i32, 1, -1, 30, 2, 0, 50, 5, 0, -1, 5, 34, -1]
-        .into_iter().flat_map(i32::to_le_bytes).collect();
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
     for bank in [b"IncomingA.psb", b"IncomingB.psb"] {
         let mut field = [0; 260];
         field[..bank.len()].copy_from_slice(bank);
         event.extend(field);
     }
-    let bytes = member(&[event]);
+    member(&[event])
+}
+
+#[test]
+fn voice_can_replace_the_visible_message_banks_while_the_page_is_waiting() -> Result<()> {
+    let bytes = message_fade_event();
     let mut room = room(&bytes)?;
     room.bind_message_face(["silky/data/FIRST.PSB".into(), "silky/data/SECOND.PSB".into()])?;
     room.message_face.as_mut().unwrap().visible = true;
@@ -288,8 +294,7 @@ fn installed_members_parse_or_identify_the_two_unreviewed_layouts() -> Result<()
     Ok(())
 }
 
-#[test]
-fn restored_track_must_belong_to_the_suspended_message() -> Result<()> {
+fn recorded_message(data: &[u8]) -> Result<(Room, Module, Library)> {
     use crate::room::tests::message_services::call;
     let mut body = b"\x32\0\0\0\0\x33test.ogg\0".to_vec();
     call(&mut body, &[5, 18]);
@@ -304,7 +309,6 @@ fn restored_track_must_belong_to_the_suspended_message() -> Result<()> {
     call(&mut body, &[3, 22]);
     let script = scenario(body)?;
     let library = Library::load(Module::parse("TEST.LIB", vec![0; 9])?)?;
-    let data = member(&[background(b"Test.akb", 1, -1, 10)]);
     let mut live = Room::enter(
         &script,
         &library,
@@ -313,7 +317,44 @@ fn restored_track_must_belong_to_the_suspended_message() -> Result<()> {
             ..Default::default()
         },
     )?;
-    live.voice_loaded(&script, &library, source(&data)?)?;
+    live.voice_loaded(&script, &library, source(data)?)?;
+    Ok((live, script, library))
+}
+
+#[test]
+fn restored_fade_requires_the_authored_incoming_banks_and_a_distinct_outgoing_pair() -> Result<()> {
+    let data = message_fade_event();
+    let (mut live, script, library) = recorded_message(&data)?;
+    live.bind_message_face(["silky/data/A.PSB".into(), "silky/data/B.PSB".into()])?;
+    live.message_face.as_mut().unwrap().visible = true;
+    assert!(!live.tick_voice_track(100)?);
+    assert!(live.tick_voice_track(130)?);
+    cold(&mut live, &data)?;
+    live.validate(&script, &library)?;
+    let good = live.checkpoint()?;
+    for swap in [true, false] {
+        let mut staged = Room::decode_checkpoint(&good)?;
+        let current = staged.message_face.as_mut().unwrap();
+        let old = staged.outgoing_face.as_mut().unwrap();
+        if swap {
+            std::mem::swap(current, old);
+            std::mem::swap(&mut current.generation, &mut old.generation);
+        } else {
+            let generation = old.generation;
+            *old = serde_json::from_value(serde_json::to_value(current)?)?;
+            old.generation = generation;
+        }
+        cold(&mut staged, &data)?;
+        assert!(staged.validate(&script, &library).is_err());
+    }
+    assert_eq!(live.checkpoint()?, good);
+    Ok(())
+}
+
+#[test]
+fn restored_track_must_belong_to_the_suspended_message() -> Result<()> {
+    let data = member(&[background(b"Test.akb", 1, -1, 10)]);
+    let (live, script, library) = recorded_message(&data)?;
     let good = live.checkpoint()?;
     let mut staged = Room::decode_checkpoint(&good)?;
     staged.validate(&script, &library)?;

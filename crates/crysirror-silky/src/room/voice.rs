@@ -475,6 +475,32 @@ impl Room {
                 "VO does not match the saved recording"
             );
         }
+        // bind_message_face starts a fade only when the pair changes. Each
+        // pair can pass asset validation even when the two were exchanged.
+        if let Some(track) = &self.voice_track
+            && let Some(fade) = &track.message_fade
+        {
+            let event = track
+                .events
+                .get(fade.event)
+                .context("missing VO fade source")?;
+            let Effect::Portrait(cue) = &event.effect else {
+                anyhow::bail!("expected a VO portrait fade");
+            };
+            let banks = cue.model_banks()?;
+            ensure!(
+                cue.message_window
+                    && self
+                        .message_face
+                        .as_ref()
+                        .is_some_and(|f| f.models.uses(&banks))
+                    && self
+                        .outgoing_face
+                        .as_ref()
+                        .is_none_or(|f| !f.models.uses(&banks)),
+                "saved message banks do not match the VO transition"
+            );
+        }
         Ok(())
     }
 
