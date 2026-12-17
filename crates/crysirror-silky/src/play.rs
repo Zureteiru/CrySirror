@@ -1121,10 +1121,13 @@ impl Play {
             self.sound.voice(host, client, None, &self.settings)?;
             self.voice_repeat = false;
         }
-        self.message_faces.update(
+        if !self.message_faces.update(
             self.room.as_ref(), self.screen == Screen::Investigation && !self.message_hidden,
             self.settings.stand_animation, self.new_speech.is_none(), host, client, pool,
-        )?;
+        )? {
+            self.entered = now;
+            return Ok(());
+        }
         let cg_ready = self.room_cg.update(self.room.as_ref(), self.screen == Screen::Investigation,
             self.settings.cg_animation, host, client, pool)?;
         self.prepare_room_standing(host, client, pool)?;

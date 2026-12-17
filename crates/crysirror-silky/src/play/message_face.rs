@@ -31,6 +31,39 @@ impl Pair {
         Ok(())
     }
 
+    // Decode both banks without advancing the SDK or publishing a partial
+    // layer. A generation change cancels any unfinished preparation.
+    fn prepare(
+        &mut self,
+        face: &MessageFace,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        pool: &TaskPool,
+    ) -> Result<bool> {
+        if self.generation != Some(face.generation) {
+            self.clear(host, client)?;
+            self.generation = Some(face.generation);
+        }
+        let mut ready = true;
+        for (bank, name) in self.banks.iter_mut().zip(face.models.banks()) {
+            if !bank.contains(name) {
+                bank.sync(
+                    host,
+                    client,
+                    pool,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some(name),
+                    false,
+                )?;
+                ready &= bank.contains(name);
+            }
+        }
+        Ok(ready)
+    }
+
     fn update(
         &mut self,
         face: Option<&MessageFace>,
@@ -129,7 +162,7 @@ impl Players {
         host: &mut dyn HostServices,
         client: ClientId,
         pool: &TaskPool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.restore_pending {
             self.current.clear(host, client)?;
             self.outgoing.clear(host, client)?;
@@ -140,13 +173,25 @@ impl Players {
         if outgoing.is_some_and(|face| self.current.generation == Some(face.generation)) {
             std::mem::swap(&mut self.current, &mut self.outgoing);
         }
+        // A restored utterance must keep its saved VO time and opacity until
+        // both generations can draw together. Admit one pair at a time so a
+        // slot remains available to the other title services.
+        let voice_alpha = room.and_then(|r| r.voice_track.as_ref()?.message_alpha());
+        if !speech && voice_alpha.is_some() {
+            for (pair, face) in [(&mut self.outgoing, outgoing), (&mut self.current, current)] {
+                if let Some(face) = face
+                    && !pair.prepare(face, host, client, pool)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
         let alpha = match room.map(|r| &r.wait) {
             Some(Wait::MessageFaceFade { show, step, steps }) => {
                 let a = (255 * u16::from(*step) / u16::from(*steps)) as u8;
                 if *show { a } else { 255 - a }
             }
-            _ => room.and_then(|r| r.voice_track.as_ref()?.message_alpha())
-                .unwrap_or(if outgoing.is_some() { 0 } else { 255 }),
+            _ => voice_alpha.unwrap_or(if outgoing.is_some() { 0 } else { 255 }),
         };
         let page = room.and_then(|r| r.page.as_ref());
         self.outgoing.update(
@@ -163,6 +208,65 @@ impl Players {
         )?;
         self.current.update(
             current, page, visible, false, alpha, animate, speech, host, client, pool,
-        )
+        )?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_restore_defers_the_fourth_bank_without_hiding_storage_errors() -> Result<()> {
+        let pool = TaskPool::new("message-banks", 1, 3)?;
+        let held = [pool.reserve()?, pool.reserve()?, pool.reserve()?];
+        let mut host = crate::sound::tests::AudioHost::default();
+        let mut fourth = Portrait::message_plane(3);
+        let name = "silky/data/FOURTH.PSB";
+        let mut prepare = || {
+            fourth.sync(
+                &mut host,
+                ClientId(1),
+                &pool,
+                None,
+                None,
+                None,
+                false,
+                Some(name),
+                false,
+            )
+        };
+        // All three permits are in use. No storage or presentation is available.
+        prepare()?;
+        assert_eq!(pool.stats().outstanding, 3);
+        drop(held);
+        let error = prepare().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crysirror_core::Error>(),
+            Some(crysirror_core::Error::Unsupported("client storage handle"))
+        ));
+        assert_eq!(pool.stats().outstanding, 0);
+        assert!(!fourth.contains(name));
+        assert!(fourth.active().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn voice_restore_never_presents_an_unprepared_pair() -> Result<()> {
+        let pool = TaskPool::new("message-restore", 1, 1)?;
+        let held = pool.reserve()?;
+        let mut host = crate::sound::tests::AudioHost::default();
+        let mut pair = Pair::new(0);
+        let face = MessageFace::new(["a.PSB".into(), "b.PSB".into()], 4);
+        assert!(!pair.prepare(&face, &mut host, ClientId(1), &pool)?);
+        assert_eq!(pair.generation, Some(4));
+        assert_eq!(pair.drawn, None);
+        assert!(pair.banks.iter().all(|bank| bank.active().is_none()));
+        pair.clear(&mut host, ClientId(1))?;
+        assert_eq!(pair.generation, None);
+        drop(held);
+        assert_eq!(pool.stats().outstanding, 0);
+        Ok(())
     }
 }

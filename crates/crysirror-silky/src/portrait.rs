@@ -272,6 +272,20 @@ impl Portrait {
         if let Some(path) = next
             && self.pending.is_none()
         {
+            // A cold VO crossfade has four message banks on a three-job pool.
+            // Defer prefetch before eviction, storage access or decoding. The
+            // owner keeps the wait live and polls again on the next update.
+            let permit = match pool.reserve() {
+                Ok(permit) => permit,
+                Err(e)
+                    if wanted.is_none()
+                        && self.fixed_origin.is_some()
+                        && e.is::<crysirror_tasks::CapacityExceeded>() =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             if self.cache.len() >= 2 {
                 let victim = self
                     .cache
@@ -285,7 +299,7 @@ impl Portrait {
             }
             let storage = host.storage(client)?;
             let source = path.to_owned();
-            let job = pool.spawn(move |cancel| {
+            let job = permit.spawn(move |cancel| {
                 cancel.check()?;
                 let bytes = super::profile::read(storage.as_ref(), &source, 32 << 20)?;
                 let puppet = ElunaPuppet::from_psb(&[&bytes], emote_key_from_header(&bytes))
