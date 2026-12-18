@@ -577,7 +577,7 @@ impl Session {
                     [130, 316, 1030, 100],
                     26,
                     WHITE,
-                    "FK005.MES reached.  End of R02 preview.\nClick to return to title.",
+                    "FK005.MES reached. End of the first-choice preview.\nClick to return to title.",
                 );
             }
             _ => {}

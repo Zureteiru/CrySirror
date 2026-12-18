@@ -34,6 +34,8 @@ fn installed_branch_waits_and_cold_restore() -> Result<()> {
             let mut waits = 0;
             let mut ended = false;
             let mut returned = false;
+            let mut prompt = None;
+            let mut final_waits = Vec::new();
             for _ in 0..65000 {
                 use Command::*;
                 let event = f
@@ -70,6 +72,14 @@ fn installed_branch_waits_and_cold_restore() -> Result<()> {
                         if f.pages == 1509 {
                             assert_eq!(f.module, "FK004.MES");
                         }
+                        if f.pages == 2309 {
+                            assert_eq!((f.module.as_str(), f.vm.label), ("FK004.MES", Some(802)));
+                            assert!(!f.speaker.is_empty() && !f.text.is_empty());
+                            prompt = Some((f.speaker.clone(), f.text.clone()));
+                        }
+                        if f.module == "FK005.MES" {
+                            final_waits.push((f.pages, f.vm.label));
+                        }
                         if f.pages == 2310 {
                             assert!(returned);
                             assert_eq!(
@@ -87,15 +97,19 @@ fn installed_branch_waits_and_cold_restore() -> Result<()> {
                             if f.vm.label == Some(283) {
                                 f.tick_track(&s.tracks, 5999, false)?;
                                 assert_eq!(f.track.as_ref().unwrap().applied, [false]);
+                                let before = f.planes[&0].clone();
+                                verify(&f, &s)?;
                                 f.tick_track(&s.tracks, 6000, false)?;
                                 assert_eq!(f.track.as_ref().unwrap().applied, [true]);
-                                assert_eq!(f.planes[&0].scale, 50);
+                                assert_eq!((before.scale, f.planes[&0].scale), (50, 50));
+                                assert_ne!(before.body, f.planes[&0].body);
+                                assert_ne!(before.face, f.planes[&0].face);
                                 verify(&f, &s)?;
                             }
                         }
                         if matches!(
                             f.pages,
-                            134 | 135 | 315 | 316 | 1508 | 1509 | 2309 | 2310 | 2499 | 2500 | 2596
+                            134..=135 | 315..=316 | 1508..=1509 | 2309..=2310 | 2499..=2500 | 2533 | 2596..=2597
                         ) || (f.module == "FK004A.MES" && f.vm.label == Some(260))
                         {
                             verify(&f, &s)?;
@@ -106,7 +120,22 @@ fn installed_branch_waits_and_cold_restore() -> Result<()> {
                     Choice => {
                         assert_eq!((f.pages, f.vm.label), (2309, Some(803)));
                         assert_eq!(f.choices.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 2]);
+                        let (speaker, text) = prompt.take().context("missing previous line")?;
+                        assert_eq!(f.speaker, speaker);
+                        assert_eq!(f.text, text);
+                        let waiting = Receipt::capture(&f)?;
                         assert!(f.select(0).is_err());
+                        assert_eq!(Receipt::capture(&f)?, waiting);
+                        for key in ["seed", "digest"] {
+                            let mut bad = serde_json::to_value(&waiting)?;
+                            let item = if key == "seed" {
+                                &mut bad[key]
+                            } else {
+                                &mut bad[key][0]
+                            };
+                            *item = json!(item.as_u64().unwrap() ^ 1);
+                            assert!(serde_json::from_value::<Receipt>(bad)?.restore(&s).is_err());
+                        }
                         verify(&f, &s)?;
                         f.select(branch)?;
                         waits += 1;
@@ -160,6 +189,12 @@ fn installed_branch_waits_and_cold_restore() -> Result<()> {
             assert!(ended);
             assert_eq!((voiced, waits), (9, 1));
             assert_eq!(f.history, [branch]);
+            assert!(prompt.is_none());
+            if branch == 1 {
+                assert_eq!(final_waits, [(2596, Some(0)), (2597, Some(1))]);
+            } else {
+                assert!(final_waits.is_empty());
+            }
             assert_eq!(op, movie.is_some());
             assert_eq!(run, movie.is_some() && branch == 1);
             assert_eq!(f.results, movie.map_or_else(Vec::new, |v| vec![v; 3]));
