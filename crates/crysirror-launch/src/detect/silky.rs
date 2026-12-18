@@ -15,6 +15,13 @@ fn reviewed_file(dir: &SourcePath, name: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn check_archive(root: &SourcePath, source: &str) -> Result<()> {
+    let file = root.join(source).canonicalize()?;
+    ensure!(file.starts_with(root), "Silky archive escapes source root");
+    ensure!(file.is_file(), "Silky archive is not a file: {source}");
+    Ok(())
+}
+
 pub(super) fn detect(
     dir: &SourcePath,
     names: &[String],
@@ -57,10 +64,7 @@ pub(super) fn detect(
         }
         let source =
             find(names, &archive).with_context(|| format!("Silky title requires {archive}"))?;
-        ensure!(
-            dir.join(source).canonicalize()?.starts_with(&root),
-            "Silky archive escapes source root"
-        );
+        check_archive(&root, source)?;
         let source = if second
             && stem == "script"
             && fuyukuru::needs_update(&reviewed_file(dir, source, 4 << 20)?)?
@@ -107,6 +111,32 @@ pub(super) fn detect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_metadata_is_bounded_and_cannot_leave_the_installation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path().join("game");
+        std::fs::create_dir(&game)?;
+        std::fs::write(tmp.path().join("script.arc"), [0; 4])?;
+        std::fs::write(game.join("update.arc"), [0; 5])?;
+        let root = SourcePath::local(&game);
+        assert!(reviewed_file(&root, "../script.arc", 4).is_err());
+        assert!(reviewed_file(&root, "update.arc", 4).is_err());
+        assert_eq!(reviewed_file(&root, "update.arc", 5)?, [0; 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_cannot_stand_in_for_a_required_archive() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path();
+        std::fs::create_dir(game.join("voice.arc"))?;
+        let root = SourcePath::local(game).canonicalize()?;
+        assert!(check_archive(&root, "voice.arc").is_err());
+        std::fs::write(tmp.path().join("data.arc"), [0; 4])?;
+        check_archive(&root, "data.arc")?;
+        Ok(())
+    }
 
     #[test]
     fn unknown_second_image_is_not_a_profile() -> Result<()> {
