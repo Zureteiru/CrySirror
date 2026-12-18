@@ -121,6 +121,7 @@ impl Room {
                 "saved VO outside a message wait"
             );
             track.rebind(storage)?;
+            self.check_transferred_curve(storage)?;
         }
         Ok(())
     }

@@ -997,6 +997,7 @@ impl Play {
             && self.screen.runs_investigation_events(self.parent)
             && let Some(room) = &mut self.room
             && room.page.is_some()
+            && !(self.io.is_some() && room.voice_track.as_ref().is_some_and(|t| t.waiting_for_speech()))
         {
             room.tick_voice_track(now)? && self.screen == Screen::Investigation
         } else {
@@ -1066,6 +1067,13 @@ impl Play {
                 Ok(None) => {
                     // A progress write can outlast an entire VO fade. Its two
                     // prepared message players still owe this tick to the host.
+                    if voice_changed && let Some(room) = self.room.as_ref()
+                        && room.voice_track.as_ref().is_some_and(|track| track.transfers_speech())
+                    {
+                        self.portrait.sync_voice_standing(
+                            room, self.settings.stand_animation, true, host, client, pool,
+                        )?;
+                    }
                     if voice_changed && self.room.as_ref().is_some_and(|r| r.message_face.is_some())
                     {
                         self.message_faces.update(
@@ -1186,20 +1194,29 @@ impl Play {
         if let Some(page) = self.previous_recall_page.and_then(|i| self.recall_pages.get(i)) {
             self.previous_portrait.sync(host, client, pool, Some(&page.scene), None, None, true, None, false)?;
         }
-        self.portrait.sync(
-            host,
-            client,
-            pool,
-            model
-                .map(|p| &p.scene)
-                .or_else(|| self.room.as_ref().filter(|_| self.room_pair_pc.is_some()).map(|room| &room.scene))
-                .or_else(|| (self.screen == Screen::Viewer).then_some(&self.viewer.scene)),
-            model,
-            (self.screen == Screen::Viewer).then_some(&self.viewer),
-            model.is_some_and(|p| p.scene.cg_load_pc.is_some()) || self.settings.stand_animation,
-            prefetch,
-            self.new_speech.is_none(),
-        )?;
+        if self.screen == Screen::Investigation && model.is_some()
+            && let Some(room) = self.room.as_ref()
+            && room.voice_track.as_ref().is_some_and(|track| track.transfers_speech())
+        {
+            self.portrait.sync_voice_standing(
+                room, self.settings.stand_animation, self.new_speech.is_none(), host, client, pool,
+            )?;
+        } else {
+            self.portrait.sync(
+                host,
+                client,
+                pool,
+                model
+                    .map(|p| &p.scene)
+                    .or_else(|| self.room.as_ref().filter(|_| self.room_pair_pc.is_some()).map(|room| &room.scene))
+                    .or_else(|| (self.screen == Screen::Viewer).then_some(&self.viewer.scene)),
+                model,
+                (self.screen == Screen::Viewer).then_some(&self.viewer),
+                model.is_some_and(|p| p.scene.cg_load_pc.is_some()) || self.settings.stand_animation,
+                prefetch,
+                self.new_speech.is_none(),
+            )?;
+        }
         let waiting_for_main = model.is_some_and(|p| p.scene.portrait.as_deref() != self.portrait.active());
         let ready = self.present_room_standing(host, client, pool, skip_cg)?;
         if waiting_for_main || !ready || !cg_ready {

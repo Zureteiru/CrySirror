@@ -4,7 +4,7 @@ mod format;
 #[cfg(test)]
 mod tests;
 
-use super::{Room, Value};
+use super::{MessageFace, Room, Value};
 use crate::profile::{check_asset, cut_in_bounds, read, resource_name};
 use anyhow::{Context, Result, ensure};
 use crysirror_core::service::ClientStorage;
@@ -12,6 +12,16 @@ use format::{Effect, Event, PortraitCue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+const EXIT_STEPS: u8 = 12;
+const STANDING_KEYS: [u16; 9] = [32, 35, 34, 36, 38, 39, 40, 37, 41];
+
+fn clear_standing_records(room: &mut Room, plane: u16) -> Result<()> {
+    for group in STANDING_KEYS {
+        room.vm.vars.replace_record(group, plane, None)?;
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct VoiceTrack {
@@ -23,6 +33,8 @@ pub(crate) struct VoiceTrack {
     fades: BTreeMap<usize, u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message_fade: Option<VoiceFaceFade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standing_step: Option<u8>,
     #[serde(skip)]
     events: Vec<Event>,
     #[serde(skip)]
@@ -37,6 +49,144 @@ struct VoiceFaceFade {
 }
 
 impl VoiceTrack {
+    // The exit moves the player, not the authored camera or its saved offset.
+    // The native task interpolates signed deltas towards zero (0x43f7d0).
+    pub(crate) fn standing_exit(&self) -> Option<(i32, u8)> {
+        let step = self.standing_step?;
+        let (_, event) = format::standing_exit(&self.events)?;
+        let Effect::StandingExit { plane, .. } = event.effect else {
+            return None;
+        };
+        let dx = match plane {
+            1 => -48,
+            2 => 48,
+            _ => 0,
+        };
+        Some((
+            dx * i32::from(step) / i32::from(EXIT_STEPS),
+            255 - (255 * u16::from(step) / u16::from(EXIT_STEPS)) as u8,
+        ))
+    }
+
+    pub(crate) fn transfers_speech(&self) -> bool {
+        format::standing_exit(&self.events).is_some()
+    }
+
+    // The CSV worker can finish after the VO member has been attached. The
+    // voice and its transferred cursor share their first presentation tick.
+    pub(crate) fn waiting_for_speech(&self) -> bool {
+        self.last_tick.is_none() && self.transfers_speech()
+    }
+
+    // Validate both ends before changing the scene, consuming a link or
+    // admitting a detached SK02. A nameless cue never supplies a new model.
+    pub(super) fn validate_handoff(&self, room: &Room) -> Result<()> {
+        let Some((i, exit)) = format::standing_exit(&self.events) else {
+            return Ok(());
+        };
+        let Effect::StandingExit { plane, scale } = exit.effect else {
+            anyhow::bail!("missing VO exit state");
+        };
+        let link = exit.next.context("missing VO message target")?;
+        let Effect::Portrait(target) = &self.events[link].effect else {
+            anyhow::bail!("missing VO message portrait");
+        };
+        let banks = target.model_banks()?;
+        let gone = self.applied[i];
+        let shown = self.message_fade.is_some() || self.applied[link];
+        let vars = &room.vm.vars;
+        let slot = plane as u16;
+        ensure!(
+            room.retained_lip_banks.as_ref() == Some(&banks)
+                && room
+                    .retained_lip_curve
+                    .as_deref()
+                    .and_then(|s| s.strip_suffix(".CSV"))
+                    == self.member.strip_suffix(".VO"),
+            "VO speech source does not belong to the standing pair"
+        );
+        ensure!(
+            room.standing_change.is_none()
+                && room.scene.cg_load_pc.is_none()
+                && room.scene.standing_plane == plane as u8
+                && room.scene.scale == scale
+                && room.outgoing_face.is_none(),
+            "incompatible VO standing plane {plane}"
+        );
+        if gone {
+            ensure!(
+                room.model.is_none()
+                    && room.scene.portrait.is_none()
+                    && STANDING_KEYS
+                        .iter()
+                        .all(|&g| vars.record(g, slot).is_none()),
+                "retired VO plane still present"
+            );
+        } else {
+            let (_, model) = room
+                .model
+                .as_ref()
+                .filter(|(p, _)| *p == plane)
+                .context("missing VO standing plane")?;
+            model.validate()?;
+            let mut derived = room.scene.clone();
+            model.publish(&mut derived);
+            ensure!(
+                model.uses(&banks)
+                    && derived == room.scene
+                    && !shown
+                    && matches!(vars.record(32, slot),
+                        Some([Value::Bytes(a), Value::Bytes(b), Value::Int(p), Value::Int(s)])
+                        if *p == plane && *s == i32::from(scale)
+                            && a.eq_ignore_ascii_case(&target.banks[0])
+                            && b.eq_ignore_ascii_case(&target.banks[1])),
+                "VO standing banks do not match the source plane"
+            );
+        }
+        if shown {
+            let face = room
+                .message_face
+                .as_ref()
+                .context("missing VO destination")?;
+            let mut expected = MessageFace::new(banks, room.face_generation);
+            target.show_message(&mut expected, room.vm.pc)?;
+            ensure!(
+                face.visible
+                    && face.generation == room.face_generation
+                    && face.scene == expected.scene
+                    && (0..2).all(|b| face.bank_scene(b) == expected.bank_scene(b)),
+                "invalid VO destination"
+            );
+        } else {
+            ensure!(
+                room.message_face.is_none() && room.face_generation < u64::MAX,
+                "VO standing exit requires an available message player"
+            );
+        }
+        // Early acknowledgement may collapse both links into a single call.
+        // Reserve space for all terminal records before clearing the old keys.
+        let freed = STANDING_KEYS
+            .iter()
+            .filter(|&&g| vars.record(g, slot).is_some())
+            .count()
+            + (90..=96).filter(|&g| vars.record(g, 0).is_some()).count();
+        let needed = 1 + [
+            target.face,
+            target.arm,
+            target.blush,
+            target.pose,
+            target.idle,
+        ]
+        .iter()
+        .filter(|&&v| v != -1)
+        .count();
+        ensure!(
+            vars.record_space() + freed >= needed,
+            "VO record capacity exceeded"
+        );
+        Ok(())
+    }
+
     pub(super) fn has_message_crossfade(&self) -> bool {
         self.message_fade
             .as_ref()
@@ -62,6 +212,7 @@ impl VoiceTrack {
             applied: vec![false; events.len()],
             fades: BTreeMap::new(),
             message_fade: None,
+            standing_step: None,
             events,
             last_tick: None,
         })
@@ -109,6 +260,8 @@ impl VoiceTrack {
             if !done && scanned[i] && due && self.elapsed_ms != 0 {
                 ensure!(
                     self.fades.contains_key(&i)
+                        || matches!(event.effect, Effect::StandingExit { .. })
+                            && self.standing_step.is_some()
                         || self
                             .message_fade
                             .as_ref()
@@ -160,6 +313,26 @@ impl VoiceTrack {
                 "invalid saved VO portrait fade"
             );
         }
+        if let Some((i, exit)) = format::standing_exit(&source.events) {
+            let at = u64::from(exit.time);
+            let end = at + u64::from(EXIT_STEPS - 1);
+            let link = exit.next.context("missing message link")?;
+            let start = end.max(u64::from(source.events[link].time));
+            ensure!(
+                self.standing_step
+                    .is_none_or(|n| (1..EXIT_STEPS).contains(&n)
+                        && !self.applied[i]
+                        && self.elapsed_ms >= at + u64::from(n - 1))
+                    && (!self.applied[i] || self.elapsed_ms >= end)
+                    && self.message_fade.as_ref().is_none_or(|f| f.event == link
+                        && f.steps == 16
+                        && self.elapsed_ms >= start + u64::from(f.step - 1))
+                    && (!self.applied[link] || self.elapsed_ms >= start + 15),
+                "invalid saved VO standing handoff progress"
+            );
+        } else {
+            ensure!(self.standing_step.is_none(), "unexpected VO standing exit");
+        }
         self.events = source.events;
         Ok(())
     }
@@ -182,6 +355,18 @@ impl VoiceTrack {
     fn apply(&mut self, room: &mut Room, i: usize, finish: bool, events: &[Event]) -> Result<()> {
         let record = finish || events[i].next.is_some();
         match &events[i].effect {
+            Effect::StandingExit { plane, .. } => {
+                let step = self.standing_step.unwrap_or(0) + 1;
+                if !finish && step < EXIT_STEPS {
+                    self.standing_step = Some(step);
+                    return Ok(());
+                }
+                // 0x468960 clears only the departing plane. Do not generate
+                // new bank records, reset the voice or detach the page's CSV.
+                clear_standing_records(room, *plane as u16)?;
+                room.retire_standing();
+                self.standing_step = None;
+            }
             Effect::Background { asset, .. } => {
                 let alpha = self.fades.get(&i).copied().unwrap_or(0).saturating_add(22);
                 if !finish && alpha < 255 {
@@ -241,10 +426,14 @@ impl VoiceTrack {
                     .replace_record(3, 0, Some(vec![Value::Bytes(member.clone())]))
             }
             Effect::Portrait(cue) => cue.record(room),
+            Effect::StandingExit { plane, .. } => clear_standing_records(room, *plane as u16),
         }
     }
 
     fn advance(&mut self, room: &mut Room, finish: bool) -> Result<bool> {
+        if finish {
+            self.validate_handoff(room)?;
+        }
         let events = std::mem::take(&mut self.events);
         let changed = crate::voice_events::schedule(
             &events,
@@ -277,33 +466,37 @@ impl PortraitCue {
         ])
     }
 
+    fn show_message(&self, face: &mut MessageFace, pc: usize) -> Result<()> {
+        face.visible = true;
+        if self.face >= 0 {
+            face.models.cue_expression(self.face, self.blush)?;
+        }
+        if self.arm >= 0 {
+            face.models.arm(self.arm)?;
+        }
+        face.publish_expression();
+        if let Ok(action) = usize::try_from(self.pose)
+            && face.scene.pose != Some(action)
+        {
+            face.scene.pose = Some(action);
+            face.scene.pose_pc = Some(pc);
+            face.scene.idle = None;
+            face.scene.idle_pc = None;
+        }
+        if let Ok(idle) = usize::try_from(self.idle) {
+            face.scene.idle = Some(idle);
+            face.scene.idle_pc = Some(pc);
+        }
+        Ok(())
+    }
+
     fn show(&self, room: &mut Room) -> Result<()> {
         if self.message_window {
             let face = room
                 .message_face
                 .as_mut()
                 .context("message VO without a loaded portrait")?;
-            face.visible = true;
-            if self.face >= 0 {
-                face.models.cue_expression(self.face, self.blush)?;
-            }
-            if self.arm >= 0 {
-                face.models.arm(self.arm)?;
-            }
-            face.publish_expression();
-            if let Ok(action) = usize::try_from(self.pose)
-                && face.scene.pose != Some(action)
-            {
-                face.scene.pose = Some(action);
-                face.scene.pose_pc = Some(room.vm.pc);
-                face.scene.idle = None;
-                face.scene.idle_pc = None;
-            }
-            if let Ok(idle) = usize::try_from(self.idle) {
-                face.scene.idle = Some(idle);
-                face.scene.idle_pc = Some(room.vm.pc);
-            }
-            return Ok(());
+            return self.show_message(face, room.vm.pc);
         }
         let banks = self.model_banks()?;
         if !room
@@ -349,8 +542,8 @@ impl PortraitCue {
     // retired. The argument order is specific to each service 27 key.
     fn record(&self, room: &mut Room) -> Result<()> {
         use Value::Int;
-        let vars = &mut room.vm.vars;
         if self.message_window {
+            let vars = &mut room.vm.vars;
             // The native type-4 writer rebuilds keys 90..96 at slot zero.
             for group in 90..=96 {
                 vars.replace_record(group, 0, None)?;
@@ -374,9 +567,8 @@ impl PortraitCue {
             return Ok(());
         }
         let plane = self.plane as u16;
-        for group in [32, 35, 34, 36, 38, 39, 40, 37, 41] {
-            vars.replace_record(group, plane, None)?;
-        }
+        clear_standing_records(room, plane)?;
+        let vars = &mut room.vm.vars;
         vars.replace_record(
             32,
             plane,
@@ -428,15 +620,45 @@ fn is_voice_load(script: &super::Module, pc: usize, end: usize) -> Result<bool> 
 }
 
 impl Room {
-    // Type 4 uses two message players. Inspect only the next enabled cue.
-    // In particular, preparing it must not allocate a VM generation, follow
-    // a pending link, or move the saved expression before its timestamp.
+    // Both players consume one recording. Check the detached page's samples
+    // against the mounted curve before installing the saved cursor.
+    pub(super) fn check_transferred_curve(&self, storage: &dyn ClientStorage) -> Result<()> {
+        if self
+            .voice_track
+            .as_ref()
+            .is_some_and(VoiceTrack::transfers_speech)
+        {
+            let page = self.page.as_ref().context("missing VO speech page")?;
+            let path = self
+                .retained_lip_curve
+                .as_deref()
+                .context("missing VO curve")?;
+            check_asset(path, "data", ".CSV")?;
+            ensure!(
+                page.lip_curve.is_none()
+                    && page.mouth
+                        == crate::story::parse_mouth_curve(&read(storage, path, 128 << 10)?)?,
+                "saved VO speech curve mismatch"
+            );
+        }
+        Ok(())
+    }
+
+    // A standing exit hands the current speech to a known destination. Only
+    // prepare those banks; do not activate the link or allocate a generation.
     pub(crate) fn voice_message_banks(&self) -> Result<Option<[String; 2]>> {
         let Some(track) = &self.voice_track else {
             return Ok(None);
         };
         if track.message_fade.is_some() {
             return Ok(None);
+        }
+        if let Some((_, exit)) = format::standing_exit(&track.events)
+            && let Some(link) = exit.next
+            && !track.applied[link]
+            && let Effect::Portrait(cue) = &track.events[link].effect
+        {
+            return Ok(Some(cue.model_banks()?));
         }
         let enabled = crate::voice_events::enabled(&track.events, &track.applied);
         track
@@ -536,6 +758,9 @@ impl Room {
         }
         // bind_message_face starts a fade only when the pair changes. Each
         // pair can pass asset validation even when the two were exchanged.
+        if let Some(track) = &self.voice_track {
+            track.validate_handoff(self)?;
+        }
         if let Some(track) = &self.voice_track
             && let Some(fade) = &track.message_fade
         {
@@ -579,6 +804,7 @@ impl Room {
             || previous.is_none()
                 && (track.elapsed_ms > 0
                     || !track.fades.is_empty()
+                    || track.standing_step.is_some()
                     || track.message_fade.is_some()
                     || track.applied.contains(&true))
         {

@@ -194,11 +194,251 @@ fn message_fade_event() -> Vec<u8> {
     member(&[event])
 }
 
+// No file names in the first record. Its link, not the remaining length,
+// identifies the destination player. Use unrelated names and a shorter clock.
+fn handoff() -> Vec<u8> {
+    let hide: Vec<_> = [3_i32, 1, 1, 30, -1, 2, 50, -1, -1, -1, -1, -1, 4]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let mut show = message_fade_event()[4..].to_vec();
+    show[4..8].copy_from_slice(&0_i32.to_le_bytes());
+    show[12..16].copy_from_slice(&300_i32.to_le_bytes());
+    member(&[hide, show])
+}
+
+fn speaking_plane(bytes: &[u8]) -> Result<Room> {
+    let mut live = room(bytes)?;
+    let banks = [
+        "silky/data/INCOMINGA.PSB".into(),
+        "silky/data/INCOMINGB.PSB".into(),
+    ];
+    let model = crate::story::StandingModels::new(banks.clone());
+    live.retained_lip_banks = Some(banks);
+    live.retained_lip_curve = Some("silky/data/TEST.CSV".into());
+    live.page.as_mut().unwrap().mouth = vec![0., 1., 0.25];
+    live.scene.standing_plane = 2;
+    live.scene.scale = 50;
+    model.publish(&mut live.scene);
+    live.model = Some((2, model));
+    live.vm.vars.replace_record(
+        32,
+        2,
+        Some(vec![
+            Value::Bytes(b"IncomingA.psb".to_vec()),
+            Value::Bytes(b"IncomingB.psb".to_vec()),
+            Value::Int(2),
+            Value::Int(50),
+        ]),
+    )?;
+    live.page.as_mut().unwrap().scene = live.scene.clone();
+    live.voice_track.as_ref().unwrap().validate_handoff(&live)?;
+    Ok(live)
+}
+
+#[test]
+fn standing_handoff_reads_the_linked_message_without_consuming_names() -> Result<()> {
+    let bytes = handoff();
+    let mut live = speaking_plane(&bytes)?;
+    let track = live.voice_track.as_ref().unwrap();
+    assert_eq!(track.events.len(), 2);
+    assert_eq!(track.events[0].next, Some(1));
+    assert_eq!(track.events[1].time, 300);
+    assert!(!track.events[1].enabled);
+    assert_eq!(live.voice_message_banks()?, live.retained_lip_banks);
+    assert!(track.waiting_for_speech());
+    assert_eq!(live.face_generation, 0);
+    assert!(!live.tick_voice_track(0)?);
+    assert!(!live.tick_voice_track(29)?);
+    for step in 0..12 {
+        let now = 30 + step * 16;
+        assert!(live.tick_voice_track(now)?);
+        assert!(!live.tick_voice_track(now)?);
+        assert_eq!(live.model.is_some(), step < 11);
+        assert!(live.message_face.is_none());
+        assert_eq!(
+            live.voice_track.as_ref().unwrap().standing_exit(),
+            (step < 11).then_some((4 * (step as i32 + 1), 255 - (255 * (step + 1) / 12) as u8))
+        );
+        assert_eq!(live.page.as_ref().unwrap().scene, live.scene);
+        assert_eq!(live.vm.vars.record(32, 2).is_some(), step < 11);
+    }
+    assert!(!live.tick_voice_track(299)?);
+    assert!(live.tick_voice_track(300)?);
+    assert_eq!(live.voice_track.as_ref().unwrap().message_alpha(), Some(15));
+    assert!(live.message_face.as_ref().unwrap().visible);
+    assert_eq!(live.page.as_ref().unwrap().mouth, [0., 1., 0.25]);
+    assert_eq!(live.face_generation, 1);
+    Ok(())
+}
+
+#[test]
+fn standing_exit_rejects_truncated_shifted_or_unowned_payloads() {
+    let bytes = handoff();
+    for end in 0..bytes.len() {
+        assert!(source(&bytes[..end]).is_err(), "truncated at {end}");
+    }
+    let mut bad = bytes.clone();
+    bad.push(0);
+    assert!(source(&bad).is_err());
+    let mut short = message_fade_event();
+    short[4] = 3;
+    short.drain(48..56);
+    assert!(source(&short).is_err());
+    for (offset, value) in [
+        (4, 4_i32),
+        (8, 0),
+        (12, -1),
+        (12, 2),
+        (12, 0),
+        (16, -1),
+        (20, -2),
+        (20, 0),
+        (24, 4),
+        (28, 0),
+        (32, 0),
+        (36, 0),
+        (40, 0),
+        (44, 0),
+        (48, 0),
+        (52, -1),
+        (52, 12),
+        (56, 3),
+        (60, 1),
+        (64, 0),
+        (68, 29),
+        (72, -1),
+        (76, 1),
+        (80, 0),
+        (84, 14),
+        (104, 4),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert!(source(&bad).is_err(), "accepted {value} at {offset}");
+    }
+    for start in [108, 368] {
+        let mut bad = bytes.clone();
+        bad[start] = b'/';
+        assert!(source(&bad).is_err());
+        bad[start..start + 260].fill(b'X');
+        assert!(source(&bad).is_err());
+    }
+}
+
+#[test]
+fn late_scan_and_early_acknowledgement_handoff_exactly_once() -> Result<()> {
+    let bytes = handoff();
+    for ticks in [0, 1, 11, 12, 20, 27, 40] {
+        let mut live = speaking_plane(&bytes)?;
+        live.vm
+            .vars
+            .replace_record(32, 1, Some(vec![Value::Int(88)]))?;
+        live.tick_voice_track(10)?;
+        for t in 0..ticks {
+            let now = 1_000 + t;
+            // Both time gates are open. Only the completed predecessor
+            // releases the successor, in the very same forward scan.
+            assert_eq!(live.tick_voice_track(now)?, t < 27);
+            assert!(!live.tick_voice_track(now)?);
+            assert_eq!(live.message_face.is_some(), t >= 11);
+            assert_eq!(live.face_generation, u64::from(t >= 11));
+        }
+        cold(&mut live, &bytes)?;
+        live.voice_track.as_ref().unwrap().validate_handoff(&live)?;
+        assert!(!live.tick_voice_track(40_000)?);
+        live.finish_voice_track()?;
+        let done = live.checkpoint()?;
+        live.finish_voice_track()?;
+        assert_eq!(live.checkpoint()?, done);
+        assert!(live.model.is_none() && live.scene.portrait.is_none());
+        assert_eq!(
+            live.vm.vars.record(32, 1),
+            Some([Value::Int(88)].as_slice())
+        );
+        assert!(
+            STANDING_KEYS
+                .iter()
+                .all(|&g| live.vm.vars.record(g, 2).is_none())
+        );
+        assert_eq!(live.vm.vars.record(91, 0), Some([Value::Int(5)].as_slice()));
+        assert_eq!(live.vm.vars.record(94, 0), Some([Value::Int(5)].as_slice()));
+        assert_eq!(
+            live.vm.vars.record(95, 0),
+            Some([Value::Int(34)].as_slice())
+        );
+        assert_eq!(live.face_generation, 1);
+        assert_eq!(live.page.as_ref().unwrap().mouth, [0., 1., 0.25]);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_handoff_cannot_retire_the_speaker_or_commit_a_partial_record() -> Result<()> {
+    let bytes = handoff();
+    for defect in 0..6 {
+        let mut live = speaking_plane(&bytes)?;
+        match defect {
+            0 => live.face_generation = u64::MAX,
+            1 => live.scene.standing_plane = 0,
+            2 => live.vm.vars.replace_record(32, 2, None)?,
+            3 => live.retained_lip_curve = Some("silky/data/OTHER.CSV".into()),
+            4 => live.model = None,
+            _ => {
+                for i in 0..511 {
+                    live.vm
+                        .vars
+                        .replace_record(1, i, Some(vec![Value::Int(0)]))?;
+                }
+            }
+        }
+        let before = live.checkpoint()?;
+        assert!(live.finish_voice_track().is_err());
+        assert_eq!(live.checkpoint()?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn detached_handoff_rejects_impossible_cursors_and_substituted_destinations() -> Result<()> {
+    let bytes = handoff();
+    let mut live = speaking_plane(&bytes)?;
+    live.tick_voice_track(0)?;
+    live.tick_voice_track(30)?;
+    let valid = live.checkpoint()?;
+    for step in [None, Some(0), Some(2), Some(12), Some(255)] {
+        let mut staged = Room::decode_checkpoint(&valid)?;
+        staged.voice_track.as_mut().unwrap().standing_step = step;
+        assert!(cold(&mut staged, &bytes).is_err());
+    }
+    for t in 31..=41 {
+        live.tick_voice_track(t)?;
+    }
+    live.tick_voice_track(300)?;
+    let valid = live.checkpoint()?;
+    let mut staged = Room::decode_checkpoint(&valid)?;
+    staged.message_face.as_mut().unwrap().scene.pose = Some(2);
+    cold(&mut staged, &bytes)?;
+    assert!(
+        staged
+            .voice_track
+            .as_ref()
+            .unwrap()
+            .validate_handoff(&staged)
+            .is_err()
+    );
+    assert_eq!(live.checkpoint()?, valid);
+    Ok(())
+}
+
 #[test]
 fn voice_can_replace_the_visible_message_banks_while_the_page_is_waiting() -> Result<()> {
     let bytes = message_fade_event();
     let mut room = room(&bytes)?;
-    room.bind_message_face(["silky/data/FIRST.PSB".into(), "silky/data/SECOND.PSB".into()])?;
+    room.bind_message_face([
+        "silky/data/FIRST.PSB".into(),
+        "silky/data/SECOND.PSB".into(),
+    ])?;
     room.message_face.as_mut().unwrap().visible = true;
     assert!(!room.tick_voice_track(100)?);
     assert!(!room.tick_voice_track(129)?);
@@ -211,7 +451,9 @@ fn voice_can_replace_the_visible_message_banks_while_the_page_is_waiting() -> Re
     cold(&mut room, &bytes)?;
     assert!(!room.tick_voice_track(4000)?);
     assert_eq!(room.voice_track.as_ref().unwrap().message_alpha(), Some(31));
-    for now in 4001..4008 { assert!(room.tick_voice_track(now)?); }
+    for now in 4001..4008 {
+        assert!(room.tick_voice_track(now)?);
+    }
     assert!(room.outgoing_face.is_none());
     assert!(room.message_face.as_ref().unwrap().visible);
     assert_eq!(room.voice_track.as_ref().unwrap().message_alpha(), None);
@@ -334,10 +576,10 @@ fn portrait_records_share_the_clock_with_an_independent_background() -> Result<(
 
 #[test]
 #[ignore = "requires the complete installed game VO inventory"]
-fn installed_members_parse_or_identify_the_two_unreviewed_layouts() -> Result<()> {
+fn installed_members_parse_except_the_short_portrait_layout() -> Result<()> {
     let root = std::env::var_os("KIMATEN_ROOM_CUES")
         .context("set KIMATEN_ROOM_CUES to the VO inventory")?;
-    let mut backgrounds = 0;
+    let mut kinds = [0usize; 3];
     let mut accepted = 0;
     let mut rejected = Vec::new();
     for item in std::fs::read_dir(root)? {
@@ -352,10 +594,14 @@ fn installed_members_parse_or_identify_the_two_unreviewed_layouts() -> Result<()
         match format::parse(&data) {
             Ok(events) => {
                 accepted += 1;
-                backgrounds += events
-                    .iter()
-                    .filter(|e| matches!(e.effect, Effect::Background { .. }))
-                    .count();
+                for event in events {
+                    let index = match event.effect {
+                        Effect::Background { .. } => 0,
+                        Effect::Portrait(cue) if cue.message_window => 2,
+                        Effect::Portrait(_) | Effect::StandingExit { .. } => 1,
+                    };
+                    kinds[index] += 1;
+                }
             }
             Err(e) => {
                 assert!(format!("{e:#}").contains("record 0"));
@@ -369,8 +615,175 @@ fn installed_members_parse_or_identify_the_two_unreviewed_layouts() -> Result<()
         }
     }
     rejected.sort();
-    assert_eq!(rejected, ["KT_A0022.VO", "KT_A0067.VO"]);
-    assert_eq!((accepted, backgrounds), (123, 10));
+    assert_eq!(rejected, ["KT_A0022.VO"]);
+    assert_eq!((accepted, kinds), (124, [10, 113, 18]));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Kimaten scripts, library and room VO members"]
+fn installed_standing_handoff_follows_the_third_inspection_through_the_next_message() -> Result<()>
+{
+    use crate::room::Wait;
+    use std::{fs, path::PathBuf};
+    let root = |var| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .with_context(|| format!("set {var}"))
+    };
+    let scripts = root("KIMATEN_SCENE_SCRIPTS")?;
+    let cues = root("KIMATEN_ROOM_CUES")?;
+    let load = |name: &str| Module::parse(name, fs::read(scripts.join(name))?);
+    let script = load("01.MES")?;
+    let lib = Library::load(load("LIBLARY.LIB")?)?;
+    let data = fs::read(cues.join("KT_A0067.VO"))?;
+    let events = format::parse(&data)?;
+    assert_eq!(events.len(), 2);
+    let (exit, target) = (&events[0], &events[1]);
+    assert_eq!((exit.enabled, exit.next, exit.time), (true, Some(1), 1253));
+    assert!(matches!(
+        exit.effect,
+        Effect::StandingExit {
+            plane: 2,
+            scale: 50
+        }
+    ));
+    assert_eq!(
+        (target.enabled, target.next, target.time),
+        (false, None, 1520)
+    );
+    let Effect::Portrait(c) = &target.effect else {
+        panic!("expected a linked face")
+    };
+    assert!(c.message_window);
+    assert_eq!(
+        (c.plane, c.scale, c.face, c.arm, c.blush, c.pose, c.idle),
+        (0, 50, 2, 1, -1, 168, 168)
+    );
+    assert_eq!(
+        c.model_banks()?,
+        ["silky/data/TA00_H0007.PSB", "silky/data/TA00_H0813.PSB"]
+    );
+    for end in [0, 5, 12, 18, 28] {
+        let mut live = Room::enter(
+            &script,
+            &lib,
+            &Scene {
+                background: "silky/layer/BG009_03.AKB".into(),
+                ..Default::default()
+            },
+        )?;
+        let mut inputs = [1, 4, 1, 4, 4, 4].into_iter();
+        let mut reached = Vec::new();
+        for _ in 0..512 {
+            let answer = match &mut live.wait {
+                Wait::LoadVoice(path) => {
+                    let raw = fs::read(cues.join(path.rsplit('/').next().unwrap()))?;
+                    if live.vm.label == Some(272) {
+                        assert_eq!(live.vm.pc, 0x17f7c);
+                        assert_eq!(raw, data);
+                    }
+                    let track = VoiceTrack::from_bytes(path.clone(), &raw)?;
+                    live.voice_loaded(&script, &lib, track)?;
+                    continue;
+                }
+                Wait::Hotspot { .. } | Wait::Action(_) => {
+                    Some(inputs.next().context("unexpected menu")?)
+                }
+                Wait::MessageFaceFade { step, steps, .. } => {
+                    *step = *steps;
+                    None
+                }
+                Wait::Message => {
+                    let label = live.label().unwrap();
+                    if matches!(label, 149 | 271..=274) {
+                        reached.push(label);
+                    }
+                    if label == 272 {
+                        assert_eq!(live.vm.pc, 0x18031);
+                        assert_eq!(
+                            live.page.as_ref().unwrap().lip_curve.as_deref(),
+                            Some("silky/data/KT_A0067.CSV")
+                        );
+                        assert_eq!(
+                            live.page.as_ref().unwrap().voice.as_deref(),
+                            Some("silky/voice/KT_A0067.OGG")
+                        );
+                        assert_eq!(
+                            (live.scene.pose, live.scene.idle, live.scene.face),
+                            (Some(162), Some(168), Some(2))
+                        );
+                        assert_eq!(live.voice_message_banks()?, Some(c.model_banks()?));
+                        assert!(!live.tick_voice_track(0)?);
+                        assert!(!live.tick_voice_track(1252)?);
+                        for step in 0..end {
+                            let t = if step < 12 {
+                                1253 + step * 17
+                            } else {
+                                1520 + (step - 12) * 17
+                            };
+                            assert!(live.tick_voice_track(t)?);
+                            assert!(!live.tick_voice_track(t)?);
+                            assert_eq!(live.scene.portrait.is_some(), step < 11);
+                            assert_eq!(live.vm.vars.record(32, 2).is_some(), step < 11);
+                            assert_eq!(live.message_face.is_some(), step >= 12);
+                            if step >= 12 {
+                                let alpha = live
+                                    .voice_track
+                                    .as_ref()
+                                    .unwrap()
+                                    .message_alpha()
+                                    .unwrap_or(255);
+                                assert_eq!(u64::from(alpha), 255 * (step - 11) / 16);
+                            }
+                            if step == 11 {
+                                assert!(!live.tick_voice_track(1519)?);
+                            }
+                        }
+                        let bytes = live.checkpoint()?;
+                        let mut copy = Room::decode_checkpoint(&bytes)?;
+                        let track = copy.voice_track.as_mut().unwrap();
+                        track.bind_source(VoiceTrack::from_bytes(track.member.clone(), &data)?)?;
+                        copy.validate(&script, &lib)?;
+                        assert!(!copy.tick_voice_track(20000)?);
+                        assert_eq!(copy.checkpoint()?, bytes);
+                        if end == 28 {
+                            assert_eq!(copy.voice_track.as_ref().unwrap().applied, [true, true]);
+                            assert!(!copy.tick_voice_track(30000)?);
+                            let face = copy.message_face.as_ref().unwrap();
+                            assert_eq!(
+                                (face.scene.face, face.scene.pose, face.scene.idle),
+                                (Some(2), Some(168), Some(168))
+                            );
+                        }
+                        live = copy;
+                    }
+                    if label == 273 {
+                        assert_eq!(live.vm.pc, 0x1817e);
+                        assert!(live.model.is_none() && live.scene.portrait.is_none());
+                        assert!(live.message_face.is_none() && live.voice_track.is_none());
+                        assert!(
+                            STANDING_KEYS
+                                .iter()
+                                .all(|&g| live.vm.vars.record(g, 2).is_none())
+                        );
+                        assert!((90..=96).all(|g| live.vm.vars.record(g, 0).is_none()));
+                        assert_eq!(live.vm.vars.record(0, 0), Some([Value::Int(14)].as_slice()));
+                    }
+                    if label == 274 {
+                        assert_eq!(live.vm.pc, 0x1844b);
+                        let face = live.message_face.as_ref().unwrap();
+                        assert_eq!((face.scene.face, face.scene.pose), (Some(0), Some(168)));
+                        break;
+                    }
+                    None
+                }
+                _ => None,
+            };
+            live.reply(&script, &lib, answer)?;
+        }
+        assert_eq!(reached, [149, 271, 272, 273, 274]);
+    }
     Ok(())
 }
 

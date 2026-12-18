@@ -1,5 +1,42 @@
 use super::*;
 
+impl crate::portrait::Portrait {
+    // The VO exit is a transform of the *existing* player. Keep the authored
+    // origin in the page and in SK02, including across a panel or a cold load.
+    pub(super) fn sync_voice_standing(
+        &mut self,
+        room: &crate::room::Room,
+        animate: bool,
+        speech: bool,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        pool: &TaskPool,
+    ) -> Result<()> {
+        let page = room.page.as_ref().context("missing VO page")?;
+        let exit = room.voice_track.as_ref().and_then(|v| v.standing_exit());
+        let shifted = exit.map(|(dx, _)| {
+            let mut scene = page.scene.clone();
+            scene.standing_offset[0] = scene.standing_offset[0].wrapping_add(dx);
+            scene
+        });
+        self.sync(
+            host,
+            client,
+            pool,
+            Some(shifted.as_ref().unwrap_or(&page.scene)),
+            Some(page),
+            None,
+            animate,
+            None,
+            speech,
+        )?;
+        if self.active().is_some() && (exit.is_some() || !speech) {
+            self.set_opacity(host, client, exit.map_or(255, |(_, alpha)| alpha))?;
+        }
+        Ok(())
+    }
+}
+
 impl Play {
     pub(super) fn prepare_room_standing(
         &mut self,
