@@ -128,6 +128,13 @@ links once before the script hides the face and reaches label 273. A tap
 on the first message-portrait update waits for publication. An input that
 only reveals unfinished text cannot also acknowledge that page.
 
+On live hosts the two fades use separate 60 Hz effect origins on the
+speech timeline. A fast presentation loop must not finish a fade in the
+first few display refreshes. The message clock keeps running between
+effect updates. Repeated timestamps are inert and a stall still advances
+each active record at most once per visit. Fixed-step hosts already supply
+their own logical ticks. A restored fade samples its saved step first.
+
 SK02 stores the exit step separately from the authored position. Restore
 checks the source digest, phase, model ownership and mounted curve before
 publishing the replacement. `room::voice::tests` covers synthetic early

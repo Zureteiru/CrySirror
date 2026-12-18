@@ -39,6 +39,8 @@ pub(crate) struct VoiceTrack {
     events: Vec<Event>,
     #[serde(skip)]
     last_tick: Option<u64>,
+    #[serde(skip)]
+    handoff_clock: crate::motion::EffectClock,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -215,6 +217,7 @@ impl VoiceTrack {
             standing_step: None,
             events,
             last_tick: None,
+            handoff_clock: Default::default(),
         })
     }
 
@@ -428,6 +431,40 @@ impl VoiceTrack {
             Effect::Portrait(cue) => cue.record(room),
             Effect::StandingExit { plane, .. } => clear_standing_records(room, *plane as u16),
         }
+    }
+
+    // Each of the two linked players starts a fresh timer task. Poll the
+    // original rate only during a fade, never while waiting for an absolute
+    // speech deadline. A late scan still visits each record at most once.
+    fn handoff_step(&self) -> Option<u8> {
+        self.standing_step.or_else(|| {
+            self.message_fade
+                .as_ref()
+                .filter(|_| self.transfers_speech())
+                .map(|fade| fade.step)
+        })
+    }
+
+    fn anchor_fade(&mut self, step: u8) {
+        self.handoff_clock = Default::default();
+        self.handoff_clock
+            .advance(self.elapsed_ms, u32::from(step), u32::MAX, false);
+    }
+
+    fn fade_due(&mut self) -> bool {
+        let Some(step) = self.handoff_step() else {
+            return true;
+        };
+        let step = u32::from(step);
+        let due = self
+            .handoff_clock
+            .advance(self.elapsed_ms, step, u32::MAX, false);
+        if due > step + 2 {
+            // Integer timestamps can straddle two timer boundaries. Keep
+            // one pending update for that jitter, but rebase longer stalls.
+            self.anchor_fade((step + 1) as u8);
+        }
+        due > step
     }
 
     fn advance(&mut self, room: &mut Room, finish: bool) -> Result<bool> {
@@ -809,7 +846,12 @@ impl Room {
             track.last_tick = None;
         }
     }
+    #[cfg(test)]
     pub(crate) fn tick_voice_track(&mut self, now: u64) -> Result<bool> {
+        self.poll_voice_track(now, false)
+    }
+
+    pub(crate) fn poll_voice_track(&mut self, now: u64, live: bool) -> Result<bool> {
         let Some(mut track) = self.voice_track.take() else {
             return Ok(false);
         };
@@ -825,6 +867,12 @@ impl Room {
                     || track.applied.contains(&true))
         {
             track.last_tick = Some(previous.unwrap_or(now));
+            if live
+                && previous.is_none()
+                && let Some(step) = track.handoff_step()
+            {
+                track.anchor_fade(step);
+            }
             self.voice_track = Some(track);
             return Ok(false);
         }
@@ -833,7 +881,14 @@ impl Room {
                 .elapsed_ms
                 .saturating_add(now.saturating_sub(previous));
         }
+        if live && !track.fade_due() {
+            self.voice_track = Some(track);
+            return Ok(false);
+        }
         let changed = track.advance(self, false);
+        if live && track.handoff_step() == Some(1) {
+            track.anchor_fade(1);
+        }
         self.voice_track = Some(track);
         changed
     }

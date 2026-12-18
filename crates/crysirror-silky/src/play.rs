@@ -933,7 +933,8 @@ impl Play {
             Screen::Investigation => self.room.as_ref().and_then(|r| r.page.as_ref()),
             _ => None,
         };
-        let active = host.task_driven_presentation() && self.automatic_message() && message.is_some();
+        let live = host.task_driven_presentation();
+        let active = live && self.automatic_message() && message.is_some();
         let emote = self.portrait.active().is_some() || message.is_some_and(|p| p.scene.portrait.is_some());
         self.portrait.emote_task_due = self.message_clock.begin_live_tasks(
             now, active, emote, message.is_some_and(|p| p.voice.is_some()),
@@ -999,7 +1000,7 @@ impl Play {
             && room.page.is_some()
             && !(self.io.is_some() && room.voice_track.as_ref().is_some_and(|t| t.waiting_for_speech()))
         {
-            room.tick_voice_track(now)? && self.screen == Screen::Investigation
+            room.poll_voice_track(now, live)? && self.screen == Screen::Investigation
         } else {
             false
         };
@@ -1264,7 +1265,7 @@ impl Play {
             )?;
             if self.screen == Screen::Investigation && let Some(room) = &mut self.room {
                 self.room_history.publish(room)?;
-                self.dirty |= room.tick_voice_track(now)?;
+                self.dirty |= room.poll_voice_track(now, live)?;
             }
         }
         self.update_dialogue_voice(host, client, &title.opening.pages)?;

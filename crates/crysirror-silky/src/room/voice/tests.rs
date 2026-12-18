@@ -346,6 +346,85 @@ fn standing_exit_rejects_truncated_shifted_or_unowned_payloads() {
 }
 
 #[test]
+fn live_handoff_does_not_run_at_monitor_refresh() -> Result<()> {
+    let bytes = handoff();
+    for hz in [60, 144, 240, 1000] {
+        let mut r = speaking_plane(&bytes)?;
+        let mut exit = Vec::new();
+        let mut enter = Vec::new();
+        for n in 0..=hz {
+            let now = n * 1000 / hz;
+            let changed = r.poll_voice_track(now, true)?;
+            assert!(!r.poll_voice_track(now, true)?);
+            let t = r.voice_track.as_ref().unwrap();
+            assert_eq!(t.elapsed_ms, now);
+            if changed {
+                if r.message_face.is_some() {
+                    enter.push(now);
+                } else {
+                    exit.push(now);
+                }
+            }
+        }
+        assert_eq!((exit.len(), enter.len()), (12, 16));
+        assert!((30..=47).contains(&exit[0]));
+        assert!((213..=248).contains(&exit[11]), "{hz} Hz: {exit:?}");
+        assert!((300..=317).contains(&enter[0]));
+        assert!((550..=584).contains(&enter[15]), "{hz} Hz: {enter:?}");
+        assert_eq!(r.face_generation, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_handoff_resumes_the_saved_step_and_keeps_absolute_link_time() -> Result<()> {
+    let bytes = handoff();
+    let mut live = speaking_plane(&bytes)?;
+    assert!(!live.poll_voice_track(0, true)?);
+    assert!(live.poll_voice_track(30, true)?);
+    assert!(!live.poll_voice_track(45, true)?);
+    let saved = live.checkpoint()?;
+    cold(&mut live, &bytes)?;
+    assert!(!live.poll_voice_track(8100, true)?);
+    assert_eq!(live.checkpoint()?, saved);
+    assert!(!live.poll_voice_track(8116, true)?);
+    assert!(live.poll_voice_track(8117, true)?);
+    assert_eq!(live.voice_track.as_ref().unwrap().standing_step, Some(2));
+    // A slow host may pass both gates. Advance once, keeping the old layer
+    // until the exit really completes and the second timer starts afresh.
+    for step in 3..=12 {
+        let now = 12000 + (step - 3) * 17;
+        assert!(live.poll_voice_track(now, true)?);
+        assert_eq!(live.message_face.is_some(), step == 12);
+    }
+    assert_eq!(live.voice_track.as_ref().unwrap().message_alpha(), Some(15));
+    assert!(!live.poll_voice_track(12154, true)?);
+    assert!(live.poll_voice_track(12170, true)?);
+    cold(&mut live, &bytes)?;
+    assert!(!live.poll_voice_track(20000, true)?);
+    assert!(!live.poll_voice_track(20016, true)?);
+    assert_eq!(live.voice_track.as_ref().unwrap().message_alpha(), Some(31));
+    assert!(live.poll_voice_track(20017, true)?);
+    live.suspend_voice_clock();
+    assert!(!live.poll_voice_track(60000, true)?);
+    assert!(!live.poll_voice_track(60001, true)?);
+    assert_eq!(live.voice_track.as_ref().unwrap().message_alpha(), Some(47));
+    live.finish_voice_track()?;
+    assert_eq!(live.face_generation, 1);
+
+    // A normal message-only cue still follows its own task contract.
+    let mut ordinary = room(&message_fade_event())?;
+    assert!(!ordinary.poll_voice_track(0, true)?);
+    assert!(ordinary.poll_voice_track(30, true)?);
+    assert!(ordinary.poll_voice_track(31, true)?);
+    assert_eq!(
+        ordinary.voice_track.as_ref().unwrap().message_alpha(),
+        Some(31)
+    );
+    Ok(())
+}
+
+#[test]
 fn late_scan_and_early_acknowledgement_handoff_exactly_once() -> Result<()> {
     let bytes = handoff();
     for ticks in [0, 1, 11, 12, 20, 27, 40] {
