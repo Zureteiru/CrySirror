@@ -4,7 +4,7 @@ const FULL: [u32; 4] = [0, 0, 1280, 720];
 const WHITE: [u8; 4] = [255; 4];
 const NAVY: [u8; 4] = [15, 46, 76, 255];
 
-fn inside(i: InputFrame, [x, y, w, h]: [u32; 4]) -> bool {
+pub(super) fn inside(i: InputFrame, [x, y, w, h]: [u32; 4]) -> bool {
     (x as i32..(x + w) as i32).contains(&i.pointer_x)
         && (y as i32..(y + h) as i32).contains(&i.pointer_y)
 }
@@ -18,7 +18,33 @@ fn toolbar(id: usize) -> [u32; 4] {
 fn row(i: usize) -> [u32; 4] {
     [18, 82 + 82 * i as u32, 948, 78]
 }
-fn draw_photo(v: &mut View, id: u32, photo: &flow::Picture) {
+// Retain native hard breaks. A few later pages contain up to 86
+// full-width characters without a break. Split only at a glyph boundary.
+pub(super) fn message_rows(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n').flat_map(|line| {
+        let mut tail = Some(line);
+        std::iter::from_fn(move || {
+            let rest = tail.take()?;
+            if let Some((end, _)) = rest.char_indices().nth(32) {
+                tail = Some(&rest[end..]);
+                Some(&rest[..end])
+            } else {
+                Some(rest)
+            }
+        })
+    })
+}
+#[test]
+fn unbroken_message_rows_keep_native_breaks() {
+    let s = format!("{}\n\n終", "字".repeat(33));
+    assert_eq!(
+        message_rows(&s)
+            .map(|r| r.chars().count())
+            .collect::<Vec<_>>(),
+        [32, 1, 0, 1]
+    );
+}
+fn draw_photo(v: &mut View, id: u32, photo: &flow::Picture, asset: &str) {
     if photo.path.is_empty() {
         return;
     }
@@ -28,14 +54,8 @@ fn draw_photo(v: &mut View, id: u32, photo: &flow::Picture) {
     let [x, y] = photo.offset;
     let z = photo.zoom as f32 / 100.;
     let [w, h] = CANVAS.map(|v| v as f32);
-    let rect = json!([x, y, w * z, h * z]);
-    let item = v.layer(id, FULL, json!({"kind":"image","asset":photo.path}), None);
-    item["layer"]["rect"] = rect.clone();
-    if let Some(face) = &photo.overlay {
-        let layer = &mut v.layer(id + 1, FULL, json!({"kind":"image","asset":face}), None)["layer"];
-        layer["rect"] = rect;
-        layer["blend"] = json!({"stored_byte":{"mode":"alpha_over255"}});
-    }
+    let item = v.layer(id, FULL, json!({"kind":"image","asset":asset}), None);
+    item["layer"]["rect"] = json!([x, y, w * z, h * z]);
 }
 #[test]
 fn translated_double_size_background_clips_at_canvas_not_uv() {
@@ -45,12 +65,14 @@ fn translated_double_size_background_clips_at_canvas_not_uv() {
         offset: [0, -700],
         zoom: 200,
         overlay: Some("b".into()),
+        overlay2: None,
+        alpha_patch: None,
     };
-    draw_photo(&mut v, 4, &picture);
-    for id in [4, 5] {
-        assert_eq!(v.0[&id]["layer"]["rect"], json!([0, -700, 2560., 1440.]));
-        assert!(v.0[&id]["layer"]["uv"].is_null());
-    }
+    draw_photo(&mut v, 4, &picture, "composite");
+    assert_eq!(v.0.len(), 1);
+    assert_eq!(v.0[&4]["layer"]["paint"]["asset"], "composite");
+    assert_eq!(v.0[&4]["layer"]["rect"], json!([0, -700, 2560., 1440.]));
+    assert!(v.0[&4]["layer"]["uv"].is_null());
 }
 fn option_rect(index: usize) -> [u32; 4] {
     [151, 164 + 84 * index as u32, 978, 72]
@@ -66,6 +88,10 @@ impl Session {
         let n = self.flow.choices.len();
         let hit = (0..n).find(|&i| inside(input, option_rect(i)));
         let p = input.buttons_pressed;
+        if p & buttons::WHEEL_UP != 0 {
+            self.open_log();
+            return Ok(true);
+        }
         if p & buttons::UP != 0 {
             self.focus = Some((self.focus.unwrap_or(0) + n - 1) % n)
         }
@@ -98,10 +124,8 @@ impl Session {
         } else if p & buttons::MOUSE_LEFT != 0 {
             self.focus = None;
             match self.hover {
-                Some(0) => self.menu = Some(Menu::Load),
-                Some(1) => self.menu = Some(Menu::Save),
-                Some(2) => self.load(h, pool, 7)?,
-                Some(3) => self.store(h, pool, Some(7))?,
+                Some(id @ 0..=3) => self.slot_button(h, pool, id)?,
+                Some(6) => self.open_log(),
                 Some(10) => self.menu = Some(Menu::Settings),
                 Some(11) => self.menu = Some(Menu::Return),
                 Some(12) => self.menu = Some(Menu::Exit),
@@ -154,6 +178,10 @@ impl Session {
     ) -> Result<bool> {
         let menu = self.menu.unwrap();
         let click = input.buttons_pressed & buttons::MOUSE_LEFT != 0;
+        if menu == Menu::Log {
+            self.log_input(h, pool, input, cancel)?;
+            return Ok(false);
+        }
         if menu == Menu::Bonus {
             self.hover = self.buttons[profile::BUTTONS..]
                 .iter()
@@ -162,9 +190,12 @@ impl Session {
                 self.menu = None;
                 self.notice.clear();
             } else if click && self.hover.is_some() {
-                self.notice = "Gallery playback is outside the opening preview".into();
+                self.notice = self.data.progress.summary();
             }
             return Ok(false);
+        }
+        if matches!(menu, Menu::Save | Menu::Load) {
+            return self.slots_input(h, pool, input, cancel);
         }
         self.hover = (0..7).find(|&i| inside(input, row(i)));
         if cancel || (click && inside(input, [1070, 585, 194, 130])) {
@@ -178,15 +209,7 @@ impl Session {
             return Ok(false);
         }
         match menu {
-            Menu::Load | Menu::Save => {
-                if let Some(i) = self.hover {
-                    if menu == Menu::Load {
-                        self.load(h, pool, i)?
-                    } else {
-                        self.store(h, pool, Some(i))?
-                    }
-                }
-            }
+            Menu::Log | Menu::Save | Menu::Load => unreachable!(),
             Menu::Settings => {
                 let s = &mut self.data.settings;
                 let pct = ((input.pointer_x - 420) * 100 / 490).clamp(0, 100) as u8;
@@ -204,9 +227,11 @@ impl Session {
             Menu::Exit | Menu::Return => {
                 if inside(input, [400, 370, 220, 66]) {
                     if menu == Menu::Exit {
-                        return Ok(true);
+                        self.write(h, pool, self.data.clone(), Write::Exit)?;
+                    } else {
+                        self.store(h, pool, None)?;
+                        self.restart(h)?;
                     }
-                    self.restart(h)?;
                 } else if inside(input, [660, 370, 220, 66]) {
                     self.menu = None;
                 }
@@ -229,14 +254,6 @@ impl Session {
         let click = pressed & buttons::MOUSE_LEFT != 0;
         let now = h.now_ms();
         self.hover = (0..=14).find(|&i| inside(input, toolbar(i)));
-        if self.hidden || cancel || pressed & buttons::SPACE != 0 {
-            if advance || cancel || pressed & buttons::SPACE != 0 {
-                self.hidden = !self.hidden;
-            }
-            self.auto = false;
-            self.skip = false;
-            return Ok(true);
-        }
         if pressed != 0 {
             self.notice.clear();
         }
@@ -248,26 +265,36 @@ impl Session {
             self.load(h, pool, 7)?;
             return Ok(true);
         }
+        if self.hidden || cancel || pressed & buttons::SPACE != 0 {
+            if advance || cancel || pressed & buttons::SPACE != 0 {
+                self.hidden = !self.hidden;
+            }
+            self.auto = false;
+            self.skip = false;
+            return Ok(true);
+        }
+        if pressed & buttons::WHEEL_UP != 0 {
+            self.open_log();
+            return Ok(true);
+        }
         if click && let Some(id) = self.hover {
             let was_auto = self.auto;
             let was_skip = self.skip;
             self.skip = false;
             self.auto = false;
-            self.read_only = id == 7;
+            self.read_only = id == 8;
             match id {
-                0 => self.menu = Some(Menu::Load),
-                1 => self.menu = Some(Menu::Save),
-                2 => self.load(h, pool, 7)?,
-                3 => self.store(h, pool, Some(7))?,
+                0..=3 => self.slot_button(h, pool, id)?,
                 4 => self.sound.voice(
                     h,
                     self.client,
                     self.flow.voice.as_deref(),
                     &self.data.settings,
                 )?,
-                6 => self.auto = !was_auto,
-                7 if self.data.has_read(&self.flow) => self.skip = !was_skip,
-                8 => self.skip = !was_skip,
+                6 => self.open_log(),
+                7 => self.auto = !was_auto,
+                8 if self.data.has_read(&self.flow) => self.skip = !was_skip,
+                9 => self.skip = !was_skip,
                 10 => self.menu = Some(Menu::Settings),
                 11 => self.menu = Some(Menu::Return),
                 12 => self.menu = Some(Menu::Exit),
@@ -333,7 +360,9 @@ impl Session {
         }
         for id in 0..=14 {
             let focus = usize::from(
-                self.hover == Some(id) || (id == 6 && self.auto) || (id == 8 && self.skip),
+                self.hover == Some(id)
+                    || (id == 7 && self.auto)
+                    || (id == if self.read_only { 8 } else { 9 } && self.skip),
             ) as u32;
             let src = match id {
                 13 => [696, 569 + 43 * focus],
@@ -362,7 +391,7 @@ impl Session {
         }
         let text = self.flow.text.chars().take(self.shown).collect::<String>();
         // START initializes 28 px glyphs with an independent 36 px line pitch.
-        for (i, line) in text.split('\n').enumerate() {
+        for (i, line) in message_rows(&text).enumerate() {
             let id = 65 + 2 * i as u32;
             let top = 567 + 36 * i as u32;
             v.text(id, [282, top + 2, 920, 38], 28, [0, 0, 0, 255], line);
@@ -374,21 +403,11 @@ impl Session {
     }
     fn menu_view(&self, v: &mut View, m: Menu) {
         match m {
-            Menu::Save | Menu::Load | Menu::Settings => {
-                if m == Menu::Settings {
-                    v.panel(100, FULL, [225, 244, 255, 255]);
-                    v.text(101, [28, 22, 900, 52], 32, NAVY, "Settings");
-                } else {
-                    v.pic(
-                        100,
-                        FULL,
-                        if m == Menu::Save {
-                            "silky/layer/SAVE_BG.AKB"
-                        } else {
-                            "silky/layer/LOAD_BG.AKB"
-                        },
-                    );
-                }
+            Menu::Log => self.log_view(v),
+            Menu::Save | Menu::Load => self.slots_view(v, m),
+            Menu::Settings => {
+                v.panel(100, FULL, [225, 244, 255, 255]);
+                v.text(101, [28, 22, 900, 52], 32, NAVY, "Settings");
                 for i in 0..7 {
                     let id = 110 + i as u32 * 4;
                     let rect = row(i);
@@ -402,7 +421,7 @@ impl Session {
                         },
                     );
                     let s = &self.data.settings;
-                    let title = if m == Menu::Settings {
+                    let title = {
                         let key = [
                             "Text speed",
                             "Auto speed",
@@ -428,24 +447,6 @@ impl Session {
                             let enabled = if i == 5 { s.movies } else { s.progressive };
                             format!("{key}   {}", if enabled { "ON" } else { "OFF" })
                         }
-                    } else {
-                        format!(
-                            "{:02}    {}",
-                            i + 1,
-                            self.data.slots[i].as_ref().map_or_else(
-                                || "---".into(),
-                                |s| s.route.as_ref().map_or_else(
-                                    || format!("FK001.MES    {:03}", s.page),
-                                    |r| format!(
-                                        "{}   L{}   {}  {}",
-                                        r.module,
-                                        r.label,
-                                        s.page,
-                                        if r.selecting { "Choice" } else { "" }
-                                    )
-                                )
-                            )
-                        )
                     };
                     v.text(id + 1, [42, rect[1] + 23, 750, 44], 25, NAVY, &title);
                 }
@@ -476,19 +477,17 @@ impl Session {
         if let Some(Wait::Blend(t) | Wait::Surface(t)) = self.wait.as_ref()
             && let Some(old) = &self.flow.previous
         {
-            draw_photo(&mut v, 2, old);
-            draw_photo(&mut v, 4, &self.flow.bg);
-            for id in [4, 5] {
-                if let Some(op) = v.0.get_mut(&id) {
-                    if let Some(rule) = t.rule {
-                        op["layer"]["filter"] = json!({"mask":{"asset":self.rules[&rule],"channel":"red","scale":-1.0,"offset":t.offset()}})
-                    } else {
-                        op["layer"]["opacity"] = json!(t.opacity())
-                    }
+            draw_photo(&mut v, 2, old, self.photos.asset(old)?);
+            draw_photo(&mut v, 4, &self.flow.bg, self.photos.asset(&self.flow.bg)?);
+            if let Some(op) = v.0.get_mut(&4) {
+                if let Some(rule) = t.rule {
+                    op["layer"]["filter"] = json!({"mask":{"asset":self.rules[&rule],"channel":"red","scale":-1.0,"offset":t.offset()}})
+                } else {
+                    op["layer"]["opacity"] = json!(t.opacity())
                 }
             }
         } else {
-            draw_photo(&mut v, 4, &self.flow.bg);
+            draw_photo(&mut v, 4, &self.flow.bg, self.photos.asset(&self.flow.bg)?);
         }
         if (self.screen == Screen::Movie || self.flow.looping.is_some())
             && let Some(surface) = &self.surface
@@ -499,13 +498,28 @@ impl Session {
                 v.pic(6, FULL, surface)
             }
         }
-        self.stage(&mut v)?;
+        let shake = if self.flow.shake == Some(2) {
+            [4., -4., 0., 0., 0., 0., 0., 0.][(h.now_ms() / 31 % 8) as usize]
+        } else {
+            0.
+        };
+        self.stage(&mut v, shake)?;
+        if let Some(Wait::Staff(start)) = &self.wait {
+            credits::draw(&mut v, h.now_ms().saturating_sub(*start));
+        }
+        if self.flow.dim
+            && let Some(Wait::Surface(t)) = &self.wait
+        {
+            v.panel(10, FULL, [0, 0, 0, 128 - t.opacity() / 2]);
+        }
+        let color = self.flow.cover_rgb.unwrap_or(0);
+        let [red, green, blue, _] = color.to_le_bytes();
         if let Some(Wait::Cover { tween, reveal }) = &self.wait {
             if let Some(rule) = tween.rule {
                 let op = v.layer(
                     10,
                     FULL,
-                    json!({"kind":"image","asset":"silky/layer/BLACK.AKB"}),
+                    json!({"kind":"image","asset":if color==0xffffff {"silky/layer/WHITE.AKB"} else {"silky/layer/BLACK.AKB"}}),
                     None,
                 );
                 op["layer"]["filter"] = json!({"mask":{"asset":self.rules[&rule],"channel":"red","scale":-1.0,"offset":if *reveal{512-tween.offset()}else{tween.offset()}}});
@@ -514,9 +528,9 @@ impl Session {
                     10,
                     FULL,
                     [
-                        0,
-                        0,
-                        0,
+                        red,
+                        green,
+                        blue,
                         if *reveal {
                             255 - tween.opacity()
                         } else {
@@ -526,7 +540,7 @@ impl Session {
                 );
             }
         } else if self.flow.covered {
-            v.panel(10, FULL, [0, 0, 0, 255]);
+            v.panel(10, FULL, [red, green, blue, 255]);
         }
         if let Some(op) = v.0.get_mut(&10) {
             op["layer"]["order"] = json!([29, 0])
@@ -570,24 +584,16 @@ impl Session {
                 self.dialog(&mut v);
                 self.options(&mut v);
             }
-            Screen::Boundary => {
-                v.panel(90, [100, 290, 1080, 140], [15, 30, 60, 245]);
-                v.text(
-                    91,
-                    [130, 316, 1030, 100],
-                    26,
-                    WHITE,
-                    "FK005.MES reached. End of the first-choice preview.\nClick to return to title.",
-                );
-            }
             _ => {}
         }
         if let Some(m) = self.menu {
             self.menu_view(&mut v, m)
         }
         if !self.notice.is_empty()
-            && (!matches!(self.notice.as_str(), "Saved" | "Loaded")
-                || h.now_ms().saturating_sub(self.notice_time) < 1200)
+            && (!(self.notice.starts_with("Saved")
+                || self.notice.starts_with("No quick save")
+                || matches!(self.notice.as_str(), "Quick saved" | "Loaded"))
+                || h.now_ms().saturating_sub(self.notice_time) < 1800)
         {
             v.panel(200, [4, 4, 640, 42], NAVY);
             v.text(201, [16, 12, 610, 32], 20, WHITE, &self.notice);

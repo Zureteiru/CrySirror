@@ -12,13 +12,27 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const LEGACY: &str = "silky-fuyukuru-101-v1.json";
-const FILE: &str = "silky-fuyukuru-101-v2.json";
+const PREVIOUS: &str = "silky-fuyukuru-101-v2.json";
+const FILE: &str = "silky-fuyukuru-101-v3.json";
+// Eight 128x72 RGBA previews as JSON bytes plus the bounded receipt bank.
+const LIMIT: usize = 2 << 20;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Preview {
+    pub caption: String,
+    pub date: String,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Route {
     pub module: String,
     pub label: i32,
     pub selecting: bool,
+    #[serde(default)]
+    pub chapter: bool,
     inputs: Vec<i32>,
     elapsed: u64,
     snow: Option<u32>,
@@ -39,7 +53,13 @@ impl Flow {
     /// Prepare the complete wait on the loader before replacing the live session.
     pub(super) fn check_assets(&self, s: &dyn ClientStorage) -> Result<()> {
         let mut layers = vec![&self.bg.path];
-        layers.extend(self.bg.overlay.iter());
+        layers.extend(
+            self.bg
+                .overlay
+                .iter()
+                .chain(&self.bg.overlay2)
+                .chain(&self.bg.alpha_patch),
+        );
         layers.extend(self.portrait.iter().flatten());
         for actor in self.planes.values() {
             layers.push(&actor.body);
@@ -66,17 +86,25 @@ impl Flow {
     }
 }
 impl Receipt {
+    pub(super) fn on_path(&self, path: &[i32]) -> bool {
+        self.route
+            .as_ref()
+            .is_none_or(|r| r.inputs.starts_with(path) || path.starts_with(&r.inputs))
+    }
     fn valid(&self) -> bool {
         self.outcomes.iter().all(|o| matches!(o, 0 | 1))
-            && self.outcomes.len() <= if self.movies { 3 } else { 0 }
+            && self.outcomes.len() <= if self.movies { 6 } else { 0 }
             && match &self.route {
                 None => (1..=134).contains(&self.page) && self.outcomes.len() <= 2,
                 Some(r) => {
-                    (1..=4096).contains(&self.page)
-                        && r.inputs.len() <= 1
+                    (1..=23000).contains(&self.page)
+                        && r.inputs.len() <= 3
                         && r.inputs.iter().all(|i| matches!(i, 1 | 2))
                         && spec::MODULES.iter().any(|(name, _)| *name == r.module)
                         && r.label >= 0
+                        && (!r.chapter
+                            || (!r.selecting
+                                && (r.label == 0 || (r.label == 304 && r.module == "FK019.MES"))))
                         && r.elapsed <= 86_400_000
                         && r.snow.is_none_or(|t| t < super::snow::PERIOD)
                         && r.voice_frame.is_none_or(|n| n <= 192_000 * 600)
@@ -85,7 +113,11 @@ impl Receipt {
     }
     pub fn capture(flow: &Flow) -> Result<Self> {
         ensure!(
-            !flow.text.is_empty() && flow.vm.label.is_some() && flow.pending.is_none(),
+            (!flow.text.is_empty()
+                || flow.archiving
+                || flow.vm.arguments() == [crate::mes::machine::Value::Int(3)])
+                && flow.vm.label.is_some()
+                && flow.pending.is_none(),
             "not a stable checkpoint"
         );
         let result = Self {
@@ -98,6 +130,7 @@ impl Receipt {
                 module: flow.module.clone(),
                 label: flow.vm.label.unwrap(),
                 selecting: !flow.choices.is_empty(),
+                chapter: flow.archiving,
                 inputs: flow.history.clone(),
                 snow: flow.snow,
                 voice_frame: flow.track.as_ref().and_then(|c| c.voice_frame),
@@ -126,12 +159,16 @@ impl Receipt {
         let mut flow = Flow::new(self.seed, self.movies);
         flow.legacy = legacy;
         let mut started = false;
-        let selecting = self.route.as_ref().is_some_and(|r| r.selecting);
+        let target = match &self.route {
+            Some(r) if r.chapter => Command::Archive,
+            Some(r) if r.selecting => Command::Choice,
+            _ => Command::Message,
+        };
         for _ in 0..65000 {
             let cmd = flow.drive(scripts)?;
             let reply = match cmd {
-                Command::Message | Command::Choice
-                    if self.page == flow.pages && selecting == (cmd == Command::Choice) =>
+                Command::Message | Command::Choice | Command::Archive
+                    if self.page == flow.pages && cmd == target =>
                 {
                     if let Some(r) = &self.route {
                         ensure!(
@@ -178,14 +215,22 @@ impl Receipt {
                     started = true;
                     Some(1)
                 }
-                Command::Title | Command::Boundary => break,
-                Command::EffectBusy(_) | Command::MusicBusy | Command::Poll(_) => Some(0),
+                Command::Title => break,
+                Command::Staff => bail!("past final staff presentation"),
+                Command::VoiceBusy
+                | Command::EffectBusy(_)
+                | Command::MusicBusy
+                | Command::Poll(_) => Some(0),
                 Command::Cover { reveal, .. } => {
                     flow.covered = !reveal;
                     None
                 }
                 Command::Blend(_) => {
                     flow.previous = None;
+                    None
+                }
+                Command::ReverseSpin(_) => {
+                    flow.white = false;
                     None
                 }
                 Command::Spin(_, reveal) => {
@@ -200,7 +245,8 @@ impl Receipt {
                     flow.finish_surface()?;
                     None
                 }
-                Command::Open(_)
+                Command::Archive
+                | Command::Open(_)
                 | Command::Close
                 | Command::Loop(_)
                 | Command::Frame
@@ -211,6 +257,8 @@ impl Receipt {
                 | Command::Fade(..)
                 | Command::Flash(..)
                 | Command::Slash(_)
+                | Command::FadeIn(..)
+                | Command::Pulse
                 | Command::Impact => None,
             };
             flow.reply(reply)?;
@@ -222,11 +270,17 @@ impl Receipt {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Data {
+    #[serde(skip)]
+    pub progress: super::progress::Bank,
     profile: String,
     version: u32,
     script: String,
     pub settings: Settings,
     pub slots: [Option<Receipt>; 8],
+    #[serde(default)]
+    pub automatic: Vec<Receipt>,
+    #[serde(default)]
+    pub previews: [Option<Preview>; 8],
     pub last: Option<usize>,
     read: u32,
     #[serde(default)]
@@ -235,11 +289,14 @@ pub(super) struct Data {
 impl Default for Data {
     fn default() -> Self {
         Self {
+            progress: Default::default(),
             profile: spec::PROFILE.into(),
-            version: 2,
+            version: 3,
             script: spec::PATCH.into(),
             settings: Settings::default(),
             slots: Default::default(),
+            automatic: vec![],
+            previews: Default::default(),
             last: None,
             read: 0,
             branch_read: [0; 2],
@@ -247,11 +304,24 @@ impl Default for Data {
     }
 }
 impl Data {
+    pub fn rotate(&mut self, flow: &Flow) -> Result<()> {
+        ensure!(
+            flow.archiving || !flow.choices.is_empty(),
+            "unrequested automatic slot"
+        );
+        self.automatic.insert(0, Receipt::capture(flow)?);
+        self.automatic.truncate(100);
+        Ok(())
+    }
     fn frontier(&self, flow: &Flow) -> u32 {
         match flow.history.as_slice() {
             [] => self.read,
             [1] => self.branch_read[0],
             [2] => self.branch_read[1],
+            [1, 1] => self.progress.read[0],
+            [1, 2] => self.progress.read[1],
+            [1, 2, 1] => self.progress.read[2],
+            [1, 2, 2] => self.progress.read[3],
             _ => 0,
         }
     }
@@ -264,6 +334,10 @@ impl Data {
             [] => self.read = limit,
             [1] => self.branch_read[0] = limit,
             [2] => self.branch_read[1] = limit,
+            [1, 1] => self.progress.read[0] = limit,
+            [1, 2] => self.progress.read[1] = limit,
+            [1, 2, 1] => self.progress.read[2] = limit,
+            [1, 2, 2] => self.progress.read[3] = limit,
             _ => {}
         }
     }
@@ -271,13 +345,35 @@ impl Data {
         let mut data: Self = serde_json::from_slice(bytes)?;
         ensure!(
             data.profile == spec::PROFILE
-                && matches!(data.version, 1 | 2)
+                && matches!(data.version, 1..=3)
+                && data
+                    .previews
+                    .iter()
+                    .zip(&data.slots)
+                    .all(
+                        |(preview, slot)| preview.as_ref().is_none_or(|p| data.version == 3
+                            && slot.is_some()
+                            && p.date.len() <= 32
+                            && p.caption.len() <= 256
+                            && (p.rgba.is_empty() || p.rgba.len() == 128 * 72 * 4))
+                    )
                 && data.script == spec::PATCH
                 && data.settings.valid()
+                && data.automatic.len() <= 100
+                && data.automatic.iter().all(|r| data.version >= 2
+                    && r.valid()
+                    && r.route
+                        .as_ref()
+                        .is_some_and(|route| route.chapter || route.selecting))
+                && data
+                    .slots
+                    .iter()
+                    .flatten()
+                    .all(|r| !r.route.as_ref().is_some_and(|v| v.chapter))
                 && data
                     .branch_read
                     .iter()
-                    .all(|&p| p == 0 || (data.version == 2 && p <= 4096))
+                    .all(|&p| p == 0 || (data.version >= 2 && p <= 23000))
                 && data.read <= if data.version == 1 { 134 } else { 4096 }
                 && data
                     .last
@@ -286,15 +382,22 @@ impl Data {
                     .slots
                     .iter()
                     .flatten()
-                    .all(|r| r.valid() && (data.version == 2 || r.route.is_none())),
+                    .all(|r| r.valid() && (data.version >= 2 || r.route.is_none())),
             "wrong Silky game, script revision or save format"
         );
-        data.version = 2;
+        data.version = 3;
         Ok(data)
     }
     pub fn load(storage: &dyn ClientStorage) -> Result<Self> {
+        let mut data = Self::load_slots(storage)?;
+        data.progress = super::progress::Bank::load(storage)?;
+        Ok(data)
+    }
+    fn load_slots(storage: &dyn ClientStorage) -> Result<Self> {
         let file = if storage.metadata(Mount::Save, FILE)?.is_some() {
             FILE
+        } else if storage.metadata(Mount::Save, PREVIOUS)?.is_some() {
+            PREVIOUS
         } else {
             LEGACY
         };
@@ -302,11 +405,16 @@ impl Data {
             return Ok(Self::default());
         }
         let source = storage.open_read(&VfsPath::new(Mount::Save, file)?)?;
-        Self::decode(&crysirror_resource::read_all(source.as_ref(), 64 << 10)?)
+        Self::decode(&crysirror_resource::read_all(
+            source.as_ref(),
+            LIMIT as u64,
+        )?)
     }
     pub fn store(&self, storage: &dyn ClientStorage) -> Result<()> {
         let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() <= LIMIT, "save exceeds storage budget");
         Self::decode(&bytes)?;
+        self.progress.store(storage)?;
         storage.write_atomic(&VfsPath::new(Mount::Save, FILE)?, &bytes)?;
         Ok(())
     }
@@ -315,6 +423,58 @@ impl Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_and_validate_preview_bank_without_replacing_receipts() -> Result<()> {
+        let mut old = serde_json::to_value(Data::default())?;
+        old.as_object_mut().unwrap().remove("previews");
+        for version in [1, 2] {
+            old["version"] = version.into();
+            assert_eq!(Data::decode(&serde_json::to_vec(&old)?)?.version, 3);
+        }
+        let mut f = Flow::new(1, false);
+        f.vm.random_seed = Some(1);
+        f.vm.label = Some(1);
+        f.pages = 1;
+        f.module = "FK001.MES".into();
+        f.text = "sample".into();
+        let mut d = Data::default();
+        d.previews.fill(Some(Preview {
+            caption: f.text.clone(),
+            date: String::new(),
+            rgba: vec![255; 128 * 72 * 4].into(),
+        }));
+        assert!(Data::decode(&serde_json::to_vec(&d)?).is_err());
+        d.slots.fill(Some(Receipt::capture(&f)?));
+        let bytes = serde_json::to_vec(&d)?;
+        assert!(bytes.len() < LIMIT);
+        assert_eq!(Data::decode(&bytes)?.slots, d.slots);
+        d.previews[6].as_mut().unwrap().rgba = vec![0; 3].into();
+        assert!(Data::decode(&serde_json::to_vec(&d)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rolling_saves_rotate_without_overwriting_manual_progress() -> Result<()> {
+        let mut d = Data::default();
+        let mut f = Flow::new(1, false);
+        assert!(d.rotate(&f).is_err());
+        f.vm.random_seed = Some(1);
+        f.archiving = true;
+        f.module = "FK002.MES".into();
+        f.vm.label = Some(0);
+        for n in 1..=101 {
+            f.pages = n;
+            d.rotate(&f)?;
+        }
+        let d = Data::decode(&serde_json::to_vec(&d)?)?;
+        assert_eq!(
+            (d.automatic.len(), d.automatic[0].page, d.automatic[99].page),
+            (100, 101, 2)
+        );
+        assert!(d.last.is_none() && d.slots.iter().all(Option::is_none));
+        Ok(())
+    }
+
     #[test]
     fn equal_page_numbers_do_not_unlock_read_skip_on_another_route() -> Result<()> {
         let mut data = Data::default();
