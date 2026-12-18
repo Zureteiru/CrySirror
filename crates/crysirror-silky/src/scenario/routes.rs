@@ -298,6 +298,9 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
         let mut ending_movies = Vec::new();
         let mut last_module = String::new();
         let mut chapter = false;
+        let mut patched_bases = Vec::new();
+        let mut shake_edges = Vec::new();
+        let mut shaking = false;
         for _ in 0..65000 {
             use Command::*;
             let event = f.drive(&scripts).with_context(|| {
@@ -306,6 +309,19 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
                     f.pages, f.module, f.vm.label, f.vm.pc
                 )
             })?;
+            if let Some(patch) = &f.bg.alpha_patch {
+                assert_eq!(f.module, "FK035.MES");
+                assert_eq!(patch, "silky/layer/AFTERTHAT2.AKB");
+                assert_eq!(f.pages, pages - 515);
+                if patched_bases.last() != Some(&f.bg.path) {
+                    patched_bases.push(f.bg.path.clone());
+                }
+            }
+            if shaking != (f.shake == Some(2)) {
+                shaking = !shaking;
+                assert_eq!(f.module, "FK008.MES");
+                shake_edges.push((f.pages, shaking));
+            }
             let answer = match event {
                 Title if f.pages == 0 => Some(1),
                 Title => {
@@ -316,6 +332,19 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
                     assert_eq!(nested, if route == [1, 2, 2] { 12 } else { 0 });
                     assert_eq!(chapter, route.len() == 3);
                     assert_eq!(staff, usize::from(movie.is_none()));
+                    if exit {
+                        assert!(patched_bases.is_empty());
+                    } else {
+                        assert_eq!(
+                            patched_bases,
+                            ["silky/layer/BLACK.AKB", "silky/layer/BG17.AKB"]
+                        );
+                    }
+                    if route == [2] {
+                        assert!(shake_edges.is_empty());
+                    } else {
+                        assert_eq!(shake_edges, [(6239, true), (6243, false)]);
+                    }
                     assert_eq!(last_module, if exit { "FK004C.MES" } else { "FK035.MES" });
                     if !exit && movie.is_some() {
                         assert_eq!(ending_movies, ["STRING03.VSD", "STRING04.VSD", "ED.VSD"]);
