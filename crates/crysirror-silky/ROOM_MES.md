@@ -113,6 +113,9 @@ The reviewed form leaves five expression and motion fields unchanged and
 links to a disabled type-4 pair on the same speech clock. The current
 plane, retained curve, recorded banks and linked pair must agree.
 
+Loading the VO does not retire the resident standing layer. A matching
+plane remains visible while the curve and destination banks are prepared.
+The new action starts on the speech clock and does not consume worker time.
 The exit task at `0x4683b9` uses twelve updates. The existing player moves
 outwards on side planes and fades from 255 to zero. Only its own LIB keys
 are cleared. Transition code 4 carries speech state across separate players
@@ -121,7 +124,9 @@ uses the same page samples and playing voice throughout the transition.
 For this cue, the exit is due at 1,253 ms and the message face is due at
 1,520 ms. Both the completed exit and the absolute time gate are required.
 The new face fades in over sixteen updates. Acknowledgement finishes both
-links once before the script hides the face and reaches label 273.
+links once before the script hides the face and reaches label 273. A tap
+on the first message-portrait update waits for publication. An input that
+only reveals unfinished text cannot also acknowledge that page.
 
 SK02 stores the exit step separately from the authored position. Restore
 checks the source digest, phase, model ownership and mounted curve before

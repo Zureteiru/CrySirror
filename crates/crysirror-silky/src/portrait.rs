@@ -182,6 +182,12 @@ impl Portrait {
     pub fn active(&self) -> Option<&str> {
         self.shown.as_deref()
     }
+    // The next action has not started while its speech resources load.
+    // Keep the resident pose and do not charge the wait to the new action.
+    pub(super) fn hold_for_voice(&mut self, now: u64) {
+        self.last_ms = now;
+        self.layer_changed = false;
+    }
     pub(crate) fn set_player_gain(&mut self, gain: u8) {
         self.player_gain = (gain != 128).then_some(gain);
     }
@@ -513,6 +519,22 @@ mod tests {
         assert_eq!(playback_sample(1_016, 1_841, true), (1_841, 825));
         assert_eq!(playback_sample(1_016, 1_841, false), (1_841, 0));
         assert_eq!(playback_sample(1_016, 1_000, true), (1_000, 0));
+    }
+
+    #[test]
+    fn a_voice_load_does_not_age_the_next_action_or_remove_the_visible_player() {
+        let mut portrait = super::Portrait {
+            shown: Some("silky/data/LEFT.PSB".into()),
+            layer_present: true,
+            layer_changed: true,
+            last_ms: 600,
+            ..Default::default()
+        };
+        portrait.hold_for_voice(1144);
+        assert_eq!(portrait.active(), Some("silky/data/LEFT.PSB"));
+        assert!(portrait.layer_present && !portrait.layer_changed);
+        assert_eq!(playback_sample(portrait.last_ms, 1144, true), (1144, 0));
+        assert_eq!(playback_sample(portrait.last_ms, 1160, true), (1160, 16));
     }
 
     #[test]

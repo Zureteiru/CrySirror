@@ -620,6 +620,22 @@ fn is_voice_load(script: &super::Module, pc: usize, end: usize) -> Result<bool> 
 }
 
 impl Room {
+    // A suspended VO read is not a hide command. Keep just the plane still
+    // owned by the scenario. Once decoded, the handoff also waits for its CSV.
+    pub(crate) fn holds_voice_standing(&self, shown: Option<&str>, loading: bool) -> bool {
+        shown.is_some()
+            && self.model.is_some()
+            && self.scene.portrait.as_deref() == shown
+            && self.standing_change.is_none()
+            && self.scene.cg_load_pc.is_none()
+            && (matches!(self.wait, super::Wait::LoadVoice(_))
+                || loading
+                    && self
+                        .voice_track
+                        .as_ref()
+                        .is_some_and(VoiceTrack::waiting_for_speech))
+    }
+
     // Both players consume one recording. Check the detached page's samples
     // against the mounted curve before installing the saved cursor.
     pub(super) fn check_transferred_curve(&self, storage: &dyn ClientStorage) -> Result<()> {

@@ -1194,7 +1194,11 @@ impl Play {
         if let Some(page) = self.previous_recall_page.and_then(|i| self.recall_pages.get(i)) {
             self.previous_portrait.sync(host, client, pool, Some(&page.scene), None, None, true, None, false)?;
         }
-        if self.screen == Screen::Investigation && model.is_some()
+        if self.screen == Screen::Investigation && self.room.as_ref().is_some_and(|room| {
+            room.holds_voice_standing(self.portrait.active(), self.io.is_some())
+        }) {
+            self.portrait.hold_for_voice(host.presentation_time_ms());
+        } else if self.screen == Screen::Investigation && model.is_some()
             && let Some(room) = self.room.as_ref()
             && room.voice_track.as_ref().is_some_and(|track| track.transfers_speech())
         {

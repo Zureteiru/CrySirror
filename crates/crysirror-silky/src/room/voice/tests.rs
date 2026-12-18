@@ -237,6 +237,25 @@ fn speaking_plane(bytes: &[u8]) -> Result<Room> {
 }
 
 #[test]
+fn pending_voice_keeps_only_the_owning_standing_layer_until_speech() -> Result<()> {
+    let mut live = speaking_plane(&handoff())?;
+    let shown = live.scene.portrait.clone();
+    let track = live.voice_track.take();
+    live.wait = crate::room::Wait::LoadVoice("silky/data/TEST.VO".into());
+    assert!(live.holds_voice_standing(shown.as_deref(), false));
+    assert!(!live.holds_voice_standing(None, true));
+    assert!(!live.holds_voice_standing(Some("silky/data/OTHER.PSB"), true));
+    live.wait = crate::room::Wait::Message;
+    assert!(!live.holds_voice_standing(shown.as_deref(), true));
+    live.voice_track = track;
+    assert!(live.holds_voice_standing(shown.as_deref(), true));
+    assert!(!live.holds_voice_standing(shown.as_deref(), false));
+    live.tick_voice_track(1000)?;
+    assert!(!live.holds_voice_standing(shown.as_deref(), true));
+    Ok(())
+}
+
+#[test]
 fn standing_handoff_reads_the_linked_message_without_consuming_names() -> Result<()> {
     let bytes = handoff();
     let mut live = speaking_plane(&bytes)?;

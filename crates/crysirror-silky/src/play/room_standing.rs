@@ -13,6 +13,11 @@ impl crate::portrait::Portrait {
         pool: &TaskPool,
     ) -> Result<()> {
         let page = room.page.as_ref().context("missing VO page")?;
+        // Both message banks may have spent several updates warming up.
+        // Pose and speech begin together when the prepared page is published.
+        if !speech {
+            self.hold_for_voice(host.presentation_time_ms());
+        }
         let exit = room.voice_track.as_ref().and_then(|v| v.standing_exit());
         let shifted = exit.map(|(dx, _)| {
             let mut scene = page.scene.clone();
