@@ -293,6 +293,11 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
         let mut exit = false;
         let mut finished = false;
         let mut ack = None;
+        let mut prompt = None;
+        let mut staff = 0;
+        let mut ending_movies = Vec::new();
+        let mut last_module = String::new();
+        let mut chapter = false;
         for _ in 0..65000 {
             use Command::*;
             let event = f.drive(&scripts).with_context(|| {
@@ -309,11 +314,20 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
                     assert_eq!(f.history, route);
                     assert_eq!(exit, route.len() < 3);
                     assert_eq!(nested, if route == [1, 2, 2] { 12 } else { 0 });
+                    assert_eq!(chapter, route.len() == 3);
+                    assert_eq!(staff, usize::from(movie.is_none()));
+                    assert_eq!(last_module, if exit { "FK004C.MES" } else { "FK035.MES" });
+                    if !exit && movie.is_some() {
+                        assert_eq!(ending_movies, ["STRING03.VSD", "STRING04.VSD", "ED.VSD"]);
+                    } else {
+                        assert!(ending_movies.is_empty());
+                    }
                     assert_eq!(f.earned.cg.len(), images);
                     assert_eq!(f.earned.music & (1 << 22) != 0, route.len() == 3);
                     if route.len() == 3 {
                         assert_eq!((f.earned.music, f.earned.scenes), (0x7fffff, 0x1ff));
                         assert!((49..52).all(|n| !f.earned.cg.contains(&n)));
+                        assert!((517..520).all(|n| f.earned.cg.contains(&n)));
                     }
                     let n = if route.len() == 3 { 6 } else { 3 };
                     assert_eq!(f.results, movie.map_or_else(Vec::new, |v| vec![v; n]));
@@ -326,6 +340,15 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
                         (f.pages, f.vm.label.unwrap(), f.earned.cg.len()),
                         [(2309, 803, 47), (10789, 264, 275), (17860, 179, 348)][i]
                     );
+                    assert_eq!(f.module, ["FK004.MES", "FK012.MES", "FK028.MES"][i]);
+                    let (speaker, text) = prompt.take().context("missing choice prompt")?;
+                    assert_eq!((&f.speaker, &f.text), (&speaker, &text));
+                    assert_eq!(f.choices.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2]);
+                    let wait = Receipt::capture(&f)?;
+                    for bad in [0, 3] {
+                        assert!(f.select(bad).is_err());
+                        assert_eq!(Receipt::capture(&f)?, wait);
+                    }
                     verify(&f, &scripts)?;
                     f.select(route[i])?;
                     ack = Some(route[i]);
@@ -342,11 +365,31 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
                         f.pages
                     );
                     exit |= f.module == "FK004C.MES";
+                    last_module.clone_from(&f.module);
+                    if [2309, 10789, 17860].contains(&f.pages) {
+                        assert!(!f.text.is_empty());
+                        prompt = Some((f.speaker.clone(), f.text.clone()));
+                        verify(&f, &scripts)?;
+                    }
                     if f.module == "FK028A.MES" {
+                        assert_eq!(route, [1, 2, 2]);
+                        assert_eq!((f.pages, f.vm.label), (17861 + nested, Some(nested as i32)));
+                        assert_eq!(f.vm.context()["scenarios"][0][0], "FK028.MES");
                         nested += 1;
                     }
+                    if route == [1, 2, 2] && f.pages == 17873 {
+                        assert_eq!((f.module.as_str(), f.vm.label), ("FK028.MES", Some(182)));
+                        assert_eq!(f.vm.context()["scenarios"], json!([]));
+                    }
+                    if f.module == "FK005.MES" && matches!(f.vm.label, Some(938 | 940 | 942)) {
+                        let a = (f.vm.label != Some(938)).then_some("silky/layer/EV023_H02.AKB");
+                        let b = (f.vm.label != Some(942)).then_some("silky/layer/EV023_H20.AKB");
+                        assert_eq!(f.bg.path, "silky/layer/EV023.AKB");
+                        assert_eq!((f.bg.overlay.as_deref(), f.bg.overlay2.as_deref()), (a, b));
+                        verify(&f, &scripts)?;
+                    }
                     if f.pages == pages
-                        || matches!(f.pages, 10790 | 17861 | 17873)
+                        || matches!(f.pages, 2310 | 2596..=2598 | 10790 | 17861 | 17872..=17873)
                         || f.text.is_empty()
                     {
                         verify(&f, &scripts)?;
@@ -356,6 +399,9 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
                 }
                 Archive => {
                     if f.vm.label == Some(304) {
+                        assert_eq!((f.module.as_str(), f.pages), ("FK019.MES", 14210));
+                        assert!(!chapter);
+                        chapter = true;
                         verify(&f, &scripts)?;
                     }
                     None
@@ -366,7 +412,14 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
                 }
                 Staff => {
                     assert!(movie.is_none());
+                    assert_eq!(f.module, "FK035.MES");
+                    assert_eq!(f.music.as_deref(), Some("silky/music/ED.WAV"));
+                    staff += 1;
                     Some(0)
+                }
+                Open(path) if f.module == "FK035.MES" => {
+                    ending_movies.push(path.strip_prefix("silky/movie/").unwrap().to_owned());
+                    None
                 }
                 VoiceBusy | Poll(_) | EffectBusy(_) | MusicBusy => Some(0),
                 Cover { reveal, .. } => {
@@ -398,7 +451,7 @@ fn installed_endings_progress_and_nested_restore() -> Result<()> {
             };
             f.reply(answer)?;
         }
-        assert!(finished && ack.is_none());
+        assert!(finished && ack.is_none() && prompt.is_none());
     }
     Ok(())
 }

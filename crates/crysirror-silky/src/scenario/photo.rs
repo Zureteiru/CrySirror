@@ -129,6 +129,42 @@ impl Photos {
 mod tests {
     use super::*;
     #[test]
+    fn patch_slots_follow_display_order_and_keep_the_alpha_copy_distinct() {
+        let mut pic = Picture {
+            path: "base".into(),
+            overlay2: Some("second".into()),
+            ..Default::default()
+        };
+        let one = Pair::of(&pic).unwrap();
+        pic.overlay = Some("first".into());
+        let both = Pair::of(&pic).unwrap();
+        assert_ne!(one, both);
+        let ImageInput::Composite { layers, .. } = both.input() else {
+            panic!()
+        };
+        assert_eq!(layers.len(), 2);
+        for (layer, name) in layers.iter().zip(["first", "second"]) {
+            assert!(matches!(layer.input.as_ref(), ImageInput::Asset { path, .. } if path == name));
+            let ImageCompositeMath::Normalized(state) = layer.math else {
+                panic!()
+            };
+            assert_eq!(state.source_color_key, Some([0, 255, 0]));
+        }
+        pic.overlay = None;
+        pic.alpha_patch = pic.overlay2.take();
+        let alpha = Pair::of(&pic).unwrap();
+        assert_ne!(alpha, one);
+        let ImageInput::Composite { layers, .. } = alpha.input() else {
+            panic!()
+        };
+        assert_eq!(layers.len(), 1);
+        assert!(matches!(
+            layers[0].math,
+            ImageCompositeMath::MaskHoldAlphaScalar256
+        ));
+    }
+
+    #[test]
     fn key_applies_to_the_patch_only_before_the_surface_is_transformed() {
         let mut pic = Picture {
             path: "base".into(),

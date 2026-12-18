@@ -383,6 +383,25 @@ mod tests {
         assert!(member(b"\x33../title.akb\0", 0, "layer", ".AKB").is_err());
     }
     #[test]
+    fn only_declared_log_commands_can_have_a_second_hit_region() {
+        let area = |ids: &[u32]| {
+            let mut data = (ids.len() as u32).to_le_bytes().to_vec();
+            for (i, &id) in ids.iter().enumerate() {
+                let x = 10 * i as u32;
+                for word in [id, x, 10, x + 10, 20] {
+                    data.extend(word.to_le_bytes());
+                }
+            }
+            data
+        };
+        let paired = area(&[0, 0, 1, 2]);
+        assert!(parse_areas(&paired, "menu", &[]).is_err());
+        let log = parse_areas(&paired, "log", &[0, 1, 2]).unwrap();
+        assert!(log[1].hit(10, 10) && !log[0].hit(10, 10));
+        assert!(parse_areas(&area(&[0, 0, 0]), "log", &[0, 1, 2]).is_err());
+        assert!(parse_areas(&area(&[3, 3]), "log", &[0, 1, 2]).is_err());
+    }
+    #[test]
     fn area_ids_drive_atlas_selection_and_exclude_far_edges() {
         let mut area = (BUTTONS as u32).to_le_bytes().to_vec();
         for id in (0..BUTTONS as u32).rev() {
