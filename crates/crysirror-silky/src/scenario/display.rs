@@ -293,7 +293,8 @@ impl Session {
                 )?,
                 6 => self.open_log(),
                 7 => self.auto = !was_auto,
-                8 if self.data.has_read(&self.flow) => self.skip = !was_skip,
+                // Stopping at the first unread line is a normal skip outcome.
+                8 => self.skip = !was_skip && self.data.has_read(&self.flow),
                 9 => self.skip = !was_skip,
                 10 => self.menu = Some(Menu::Settings),
                 11 => self.menu = Some(Menu::Return),

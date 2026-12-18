@@ -476,6 +476,35 @@ mod tests {
     }
 
     #[test]
+    fn later_read_frontiers_survive_reload_without_crediting_a_sibling() -> Result<()> {
+        let mut data = Data::default();
+        let mut f = Flow::new(7, true);
+        for (inputs, page) in [
+            (&[1, 1][..], 10853),
+            (&[1, 2], 17860),
+            (&[1, 2, 1], 22115),
+            (&[1, 2, 2], 22125),
+        ] {
+            f.history = inputs.to_vec();
+            f.pages = if inputs.len() == 2 { 10790 } else { 17861 };
+            assert!(!data.has_read(&f));
+            f.pages = page;
+            data.mark_read(&f);
+            f.pages -= 10;
+            data.mark_read(&f);
+            let bank = serde_json::to_vec(&data.progress)?;
+            data = Data::decode(&serde_json::to_vec(&data)?)?;
+            data.progress = serde_json::from_slice(&bank)?;
+            f.pages = page;
+            assert!(data.has_read(&f));
+            f.pages += 1;
+            assert!(!data.has_read(&f));
+        }
+        assert_eq!(data.progress.read, [10853, 17860, 22115, 22125]);
+        Ok(())
+    }
+
+    #[test]
     fn equal_page_numbers_do_not_unlock_read_skip_on_another_route() -> Result<()> {
         let mut data = Data::default();
         let mut f = Flow::new(1, false);
