@@ -248,7 +248,12 @@ fn parse_areas(data: &[u8], name: &str, paired: &[u32]) -> Result<Vec<Area>> {
         let id = le32(rec, 0)?;
         let [l, t, r, b] = [le32(rec, 4)?, le32(rec, 8)?, le32(rec, 12)?, le32(rec, 16)?];
         ensure!(
-            l < r && r <= 1280 && t < b && b <= 720 && result.iter().filter(|a: &&Area| a.id == id).count() <= usize::from(paired.contains(&id)),
+            l < r
+                && r <= 1280
+                && t < b
+                && b <= 720
+                && result.iter().filter(|a: &&Area| a.id == id).count()
+                    <= usize::from(paired.contains(&id)),
             "invalid {name} rectangle"
         );
         result.push(Area {

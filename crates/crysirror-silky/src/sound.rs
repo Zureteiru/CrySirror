@@ -110,11 +110,22 @@ impl Sound {
         crate::profile::check_asset(member, "music", ".WAV")?;
         self.start(host, client, 0, member, true, None)
     }
-    pub(crate) fn play_member_once(&mut self, host: &mut dyn HostServices, client: ClientId, member: &str) -> Result<()> {
+    pub(crate) fn play_member_once(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        member: &str,
+    ) -> Result<()> {
         crate::profile::check_asset(member, "music", ".WAV")?;
         self.start(host, client, 0, member, false, None)
     }
-    pub(crate) fn fade_in_member(&mut self, host: &mut dyn HostServices, client: ClientId, member: &str, steps:u32) -> Result<()> {
+    pub(crate) fn fade_in_member(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        member: &str,
+        steps: u32,
+    ) -> Result<()> {
         crate::profile::check_asset(member, "music", ".WAV")?;
         let gain = self.gain[0].unwrap_or(1.);
         let envelope = (gain > 0.).then(|| music_envelope(-5000, db100(gain), steps));
@@ -329,8 +340,11 @@ impl Sound {
     // A one-shot owned by the history overlay. Do not evict a pending
     // primary voice, alter its stream cursor or share an effect channel.
     pub(crate) fn history_voice(
-        &mut self, host: &mut dyn HostServices, client: ClientId,
-        path: Option<&str>, settings: &super::settings::Settings,
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        path: Option<&str>,
+        settings: &super::settings::Settings,
     ) -> Result<()> {
         let channel = FIRST_BACKGROUND + 1;
         self.stop(host, client, channel)?;
@@ -343,7 +357,11 @@ impl Sound {
         }
         Ok(())
     }
-    pub(crate) fn history_busy(&self, host: &mut dyn HostServices, client: ClientId) -> Result<bool> {
+    pub(crate) fn history_busy(
+        &self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+    ) -> Result<bool> {
         self.channel_busy(host, client, FIRST_BACKGROUND + 1)
     }
     pub fn voice(
