@@ -71,10 +71,6 @@ pub(crate) struct Module {
 #[derive(Clone, Copy)]
 pub(crate) enum ChoiceIndex {
     AfterMarker,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "catalogue only until profile admission")
-    )]
     PrimaryLabel,
 }
 
