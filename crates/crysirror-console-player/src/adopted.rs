@@ -55,6 +55,11 @@ fn button_bits(button: u8) -> u64 {
 }
 
 impl Adopted {
+    /// Include fixed 2D shader entries even when an offline capture ends before first use.
+    pub fn prewarm_layer_pipelines(&self) {
+        self.renderer.prewarm_layer_pipelines();
+    }
+
     /// Detect and launch `game_dir` with saves under `state_dir`. A folder
     /// holding `project.json` is an authored project: its `.ts`/`.js`
     /// scripts run in the engine's JS host, as `crysirror run --script`.

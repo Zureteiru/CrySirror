@@ -177,6 +177,14 @@ primitives. Raster and compute consume the same resulting scene. GPU/device
 objects never enter these data records. The renderer alone owns vertex buffers,
 textures, pipelines and scissors; winit remains in the desktop frontend.
 
+The shared wgpu renderer prewarms normal unfiltered quads. Other quad and
+puppet pipelines are created on first use and shared with subtree renderers
+on the same device and target format. Offline console capture tools call
+`Renderer::prewarm_layer_pipelines` to collect all fixed variants regardless
+of which layers a project draws. The renderer profile's `draw_pipelines`
+section reports CPU time for setup (including shader modules and prewarm)
+and first use. These timings exclude adapter and device acquisition.
+
 Snapshots include World hierarchy, entity generations, animation clocks/tracks,
 layer records, UI values/focus/events and fixed-step remainder. Projects using
 systems use services schema 2; legacy flat projects retain schema 1. Restore

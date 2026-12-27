@@ -142,7 +142,7 @@ impl Programs {
                 label: Some("layer program"),
                 layout: Some(&self.layout),
                 vertex: wgpu::VertexState {
-                    module: &pipelines.quad_shader,
+                    module: &pipelines.quads.shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
