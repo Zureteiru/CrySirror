@@ -6,16 +6,11 @@ The format plugins have no CLI, renderer, window, audio device or native VM.
 Archive entries become normal client asset VFS paths. This work does not replace
 or re-register the existing BGI VM adapter (ADR 0039).
 
-For adding a format, use the
-[archive-onboarding skill](../.agents/skills/crysirror-archive-onboarding/SKILL.md).
-For existing specifications or parser implementations, start with
-[reverse-engineering skill](../.agents/skills/crysirror-reverse-engineering/SKILL.md). Matching
-official material is preferred; without it, original-program reverse evidence
-governs rather than an unverified third-party unpacker's behavior.
+Prefer matching official specifications. For undocumented behavior, check
+the original program against the [native references](native-api/README.md).
 
-For remote archives, use the [network storage contract](NETWORK_STORAGE.md)
-and its skill. Parsers consume the same scoped `AssetReader` across local,
-NFS and SMB providers; a local filesystem path or extracted copy is not required.
+Local, [NFS and SMB](NETWORK_STORAGE.md) providers expose the same scoped
+`AssetReader`. Parsers can read archives without extracting them.
 
 The optional plugin implements all **289 named upstream decoder IDs**: 152
 archives, 96 images, 16 audio decoders and 25 encoded-file converters. The

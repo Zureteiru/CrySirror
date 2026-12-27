@@ -1,9 +1,6 @@
 # Memory and resource ownership
 
-This is the maintenance contract for changed allocation paths, not a claim that
-a global allocator/budget manager or complete device telemetry is implemented.
-Use the [memory skill](../.agents/skills/crysirror-memory-management/SKILL.md),
-[async contracts](ASYNC_SERVICES.md) and the relevant subsystem source.
+See [async contracts](ASYNC_SERVICES.md) for task ownership and completion.
 
 ## Account for physical backing and overlapping work
 
@@ -20,12 +17,12 @@ Budget distinct physical allocations, including old/new overlap during upload,
 scene changes and restore. One texture with several views has one shared
 backing allocation but may have separate descriptor costs. A CPU-decoded image,
 GPU texture and upload staging are separate allocations even if they represent
-the same pixels. On a unified-memory platform, CPU/GPU labels do not imply two
-allocations or one shared budget; per-platform texture budgets are explicit
-(the renderer admits 256 MiB per presented frame by default, and the embedded
-mobile host raises it to 2048 MiB because a retail scene legitimately held
-325 textures / 268 MB and the first game frame 540 textures / 534 MB and the opening frame sequence 588 textures / 803 MB; console hosts keep the default). The resident CPU lease catalog that keeps uploaded pixels borrowable is budgeted the same way (512 MiB default, raised by the same embedded host).
-independent physical pools.
+the same pixels. On unified memory, count shared backing once.
+
+The [renderer](../crates/crysirror-wgpu/src/lib.rs) defaults to 256 MiB of
+textures per frame. The [CPU pixel catalog](../crates/crysirror-runtime/src/published_images.rs)
+defaults to 512 MiB. The [embedded host](../crates/crysirror-desktop/src/app/embedded.rs)
+sets these limits to 6 GiB and 2 GiB respectively.
 
 Keep requested payload size separate from committed/aligned size. Include
 stride/tile padding, block compression, levels/layers/faces, multisampling,

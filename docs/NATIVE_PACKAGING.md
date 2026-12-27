@@ -55,11 +55,9 @@ establish a successful player build or device compatibility.
 
 ## Apple and Android frontends
 
-Use the [platform-host skill](../.agents/skills/crysirror-platform-host/SKILL.md)
-for session/view lifecycle, bridges, NLS/input, packaging, signing and build-only
-CI. Compilation, package creation, signing and device behavior are separate
-results. Native save reconstruction follows the
-[native-save skill](../.agents/skills/crysirror-native-save/SKILL.md).
+Compilation, packaging, signing and device behavior are separate
+results. Native save reconstruction follows
+[ADR 0099](adr/0099-staged-original-save-restore.md).
 
 CrySirror's native application frontends use the shared player library and
 `crysirror-mobile` C/JNI boundary. `crysirror-desktop` still supplies the
