@@ -2,41 +2,54 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `kid`
 
-KID's own engine of the PC releases of *Ever17* and *Never7*. The [MAGES.](mages.md) engine
-that descends from it is a different one.
+## Windows editions
 
-The game folder has `script.dat`, `bg.dat`, `chara.dat`, `voice.dat` (*Ever17*) or
-`wave.dat` (*Never7*), `se.dat` and `bgm.dat`. Use `--nls gbk`, `big5` or `western` for
-Chinese and English releases.
+| Game | Example Windows release | Required files | Compatibility |
+| --- | --- | --- | --- |
+| [Never 7 - The End of Infinity](https://vndb.org/v248) | [Windows, 2001](https://vndb.org/r631) and the 2008 Windows reissue | `script.dat` containing `op.scr`, plus `wave.dat` | Supports dialogue, choices, AVI movies and CD audio from local tracks. |
+| [Ever17 -out of infinity-](https://vndb.org/v17) | [Premium Edition DVD, 2005](https://vndb.org/r4500) or [Download Edition, 2014](https://vndb.org/r34387) | `script.dat` containing `op00.scr`, plus `voice.dat` | Supports dialogue, choices, map overlays and MPEG movies. The original title sequence is optional. |
 
-## Game status
+The KID adapter reads the original PC `LNK` archive layout. The
+[2025 remasters](https://game.mages.co.jp/infinity/) are separate
+releases with unverified compatibility. The adapter can read some PS2
+and PSP formats but cannot play those editions.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| Ever17 (PC) | Plays | The real player, headless and strict, goes from the title into the story with choices (20,000 frames); every script but three unreferenced data blocks decodes. `Machine::program` runs `startup.scr` strictly through the program's own group `10` routines to the title menu loop (`startup` block 21), and the program's own presentation (`ProgramPlayer`, opt-in with `CRYSIRROR_KID_NATIVE=1`) draws its original title screen in a headless run of the real player. |
-| Never7 (PC) | Unverified | Only constructed files were tested. Its music instruction is unknown. |
+## Opening a game
 
-Known gaps: pictures, timings and saves are unchecked against the original program;
-the player still shows the title, save, settings and album screens, effects and
-transitions in its own look. The program's start (`Machine::program`) gives all 72
-group `10` handlers of table `0x44ccb0` their routines, but these are not ported yet
-and stop with their address: the text log (`10-25`), the text box and saved game
-routines (`10-26`), the choice layout and cursor (`10-1a`, `10-1b`, `10-1c`, which need
-the conversation text routines at `0x413640`), the extras overlay (`10-29`), the
-closing credits (`10-2d`), the screens of `10-2e` other than 200 and 201, the message
-window routines `10-2b` 0 to 2, the sparks of effects 38 and 39 (`0x425e80`), the map
-effects 48 and 49, the drawing mask of `10-3f 1` and the movie position of `10-3d`.
-The program's presentation (`ProgramPlayer`) draws surfaces and thread pictures with
-the program's own blends, but goes no further than the routines above; it redraws the
-whole screen every frame where the program redraws changed 40x40 tiles, which differs
-only where the screen-wide modes draw over unchanged tiles. It does not yet draw the
-titles of music tracks and scene names (`0x410e00`, `0x410e70`, which use the program's
-fonts), and the frame's own shortcuts (`0x40de50` after `0x40e970`) and the movie
-screens' skip keys are not ported. Volume fades of sounds and voices stop at their end
-without the steps between;
-*Never7*'s music instruction is unknown; the PS2/PSP generation is read but not played.
-Some script instructions have no known meaning yet. The game stops there with the
-instruction's number; the adapter guide says how to go on past them.
+Pass the folder containing `script.dat` to `crysirror play`. Keep
+`bg.dat`, `chara.dat`, `se.dat`, `system.dat` and the voice archive
+together. Keep movies under `movie/`.
+
+- **Never 7 - The End of Infinity** reads CD tracks as
+  `cdda/track02.pcm`, `cdda/track03.pcm` and so on. Use raw stereo
+  signed 16-bit little-endian PCM at 44,100 Hz. Track 1 is the data track.
+- **Ever17 -out of infinity-** uses `bgm.dat`. Keep `Ever17PC.exe`
+  alongside the archives for the original music titles and credits.
+  CrySirror reads the string tables without executing the program.
+
+Use `--nls gbk` for Simplified Chinese,
+`--nls big5` for Traditional Chinese or `--nls western` for English.
+
+Click or press Enter or Space to advance. Right-click or press Esc for
+the menu. Ctrl skips, F1 toggles automatic play and F2 hides the text.
+Use the mouse wheel or arrow keys to navigate menus.
+
+For **Never 7 - The End of Infinity**, keep the optional Shift-JIS scenarios
+in `append/` or `append/<folder>/`. The title menu lists `.snr` files with
+a `SCRIP-400` header. Keep their continuation files in the same directory.
+
+## Known limitations
+
+The default player provides its own title screen, menus, album and saves.
+Effects driven by system threads can require assets absent from some
+editions. Text positioning, transitions and sound fades can differ from
+the original.
+Unknown instructions stop playback and report their number and location.
+
+For **Ever17 -out of infinity-**, `CRYSIRROR_KID_NATIVE=1` starts
+`startup.scr` and the original menu threads. The two modes keep separate
+CrySirror saves. Original Windows save files are incompatible. Text layout,
+album effects and bonus menus can differ from the Windows program.
 
 ## Implementation and references
 
