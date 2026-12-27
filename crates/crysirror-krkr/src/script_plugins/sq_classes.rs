@@ -6,15 +6,6 @@ use crysirror_squirrel::Argument;
 use crysirror_tjs2::runtime::Closure;
 
 pub(super) const CONSTRUCTOR: u32 = 1 << 31;
-pub(super) enum Export {
-    Data(Value),
-    Instance(u32),
-}
-impl From<Value> for Export {
-    fn from(v: Value) -> Self {
-        Self::Data(v)
-    }
-}
 
 fn retain(rt: &mut Rt, v: V, bases: Vec<H>) -> Result<u32> {
     let state = &mut rt.host_mut().scripts;
@@ -43,7 +34,7 @@ fn lookup(rt: &mut Rt, path: &str) -> Result<H> {
     }
     Ok(object)
 }
-pub(super) fn dispatch(rt: &mut Rt, ticket: u32, args: Vec<Value>) -> Result<Argument<'static>> {
+pub(super) fn dispatch(rt: &mut Rt, ticket: u32, args: Vec<Export>) -> Result<Argument<'static>> {
     if args.len() > 64 {
         return Err(err("TJS argument limit"));
     }
@@ -67,7 +58,7 @@ pub(super) fn dispatch(rt: &mut Rt, ticket: u32, args: Vec<Value>) -> Result<Arg
         .get(&id)
         .and_then(V::object_handle)
         .filter(|&h| rt.object_valid(h));
-    let op = args.first().and_then(Value::as_str).unwrap_or_default();
+    let op = args.first().and_then(Export::as_str).unwrap_or_default();
     if ticket == id && op == "tjsIsValid" {
         return Ok(Argument::Owned(Value::Bool(
             object.is_some() && rt.host().scripts.sq_classes.contains_key(&id),
@@ -109,7 +100,7 @@ pub(super) fn dispatch(rt: &mut Rt, ticket: u32, args: Vec<Value>) -> Result<Arg
     }
     let key = args
         .get(1)
-        .and_then(Value::as_str)
+        .and_then(Export::as_str)
         .ok_or_else(TjsError::invalid_param)?;
     let value = match op {
         "get" => {
@@ -148,14 +139,12 @@ pub(super) fn dispatch(rt: &mut Rt, ticket: u32, args: Vec<Value>) -> Result<Arg
 fn bind_guest(rt: &mut Rt, h: H, ticket: u32) {
     rt.register_object_native(h, "callSQ", move |rt: &mut Rt, _, a: Vec<V>| {
         let key = input(rt, &a, false)?;
-        let value = bindings::enter(rt, |vm| vm.receiver_slot(ticket, &key))
+        let value = bindings::enter(rt, |vm| vm.receiver_slot_export(ticket, &key))
             .map_err(err)?
             .ok_or_else(|| err("missing Squirrel method"))?;
-        let id = value
-            .get("$function")
-            .and_then(Value::as_u64)
-            .and_then(|i| u32::try_from(i).ok())
-            .ok_or_else(|| err("expected Squirrel method"))?;
+        let Export::Function(id) = value else {
+            return Err(err("expected Squirrel method"));
+        };
         sq_invoke(rt, Callable::Closure(id), &a[1..])
     });
     rt.register_object_native(h, "missing", move |rt: &mut Rt, _, a: Vec<V>| {
@@ -173,7 +162,7 @@ fn bind_guest(rt: &mut Rt, h: H, ticket: u32) {
             let arg = bindings::argument(rt, &v, 0, &mut 16384)?;
             bindings::enter(rt, |vm| vm.put_receiver_slot(ticket, &name, &arg)).map_err(err)?
         } else if let Some(data) =
-            bindings::enter(rt, |vm| vm.receiver_slot(ticket, &name)).map_err(err)?
+            bindings::enter(rt, |vm| vm.receiver_slot_export(ticket, &name)).map_err(err)?
         {
             let v = sq_value(rt, data)?;
             rt.put_object_member(tmp, "result", v)?;

@@ -7,7 +7,7 @@ use scoped_tls_hkt::scoped_thread_local;
 
 scoped_thread_local!(static mut OWNER: Rt);
 
-pub(super) fn dispatch(ticket: u32, args_in: Vec<Value>) -> anyhow::Result<Argument<'static>> {
+pub(super) fn dispatch(ticket: u32, args_in: Vec<Export>) -> anyhow::Result<Argument<'static>> {
     anyhow::ensure!(OWNER.is_set(), "Squirrel callback outside a TJS call");
     OWNER.with(|rt| {
         let old = std::mem::replace(&mut rt.host_mut().can_suspend, false);

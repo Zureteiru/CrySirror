@@ -6,9 +6,11 @@
 //! frame (presented as one dynamic surface) and 48 kHz stereo PCM mixed by
 //! Ruffle's software mixer. The movie is read through the client's scoped
 //! asset storage. Embedded loading denies external resources except an explicit,
-//! same-name FLV companion in the same asset directory.
+//! same-name FLV companion and host-selected local SWF levels.
 pub mod capture;
 mod control;
+mod keyboard;
+mod levels;
 pub use control::{MovieCommand, MovieSettings, MovieValue};
 use capture::{capture_player_frame, panic_message};
 #[cfg(any(feature="software",target_os="vita",target_os="horizon"))]
@@ -111,7 +113,7 @@ impl ruffle_core::backend::log::LogBackend for TraceLog {
 }
 
 enum Request {
-    Control(MovieCommand, mpsc::SyncSender<Result<MovieValue>>),
+    Control(MovieCommand, Vec<PlayerEvent>, mpsc::SyncSender<Result<MovieValue>>),
     /// `frames > 0` advances exactly that many frame durations instead of
     /// `elapsed_ms` (a host-clocked timeline).
     Tick { settings: Option<MovieSettings>, elapsed_ms: u64, frames: u32, events: Vec<PlayerEvent>, control: Option<(Option<u16>,bool)> },
@@ -141,12 +143,16 @@ struct ClosedNavigator {
     null: NullNavigatorBackend,
     base: String,
     companion: Option<flash_flv::Companion>,
+    admission: levels::Admission,
 }
 impl NavigatorBackend for ClosedNavigator {
     fn navigate_to_url(
         &self, _: &str, _: &str, _: Option<(NavigationMethod, indexmap::IndexMap<String, String>)>,
     ) {}
     fn fetch(&self, request: NavRequest) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
+        if let Some(response) = self.admission.fetch(&request) {
+            return async_return(Ok(response));
+        }
         if let Some(response) = self.companion.as_ref().and_then(|c| c.fetch(&request)) {
             return async_return(Ok(response));
         }
@@ -156,7 +162,8 @@ impl NavigatorBackend for ClosedNavigator {
         url_from_relative_url(&self.base, url)
     }
     fn spawn_future(&mut self, future: OwnedFuture<(), loader::Error>) {
-        if let Some(companion) = &self.companion { companion.spawn(future); }
+        if let Some(future) = self.admission.spawn(future)
+            && let Some(companion) = &self.companion { companion.spawn(future); }
     }
     fn pre_process_url(&self, url: Url) -> Url { url }
     fn connect_socket(
@@ -302,10 +309,11 @@ fn run_worker(storage: Arc<dyn ClientStorage>, path: VfsPath, scope: PlaybackSco
     };
     let embedded_autoplay = inline.map(|o| o.autoplay);
     let timeline_transport = inline.is_some_and(|o| o.timeline_transport);
+    let mut levels = levels::Levels::default();
     let futures = companion.as_ref().map(|c| c.futures.clone());
     let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let builder = if embedded_autoplay.is_some() {
-        builder.with_navigator(ClosedNavigator { null: NullNavigatorBackend::default(), base: origin, companion })
+        builder.with_navigator(ClosedNavigator { null: NullNavigatorBackend::default(), base: origin, companion, admission: levels.admission.clone() })
             .with_fs_commands(Box::new(FsCommands(commands.clone())))
             .with_video(flash_flv::SharedVideo::default())
             .with_autoplay(true)
@@ -333,9 +341,17 @@ fn run_worker(storage: Arc<dyn ClientStorage>, path: VfsPath, scope: PlaybackSco
     let mut fraction = 0u64;
     let mut first = true;
     while let Ok(request) = requests.recv() {
-        if let Request::Control(cmd, response) = request {
+        if let Request::Control(cmd, events, response) = request {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut p = player.lock().map_err(|_| anyhow::anyhow!("Flash worker lock"))?;
+                for event in events {
+                    p.handle_event(event);
+                }
+                if let MovieCommand::LoadLevel { level, path } = cmd {
+                    ensure!(!avm2 && matches!(scope, PlaybackScope::Controlled(_)), "levels require controlled AVM1 playback");
+                    drop(p);
+                    return levels.load(&player, storage.as_ref(), version, level, path);
+                }
                 control::execute(&mut p, cmd, version, avm2)
             })).unwrap_or_else(|payload| Err(anyhow::anyhow!("Flash command: {}", panic_message(payload))));
             let _ = response.send(result);
@@ -574,36 +590,6 @@ impl InlineSwf {
     }
 }
 
-/// CrySirror buttons and the Ruffle keys they press.
-fn keys() -> [(u64, PhysicalKey, LogicalKey); 23] {
-    use LogicalKey::{Character as C, Named as N};
-    [
-        (buttons::ENTER, PhysicalKey::Enter, N(NamedKey::Enter)),
-        (buttons::SPACE, PhysicalKey::Space, C(' ')),
-        (buttons::LEFT, PhysicalKey::ArrowLeft, N(NamedKey::ArrowLeft)),
-        (buttons::RIGHT, PhysicalKey::ArrowRight, N(NamedKey::ArrowRight)),
-        (buttons::UP, PhysicalKey::ArrowUp, N(NamedKey::ArrowUp)),
-        (buttons::DOWN, PhysicalKey::ArrowDown, N(NamedKey::ArrowDown)),
-        (buttons::TAB, PhysicalKey::Tab, N(NamedKey::Tab)),
-        (buttons::ESCAPE, PhysicalKey::Escape, N(NamedKey::Escape)),
-        (buttons::BACKSPACE, PhysicalKey::Backspace, N(NamedKey::Backspace)),
-        (buttons::SHIFT, PhysicalKey::ShiftLeft, N(NamedKey::Shift)),
-        (buttons::CTRL, PhysicalKey::ControlLeft, N(NamedKey::Control)),
-        (buttons::HOME, PhysicalKey::Home, N(NamedKey::Home)),
-        (buttons::END, PhysicalKey::End, N(NamedKey::End)),
-        (buttons::PAGE_UP, PhysicalKey::PageUp, N(NamedKey::PageUp)),
-        (buttons::PAGE_DOWN, PhysicalKey::PageDown, N(NamedKey::PageDown)),
-        (buttons::DELETE, PhysicalKey::Delete, N(NamedKey::Delete)),
-        (buttons::KEY_W, PhysicalKey::KeyW, C('w')),
-        (buttons::KEY_A, PhysicalKey::KeyA, C('a')),
-        (buttons::KEY_S, PhysicalKey::KeyS, C('s')),
-        (buttons::KEY_D, PhysicalKey::KeyD, C('d')),
-        (buttons::KEY_Z, PhysicalKey::KeyZ, C('z')),
-        (buttons::KEY_1, PhysicalKey::Digit1, C('1')),
-        (buttons::KEY_2, PhysicalKey::Digit2, C('2')),
-    ]
-}
-
 /// Ruffle events for the change between two host input frames.
 fn input_events(previous: &InputFrame, input: &InputFrame) -> Vec<PlayerEvent> {
     let mut out = Vec::new();
@@ -628,17 +614,19 @@ fn input_events(previous: &InputFrame, input: &InputFrame) -> Vec<PlayerEvent> {
             out.push(PlayerEvent::MouseUp { x, y, button });
         }
     }
-    for (mask, physical_key, logical_key) in keys() {
-        let key = KeyDescriptor { physical_key, logical_key, key_location: KeyLocation::Standard };
+    for &(mask, vk) in keyboard::HOST_KEYS {
         let (down, up) = edge(mask);
-        if down {
-            out.push(PlayerEvent::KeyDown { key });
-            if let LogicalKey::Character(codepoint) = logical_key {
-                out.push(PlayerEvent::TextInput { codepoint });
+        if down || up {
+            let key = keyboard::descriptor(vk).expect("mapped host key");
+            if down {
+                out.push(PlayerEvent::KeyDown { key });
+                if let LogicalKey::Character(codepoint) = key.logical_key {
+                    out.push(PlayerEvent::TextInput { codepoint });
+                }
             }
-        }
-        if up {
-            out.push(PlayerEvent::KeyUp { key });
+            if up {
+                out.push(PlayerEvent::KeyUp { key });
+            }
         }
     }
     out

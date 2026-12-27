@@ -61,7 +61,7 @@ const FACADES: &[Facade] = &[
     facade!("registry.dll", "Client-local System registry overlay", crate::classic_plugins::install),
     facade!("getabout.dll", "System.getAboutString", crate::classic_plugins::install),
     facade!("adjustmoni.dll", "AdjustMoni on the client display", crate::classic_plugins::install),
-    facade!("wsh.dll", "Scripts.execWSH/execStorageWSH for JScript and VBScript", crate::classic_plugins::install),
+    facade!("wsh.dll", "Scripts.execWSH/execStorageWSH for JScript, VBScript, RubyScript and scalar PerlScript subsets", crate::classic_plugins::install),
     facade!("wmrdump.dll", "Window message log", crate::classic_plugins::install),
     facade!("tasktray.dll", "Per-window hints and engine notifications", crate::classic_plugins::install),
     facade!("htmlhelp.dll", "Help topics from CHM and HTML storage", crate::classic_plugins::install),

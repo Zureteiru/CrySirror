@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Portable Squirrel 3 closures. The VM owns all references and coroutine stacks.
 //! Instruction layout and stream tags follow vendor/squirrel at f9267f2f.
-use super::{Argument, Callable};
+use super::{Argument, Callable, Export};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value as Json;
 use std::{collections::HashMap, rc::Rc};
@@ -57,7 +57,7 @@ impl Code {
             .context("invalid literal")
     }
 }
-type Callback = Box<dyn FnMut(u32, Vec<Json>) -> Result<Argument<'static>>>;
+type Callback = Box<dyn FnMut(u32, Vec<Export>) -> Result<Argument<'static>>>;
 pub struct Interpreter {
     heap: Heap,
     refs: Vec<V>,
@@ -76,7 +76,20 @@ impl Interpreter {
         self
     }
     pub fn with_bindings(
-        f: impl FnMut(u32, Vec<Json>) -> Result<Argument<'static>> + 'static,
+        mut f: impl FnMut(u32, Vec<Json>) -> Result<Argument<'static>> + 'static,
+    ) -> Result<Self> {
+        Self::with_exports(move |id, args| {
+            f(
+                id,
+                args.into_iter()
+                    .map(Export::into_json)
+                    .collect::<Result<_>>()?,
+            )
+        })
+    }
+    /// Preserve typed arguments, including receivers inside callback parameters.
+    pub fn with_exports(
+        f: impl FnMut(u32, Vec<Export>) -> Result<Argument<'static>> + 'static,
     ) -> Result<Self> {
         Ok(Self {
             heap: Heap::new()?,
@@ -112,6 +125,11 @@ impl Interpreter {
     /// Resolve a guest extension of a host object. A returned function keeps
     /// its receiver even when the host calls it outside the original frame.
     pub fn receiver_slot(&mut self, id: u32, name: &str) -> Result<Option<Json>> {
+        self.receiver_slot_export(id, name)?
+            .map(Export::into_json)
+            .transpose()
+    }
+    pub fn receiver_slot_export(&mut self, id: u32, name: &str) -> Result<Option<Export>> {
         let receiver = self
             .heap
             .receivers
@@ -127,7 +145,7 @@ impl Interpreter {
         if let Ok(Object::Function(mut f)) = self.heap.obj(&value).cloned() {
             f.env = receiver;
             if let Some(n)=self.refs.iter().position(|slot|matches!(self.heap.obj(slot),Ok(Object::Function(saved)) if Rc::ptr_eq(&saved.code,&f.code)&&saved.env==f.env&&saved.outer==f.outer&&saved.defaults==f.defaults)) {
-                return Ok(Some(serde_json::json!({"$function":n})))
+                return Ok(Some(Export::Function(n as u32)));
             }
             value = self.heap.alloc(Object::Function(f))?;
         }
@@ -212,16 +230,25 @@ impl Interpreter {
         budget: u64,
         receiver: impl FnOnce(u32) -> Result<T>,
     ) -> Result<T> {
+        match self.invoke_typed(t, a, budget)? {
+            Export::Receiver(ticket) => receiver(ticket),
+            other => Ok(other.into_json()?.into()),
+        }
+    }
+    /// Return session-local references at any depth without encoding them in data.
+    pub fn invoke_typed(
+        &mut self,
+        t: Callable<'_>,
+        a: &[Argument<'_>],
+        budget: u64,
+    ) -> Result<Export> {
         self.gc();
         let f = self.target(t)?;
         let args = self.args(a)?;
         let mut task = Task::new(f, args);
         let (paused, v) = self.run(&mut task, Null, budget)?;
         ensure!(!paused, "suspend outside a thread");
-        if let Some(ticket) = self.heap.receiver(&v) {
-            return receiver(ticket);
-        }
-        Ok(self.output(&v)?.into())
+        self.output(&v)
     }
     pub fn fork(&mut self, text: &str, a: &[Json]) -> Result<u32> {
         self.fork_bound(text, &a.iter().map(Argument::Data).collect::<Vec<_>>())
@@ -240,11 +267,23 @@ impl Interpreter {
         Ok(id)
     }
     pub fn step(&mut self, id: u32, wake: &Json, budget: u64) -> Result<(bool, Json)> {
+        self.step_with(id, wake, budget, Export::into_json)
+    }
+    pub fn step_typed(&mut self, id: u32, wake: &Json, budget: u64) -> Result<(bool, Export)> {
+        self.step_with(id, wake, budget, Ok)
+    }
+    fn step_with<T>(
+        &mut self,
+        id: u32,
+        wake: &Json,
+        budget: u64,
+        convert: impl FnOnce(Export) -> Result<T>,
+    ) -> Result<(bool, T)> {
         self.gc();
         let mut task = self.jobs.remove(&id).context("inactive thread")?;
         let wake = self.heap.json(wake, 0)?;
         let (paused, v) = self.run(&mut task, wake, budget)?;
-        let exit = self.output(&v)?;
+        let exit = convert(self.output(&v)?)?;
         if paused {
             self.jobs.insert(id, task);
         }

@@ -9,11 +9,12 @@ KiriKiri selects `with_utf16_strings` for indexing and iteration. The
 default session retains byte offsets. Each session owns its root table, traced heap and cooperative task
 stacks. Suspended frames keep their captures and arguments alive between
 host calls. Rendering, storage and audio remain outside this crate. Host
-callbacks exchange copied JSON values and explicit closure references.
+callbacks can exchange typed values through `with_exports`.
 A host can bind a constructor and provide fields for each instance.
 The session retains the receiver ticket outside the guest's slot table.
-The caller receives a direct instance return through `invoke_export`.
-Nested host objects cannot cross the JSON boundary.
+`invoke_typed`, `receiver_slot_export` and `step_typed` preserve live receiver
+and function references inside arrays and tables. The legacy JSON interface
+rejects receiver references. Ordinary table keys cannot create a reference.
 Scripts have no direct filesystem, process or device access.
 
 | Limit | Boundary |

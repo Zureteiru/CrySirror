@@ -72,10 +72,10 @@ Native rectangle reference: [KiriKiri Z RectItf.cpp](https://github.com/krkrz/kr
 | Status | Entries |
 | --- | ---: |
 | Empty handler | 4 |
-| Handled | 2088 |
+| Handled | 2177 |
 | Parameterized | 27 |
-| Partial | 22 |
-| Unsupported | 75 |
+| Partial | 2 |
+| Unsupported | 6 |
 
 These tables cover the checked-in catalogues and explicit dispatch branches. An engine-wide upstream denominator is not inferred from these rows.
 
@@ -344,7 +344,7 @@ Native API names use the Rust registration receiver when the native class is sel
 | `global.Dictionary` | Dictionary | Handled | — | [builtins.rs:21](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L21) |
 | `global.Exception` | Exception | Handled | — | [builtins.rs:30](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L30) |
 | `global.RegExp` | RegExp | Handled | — | [builtins.rs:23](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L23) |
-| `regexp.last` | last | Handled | — | [builtins.rs:24](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L24) |
+| `regexp.last` | last | Handled | Read-only | [builtins.rs:24](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L24) |
 
 ## Registered TJS native APIs / builtins / install_empty_finalize
 
@@ -384,8 +384,8 @@ Native API names use the Rust registration receiver when the native class is sel
 | `handle.compile` | compile | Handled | — | [builtins.rs:130](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L130) |
 | `handle.exec` | exec | Handled | — | [builtins.rs:145](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L145) |
 | `handle.match` | match | Handled | — | [builtins.rs:144](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L144) |
-| `handle.matches` | matches | Handled | — | [builtins.rs:132](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L132) |
-| `handle.rightContext` | rightContext | Handled | — | [builtins.rs:138](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L138) |
+| `handle.matches` | matches | Handled | Read-only | [builtins.rs:132](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L132) |
+| `handle.rightContext` | rightContext | Handled | Read-only | [builtins.rs:138](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L138) |
 | `handle.test` | test | Handled | — | [builtins.rs:143](../../crates/crysirror-tjs2/src/runtime/builtins.rs#L143) |
 
 ## Registered TJS native APIs / builtins / random_generator
@@ -482,22 +482,22 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `window.popupTasktrayInfo` | popupTasktrayInfo | Handled | — | [classic_plugins.rs:398](../../crates/crysirror-krkr/src/classic_plugins.rs#L398) |
-| `window.tasktrayEnable` | tasktrayEnable | Handled | — | [classic_plugins.rs:367](../../crates/crysirror-krkr/src/classic_plugins.rs#L367) |
-| `window.tasktrayHint` | tasktrayHint | Handled | — | [classic_plugins.rs:367](../../crates/crysirror-krkr/src/classic_plugins.rs#L367) |
+| `window.popupTasktrayInfo` | popupTasktrayInfo | Handled | — | [classic_plugins.rs:392](../../crates/crysirror-krkr/src/classic_plugins.rs#L392) |
+| `window.tasktrayEnable` | tasktrayEnable | Handled | — | [classic_plugins.rs:361](../../crates/crysirror-krkr/src/classic_plugins.rs#L361) |
+| `window.tasktrayHint` | tasktrayHint | Handled | — | [classic_plugins.rs:361](../../crates/crysirror-krkr/src/classic_plugins.rs#L361) |
 
 ## Registered TJS native APIs / clip / install
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
 | `ctor.validate` | validate | Handled | — | [clip.rs:531](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L531) |
-| `h.external_count` | external_count | Unsupported | read-only CLIP property | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
-| `h.height` | height | Unsupported | read-only CLIP property | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
-| `h.is_loaded` | is_loaded | Unsupported | read-only CLIP property | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
-| `h.layer_count` | layer_count | Unsupported | read-only CLIP property | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
-| `h.resolution` | resolution | Unsupported | read-only CLIP property | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
-| `h.root_layer` | root_layer | Unsupported | read-only CLIP property | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
-| `h.width` | width | Unsupported | read-only CLIP property | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
+| `h.external_count` | external_count | Handled | Read-only | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
+| `h.height` | height | Handled | Read-only | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
+| `h.is_loaded` | is_loaded | Handled | Read-only | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
+| `h.layer_count` | layer_count | Handled | Read-only | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
+| `h.resolution` | resolution | Handled | Read-only | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
+| `h.root_layer` | root_layer | Handled | Read-only | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
+| `h.width` | width | Handled | Read-only | [clip.rs:458](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L458) |
 | `h.{op}` | {op} | Parameterized | Registration name supplied by the caller; inspect the linked registration function | [clip.rs:444](../../crates/crysirror-krkr/src/visual_plugins/clip.rs#L444) |
 
 ## Registered TJS native APIs / clipboard / extend
@@ -554,52 +554,52 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.alighMode` | alighMode | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.allowScriptAccess` | allowScriptAccess | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.backgroundColor` | backgroundColor | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.base` | base | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.bgColor` | bgColor | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.callFunction` | callFunction | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.deviceFont` | deviceFont | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.disableLocalSecurity` | disableLocalSecurity | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.doMouseEnter` | doMouseEnter | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.doMouseLeave` | doMouseLeave | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.doMouseWheel` | doMouseWheel | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.embedMovie` | embedMovie | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.enforceLocalSecurity` | enforceLocalSecurity | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.flashVars` | flashVars | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.flashVersion` | flashVersion | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.getLastTJSError` | getLastTJSError | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.getVariable` | getVariable | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.loadMovie` | loadMovie | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.menu` | menu | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.movieData` | movieData | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.pan` | pan | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.profile` | profile | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.profileAddress` | profileAddress | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.profilePort` | profilePort | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.quality` | quality | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.quality2` | quality2 | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.sAlign` | sAlign | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.scale` | scale | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.scaleMode` | scaleMode | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.seamlessTabbing` | seamlessTabbing | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.setVariable` | setVariable | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.setZoomRect` | setZoomRect | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.swRemote` | swRemote | Handled | — | [controls.rs:407](../../crates/crysirror-krkr/src/flash_player/controls.rs#L407) |
-| `h.tCallFrame` | tCallFrame | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tCallLabel` | tCallLabel | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tCurrentFrame` | tCurrentFrame | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tCurrentLabel` | tCurrentLabel | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tGetProperty` | tGetProperty | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tGetPropertyNum` | tGetPropertyNum | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tGotoFrame` | tGotoFrame | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tGotoLabel` | tGotoLabel | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tPlay` | tPlay | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tSetProperty` | tSetProperty | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tSetPropertyNum` | tSetPropertyNum | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.tStopPlay` | tStopPlay | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
-| `h.zoom` | zoom | Handled | — | [controls.rs:380](../../crates/crysirror-krkr/src/flash_player/controls.rs#L380) |
+| `h.alighMode` | alighMode | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.allowScriptAccess` | allowScriptAccess | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.backgroundColor` | backgroundColor | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.base` | base | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.bgColor` | bgColor | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.callFunction` | callFunction | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.deviceFont` | deviceFont | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.disableLocalSecurity` | disableLocalSecurity | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.doMouseEnter` | doMouseEnter | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.doMouseLeave` | doMouseLeave | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.doMouseWheel` | doMouseWheel | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.embedMovie` | embedMovie | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.enforceLocalSecurity` | enforceLocalSecurity | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.flashVars` | flashVars | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.flashVersion` | flashVersion | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.getLastTJSError` | getLastTJSError | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.getVariable` | getVariable | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.loadMovie` | loadMovie | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.menu` | menu | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.movieData` | movieData | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.pan` | pan | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.profile` | profile | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.profileAddress` | profileAddress | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.profilePort` | profilePort | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.quality` | quality | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.quality2` | quality2 | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.sAlign` | sAlign | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.scale` | scale | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.scaleMode` | scaleMode | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.seamlessTabbing` | seamlessTabbing | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.setVariable` | setVariable | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.setZoomRect` | setZoomRect | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.swRemote` | swRemote | Handled | — | [controls.rs:423](../../crates/crysirror-krkr/src/flash_player/controls.rs#L423) |
+| `h.tCallFrame` | tCallFrame | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tCallLabel` | tCallLabel | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tCurrentFrame` | tCurrentFrame | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tCurrentLabel` | tCurrentLabel | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tGetProperty` | tGetProperty | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tGetPropertyNum` | tGetPropertyNum | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tGotoFrame` | tGotoFrame | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tGotoLabel` | tGotoLabel | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tPlay` | tPlay | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tSetProperty` | tSetProperty | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tSetPropertyNum` | tSetPropertyNum | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.tStopPlay` | tStopPlay | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
+| `h.zoom` | zoom | Handled | — | [controls.rs:396](../../crates/crysirror-krkr/src/flash_player/controls.rs#L396) |
 
 ## Registered TJS native APIs / core_native / scripts
 
@@ -819,14 +819,14 @@ Native API names use the Rust registration receiver when the native class is sel
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
 | `h.beginUpdate` | beginUpdate | Handled | — | [efk.rs:444](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L444) |
-| `h.drawCallCount` | drawCallCount | Unsupported | read-only device property | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
-| `h.drawVertexCount` | drawVertexCount | Unsupported | read-only device property | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
+| `h.drawCallCount` | drawCallCount | Handled | Read-only | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
+| `h.drawVertexCount` | drawVertexCount | Handled | Read-only | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
 | `h.endUpdate` | endUpdate | Handled | — | [efk.rs:444](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L444) |
-| `h.instanceMax` | instanceMax | Unsupported | read-only device property | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
+| `h.instanceMax` | instanceMax | Handled | Read-only | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
 | `h.setCapacity` | setCapacity | Handled | — | [efk.rs:444](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L444) |
-| `h.squareMaxCount` | squareMaxCount | Unsupported | read-only device property | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
+| `h.squareMaxCount` | squareMaxCount | Handled | Read-only | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
 | `h.stopAll` | stopAll | Handled | — | [efk.rs:444](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L444) |
-| `h.totalInstanceCount` | totalInstanceCount | Unsupported | read-only device property | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
+| `h.totalInstanceCount` | totalInstanceCount | Handled | Read-only | [efk.rs:487](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L487) |
 | `h.update` | update | Handled | — | [efk.rs:444](../../crates/crysirror-krkr/src/visual_plugins/efk.rs#L444) |
 
 ## Registered TJS native APIs / events / register
@@ -839,12 +839,12 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `class.currentByteCount` | currentByteCount | Handled | — | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
-| `class.currentByteIndex` | currentByteIndex | Handled | — | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
-| `class.currentColumnNumber` | currentColumnNumber | Handled | — | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
-| `class.currentLineNumber` | currentLineNumber | Handled | — | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
-| `class.errorCode` | errorCode | Handled | — | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
-| `class.errorString` | errorString | Handled | — | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
+| `class.currentByteCount` | currentByteCount | Handled | Read-only | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
+| `class.currentByteIndex` | currentByteIndex | Handled | Read-only | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
+| `class.currentColumnNumber` | currentColumnNumber | Handled | Read-only | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
+| `class.currentLineNumber` | currentLineNumber | Handled | Read-only | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
+| `class.errorCode` | errorCode | Handled | Read-only | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
+| `class.errorString` | errorString | Handled | Read-only | [expat_plugin.rs:151](../../crates/crysirror-krkr/src/expat_plugin.rs#L151) |
 
 ## Registered TJS native APIs / fftgraph / install
 
@@ -891,50 +891,50 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.back` | back | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.clearMovie` | clearMovie | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.currentFrame` | currentFrame | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
-| `h.doKeyDown` | doKeyDown | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.doKeyUp` | doKeyUp | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.doMouseDown` | doMouseDown | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.doMouseMove` | doMouseMove | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.doMouseUp` | doMouseUp | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.draw` | draw | Handled | — | [flash_player.rs:427](../../crates/crysirror-krkr/src/flash_player.rs#L427) |
-| `h.forward` | forward | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.frameNum` | frameNum | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
-| `h.getFrameLoaded` | getFrameLoaded | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.gotoFrame` | gotoFrame | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.hitTest` | hitTest | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.initMovie` | initMovie | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.isPlaying` | isPlaying | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.loop` | loop | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
-| `h.movie` | movie | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
-| `h.percentLoaded` | percentLoaded | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
-| `h.play` | play | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.playing` | playing | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
-| `h.readyState` | readyState | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
-| `h.rewind` | rewind | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.setSize` | setSize | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.stop` | stop | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.stopPlay` | stopPlay | Partial | unsupported Flash key | [flash_player.rs:448](../../crates/crysirror-krkr/src/flash_player.rs#L448) |
-| `h.totalFrames` | totalFrames | Handled | — | [flash_player.rs:531](../../crates/crysirror-krkr/src/flash_player.rs#L531) |
+| `h.back` | back | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.clearMovie` | clearMovie | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.currentFrame` | currentFrame | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
+| `h.doKeyDown` | doKeyDown | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.doKeyUp` | doKeyUp | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.doMouseDown` | doMouseDown | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.doMouseMove` | doMouseMove | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.doMouseUp` | doMouseUp | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.draw` | draw | Handled | — | [flash_player.rs:454](../../crates/crysirror-krkr/src/flash_player.rs#L454) |
+| `h.forward` | forward | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.frameNum` | frameNum | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
+| `h.getFrameLoaded` | getFrameLoaded | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.gotoFrame` | gotoFrame | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.hitTest` | hitTest | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.initMovie` | initMovie | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.isPlaying` | isPlaying | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.loop` | loop | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
+| `h.movie` | movie | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
+| `h.percentLoaded` | percentLoaded | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
+| `h.play` | play | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.playing` | playing | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
+| `h.readyState` | readyState | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
+| `h.rewind` | rewind | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.setSize` | setSize | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.stop` | stop | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.stopPlay` | stopPlay | Handled | — | [flash_player.rs:475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
+| `h.totalFrames` | totalFrames | Handled | — | [flash_player.rs:556](../../crates/crysirror-krkr/src/flash_player.rs#L556) |
 
 ## Registered TJS native APIs / font_class / initialize
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `font.finalize` | finalize | Handled | — | [font_class.rs:21](../../crates/crysirror-krkr/src/font_class.rs#L21) |
-| `font.getEscHeightX` | getEscHeightX | Handled | — | [font_class.rs:154](../../crates/crysirror-krkr/src/font_class.rs#L154) |
-| `font.getEscHeightY` | getEscHeightY | Handled | — | [font_class.rs:154](../../crates/crysirror-krkr/src/font_class.rs#L154) |
-| `font.getEscWidthX` | getEscWidthX | Handled | — | [font_class.rs:154](../../crates/crysirror-krkr/src/font_class.rs#L154) |
-| `font.getEscWidthY` | getEscWidthY | Handled | — | [font_class.rs:154](../../crates/crysirror-krkr/src/font_class.rs#L154) |
-| `font.getGlyphDrawRect` | getGlyphDrawRect | Handled | — | [font_class.rs:22](../../crates/crysirror-krkr/src/font_class.rs#L22) |
-| `font.getList` | getList | Handled | — | [font_class.rs:67](../../crates/crysirror-krkr/src/font_class.rs#L67) |
-| `font.getTextHeight` | getTextHeight | Handled | — | [font_class.rs:139](../../crates/crysirror-krkr/src/font_class.rs#L139) |
-| `font.getTextWidth` | getTextWidth | Handled | — | [font_class.rs:133](../../crates/crysirror-krkr/src/font_class.rs#L133) |
-| `font.mapPrerenderedFont` | mapPrerenderedFont | Handled | — | [font_class.rs:114](../../crates/crysirror-krkr/src/font_class.rs#L114) |
-| `font.rasterizer` | rasterizer | Partial | Font.rasterizer={preference}: CrySirror portable outline compatibility profile; native GDI/FreeType raster pixels are not implemented | [font_class.rs:176](../../crates/crysirror-krkr/src/font_class.rs#L176) |
-| `font.unmapPrerenderedFont` | unmapPrerenderedFont | Handled | — | [font_class.rs:124](../../crates/crysirror-krkr/src/font_class.rs#L124) |
+| `font.finalize` | finalize | Handled | — | [font_class.rs:19](../../crates/crysirror-krkr/src/font_class.rs#L19) |
+| `font.getEscHeightX` | getEscHeightX | Handled | — | [font_class.rs:152](../../crates/crysirror-krkr/src/font_class.rs#L152) |
+| `font.getEscHeightY` | getEscHeightY | Handled | — | [font_class.rs:152](../../crates/crysirror-krkr/src/font_class.rs#L152) |
+| `font.getEscWidthX` | getEscWidthX | Handled | — | [font_class.rs:152](../../crates/crysirror-krkr/src/font_class.rs#L152) |
+| `font.getEscWidthY` | getEscWidthY | Handled | — | [font_class.rs:152](../../crates/crysirror-krkr/src/font_class.rs#L152) |
+| `font.getGlyphDrawRect` | getGlyphDrawRect | Handled | — | [font_class.rs:20](../../crates/crysirror-krkr/src/font_class.rs#L20) |
+| `font.getList` | getList | Handled | — | [font_class.rs:65](../../crates/crysirror-krkr/src/font_class.rs#L65) |
+| `font.getTextHeight` | getTextHeight | Handled | — | [font_class.rs:137](../../crates/crysirror-krkr/src/font_class.rs#L137) |
+| `font.getTextWidth` | getTextWidth | Handled | — | [font_class.rs:131](../../crates/crysirror-krkr/src/font_class.rs#L131) |
+| `font.mapPrerenderedFont` | mapPrerenderedFont | Handled | — | [font_class.rs:112](../../crates/crysirror-krkr/src/font_class.rs#L112) |
+| `font.rasterizer` | rasterizer | Handled | — | [font_class.rs:174](../../crates/crysirror-krkr/src/font_class.rs#L174) |
+| `font.unmapPrerenderedFont` | unmapPrerenderedFont | Handled | — | [font_class.rs:122](../../crates/crysirror-krkr/src/font_class.rs#L122) |
 
 ## Registered TJS native APIs / fstat / install
 
@@ -1050,7 +1050,7 @@ Native API names use the Rust registration receiver when the native class is sel
 | `class.getSample` | getSample | Handled | — | [get_sample.rs:96](../../crates/crysirror-krkr/src/get_sample.rs#L96) |
 | `class.sampleAhead` | sampleAhead | Handled | — | [get_sample.rs:119](../../crates/crysirror-krkr/src/get_sample.rs#L119) |
 | `class.sampleCount` | sampleCount | Handled | — | [get_sample.rs:119](../../crates/crysirror-krkr/src/get_sample.rs#L119) |
-| `class.sampleValue` | sampleValue | Unsupported | WaveSoundBuffer.sampleValue is read-only | [get_sample.rs:106](../../crates/crysirror-krkr/src/get_sample.rs#L106) |
+| `class.sampleValue` | sampleValue | Handled | Read-only | [get_sample.rs:106](../../crates/crysirror-krkr/src/get_sample.rs#L106) |
 | `class.setDefaultAheads` | setDefaultAheads | Handled | — | [get_sample.rs:141](../../crates/crysirror-krkr/src/get_sample.rs#L141) |
 | `class.setDefaultCounts` | setDefaultCounts | Handled | — | [get_sample.rs:141](../../crates/crysirror-krkr/src/get_sample.rs#L141) |
 
@@ -1117,37 +1117,37 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `class.status` | status | Handled | — | [host_plugins.rs:175](../../crates/crysirror-krkr/src/host_plugins.rs#L175) |
+| `class.status` | status | Handled | Read-only | [host_plugins.rs:175](../../crates/crysirror-krkr/src/host_plugins.rs#L175) |
 
 ## Registered TJS native APIs / host_plugins / install_stdio
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `system.stdioState` | stdioState | Handled | — | [host_plugins.rs:82](../../crates/crysirror-krkr/src/host_plugins.rs#L82) |
+| `system.stdioState` | stdioState | Handled | Read-only | [host_plugins.rs:82](../../crates/crysirror-krkr/src/host_plugins.rs#L82) |
 
 ## Registered TJS native APIs / http_plugin / members
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.abort` | abort | Handled | — | [http_plugin.rs:186](../../crates/crysirror-krkr/src/http_plugin.rs#L186) |
-| `h.contentLength` | contentLength | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
-| `h.contentType` | contentType | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
-| `h.contentTypeEncoding` | contentTypeEncoding | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
-| `h.finalize` | finalize | Handled | — | [http_plugin.rs:219](../../crates/crysirror-krkr/src/http_plugin.rs#L219) |
-| `h.getAllResponseHeaders` | getAllResponseHeaders | Handled | — | [http_plugin.rs:197](../../crates/crysirror-krkr/src/http_plugin.rs#L197) |
-| `h.getResponseHeader` | getResponseHeader | Handled | — | [http_plugin.rs:206](../../crates/crysirror-krkr/src/http_plugin.rs#L206) |
-| `h.getResponseText` | getResponseText | Handled | — | [http_plugin.rs:211](../../crates/crysirror-krkr/src/http_plugin.rs#L211) |
-| `h.open` | open | Partial | unsupported HTTP method {other} | [http_plugin.rs:141](../../crates/crysirror-krkr/src/http_plugin.rs#L141) |
-| `h.readyState` | readyState | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
-| `h.response` | response | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
-| `h.responseData` | responseData | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
-| `h.send` | send | Handled | — | [http_plugin.rs:184](../../crates/crysirror-krkr/src/http_plugin.rs#L184) |
-| `h.sendStorage` | sendStorage | Handled | — | [http_plugin.rs:184](../../crates/crysirror-krkr/src/http_plugin.rs#L184) |
-| `h.sendStorageSync` | sendStorageSync | Handled | — | [http_plugin.rs:184](../../crates/crysirror-krkr/src/http_plugin.rs#L184) |
-| `h.sendSync` | sendSync | Handled | — | [http_plugin.rs:184](../../crates/crysirror-krkr/src/http_plugin.rs#L184) |
-| `h.setRequestHeader` | setRequestHeader | Handled | — | [http_plugin.rs:170](../../crates/crysirror-krkr/src/http_plugin.rs#L170) |
-| `h.status` | status | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
-| `h.statusText` | statusText | Unsupported | HttpRequest.{name} is read-only | [http_plugin.rs:240](../../crates/crysirror-krkr/src/http_plugin.rs#L240) |
+| `h.abort` | abort | Handled | — | [http_plugin.rs:180](../../crates/crysirror-krkr/src/http_plugin.rs#L180) |
+| `h.contentLength` | contentLength | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
+| `h.contentType` | contentType | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
+| `h.contentTypeEncoding` | contentTypeEncoding | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
+| `h.finalize` | finalize | Handled | — | [http_plugin.rs:213](../../crates/crysirror-krkr/src/http_plugin.rs#L213) |
+| `h.getAllResponseHeaders` | getAllResponseHeaders | Handled | — | [http_plugin.rs:191](../../crates/crysirror-krkr/src/http_plugin.rs#L191) |
+| `h.getResponseHeader` | getResponseHeader | Handled | — | [http_plugin.rs:200](../../crates/crysirror-krkr/src/http_plugin.rs#L200) |
+| `h.getResponseText` | getResponseText | Handled | — | [http_plugin.rs:205](../../crates/crysirror-krkr/src/http_plugin.rs#L205) |
+| `h.open` | open | Handled | — | [http_plugin.rs:141](../../crates/crysirror-krkr/src/http_plugin.rs#L141) |
+| `h.readyState` | readyState | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
+| `h.response` | response | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
+| `h.responseData` | responseData | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
+| `h.send` | send | Handled | — | [http_plugin.rs:178](../../crates/crysirror-krkr/src/http_plugin.rs#L178) |
+| `h.sendStorage` | sendStorage | Handled | — | [http_plugin.rs:178](../../crates/crysirror-krkr/src/http_plugin.rs#L178) |
+| `h.sendStorageSync` | sendStorageSync | Handled | — | [http_plugin.rs:178](../../crates/crysirror-krkr/src/http_plugin.rs#L178) |
+| `h.sendSync` | sendSync | Handled | — | [http_plugin.rs:178](../../crates/crysirror-krkr/src/http_plugin.rs#L178) |
+| `h.setRequestHeader` | setRequestHeader | Handled | — | [http_plugin.rs:164](../../crates/crysirror-krkr/src/http_plugin.rs#L164) |
+| `h.status` | status | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
+| `h.statusText` | statusText | Handled | Read-only | [http_plugin.rs:234](../../crates/crysirror-krkr/src/http_plugin.rs#L234) |
 
 ## Registered TJS native APIs / httpserv / install
 
@@ -1410,37 +1410,37 @@ Native API names use the Rust registration receiver when the native class is sel
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
 | `h.act` | act | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.acting` | acting | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
-| `h.actions` | actions | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.acting` | acting | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.actions` | actions | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.attend` | attend | Handled | — | [livliv.rs:711](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L711) |
-| `h.author` | author | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.author` | author | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.available` | available | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.away` | away | Handled | — | [livliv.rs:711](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L711) |
 | `h.blink` | blink | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.bodyMotion` | bodyMotion | Handled | — | [livliv.rs:711](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L711) |
 | `h.clear` | clear | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.clone` | clone | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.expression` | expression | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
-| `h.expressions` | expressions | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.expression` | expression | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.expressions` | expressions | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.fit` | fit | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.fullBody` | fullBody | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.fullBody` | fullBody | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.getAnchor` | getAnchor | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.getFrame` | getFrame | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.getParameter` | getParameter | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.getShownParameter` | getShownParameter | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.getTuning` | getTuning | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.height` | height | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.height` | height | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.hitTest` | hitTest | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.idle` | idle | Handled | — | [livliv.rs:711](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L711) |
-| `h.layers` | layers | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
-| `h.license` | license | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
-| `h.licenseText` | licenseText | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.layers` | layers | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.license` | license | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.licenseText` | licenseText | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.load` | load | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.loaded` | loaded | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.loaded` | loaded | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.lookAt` | lookAt | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.lookAway` | lookAway | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.name` | name | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
-| `h.parameters` | parameters | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.name` | name | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.parameters` | parameters | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.physicsScale` | physicsScale | Handled | — | [livliv.rs:711](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L711) |
 | `h.pointer` | pointer | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.poke` | poke | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
@@ -1457,13 +1457,13 @@ Native API names use the Rust registration receiver when the native class is sel
 | `h.setParameter` | setParameter | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.setToggle` | setToggle | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
 | `h.setTuning` | setTuning | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.storage` | storage | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.storage` | storage | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.talkBounce` | talkBounce | Handled | — | [livliv.rs:711](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L711) |
 | `h.talkMotion` | talkMotion | Handled | — | [livliv.rs:711](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L711) |
-| `h.toggles` | toggles | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.toggles` | toggles | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 | `h.touch` | touch | Handled | — | [livliv.rs:725](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L725) |
-| `h.warnings` | warnings | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
-| `h.width` | width | Unsupported | read-only LivLiv property | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.warnings` | warnings | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
+| `h.width` | width | Handled | Read-only | [livliv.rs:700](../../crates/crysirror-krkr/src/visual_plugins/livliv.rs#L700) |
 
 ## Registered TJS native APIs / magick / color
 
@@ -1827,7 +1827,7 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.interface` | interface | Unsupported | property is read-only | [natives.rs:1130](../../crates/crysirror-krkr/src/natives.rs#L1130) |
+| `h.interface` | interface | Handled | Read-only | [natives.rs:1130](../../crates/crysirror-krkr/src/natives.rs#L1130) |
 
 ## Registered TJS native APIs / natives / font_properties
 
@@ -1852,7 +1852,7 @@ Native API names use the Rust registration receiver when the native class is sel
 | `class.enabled` | enabled | Handled | — | [natives.rs:2020](../../crates/crysirror-krkr/src/natives.rs#L2020) |
 | `class.face` | face | Handled | — | [natives.rs:2020](../../crates/crysirror-krkr/src/natives.rs#L2020) |
 | `class.focusable` | focusable | Handled | — | [natives.rs:2020](../../crates/crysirror-krkr/src/natives.rs#L2020) |
-| `class.font` | font | Unsupported | property is read-only | [natives.rs:1986](../../crates/crysirror-krkr/src/natives.rs#L1986) |
+| `class.font` | font | Handled | Read-only | [natives.rs:1986](../../crates/crysirror-krkr/src/natives.rs#L1986) |
 | `class.hitThreshold` | hitThreshold | Handled | — | [natives.rs:2020](../../crates/crysirror-krkr/src/natives.rs#L2020) |
 | `class.hitType` | hitType | Handled | — | [natives.rs:2020](../../crates/crysirror-krkr/src/natives.rs#L2020) |
 | `class.holdAlpha` | holdAlpha | Handled | — | [natives.rs:2020](../../crates/crysirror-krkr/src/natives.rs#L2020) |
@@ -1875,7 +1875,7 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `class.HWND` | HWND | Unsupported | property is read-only | [natives.rs:1209](../../crates/crysirror-krkr/src/natives.rs#L1209) |
+| `class.HWND` | HWND | Handled | Read-only | [natives.rs:1209](../../crates/crysirror-krkr/src/natives.rs#L1209) |
 | `class.borderStyle` | borderStyle | Handled | — | [natives.rs:1444](../../crates/crysirror-krkr/src/natives.rs#L1444) |
 | `class.caption` | caption | Handled | — | [natives.rs:1402](../../crates/crysirror-krkr/src/natives.rs#L1402) |
 | `class.drawDevice` | drawDevice | Handled | — | [natives.rs:1221](../../crates/crysirror-krkr/src/natives.rs#L1221) |
@@ -2131,10 +2131,10 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `class.achievementsCount` | achievementsCount | Unsupported | Steam.{name} is read-only | [offline_plugins.rs:124](../../crates/crysirror-krkr/src/offline_plugins.rs#L124) |
+| `class.achievementsCount` | achievementsCount | Handled | Read-only | [offline_plugins.rs:124](../../crates/crysirror-krkr/src/offline_plugins.rs#L124) |
 | `class.clearAchievement` | clearAchievement | Handled | — | [offline_plugins.rs:96](../../crates/crysirror-krkr/src/offline_plugins.rs#L96) |
 | `class.cloudEnabled` | cloudEnabled | Handled | — | [offline_plugins.rs:129](../../crates/crysirror-krkr/src/offline_plugins.rs#L129) |
-| `class.cloudFileCount` | cloudFileCount | Unsupported | Steam.{name} is read-only | [offline_plugins.rs:124](../../crates/crysirror-krkr/src/offline_plugins.rs#L124) |
+| `class.cloudFileCount` | cloudFileCount | Handled | Read-only | [offline_plugins.rs:124](../../crates/crysirror-krkr/src/offline_plugins.rs#L124) |
 | `class.copyCloudFile` | copyCloudFile | Handled | — | [offline_plugins.rs:96](../../crates/crysirror-krkr/src/offline_plugins.rs#L96) |
 | `class.deleteCloudFile` | deleteCloudFile | Handled | — | [offline_plugins.rs:96](../../crates/crysirror-krkr/src/offline_plugins.rs#L96) |
 | `class.getAchievement` | getAchievement | Handled | — | [offline_plugins.rs:111](../../crates/crysirror-krkr/src/offline_plugins.rs#L111) |
@@ -2144,7 +2144,7 @@ Native API names use the Rust registration receiver when the native class is sel
 | `class.hookBroadcasting` | hookBroadcasting | Handled | — | [offline_plugins.rs:96](../../crates/crysirror-krkr/src/offline_plugins.rs#L96) |
 | `class.hookScreenshots` | hookScreenshots | Handled | — | [offline_plugins.rs:96](../../crates/crysirror-krkr/src/offline_plugins.rs#L96) |
 | `class.initializeSteamAPI` | initializeSteamAPI | Handled | — | [offline_plugins.rs:106](../../crates/crysirror-krkr/src/offline_plugins.rs#L106) |
-| `class.initialized` | initialized | Unsupported | Steam.initialized is read-only | [offline_plugins.rs:120](../../crates/crysirror-krkr/src/offline_plugins.rs#L120) |
+| `class.initialized` | initialized | Handled | Read-only | [offline_plugins.rs:120](../../crates/crysirror-krkr/src/offline_plugins.rs#L120) |
 | `class.isBroadcasting` | isBroadcasting | Handled | — | [offline_plugins.rs:96](../../crates/crysirror-krkr/src/offline_plugins.rs#L96) |
 | `class.requestInitialize` | requestInitialize | Handled | — | [offline_plugins.rs:96](../../crates/crysirror-krkr/src/offline_plugins.rs#L96) |
 | `class.restartAppIfNecessary` | restartAppIfNecessary | Handled | — | [offline_plugins.rs:98](../../crates/crysirror-krkr/src/offline_plugins.rs#L98) |
@@ -2173,7 +2173,7 @@ Native API names use the Rust registration receiver when the native class is sel
 | `h.getConstant` | getConstant | Handled | — | [offline_plugins.rs:278](../../crates/crysirror-krkr/src/offline_plugins.rs#L278) |
 | `h.height` | height | Handled | — | [offline_plugins.rs:307](../../crates/crysirror-krkr/src/offline_plugins.rs#L307) |
 | `h.invoke` | invoke | Unsupported | Unknown failure : FFFFFFFF | [offline_plugins.rs:257](../../crates/crysirror-krkr/src/offline_plugins.rs#L257) |
-| `h.isValidWindow` | isValidWindow | Unsupported | ActiveX.isValidWindow is read-only | [offline_plugins.rs:323](../../crates/crysirror-krkr/src/offline_plugins.rs#L323) |
+| `h.isValidWindow` | isValidWindow | Handled | Read-only | [offline_plugins.rs:323](../../crates/crysirror-krkr/src/offline_plugins.rs#L323) |
 | `h.left` | left | Handled | — | [offline_plugins.rs:307](../../crates/crysirror-krkr/src/offline_plugins.rs#L307) |
 | `h.missing` | missing | Handled | — | [offline_plugins.rs:262](../../crates/crysirror-krkr/src/offline_plugins.rs#L262) |
 | `h.set` | set | Unsupported | Unknown failure : FFFFFFFF | [offline_plugins.rs:257](../../crates/crysirror-krkr/src/offline_plugins.rs#L257) |
@@ -2422,10 +2422,10 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.channels` | channels | Unsupported | PSD.{name} is read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
+| `h.channels` | channels | Handled | Read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
 | `h.clearStorageCache` | clearStorageCache | Handled | — | [psd_plugin.rs:472](../../crates/crysirror-krkr/src/psd_plugin.rs#L472) |
-| `h.color_mode` | color_mode | Unsupported | PSD.{name} is read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
-| `h.depth` | depth | Unsupported | PSD.{name} is read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
+| `h.color_mode` | color_mode | Handled | Read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
+| `h.depth` | depth | Handled | Read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
 | `h.getBlend` | getBlend | Handled | — | [psd_plugin.rs:522](../../crates/crysirror-krkr/src/psd_plugin.rs#L522) |
 | `h.getGuides` | getGuides | Handled | — | [psd_plugin.rs:547](../../crates/crysirror-krkr/src/psd_plugin.rs#L547) |
 | `h.getLayerComp` | getLayerComp | Handled | — | [psd_plugin.rs:597](../../crates/crysirror-krkr/src/psd_plugin.rs#L597) |
@@ -2436,10 +2436,10 @@ Native API names use the Rust registration receiver when the native class is sel
 | `h.getLayerName` | getLayerName | Handled | — | [psd_plugin.rs:503](../../crates/crysirror-krkr/src/psd_plugin.rs#L503) |
 | `h.getLayerType` | getLayerType | Handled | — | [psd_plugin.rs:498](../../crates/crysirror-krkr/src/psd_plugin.rs#L498) |
 | `h.getSlices` | getSlices | Handled | — | [psd_plugin.rs:560](../../crates/crysirror-krkr/src/psd_plugin.rs#L560) |
-| `h.height` | height | Unsupported | PSD.{name} is read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
-| `h.layer_count` | layer_count | Unsupported | PSD.{name} is read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
+| `h.height` | height | Handled | Read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
+| `h.layer_count` | layer_count | Handled | Read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
 | `h.load` | load | Handled | — | [psd_plugin.rs:453](../../crates/crysirror-krkr/src/psd_plugin.rs#L453) |
-| `h.width` | width | Unsupported | PSD.{name} is read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
+| `h.width` | width | Handled | Read-only | [psd_plugin.rs:488](../../crates/crysirror-krkr/src/psd_plugin.rs#L488) |
 
 ## Registered TJS native APIs / query / install
 
@@ -2527,12 +2527,12 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.index` | index | Handled | — | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
-| `h.input` | input | Handled | — | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
-| `h.lastIndex` | lastIndex | Handled | — | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
-| `h.lastMatch` | lastMatch | Handled | — | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
-| `h.lastParen` | lastParen | Handled | — | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
-| `h.leftContext` | leftContext | Handled | — | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
+| `h.index` | index | Handled | Read-only | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
+| `h.input` | input | Handled | Read-only | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
+| `h.lastIndex` | lastIndex | Handled | Read-only | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
+| `h.lastMatch` | lastMatch | Handled | Read-only | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
+| `h.lastParen` | lastParen | Handled | Read-only | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
+| `h.leftContext` | leftContext | Handled | Read-only | [regexp.rs:26](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L26) |
 | `h.replace` | replace | Handled | — | [regexp.rs:45](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L45) |
 | `h.split` | split | Handled | — | [regexp.rs:34](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L34) |
 | `h.start` | start | Handled | — | [regexp.rs:8](../../crates/crysirror-tjs2/src/runtime/builtins/regexp.rs#L8) |
@@ -2606,26 +2606,26 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.__js_missing` | __js_missing | Handled | — | [script_plugins.rs:267](../../crates/crysirror-krkr/src/script_plugins.rs#L267) |
+| `h.__js_missing` | __js_missing | Handled | — | [script_plugins.rs:282](../../crates/crysirror-krkr/src/script_plugins.rs#L282) |
 
 ## Registered TJS native APIs / script_plugins / javascript
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `scripts.enableDebugJS` | enableDebugJS | Empty handler | Compatibility call returns void. Boa has no V8 debug agent. | [script_plugins.rs:424](../../crates/crysirror-krkr/src/script_plugins.rs#L424) |
-| `scripts.execJS` | execJS | Handled | — | [script_plugins.rs:427](../../crates/crysirror-krkr/src/script_plugins.rs#L427) |
-| `scripts.execStorageJS` | execStorageJS | Handled | — | [script_plugins.rs:427](../../crates/crysirror-krkr/src/script_plugins.rs#L427) |
-| `scripts.processDebugJS` | processDebugJS | Empty handler | Compatibility call returns void. Boa has no V8 debug agent. | [script_plugins.rs:424](../../crates/crysirror-krkr/src/script_plugins.rs#L424) |
+| `scripts.enableDebugJS` | enableDebugJS | Empty handler | Compatibility call returns void. Boa has no V8 debug agent. | [script_plugins.rs:439](../../crates/crysirror-krkr/src/script_plugins.rs#L439) |
+| `scripts.execJS` | execJS | Handled | — | [script_plugins.rs:442](../../crates/crysirror-krkr/src/script_plugins.rs#L442) |
+| `scripts.execStorageJS` | execStorageJS | Handled | — | [script_plugins.rs:442](../../crates/crysirror-krkr/src/script_plugins.rs#L442) |
+| `scripts.processDebugJS` | processDebugJS | Empty handler | Compatibility call returns void. Boa has no V8 debug agent. | [script_plugins.rs:439](../../crates/crysirror-krkr/src/script_plugins.rs#L439) |
 
 ## Registered TJS native APIs / script_plugins / squirrel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `scripts.callSQ` | callSQ | Handled | — | [script_plugins.rs:228](../../crates/crysirror-krkr/src/script_plugins.rs#L228) |
-| `scripts.execSQ` | execSQ | Handled | — | [script_plugins.rs:228](../../crates/crysirror-krkr/src/script_plugins.rs#L228) |
-| `scripts.execStorageSQ` | execStorageSQ | Handled | — | [script_plugins.rs:228](../../crates/crysirror-krkr/src/script_plugins.rs#L228) |
-| `scripts.loadSQ` | loadSQ | Handled | — | [script_plugins.rs:228](../../crates/crysirror-krkr/src/script_plugins.rs#L228) |
-| `scripts.loadStorageSQ` | loadStorageSQ | Handled | — | [script_plugins.rs:228](../../crates/crysirror-krkr/src/script_plugins.rs#L228) |
+| `scripts.callSQ` | callSQ | Handled | — | [script_plugins.rs:243](../../crates/crysirror-krkr/src/script_plugins.rs#L243) |
+| `scripts.execSQ` | execSQ | Handled | — | [script_plugins.rs:243](../../crates/crysirror-krkr/src/script_plugins.rs#L243) |
+| `scripts.execStorageSQ` | execStorageSQ | Handled | — | [script_plugins.rs:243](../../crates/crysirror-krkr/src/script_plugins.rs#L243) |
+| `scripts.loadSQ` | loadSQ | Handled | — | [script_plugins.rs:243](../../crates/crysirror-krkr/src/script_plugins.rs#L243) |
+| `scripts.loadStorageSQ` | loadStorageSQ | Handled | — | [script_plugins.rs:243](../../crates/crysirror-krkr/src/script_plugins.rs#L243) |
 
 ## Registered TJS native APIs / scripts_ex / install_scripts_ex
 
@@ -2705,18 +2705,18 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.callSQ` | callSQ | Handled | — | [sq_classes.rs:149](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L149) |
-| `h.missing` | missing | Handled | — | [sq_classes.rs:161](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L161) |
+| `h.callSQ` | callSQ | Handled | — | [sq_classes.rs:140](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L140) |
+| `h.missing` | missing | Handled | — | [sq_classes.rs:150](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L150) |
 
 ## Registered TJS native APIs / sq_data / install
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `h.compareSQ` | compareSQ | Handled | — | [sq_data.rs:101](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L101) |
-| `h.registerSQ` | registerSQ | Handled | — | [sq_data.rs:72](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L72) |
+| `h.compareSQ` | compareSQ | Handled | — | [sq_data.rs:102](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L102) |
+| `h.registerSQ` | registerSQ | Handled | — | [sq_data.rs:73](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L73) |
 | `h.saveSQ` | saveSQ | Handled | — | [sq_data.rs:39](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L39) |
 | `h.toSQString` | toSQString | Handled | — | [sq_data.rs:39](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L39) |
-| `h.unregisterSQ` | unregisterSQ | Handled | — | [sq_data.rs:72](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L72) |
+| `h.unregisterSQ` | unregisterSQ | Handled | — | [sq_data.rs:73](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L73) |
 
 ## Registered TJS native APIs / sqlite_plugin / construct
 
@@ -2724,11 +2724,11 @@ Native API names use the Rust registration receiver when the native class is sel
 | --- | --- | --- | --- | --- |
 | `h.begin` | begin | Handled | — | [sqlite_plugin.rs:389](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L389) |
 | `h.commit` | commit | Handled | — | [sqlite_plugin.rs:389](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L389) |
-| `h.errorCode` | errorCode | Unsupported | {name} read-only | [sqlite_plugin.rs:373](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L373) |
-| `h.errorMessage` | errorMessage | Unsupported | {name} read-only | [sqlite_plugin.rs:373](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L373) |
+| `h.errorCode` | errorCode | Handled | Read-only | [sqlite_plugin.rs:373](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L373) |
+| `h.errorMessage` | errorMessage | Handled | Read-only | [sqlite_plugin.rs:373](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L373) |
 | `h.exec` | exec | Handled | — | [sqlite_plugin.rs:389](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L389) |
 | `h.execValue` | execValue | Handled | — | [sqlite_plugin.rs:389](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L389) |
-| `h.lastInsertRowId` | lastInsertRowId | Unsupported | {name} read-only | [sqlite_plugin.rs:373](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L373) |
+| `h.lastInsertRowId` | lastInsertRowId | Handled | Read-only | [sqlite_plugin.rs:373](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L373) |
 | `h.rollback` | rollback | Handled | — | [sqlite_plugin.rs:389](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L389) |
 
 ## Registered TJS native APIs / sqlite_plugin / construct_statement
@@ -2738,8 +2738,8 @@ Native API names use the Rust registration receiver when the native class is sel
 | `h.bind` | bind | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
 | `h.bindAt` | bindAt | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
 | `h.close` | close | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
-| `h.columnCount` | columnCount | Unsupported | {name} read-only | [sqlite_plugin.rs:485](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L485) |
-| `h.count` | count | Unsupported | {name} read-only | [sqlite_plugin.rs:485](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L485) |
+| `h.columnCount` | columnCount | Handled | Read-only | [sqlite_plugin.rs:485](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L485) |
+| `h.count` | count | Handled | Read-only | [sqlite_plugin.rs:485](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L485) |
 | `h.exec` | exec | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
 | `h.get` | get | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
 | `h.getName` | getName | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
@@ -2748,7 +2748,7 @@ Native API names use the Rust registration receiver when the native class is sel
 | `h.missing` | missing | Handled | — | [sqlite_plugin.rs:462](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L462) |
 | `h.open` | open | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
 | `h.reset` | reset | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
-| `h.sql` | sql | Unsupported | {name} read-only | [sqlite_plugin.rs:485](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L485) |
+| `h.sql` | sql | Handled | Read-only | [sqlite_plugin.rs:485](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L485) |
 | `h.step` | step | Handled | — | [sqlite_plugin.rs:504](../../crates/crysirror-krkr/src/sqlite_plugin.rs#L504) |
 
 ## Registered TJS native APIs / storage_plugins / install_dirlist
@@ -2902,12 +2902,12 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `scripts.driveSQ` | driveSQ | Handled | — | [threads.rs:372](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L372) |
-| `scripts.forkSQ` | forkSQ | Handled | — | [threads.rs:358](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L358) |
-| `scripts.forkStorageSQ` | forkStorageSQ | Handled | — | [threads.rs:358](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L358) |
-| `scripts.getThreadCountSQ` | getThreadCountSQ | Handled | — | [threads.rs:363](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L363) |
-| `scripts.threadCountSQ` | threadCountSQ | Handled | — | [threads.rs:366](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L366) |
-| `scripts.triggerSQ` | triggerSQ | Handled | — | [threads.rs:390](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L390) |
+| `scripts.driveSQ` | driveSQ | Handled | — | [threads.rs:376](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L376) |
+| `scripts.forkSQ` | forkSQ | Handled | — | [threads.rs:362](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L362) |
+| `scripts.forkStorageSQ` | forkStorageSQ | Handled | — | [threads.rs:362](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L362) |
+| `scripts.getThreadCountSQ` | getThreadCountSQ | Handled | — | [threads.rs:367](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L367) |
+| `scripts.threadCountSQ` | threadCountSQ | Handled | — | [threads.rs:370](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L370) |
+| `scripts.triggerSQ` | triggerSQ | Handled | — | [threads.rs:394](../../crates/crysirror-krkr/src/script_plugins/threads.rs#L394) |
 
 ## Registered TJS native APIs / three / create
 
@@ -3045,7 +3045,7 @@ Native API names use the Rust registration receiver when the native class is sel
 | `handle.getDWordLong` | getDWordLong | Handled | — | [win32_dialog.rs:574](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L574) |
 | `handle.getText` | getText | Handled | — | [win32_dialog.rs:574](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L574) |
 | `handle.getWord` | getWord | Handled | — | [win32_dialog.rs:574](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L574) |
-| `handle.pointer` | pointer | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:571](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L571) |
+| `handle.pointer` | pointer | Handled | Read-only | [win32_dialog.rs:571](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L571) |
 | `handle.setByte` | setByte | Handled | — | [win32_dialog.rs:574](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L574) |
 | `handle.setDWord` | setDWord | Handled | — | [win32_dialog.rs:574](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L574) |
 | `handle.setDWordLong` | setDWordLong | Handled | — | [win32_dialog.rs:574](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L574) |
@@ -3132,15 +3132,15 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `handle.ctrlID` | ctrlID | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
-| `handle.ctrlType` | ctrlType | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
+| `handle.ctrlID` | ctrlID | Handled | Read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
+| `handle.ctrlType` | ctrlType | Handled | Read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
 | `handle.draw` | draw | Handled | — | [win32_dialog.rs:501](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L501) |
-| `handle.hwndItem` | hwndItem | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
-| `handle.itemAction` | itemAction | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
-| `handle.itemData` | itemData | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
-| `handle.itemID` | itemID | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
-| `handle.itemRect` | itemRect | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:518](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L518) |
-| `handle.itemState` | itemState | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
+| `handle.hwndItem` | hwndItem | Handled | Read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
+| `handle.itemAction` | itemAction | Handled | Read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
+| `handle.itemData` | itemData | Handled | Read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
+| `handle.itemID` | itemID | Handled | Read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
+| `handle.itemRect` | itemRect | Handled | Read-only | [win32_dialog.rs:518](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L518) |
+| `handle.itemState` | itemState | Handled | Read-only | [win32_dialog.rs:516](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L516) |
 
 ## Registered TJS native APIs / win32_dialog / install_header_members
 
@@ -3158,12 +3158,12 @@ Native API names use the Rust registration receiver when the native class is sel
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `handle.code` | code | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:523](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L523) |
+| `handle.code` | code | Handled | Read-only | [win32_dialog.rs:523](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L523) |
 | `handle.getByte` | getByte | Handled | — | [win32_dialog.rs:528](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L528) |
 | `handle.getDWord` | getDWord | Handled | — | [win32_dialog.rs:528](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L528) |
 | `handle.getWord` | getWord | Handled | — | [win32_dialog.rs:528](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L528) |
-| `handle.hwndFrom` | hwndFrom | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:523](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L523) |
-| `handle.idFrom` | idFrom | Unsupported | WIN32Dialog: property is read-only | [win32_dialog.rs:523](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L523) |
+| `handle.hwndFrom` | hwndFrom | Handled | Read-only | [win32_dialog.rs:523](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L523) |
+| `handle.idFrom` | idFrom | Handled | Read-only | [win32_dialog.rs:523](../../crates/crysirror-krkr/src/plugin_ports/win32_dialog.rs#L523) |
 
 ## Registered TJS native APIs / win32_dialog / subclass_constructor
 
@@ -3701,8 +3701,8 @@ fn install(rt: &mut Rt, name: &str) -> Result<()>
 | `name` | `"wmrdump.dll"` | TjsError::invalid_param, V::Integer, crate::messenger::id | Handled | [124](../../crates/crysirror-krkr/src/classic_plugins.rs#L124) |
 | `name` | `"tasktray.dll"` | Local state/value operations | Handled | [143](../../crates/crysirror-krkr/src/classic_plugins.rs#L143) |
 | `name` | `"htmlhelp.dll"` | Local state/value operations | Handled | [144](../../crates/crysirror-krkr/src/classic_plugins.rs#L144) |
-| `name` | `"wsh.dll"` | TjsError::invalid_param, crate::script_plugins::vbs::run, TjsError::runtime, crate::script_plugins::wsh_js | Partial: unsupported WSH language {language} | [148](../../crates/crysirror-krkr/src/classic_plugins.rs#L148) |
-| `name` | `_` | TjsError::invalid_param | Unsupported: Unconditional rejection | [208](../../crates/crysirror-krkr/src/classic_plugins.rs#L208) |
+| `name` | `"wsh.dll"` | TjsError::invalid_param, TjsError::runtime, crate::script_plugins::wsh_js | Partial: unsupported WSH language {language} | [148](../../crates/crysirror-krkr/src/classic_plugins.rs#L148) |
+| `name` | `_` | TjsError::invalid_param | Unsupported: Unconditional rejection | [202](../../crates/crysirror-krkr/src/classic_plugins.rs#L202) |
 
 ### d2d_view.rs / attach
 
@@ -4394,33 +4394,33 @@ fn members(rt: &mut Rt, h: H) -> ()
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `condition` | `name == "initMovie"` | Local state/value operations | Handled | [450](../../crates/crysirror-krkr/src/flash_player.rs#L450) |
-| `condition` | `name == "clearMovie"` | String::new | Handled | [459](../../crates/crysirror-krkr/src/flash_player.rs#L459) |
-| `condition; under name=_` | `name.starts_with("doMouse")` | Local state/value operations | Handled | [486](../../crates/crysirror-krkr/src/flash_player.rs#L486) |
-| `condition; under name=_` | `name == "doMouseMove"` | Local state/value operations | Handled | [489](../../crates/crysirror-krkr/src/flash_player.rs#L489) |
-| `condition; under name=_` | `name.ends_with("Down")` | Local state/value operations | Handled | [507](../../crates/crysirror-krkr/src/flash_player.rs#L507) |
-| `name` | `"setSize"` | Local state/value operations | Handled | [464](../../crates/crysirror-krkr/src/flash_player.rs#L464) |
-| `name` | `"isPlaying"` | V::Integer | Handled | [468](../../crates/crysirror-krkr/src/flash_player.rs#L468) |
-| `name` | `"play" \| "stop" \| "stopPlay"` | Local state/value operations | Handled | [469](../../crates/crysirror-krkr/src/flash_player.rs#L469) |
-| `name` | `"rewind"` | Local state/value operations | Handled | [470](../../crates/crysirror-krkr/src/flash_player.rs#L470) |
-| `name` | `"gotoFrame"` | Local state/value operations | Handled | [471](../../crates/crysirror-krkr/src/flash_player.rs#L471) |
-| `name` | `"back"` | Local state/value operations | Handled | [472](../../crates/crysirror-krkr/src/flash_player.rs#L472) |
-| `name` | `"forward"` | Local state/value operations | Handled | [473](../../crates/crysirror-krkr/src/flash_player.rs#L473) |
-| `name` | `"getFrameLoaded"` | V::Integer | Handled | [474](../../crates/crysirror-krkr/src/flash_player.rs#L474) |
-| `name` | `"hitTest"` | i64::from, V::Integer | Handled | [475](../../crates/crysirror-krkr/src/flash_player.rs#L475) |
-| `name` | `_` | Local state/value operations | Partial: unsupported Flash key | [485](../../crates/crysirror-krkr/src/flash_player.rs#L485) |
-| `name` | `"movie"` | V::String | Handled | [537](../../crates/crysirror-krkr/src/flash_player.rs#L537) |
-| `name` | `"playing"` | V::Integer | Handled | [538](../../crates/crysirror-krkr/src/flash_player.rs#L538) |
-| `name` | `"loop"` | V::Integer | Handled | [539](../../crates/crysirror-krkr/src/flash_player.rs#L539) |
-| `name` | `"totalFrames"` | V::Integer | Handled | [540](../../crates/crysirror-krkr/src/flash_player.rs#L540) |
-| `name` | `"frameNum" \| "currentFrame"` | V::Integer | Handled | [541](../../crates/crysirror-krkr/src/flash_player.rs#L541) |
-| `name` | `"percentLoaded"` | V::Integer | Handled | [542](../../crates/crysirror-krkr/src/flash_player.rs#L542) |
-| `name` | `_` | V::Integer | Handled | [543](../../crates/crysirror-krkr/src/flash_player.rs#L543) |
-| `name` | `"movie"` | Local state/value operations | Handled | [554](../../crates/crysirror-krkr/src/flash_player.rs#L554) |
-| `name` | `"playing"` | Local state/value operations | Handled | [557](../../crates/crysirror-krkr/src/flash_player.rs#L557) |
-| `name` | `"loop"` | Local state/value operations | Handled | [558](../../crates/crysirror-krkr/src/flash_player.rs#L558) |
-| `name` | `"frameNum"` | Local state/value operations | Handled | [559](../../crates/crysirror-krkr/src/flash_player.rs#L559) |
-| `name` | `_` | Local state/value operations | Unsupported: FlashPlayer.{name} read-only | [560](../../crates/crysirror-krkr/src/flash_player.rs#L560) |
+| `condition` | `name == "initMovie"` | Local state/value operations | Handled | [477](../../crates/crysirror-krkr/src/flash_player.rs#L477) |
+| `condition` | `name == "clearMovie"` | String::new | Handled | [486](../../crates/crysirror-krkr/src/flash_player.rs#L486) |
+| `condition; under name=_` | `name == "doMouseMove"` | Local state/value operations | Handled | [522](../../crates/crysirror-krkr/src/flash_player.rs#L522) |
+| `condition; under name=_` | `name.ends_with("Down")` | Local state/value operations | Handled | [532](../../crates/crysirror-krkr/src/flash_player.rs#L532) |
+| `name` | `"setSize"` | Local state/value operations | Handled | [491](../../crates/crysirror-krkr/src/flash_player.rs#L491) |
+| `name` | `"isPlaying"` | V::Integer | Handled | [495](../../crates/crysirror-krkr/src/flash_player.rs#L495) |
+| `name` | `"play" \| "stop" \| "stopPlay"` | Local state/value operations | Handled | [496](../../crates/crysirror-krkr/src/flash_player.rs#L496) |
+| `name` | `"rewind"` | Local state/value operations | Handled | [497](../../crates/crysirror-krkr/src/flash_player.rs#L497) |
+| `name` | `"gotoFrame"` | Local state/value operations | Handled | [498](../../crates/crysirror-krkr/src/flash_player.rs#L498) |
+| `name` | `"back"` | Local state/value operations | Handled | [499](../../crates/crysirror-krkr/src/flash_player.rs#L499) |
+| `name` | `"forward"` | Local state/value operations | Handled | [500](../../crates/crysirror-krkr/src/flash_player.rs#L500) |
+| `name` | `"getFrameLoaded"` | V::Integer | Handled | [501](../../crates/crysirror-krkr/src/flash_player.rs#L501) |
+| `name` | `"hitTest"` | i64::from, V::Integer | Handled | [502](../../crates/crysirror-krkr/src/flash_player.rs#L502) |
+| `name` | `"doKeyDown" \| "doKeyUp"` | V::Integer | Handled | [512](../../crates/crysirror-krkr/src/flash_player.rs#L512) |
+| `name` | `_` | Local state/value operations | Handled | [519](../../crates/crysirror-krkr/src/flash_player.rs#L519) |
+| `name` | `"movie"` | V::String | Handled | [562](../../crates/crysirror-krkr/src/flash_player.rs#L562) |
+| `name` | `"playing"` | V::Integer | Handled | [563](../../crates/crysirror-krkr/src/flash_player.rs#L563) |
+| `name` | `"loop"` | V::Integer | Handled | [564](../../crates/crysirror-krkr/src/flash_player.rs#L564) |
+| `name` | `"totalFrames"` | V::Integer | Handled | [565](../../crates/crysirror-krkr/src/flash_player.rs#L565) |
+| `name` | `"frameNum" \| "currentFrame"` | V::Integer | Handled | [566](../../crates/crysirror-krkr/src/flash_player.rs#L566) |
+| `name` | `"percentLoaded"` | V::Integer | Handled | [567](../../crates/crysirror-krkr/src/flash_player.rs#L567) |
+| `name` | `_` | V::Integer | Handled | [568](../../crates/crysirror-krkr/src/flash_player.rs#L568) |
+| `name` | `"movie"` | Local state/value operations | Handled | [579](../../crates/crysirror-krkr/src/flash_player.rs#L579) |
+| `name` | `"playing"` | Local state/value operations | Handled | [582](../../crates/crysirror-krkr/src/flash_player.rs#L582) |
+| `name` | `"loop"` | Local state/value operations | Handled | [583](../../crates/crysirror-krkr/src/flash_player.rs#L583) |
+| `name` | `"frameNum"` | Local state/value operations | Handled | [584](../../crates/crysirror-krkr/src/flash_player.rs#L584) |
+| `name` | `_` | Local state/value operations | Handled: FlashPlayer.{name} read-only | [585](../../crates/crysirror-krkr/src/flash_player.rs#L585) |
 
 ### flash_player.rs / open
 
@@ -4450,27 +4450,27 @@ fn dispatch(rt: &mut Rt, t: Option<H>, name: &str, a: &[V]) -> Result<V>
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `"tSetProperty"` | M::String | Handled | [195](../../crates/crysirror-krkr/src/flash_player/controls.rs#L195) |
-| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `"tSetPropertyNum"` | M::Number | Handled | [196](../../crates/crysirror-krkr/src/flash_player/controls.rs#L196) |
-| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `"tGetPropertyNum"` | Local state/value operations | Handled | [197](../../crates/crysirror-krkr/src/flash_player/controls.rs#L197) |
-| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [201](../../crates/crysirror-krkr/src/flash_player/controls.rs#L201) |
-| `name` | `"loadMovie"` | Local state/value operations | Handled | [156](../../crates/crysirror-krkr/src/flash_player/controls.rs#L156) |
-| `name` | `"getLastTJSError"` | Local state/value operations | Handled | [165](../../crates/crysirror-krkr/src/flash_player/controls.rs#L165) |
-| `name` | `"callFunction"` | C::Call | Handled | [166](../../crates/crysirror-krkr/src/flash_player/controls.rs#L166) |
-| `name` | `"doMouseWheel"` | Local state/value operations | Handled | [177](../../crates/crysirror-krkr/src/flash_player/controls.rs#L177) |
-| `name` | `"doMouseLeave" \| "doMouseEnter"` | C::MouseInside | Handled | [186](../../crates/crysirror-krkr/src/flash_player/controls.rs#L186) |
-| `name` | `"zoom" \| "setZoomRect" \| "pan"` | Local state/value operations | Handled | [187](../../crates/crysirror-krkr/src/flash_player/controls.rs#L187) |
-| `name` | `"getVariable"` | C::GetVariable | Handled | [191](../../crates/crysirror-krkr/src/flash_player/controls.rs#L191) |
-| `name` | `"setVariable"` | C::SetVariable | Handled | [192](../../crates/crysirror-krkr/src/flash_player/controls.rs#L192) |
-| `name` | `"tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | M::String, M::Number, u8::try_from | Handled | [193](../../crates/crysirror-krkr/src/flash_player/controls.rs#L193) |
-| `name` | `"tCurrentLabel"` | Local state/value operations | Handled | [209](../../crates/crysirror-krkr/src/flash_player/controls.rs#L209) |
-| `name` | `"tCurrentFrame"` | Local state/value operations | Handled | [215](../../crates/crysirror-krkr/src/flash_player/controls.rs#L215) |
-| `name` | `"tGotoLabel" \| "tCallLabel"` | Local state/value operations | Handled | [227](../../crates/crysirror-krkr/src/flash_player/controls.rs#L227) |
-| `name` | `"tGotoFrame" \| "tCallFrame"` | u16::try_from | Handled | [232](../../crates/crysirror-krkr/src/flash_player/controls.rs#L232) |
-| `name` | `"tPlay" \| "tStopPlay"` | Local state/value operations | Handled | [237](../../crates/crysirror-krkr/src/flash_player/controls.rs#L237) |
-| `name` | `"enforceLocalSecurity"` | Local state/value operations | Handled | [241](../../crates/crysirror-krkr/src/flash_player/controls.rs#L241) |
-| `name` | `"disableLocalSecurity"` | Local state/value operations | Unsupported: the client storage boundary cannot be disabled | [245](../../crates/crysirror-krkr/src/flash_player/controls.rs#L245) |
-| `name` | `_` | TjsError::not_implemented | Unsupported: Unconditional rejection | [248](../../crates/crysirror-krkr/src/flash_player/controls.rs#L248) |
+| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `"tSetProperty"` | M::String | Handled | [213](../../crates/crysirror-krkr/src/flash_player/controls.rs#L213) |
+| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `"tSetPropertyNum"` | M::Number | Handled | [214](../../crates/crysirror-krkr/src/flash_player/controls.rs#L214) |
+| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `"tGetPropertyNum"` | Local state/value operations | Handled | [215](../../crates/crysirror-krkr/src/flash_player/controls.rs#L215) |
+| `name; under name="tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [219](../../crates/crysirror-krkr/src/flash_player/controls.rs#L219) |
+| `name` | `"loadMovie"` | i32::try_from, TjsError::invalid_param, VfsPath::new, Return::Level | Handled | [160](../../crates/crysirror-krkr/src/flash_player/controls.rs#L160) |
+| `name` | `"getLastTJSError"` | Local state/value operations | Handled | [183](../../crates/crysirror-krkr/src/flash_player/controls.rs#L183) |
+| `name` | `"callFunction"` | C::Call | Handled | [184](../../crates/crysirror-krkr/src/flash_player/controls.rs#L184) |
+| `name` | `"doMouseWheel"` | Local state/value operations | Handled | [195](../../crates/crysirror-krkr/src/flash_player/controls.rs#L195) |
+| `name` | `"doMouseLeave" \| "doMouseEnter"` | C::MouseInside | Handled | [204](../../crates/crysirror-krkr/src/flash_player/controls.rs#L204) |
+| `name` | `"zoom" \| "setZoomRect" \| "pan"` | Local state/value operations | Handled | [205](../../crates/crysirror-krkr/src/flash_player/controls.rs#L205) |
+| `name` | `"getVariable"` | C::GetVariable | Handled | [209](../../crates/crysirror-krkr/src/flash_player/controls.rs#L209) |
+| `name` | `"setVariable"` | C::SetVariable | Handled | [210](../../crates/crysirror-krkr/src/flash_player/controls.rs#L210) |
+| `name` | `"tGetProperty" \| "tGetPropertyNum" \| "tSetProperty" \| "tSetPropertyNum"` | M::String, M::Number, u8::try_from | Handled | [211](../../crates/crysirror-krkr/src/flash_player/controls.rs#L211) |
+| `name` | `"tCurrentLabel"` | C::TargetLabel | Handled | [227](../../crates/crysirror-krkr/src/flash_player/controls.rs#L227) |
+| `name` | `"tCurrentFrame"` | Local state/value operations | Handled | [231](../../crates/crysirror-krkr/src/flash_player/controls.rs#L231) |
+| `name` | `"tGotoLabel" \| "tCallLabel"` | Local state/value operations | Handled | [243](../../crates/crysirror-krkr/src/flash_player/controls.rs#L243) |
+| `name` | `"tGotoFrame" \| "tCallFrame"` | u16::try_from | Handled | [248](../../crates/crysirror-krkr/src/flash_player/controls.rs#L248) |
+| `name` | `"tPlay" \| "tStopPlay"` | Local state/value operations | Handled | [253](../../crates/crysirror-krkr/src/flash_player/controls.rs#L253) |
+| `name` | `"enforceLocalSecurity"` | Local state/value operations | Handled | [257](../../crates/crysirror-krkr/src/flash_player/controls.rs#L257) |
+| `name` | `"disableLocalSecurity"` | Local state/value operations | Unsupported: the client storage boundary cannot be disabled | [261](../../crates/crysirror-krkr/src/flash_player/controls.rs#L261) |
+| `name` | `_` | TjsError::not_implemented | Unsupported: Unconditional rejection | [264](../../crates/crysirror-krkr/src/flash_player/controls.rs#L264) |
 
 ### flash_player/controls.rs / update_view
 
@@ -4480,9 +4480,9 @@ fn update_view(p: &mut Player, op: &str, a: &[V]) -> Result<()>
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `op` | `"setZoomRect"` | Local state/value operations | Handled | [110](../../crates/crysirror-krkr/src/flash_player/controls.rs#L110) |
-| `op` | `"zoom"` | Local state/value operations | Handled | [120](../../crates/crysirror-krkr/src/flash_player/controls.rs#L120) |
-| `op` | `_` | Local state/value operations | Handled | [133](../../crates/crysirror-krkr/src/flash_player/controls.rs#L133) |
+| `op` | `"setZoomRect"` | Local state/value operations | Handled | [114](../../crates/crysirror-krkr/src/flash_player/controls.rs#L114) |
+| `op` | `"zoom"` | Local state/value operations | Handled | [124](../../crates/crysirror-krkr/src/flash_player/controls.rs#L124) |
+| `op` | `_` | Local state/value operations | Handled | [137](../../crates/crysirror-krkr/src/flash_player/controls.rs#L137) |
 
 ### flash_player/gameswf.rs / transport
 
@@ -4507,7 +4507,7 @@ fn signature(rt: &Rt, font: ObjectHandle) -> Result<String>
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `condition` | `key.len() > 4096` | TjsError::runtime | Unsupported: native font binding signature length | [39](../../crates/crysirror-krkr/src/font_resources.rs#L39) |
+| `condition` | `key.len() > 4096` | TjsError::runtime | Unsupported: native font binding signature length | [40](../../crates/crysirror-krkr/src/font_resources.rs#L40) |
 
 ### gles.rs / adaptor
 
@@ -4744,21 +4744,6 @@ fn command_execute(rt: &mut Rt, _: Option<ObjectHandle>, a: Vec<Variant>) -> Res
 | --- | --- | --- | --- | --- |
 | `condition` | `!matches!(a[0], Variant::String(_))` | TjsError::invalid_param | Unsupported: Unconditional rejection | [127](../../crates/crysirror-krkr/src/host_plugins.rs#L127) |
 
-### http_plugin.rs / members
-
-```rust
-fn members(rt: &mut Rt, h: ObjectHandle) -> ()
-```
-
-| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
-| --- | --- | --- | --- | --- |
-| `a[0].to_tjs_string()?.to_ascii_uppercase().as_str()` | `"GET"` | Local state/value operations | Handled | [147](../../crates/crysirror-krkr/src/http_plugin.rs#L147) |
-| `a[0].to_tjs_string()?.to_ascii_uppercase().as_str()` | `"POST"` | Local state/value operations | Handled | [148](../../crates/crysirror-krkr/src/http_plugin.rs#L148) |
-| `a[0].to_tjs_string()?.to_ascii_uppercase().as_str()` | `"PUT"` | Local state/value operations | Handled | [149](../../crates/crysirror-krkr/src/http_plugin.rs#L149) |
-| `a[0].to_tjs_string()?.to_ascii_uppercase().as_str()` | `"DELETE"` | Local state/value operations | Handled | [150](../../crates/crysirror-krkr/src/http_plugin.rs#L150) |
-| `a[0].to_tjs_string()?.to_ascii_uppercase().as_str()` | `"HEAD"` | Local state/value operations | Handled | [151](../../crates/crysirror-krkr/src/http_plugin.rs#L151) |
-| `a[0].to_tjs_string()?.to_ascii_uppercase().as_str()` | `other` | TjsError::runtime | Unsupported: unsupported HTTP method {other} | [152](../../crates/crysirror-krkr/src/http_plugin.rs#L152) |
-
 ### http_plugin/xhr.rs / members
 
 ```rust
@@ -4789,7 +4774,7 @@ fn install(rt: &mut Rt) -> ()
 | `name` | `"port"` | Local state/value operations | Handled | [89](../../crates/crysirror-krkr/src/httpserv.rs#L89) |
 | `name` | `"timeout"` | Local state/value operations | Handled | [90](../../crates/crysirror-krkr/src/httpserv.rs#L90) |
 | `name` | `_` | Local state/value operations | Handled | [91](../../crates/crysirror-krkr/src/httpserv.rs#L91) |
-| `condition` | `name != "codepage"` | Local state/value operations | Unsupported: read-only property | [95](../../crates/crysirror-krkr/src/httpserv.rs#L95) |
+| `condition` | `name != "codepage"` | Local state/value operations | Handled: read-only property | [95](../../crates/crysirror-krkr/src/httpserv.rs#L95) |
 
 ### image_api.rs / begin_chain
 
@@ -5742,7 +5727,7 @@ fn install_profile(rt: &mut Rt, profile: Profile) -> ()
 | `name; under name="ignoreCR" \| "processSpecialTags" \| "debugLevel"` | `_` | h.wrap, KagError::host | Handled | [511](../../crates/crysirror-krkr/src/kag.rs#L511) |
 | `name` | `"ignoreCR" \| "processSpecialTags" \| "debugLevel"` | h.wrap, KagError::host | Handled | [507](../../crates/crysirror-krkr/src/kag.rs#L507) |
 | `name` | `"curStorage"` | Local state/value operations | Handled | [521](../../crates/crysirror-krkr/src/kag.rs#L521) |
-| `name` | `_` | Local state/value operations | Unsupported: read-only KAG parser property | [529](../../crates/crysirror-krkr/src/kag.rs#L529) |
+| `name` | `_` | Local state/value operations | Handled: read-only KAG parser property | [529](../../crates/crysirror-krkr/src/kag.rs#L529) |
 
 ### kag_ext.rs / install
 
@@ -5774,7 +5759,7 @@ fn install(rt: &mut Rt, c: ObjectHandle, profile: Profile) -> ()
 | `name` | `"fuzzyReturn"` | Local state/value operations | Handled | [496](../../crates/crysirror-krkr/src/kag_ext.rs#L496) |
 | `name` | `"enableNP"` | Local state/value operations | Handled | [501](../../crates/crysirror-krkr/src/kag_ext.rs#L501) |
 | `name` | `"returnErrorStorage"` | Local state/value operations | Handled | [506](../../crates/crysirror-krkr/src/kag_ext.rs#L506) |
-| `name` | `_` | Local state/value operations | Unsupported: ExtKAGParser {name} is read-only | [513](../../crates/crysirror-krkr/src/kag_ext.rs#L513) |
+| `name` | `_` | Local state/value operations | Handled: ExtKAGParser {name} is read-only | [513](../../crates/crysirror-krkr/src/kag_ext.rs#L513) |
 
 ### kag_ext.rs / prepare_tag_values
 
@@ -7527,7 +7512,7 @@ fn install(rt: &mut Rt) -> ()
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
 | `condition` | `key == "count"` | Local state/value operations | Handled | [226](../../crates/crysirror-krkr/src/resource_rw/metadata.rs#L226) |
-| `condition` | `key == "count"` | Local state/value operations | Unsupported: read-only icon count | [233](../../crates/crysirror-krkr/src/resource_rw/metadata.rs#L233) |
+| `condition` | `key == "count"` | Local state/value operations | Handled: read-only icon count | [233](../../crates/crysirror-krkr/src/resource_rw/metadata.rs#L233) |
 
 ### resource_rw/metadata.rs / version_op
 
@@ -7725,17 +7710,7 @@ fn install_missing(rt: &mut Rt, h: H) -> ()
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `condition` | `o.is_array() && name == "count"` | Local state/value operations | Handled | [281](../../crates/crysirror-krkr/src/script_plugins.rs#L281) |
-
-### script_plugins.rs / sq_value
-
-```rust
-fn sq_value(rt: &mut Rt, v: Value) -> Result<V>
-```
-
-| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
-| --- | --- | --- | --- | --- |
-| `condition; under v=Value::Object(map)` | `map.len() == 1 && let Some(id) = map.get("$function").and_then(Value::as_u64)` | Local state/value operations | Handled | [146](../../crates/crysirror-krkr/src/script_plugins.rs#L146) |
+| `condition` | `o.is_array() && name == "count"` | Local state/value operations | Handled | [296](../../crates/crysirror-krkr/src/script_plugins.rs#L296) |
 
 ### script_plugins.rs / squirrel
 
@@ -7745,8 +7720,8 @@ fn squirrel(rt: &mut Rt) -> Result<()>
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `condition` | `name=="callSQ"` | Callable::Global | Handled | [229](../../crates/crysirror-krkr/src/script_plugins.rs#L229) |
-| `condition` | `name.starts_with("load")` | Local state/value operations | Handled | [234](../../crates/crysirror-krkr/src/script_plugins.rs#L234) |
+| `condition` | `name=="callSQ"` | Callable::Global | Handled | [244](../../crates/crysirror-krkr/src/script_plugins.rs#L244) |
+| `condition` | `name.starts_with("load")` | Local state/value operations | Handled | [249](../../crates/crysirror-krkr/src/script_plugins.rs#L249) |
 
 ### script_plugins/bindings.rs / argument
 
@@ -7806,19 +7781,94 @@ fn export(rt: &mut Rt, v: &V) -> Result<JsValue>
 | --- | --- | --- | --- | --- |
 | `condition` | `kind == 1` | Local state/value operations | Handled | [133](../../crates/crysirror-krkr/src/script_plugins/exports.rs#L133) |
 
-### script_plugins/sq_classes.rs / dispatch
+### script_plugins/perl.rs / Script<'a>::apply
 
 ```rust
-fn dispatch(rt: &mut Rt, ticket: u32, args: Vec<Value>) -> Result<Argument<'static>>
+fn apply(&mut self, a: V, op: &str, b: V) -> Result<V>
 ```
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `condition` | `ticket == id && op == "tjsIsValid"` | Argument::Owned, Value::Bool | Handled | [71](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L71) |
-| `condition; under op="set" \| "tjsOverride"` | `op == "tjsOverride"` | Local state/value operations | Handled | [135](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L135) |
-| `op` | `"get"` | V::Closure, Closure::new | Handled | [115](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L115) |
-| `op` | `"set" \| "tjsOverride"` | Local state/value operations | Handled | [130](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L130) |
-| `op` | `_` | Local state/value operations | Unsupported: invalid TJS member operation | [143](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L143) |
+| `condition` | `op == "."` | self.charge, V::String | Handled | [244](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L244) |
+| `op` | `"+"` | Local state/value operations | Handled | [252](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L252) |
+| `op` | `"-"` | Local state/value operations | Handled | [253](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L253) |
+| `op` | `"*"` | Local state/value operations | Handled | [254](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L254) |
+| `op` | `"/" \| "%" if b.to_real()? == 0.0` | Local state/value operations | Unsupported: division by zero | [255](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L255) |
+| `op` | `"/"` | Local state/value operations | Handled | [256](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L256) |
+| `op` | `"%"` | Local state/value operations | Handled | [257](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L257) |
+| `op` | `_` | Local state/value operations | Unsupported: unknown operator | [258](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L258) |
+
+### script_plugins/perl.rs / Script<'a>::expr
+
+```rust
+fn expr(&mut self, prec: u8, depth: u8) -> Result<V>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under self.peek()=s if s.starts_with('$')` | `!key.starts_with('$') && self.take("(")` | Vec::new, self.take, self.expr, self.expect, self.rt.global_handle | Handled | [204](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L204) |
+| `op` | `"+" \| "-" \| "."` | Local state/value operations | Handled | [231](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L231) |
+| `op` | `"*" \| "/" \| "%"` | Local state/value operations | Handled | [232](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L232) |
+| `op` | `_` | Local state/value operations | Handled | [233](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L233) |
+
+### script_plugins/perl.rs / Script<'a>::set
+
+```rust
+fn set(&mut self, name: &str, v: V) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `name.len() > 256` | Local state/value operations | Unsupported: variable name limit | [137](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L137) |
+| `condition` | `map.len() >= 1024 && !map.contains_key(name)` | Local state/value operations | Unsupported: variable limit | [140](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L140) |
+
+### script_plugins/perl.rs / Script<'a>::statement
+
+```rust
+fn statement(&mut self) -> Result<V>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `matches!( op, "=" \| "+=" \| "-=" \| "*=" \| "/=" \| "%=" \| ".=" \| "++" \| "--" )` | self.next, self.get, V::Integer, self.expr, self.apply | Handled | [277](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L277) |
+| `condition` | `matches!( op, "=" \| "+=" \| "-=" \| "*=" \| "/=" \| "%=" \| ".=" \| "++" \| "--" )` | Local state/value operations | Guard / allowlist: Predicate only; execution is defined by its caller | [277](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L277) |
+| `condition` | `matches!(op, "++" \| "--")` | Local state/value operations | Guard / allowlist: Predicate only; execution is defined by its caller | [282](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L282) |
+| `condition` | `op == "="` | Local state/value operations | Handled | [283](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L283) |
+| `condition` | `op == "="` | Local state/value operations | Handled | [289](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L289) |
+
+### script_plugins/perl.rs / Script<'a>::string
+
+```rust
+fn string(&mut self, token: &str) -> Result<V>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under c='$' if double` | `key.len() == 1` | Local state/value operations | Unsupported: expected scalar name | [91](../../crates/crysirror-krkr/src/script_plugins/perl.rs#L91) |
+
+### script_plugins/ruby.rs / run
+
+```rust
+fn run(rt: &mut Rt, source: &str) -> Result<V>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `code.len() > (8 * 1024 * 1024usize).saturating_sub(state.bytecode)` | Local state/value operations | Unsupported: compiled script budget exceeded | [104](../../crates/crysirror-krkr/src/script_plugins/ruby.rs#L104) |
+
+### script_plugins/sq_classes.rs / dispatch
+
+```rust
+fn dispatch(rt: &mut Rt, ticket: u32, args: Vec<Export>) -> Result<Argument<'static>>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `ticket == id && op == "tjsIsValid"` | Argument::Owned, Value::Bool | Handled | [62](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L62) |
+| `condition; under op="set" \| "tjsOverride"` | `op == "tjsOverride"` | Local state/value operations | Handled | [126](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L126) |
+| `op` | `"get"` | V::Closure, Closure::new | Handled | [106](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L106) |
+| `op` | `"set" \| "tjsOverride"` | Local state/value operations | Handled | [121](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L121) |
+| `op` | `_` | Local state/value operations | Unsupported: invalid TJS member operation | [134](../../crates/crysirror-krkr/src/script_plugins/sq_classes.rs#L134) |
 
 ### script_plugins/sq_data.rs / install
 
@@ -7828,8 +7878,8 @@ fn install(rt: &mut Rt, h: H) -> ()
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `condition` | `key.is_empty() \|\| matches!( key.as_str(), "__host" \| "suspend" \| "wait" \| "notify" \| "Object" \| "getroottable" )` | Local state/value operations | Unsupported: reserved Squirrel binding | [74](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L74) |
-| `condition` | `op == "registerSQ"` | Callable::Source, V::String | Handled | [84](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L84) |
+| `condition` | `key.is_empty() \|\| matches!( key.as_str(), "__host" \| "suspend" \| "wait" \| "notify" \| "Object" \| "getroottable" )` | Local state/value operations | Unsupported: reserved Squirrel binding | [75](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L75) |
+| `condition` | `op == "registerSQ"` | Callable::Source, V::String | Handled | [85](../../crates/crysirror-krkr/src/script_plugins/sq_data.rs#L85) |
 
 ### script_plugins/threads.rs / fork
 
@@ -7997,7 +8047,7 @@ fn install(rt: &mut Rt) -> ()
 | `name` | `"looping"` | Local state/value operations | Handled | [555](../../crates/crysirror-krkr/src/sound.rs#L555) |
 | `name` | `"position" \| "samplePosition"` | u64::try_from | Handled | [568](../../crates/crysirror-krkr/src/sound.rs#L568) |
 | `name` | `"frequency"` | Local state/value operations | Handled | [586](../../crates/crysirror-krkr/src/sound.rs#L586) |
-| `name` | `_` | Local state/value operations | Unsupported: read-only sound property | [596](../../crates/crysirror-krkr/src/sound.rs#L596) |
+| `name` | `_` | Local state/value operations | Handled: read-only sound property | [596](../../crates/crysirror-krkr/src/sound.rs#L596) |
 
 ### sound.rs / observations
 

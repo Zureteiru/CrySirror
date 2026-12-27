@@ -8,6 +8,8 @@ use crysirror_flash::{MovieCommand as C, MovieSettings, MovieValue as M};
 pub(super) struct State {
     pub settings: MovieSettings,
     pub wait: Option<Return>,
+    pub levels: std::collections::BTreeSet<i32>,
+    pub awaiting_composite: bool,
     pub stage: [u32; 2],
     pub view: Option<[f64; 4]>,
     pub error: String,
@@ -18,6 +20,7 @@ pub(super) enum Return {
     Number,
     Frame,
     Handled,
+    Level(i32, bool),
 }
 
 fn encode(rt: &Rt, v: &V, depth: usize, budget: &mut usize) -> Result<M> {
@@ -85,6 +88,7 @@ pub(super) fn decode(rt: &mut Rt, kind: Return, m: M) -> Result<V> {
         Return::Number => V::Real(v.to_real()?),
         Return::Frame => I(v.to_integer()?.saturating_sub(1)),
         Return::Handled => I(1),
+        Return::Level(..) => V::Void,
     })
 }
 
@@ -154,13 +158,27 @@ fn dispatch(rt: &mut Rt, t: Option<H>, name: &str, a: &[V]) -> Result<V> {
     let mut kind = Return::Value;
     let cmd = match name {
         "loadMovie" => {
-            if int(0)? != 0 {
-                return Err(err("loadMovie requires the root layer"));
+            let level = i32::try_from(int(0)?).map_err(err)?;
+            let source = text(1)?;
+            if level < 0 {
+                return Err(TjsError::invalid_param());
             }
-            if !open(rt, t, text(1)?)?.is_truthy() {
-                return Err(err("missing SWF storage"));
+            if level == 0 {
+                if !open(rt, t, source)?.is_truthy() {
+                    return Err(err("missing SWF storage"));
+                }
+                return Ok(V::Void);
             }
-            return Ok(V::Void);
+            let path = if source.is_empty() {
+                None
+            } else {
+                let name = rt.host().storage()?.resolve(&source)
+                    .filter(|s| s.to_ascii_lowercase().ends_with(".swf"))
+                    .ok_or_else(|| err("missing SWF storage"))?;
+                Some(VfsPath::new(Mount::Asset, &name).map_err(err)?)
+            };
+            kind = Return::Level(level, path.is_some());
+            C::LoadLevel { level, path }
         }
         "getLastTJSError" => return Ok(S(player(rt, t)?.controls.error.clone())),
         "callFunction" => {
@@ -206,12 +224,10 @@ fn dispatch(rt: &mut Rt, t: Option<H>, name: &str, a: &[V]) -> Result<V> {
                 set,
             }
         }
-        "tCurrentLabel" => {
-            if !matches!(text(0)?.as_str(), "" | "/" | "_root" | "_level0") {
-                return Err(err("currentLabel requires root"));
-            }
-            C::CurrentLabel
-        }
+        "tCurrentLabel" => match text(0)?.as_str() {
+            "" | "/" | "_root" | "_level0" => C::CurrentLabel,
+            path => C::TargetLabel(path.to_owned()),
+        },
         "tCurrentFrame" => {
             let target = text(0)?;
             if matches!(target.as_str(), "" | "/" | "_root" | "_level0") {

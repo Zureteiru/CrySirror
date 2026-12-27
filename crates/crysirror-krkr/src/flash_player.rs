@@ -350,19 +350,46 @@ pub(crate) fn poll(rt: &mut Rt, host: &mut dyn HostServices, id: ClientId) -> an
             }
             continue;
         }
-        if let Some(kind)=p.controls.wait {
+        if let Some(kind) = p.controls.wait {
             match session.poll_command() {
-                Ok(None)=>{ready=false;continue;}
-                Ok(Some(v))=>{ p.controls.wait=None; reply=Some((kind,v)); p.refresh=true; }
-                Err(error)=>{
-                    p.controls.wait=None;
-                    p.controls.error=error.to_string();
-                    resume=Some(V::Void);
+                Ok(None) => { ready = false; continue; }
+                Ok(Some(v)) => {
+                    p.controls.wait = None;
+                    p.refresh = true;
+                    if let controls::Return::Level(level, loaded) = kind {
+                        if loaded {
+                            p.controls.levels.insert(level);
+                        } else {
+                            p.controls.levels.remove(&level);
+                        }
+                        // A preceding frame can still be in flight. Resume only
+                        // after a new capture with the modified display list.
+                        p.controls.awaiting_composite = true;
+                    } else {
+                        reply = Some((kind, v));
+                    }
+                }
+                Err(error) => {
+                    p.controls.wait = None;
+                    p.controls.error = error.to_string();
+                    resume = Some(V::Void);
                 }
             }
         }
+        if p.controls.awaiting_composite {
+            if session.busy() || p.refresh {
+                if !session.busy() && session.tick_frames(0)? {
+                    p.refresh = false;
+                }
+                ready = false;
+                continue;
+            }
+            p.controls.awaiting_composite = false;
+            resume = Some(V::Void);
+        }
         let dt = p.last.map_or(0, |ms| now.saturating_sub(ms));
-        if (p.frame.is_none() || p.refresh || (p.playing && dt > 0)) && session.tick(dt)? {
+        let running = p.playing || !p.controls.levels.is_empty();
+        if (p.frame.is_none() || p.refresh || (running && dt > 0)) && session.tick(dt)? {
             p.last = Some(now);
             p.refresh = false;
         }
@@ -482,27 +509,25 @@ fn members(rt: &mut Rt, h: H) {
                     });
                     return Ok(V::Integer(hit.into()));
                 }
+                "doKeyDown" | "doKeyUp" => {
+                    let vk = arg(0)?;
+                    let Some(session) = &mut p.session else { return Ok(V::Integer(0)) };
+                    let sent = session.virtual_key(vk, name == "doKeyDown").map_err(err)?;
+                    p.refresh |= sent;
+                    return Ok(V::Integer(sent.into()));
+                }
                 _ => {
-                    let mask = if name.starts_with("doMouse") {
-                        p.input.pointer_x = arg(0)? as i32;
-                        p.input.pointer_y = arg(1)? as i32;
-                        if name == "doMouseMove" {
-                            0
-                        } else {
-                            match arg(2)? {
-                                0 => buttons::MOUSE_LEFT,
-                                1 => buttons::MOUSE_RIGHT,
-                                2 => buttons::MOUSE_MIDDLE,
-                                _ => return Err(err("unknown mouse button")),
-                            }
-                        }
+                    p.input.pointer_x = arg(0)? as i32;
+                    p.input.pointer_y = arg(1)? as i32;
+                    let mask = if name == "doMouseMove" {
+                        0
                     } else {
-                        let vk = arg(0)?;
-                        crate::pointer::KEYS
-                            .iter()
-                            .find(|(_, k)| *k == vk)
-                            .ok_or_else(|| err("unsupported Flash key"))?
-                            .0
+                        match arg(2)? {
+                            0 => buttons::MOUSE_LEFT,
+                            1 => buttons::MOUSE_RIGHT,
+                            2 => buttons::MOUSE_MIDDLE,
+                            _ => return Err(err("unknown mouse button")),
+                        }
                     };
                     if name.ends_with("Down") {
                         p.input.buttons_down |= mask;

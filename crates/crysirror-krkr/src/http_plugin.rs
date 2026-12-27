@@ -143,14 +143,8 @@ fn members(rt: &mut Rt, h: ObjectHandle) {
         if request(rt, h).busy() {
             return Err(TjsError::runtime("already running"));
         }
-        let method = match a[0].to_tjs_string()?.to_ascii_uppercase().as_str() {
-            "GET" => HttpMethod::Get,
-            "POST" => HttpMethod::Post,
-            "PUT" => HttpMethod::Put,
-            "DELETE" => HttpMethod::Delete,
-            "HEAD" => HttpMethod::Head,
-            other => return Err(TjsError::runtime(format!("unsupported HTTP method {other}"))),
-        };
+        let method = a[0].to_tjs_string()?.to_ascii_uppercase().parse::<HttpMethod>()
+            .map_err(|e| TjsError::runtime(e.to_string()))?;
         let url = a[1].to_tjs_string()?;
         let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
         if !matches!(scheme.as_deref(), Some("http" | "https")) {
@@ -304,7 +298,7 @@ pub(crate) fn poll(rt: &mut Rt, h: &mut dyn HostServices, client: ClientId) -> a
             let upload = !body.is_empty();
             let job = h.begin_http(client, HttpRequest {
                 url: r.url.clone(),
-                method: r.method.unwrap_or(HttpMethod::Get),
+                method: r.method.clone().unwrap_or(HttpMethod::Get),
                 headers,
                 body,
                 response_limit: RESPONSE_LIMIT,

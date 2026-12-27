@@ -13624,6 +13624,12 @@
           "doc": "",
           "name": "Head",
           "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "An HTTP extension verb. The transport validates it again before sending.",
+          "name": "Extension",
+          "rust_type": ""
         }
       ],
       "name": "HttpMethod",
@@ -32193,7 +32199,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "1a38865120107902",
+  "fingerprint": "8ea88f9b9548fc3f",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

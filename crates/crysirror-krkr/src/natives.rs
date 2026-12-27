@@ -1842,7 +1842,7 @@ fn font_text_width(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
         .ok_or_else(|| TjsError::runtime("engine text measurement handle absent"))?;
     let mut pixels = 0.0;
     for run in runs {
-        pixels += measurement.measure_simple(&run.alias, run.raster.measure, run.text)
+        pixels += measurement.measure_simple(&run.alias, run.raster.measure, &run.text)
             .map_err(|e| TjsError::runtime(format!("Font.getTextWidth: {e}")))?.advance;
     }
     Ok(Variant::Integer(pixels.round() as i64))
@@ -3786,7 +3786,7 @@ fn layer_draw_text(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
         let y = y.checked_add(i64::from(run.raster.offset_y)).ok_or_else(|| TjsError::runtime("text y overflow"))?;
         let [bold, underline, strikeout] = if run.mapped { [false; 3] } else { styled };
         if i + 1 < run_count {
-            pen += measurement()?.measure_simple(&alias, f32::from(size), run.text)
+            pen += measurement()?.measure_simple(&alias, f32::from(size), &run.text)
                 .map_err(|e| TjsError::runtime(e.to_string()))?.advance;
         }
         if !bold && shadow_level == 0 && !underline && !strikeout {
@@ -3796,7 +3796,7 @@ fn layer_draw_text(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
         if text.len() > 4096 {
             return Err(TjsError::runtime("native positioned text exceeds 4096 bytes"));
         }
-        let glyphs = measurement()?.position_simple(&alias, size, run.text)
+        let glyphs = measurement()?.position_simple(&alias, size, &run.text)
             .map_err(|e| TjsError::runtime(e.to_string()))?
             .into_iter()
             .map(|g| json!({"character":g.character.to_string(),"baseline":g.baseline,"style":{"bold":bold,"underline":underline,"strikeout":strikeout}}))

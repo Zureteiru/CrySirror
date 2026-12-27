@@ -608,7 +608,7 @@ fn text_image(rt: &mut Rt, font: H, text: &str, color: u32) -> Result<Option<(Su
     let lib=host.fonts.library.as_deref().ok_or_else(||err("engine font library absent"))?;
     let layout=host.text_measurement.as_deref().ok_or_else(||err("engine text measurement handle absent"))?;
     let spans=runs.iter().map(|r|crysirror_text::simple_ink::Span {
-        font:&r.alias,text:r.text,size:r.raster.draw,offset_y:r.raster.offset_y,
+        font:&r.alias,text:&r.text,size:r.raster.draw,offset_y:r.raster.offset_y,
         style:if r.mapped {[false;3]} else {style},
     });
     let Some(cell)=crysirror_text::simple_ink::raster(lib,layout,spans).map_err(err)? else { return Ok(None) };

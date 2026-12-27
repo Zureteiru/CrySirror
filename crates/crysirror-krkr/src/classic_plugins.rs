@@ -181,24 +181,18 @@ pub(crate) fn install(rt: &mut Rt, name: &str) -> Result<()> {
                         .get(&language.to_lowercase())
                         .cloned()
                         .unwrap_or(language);
-                    if matches!(
-                        language.to_ascii_lowercase().as_str(),
-                        "vbs" | "vbscript" | "{b54f3741-5b07-11cf-a4b0-00aa004a55e8}"
-                    ) {
-                        let code = if storage {
-                            rt.read_storage_text(&source, "")?
-                        } else {
-                            source
-                        };
-                        return crate::script_plugins::vbs::run(rt, &code);
-                    }
-                    if !matches!(
-                        language.to_ascii_lowercase().as_str(),
-                        "js" | "jscript" | "javascript" | "{f414c260-6ac0-11cf-b6d1-00aa00bbbb58}"
-                    ) {
-                        return Err(TjsError::runtime(format!(
-                            "unsupported WSH language {language}"
-                        )));
+                    let lang = language.to_ascii_lowercase();
+                    let run: Option<fn(&mut Rt, &str) -> Result<V>> = match lang.as_str() {
+                        "vbs" | "vbscript" | "{b54f3741-5b07-11cf-a4b0-00aa004a55e8}" =>
+                            Some(crate::script_plugins::vbs::run),
+                        "rb" | "rbs" | "rubyscript" => Some(crate::script_plugins::ruby::run),
+                        "pl" | "pls" | "perlscript" => Some(crate::script_plugins::perl::run),
+                        "js" | "jscript" | "javascript" | "{f414c260-6ac0-11cf-b6d1-00aa00bbbb58}" => None,
+                        _ => return Err(TjsError::runtime(format!("unsupported WSH language {language}"))),
+                    };
+                    if let Some(run) = run {
+                        let code = if storage { rt.read_storage_text(&source, "")? } else { source };
+                        return run(rt, &code);
                     }
                     crate::script_plugins::wsh_js(rt)?;
                     rt.call_object_method(scripts, target, vec![V::String(source)])

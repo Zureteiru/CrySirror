@@ -101,6 +101,12 @@ pub enum MovieCommand {
         play: bool,
     },
     CurrentLabel,
+    TargetLabel(String),
+    /// A nonzero AVM1 level. None unloads that level.
+    LoadLevel {
+        level: i32,
+        path: Option<VfsPath>,
+    },
     Version,
 }
 
@@ -122,10 +128,17 @@ impl InlineSwf {
     pub fn command(&mut self, cmd: MovieCommand) -> Result<()> {
         ensure!(self.response.is_none(), "Flash command already pending");
         let (tx, rx) = mpsc::sync_channel(1);
-        self.worker
-            .requests
-            .try_send(Request::Control(cmd, tx))
-            .map_err(|_| anyhow::anyhow!("Flash worker unavailable"))?;
+        // A script can query Key.isDown before the next frame is submitted.
+        // Deliver prior input before the command on the same player thread.
+        let request = Request::Control(cmd, std::mem::take(&mut self.events), tx);
+        if let Err(mpsc::TrySendError::Full(req) | mpsc::TrySendError::Disconnected(req)) =
+            self.worker.requests.try_send(request)
+        {
+            if let Request::Control(_, events, _) = req {
+                self.events = events;
+            }
+            return Err(anyhow::anyhow!("Flash worker unavailable"));
+        }
         self.response = Some(rx);
         Ok(())
     }
@@ -265,6 +278,107 @@ fn avm1_actions(cmd: &MovieCommand, version: u8) -> Result<(SwfSlice, bool)> {
     ))
 }
 
+fn action(version: u8, actions: &[ruffle_core::swf::avm1::types::Action<'_>]) -> Result<SwfSlice> {
+    use ruffle_core::swf::avm1::{types::Action, write::Writer};
+    let mut code = vec![];
+    let mut writer = Writer::new(&mut code, version);
+    for op in actions {
+        writer.write_action(op)?;
+    }
+    writer.write_action(&Action::End)?;
+    Ok(Arc::new(SwfMovie::fake_with_compressed_data(version, None, code)).into())
+}
+
+fn run_action(c: &mut UpdateContext<'_>, bytecode: SwfSlice) -> Result<()> {
+    let root = c.stage.root_clip().context("movie has no active root")?;
+    c.action_queue.queue_action(
+        root,
+        ActionType::Normal {
+            bytecode,
+            name: "embedded movie control",
+        },
+        false,
+    );
+    Player::run_actions(c);
+    Ok(())
+}
+
+pub(super) fn level_action(p: &mut Player, version: u8, level: i32, url: &str) -> Result<()> {
+    use ruffle_core::swf::{
+        SwfStr,
+        avm1::types::{Action, GetUrl},
+    };
+    let target = format!("_level{level}");
+    ensure!(url.len() <= 30000, "level URL too long");
+    let code = action(
+        version,
+        &[Action::GetUrl(GetUrl {
+            url: SwfStr::from_utf8_str(url),
+            target: SwfStr::from_utf8_str(&target),
+        })],
+    )?;
+    p.mutate_with_update_context(|c| run_action(c, code))
+}
+
+pub(super) enum TargetAction {
+    ReadLabel,
+    InitializeLevel,
+}
+
+pub(super) fn target_action(
+    p: &mut Player,
+    version: u8,
+    path: &str,
+    op: TargetAction,
+) -> Result<MovieValue> {
+    use ruffle_core::swf::{
+        SwfStr,
+        avm1::types::{Action, Push, Value},
+    };
+    ensure!(
+        path.len() <= 30000 && !path.contains('\0'),
+        "invalid clip target"
+    );
+    // Ruffle keeps Activation::resolve_target_display_object private. At
+    // f64085e the AVM1 StartDrag opcode resolves the live path and only writes
+    // the drag slot. Restore it before any frame or pointer update runs.
+    let code = action(
+        version,
+        &[
+            Action::Push(Push {
+                values: vec![
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Str(SwfStr::from_utf8_str(path)),
+                ],
+            }),
+            Action::StartDrag,
+        ],
+    )?;
+    p.mutate_with_update_context(|c| {
+        let before = c.drag_object.take();
+        let result = run_action(c, code);
+        let resolved = std::mem::replace(c.drag_object, before);
+        result?;
+        let clip = resolved.and_then(|d| d.display_object.as_movie_clip());
+        if matches!(op, TargetAction::InitializeLevel) {
+            // The loader preloads the timeline but does not run its first
+            // frame. Advance just the new level, preserving the root clock.
+            let clip = clip.context("missing loaded SWF level")?;
+            if clip.current_frame() == 0 {
+                clip.run_frame_avm1(c);
+                Player::run_actions(c);
+            }
+            return Ok(MovieValue::Undefined);
+        }
+        let label = clip
+            .and_then(|clip| clip.current_label())
+            .map(|(name, _)| name.to_utf8_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(MovieValue::String(label))
+    })
+}
+
 pub(super) fn execute(
     p: &mut Player,
     cmd: MovieCommand,
@@ -299,6 +413,10 @@ pub(super) fn execute(
             );
             return Ok(p.call_internal_interface(&name, args));
         }
+        TargetLabel(path) => {
+            ensure!(!avm2, "target paths require an AVM1 movie");
+            return target_action(p, version, &path, TargetAction::ReadLabel);
+        }
         CurrentLabel => {
             return Ok(MovieValue::String(p.mutate_with_update_context(|c| {
                 c.stage
@@ -316,19 +434,7 @@ pub(super) fn execute(
             if query {
                 QUERY.set(Some(None));
             }
-            p.mutate_with_update_context(|c| -> Result<()> {
-                let root = c.stage.root_clip().context("movie has no active root")?;
-                c.action_queue.queue_action(
-                    root,
-                    ActionType::Normal {
-                        bytecode,
-                        name: "embedded movie control",
-                    },
-                    false,
-                );
-                Player::run_actions(c);
-                Ok(())
-            })?;
+            p.mutate_with_update_context(|c| run_action(c, bytecode))?;
             if query {
                 return Ok(MovieValue::String(
                     QUERY.take().flatten().context("no AVM1 query result")?,

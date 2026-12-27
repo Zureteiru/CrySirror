@@ -286,7 +286,7 @@ fn drive(rt: &mut Rt, dt: i64, callback: Option<V>) -> Result<V> {
         let id = job.id;
         let ticket = job.ticket;
         let wake = job.wake.take();
-        let outcome = bindings::enter(rt, |vm| vm.step(id, &wake, 100_000));
+        let outcome = bindings::enter(rt, |vm| vm.step_typed(id, &wake, 100_000));
         let state = &mut rt.host_mut().scripts;
         // Callback invalidation can remove or reorder any job, including this one.
         let Some(i) = state.jobs.iter().position(|j| j.ticket == ticket) else {
@@ -309,10 +309,18 @@ fn drive(rt: &mut Rt, dt: i64, callback: Option<V>) -> Result<V> {
         let mut exit = result;
         if !suspended {
             status = 0;
-        } else if let Some(items) = exit.get("__krkr_wait").and_then(Value::as_array) {
+        } else if let Export::Table(map) = &mut exit
+            && let Some(Export::Array(items)) = map.get_mut("__krkr_wait")
+        {
             state.next_wait = state.next_wait.saturating_add(1);
             job.wait_order = state.next_wait;
-            if let Err(e) = job.wait(items, &live) {
+            let waiting = items
+                .drain(..)
+                .map(Export::into_json)
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map_err(err)
+                .and_then(|args| job.wait(&args, &live));
+            if let Err(e) = waiting {
                 state.finish_job(i);
                 state.sq.as_mut().unwrap().cancel(id).map_err(err)?;
                 rt.set_object_member(h, "__sq_status", V::Integer(0));
@@ -321,7 +329,7 @@ fn drive(rt: &mut Rt, dt: i64, callback: Option<V>) -> Result<V> {
             if job.waiting() {
                 status = 5
             }
-            exit = Value::Null;
+            exit = Export::Null;
         }
         let pending = state.drain_notifications(Some(ticket));
         if !suspended {
@@ -340,20 +348,16 @@ fn drive(rt: &mut Rt, dt: i64, callback: Option<V>) -> Result<V> {
 }
 pub(super) fn install(rt: &mut Rt, scripts: H) -> Result<()> {
     let state = &mut rt.host_mut().scripts;
-    let drain = state
+    let Export::Function(drain) = state
         .sq
         .as_mut()
         .unwrap()
-        .invoke(Callable::Source(include_str!("threads.nut")), &[], 10_000)
-        .map_err(err)?;
-    state.notifications = Some(
-        drain
-            .get("$function")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| err("Squirrel notification closure missing"))?
-            .try_into()
-            .map_err(err)?,
-    );
+        .invoke_typed(Callable::Source(include_str!("threads.nut")), &[], 10_000)
+        .map_err(err)?
+    else {
+        return Err(err("Squirrel notification closure missing"));
+    };
+    state.notifications = Some(drain);
     for name in ["forkSQ", "forkStorageSQ"] {
         rt.register_object_native(scripts, name, move |rt: &mut Rt, _, a: Vec<V>| {
             let src = Chunk::read(rt, &a, name == "forkStorageSQ")?;

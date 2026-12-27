@@ -25,6 +25,7 @@ sxd-document = "=0.3.2"
 sxd-xpath = "=0.4.2"
 scoped-tls-hkt = "=0.1.5"
 crysirror-squirrel.workspace = true
+crysirror-ruby = { workspace = true, features = ["compiler"] }
 crysirror-core.workspace = true
 crysirror-audio.workspace = true
 crysirror-effekseer.workspace = true

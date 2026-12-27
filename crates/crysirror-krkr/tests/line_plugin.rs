@@ -706,7 +706,7 @@ fn ext_original_call_macro_save_roundtrips_typed_values_and_label_rewind() {
 }
 
 #[test]
-fn native_font_class_keeps_nominal_metrics_and_reports_portable_rasterizer_mapping() {
+fn native_font_class_keeps_nominal_metrics_and_shares_rasterizer_selection() {
     let (_dir, mut runtime) = fixture(
         r#"
         if(Font.rasterizer!=frGDI)throw new Exception('original default profile');
@@ -722,11 +722,7 @@ fn native_font_class_keeps_nominal_metrics_and_reports_portable_rasterizer_mappi
     );
     runtime.tick(0, InputFrame::default()).unwrap();
     let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(
-        log.contains("portable-font-complete")
-            && log.contains("native GDI/FreeType raster pixels are not implemented"),
-        "{log}"
-    );
+    assert!(log.contains("portable-font-complete"), "{log}");
 }
 
 #[test]

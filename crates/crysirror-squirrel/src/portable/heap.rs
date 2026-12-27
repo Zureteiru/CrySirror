@@ -317,7 +317,10 @@ impl Heap {
     ) -> Result<V> {
         match self.get(o, k, root)? {
             Field(ticket) => {
-                let result = host(ticket, vec![Json::from("get"), Json::from(k.text()?)])?;
+                let result = host(
+                    ticket,
+                    vec![Export::String("get".into()), Export::String(k.text()?)],
+                )?;
                 self.argument(&result, refs, 0)
             }
             value => Ok(value),
@@ -468,35 +471,45 @@ impl Heap {
     }
 }
 impl Interpreter {
-    pub(super) fn output(&mut self, v: &V) -> Result<Json> {
+    pub(super) fn output(&mut self, v: &V) -> Result<Export> {
         self.convert(v, 0, &mut 16384, &mut (8usize << 20))
     }
-    fn convert(&mut self, v: &V, depth: u32, left: &mut usize, bytes: &mut usize) -> Result<Json> {
+    fn convert(
+        &mut self,
+        v: &V,
+        depth: u32,
+        left: &mut usize,
+        bytes: &mut usize,
+    ) -> Result<Export> {
         ensure!(depth < 48 && *left > 0, "result depth or item budget");
         *left -= 1;
+        if let Some(ticket) = self.heap.receiver(v) {
+            ensure!(
+                self.heap.receivers.get(&ticket) == Some(v),
+                "expired host receiver"
+            );
+            return Ok(Export::Receiver(ticket));
+        }
         if self.heap.callable(v) {
-            return Ok(serde_json::json!({"$function":self.save(v.clone())?}));
+            return Ok(Export::Function(self.save(v.clone())?));
         }
         Ok(match v {
-            Null => Json::Null,
-            B(b) => Json::from(*b),
-            I(i) => Json::from(*i),
-            F(f) => Json::from(*f),
+            Null => Export::Null,
+            B(b) => Export::Bool(*b),
+            I(i) => Export::Integer(*i),
+            F(f) => Export::Float(*f),
             S(s) => {
                 *bytes = bytes.checked_sub(s.len()).context("result bytes")?;
-                Json::from(s.as_ref())
-            }
-            Obj(_) if self.heap.receiver(v).is_some() => {
-                bail!("nested host object cannot be serialized")
+                Export::String(s.to_string())
             }
             Obj(_) => match self.heap.obj(v)?.clone() {
-                Object::List(a) => Json::Array(
+                Object::List(a) => Export::Array(
                     a.iter()
                         .map(|v| self.convert(&self.heap.unbox(v), depth + 1, left, bytes))
                         .collect::<Result<_>>()?,
                 ),
                 Object::Map { items, .. } => {
-                    let mut map = serde_json::Map::new();
+                    let mut map = std::collections::BTreeMap::new();
                     for (k, v) in items {
                         let key = k.text()?;
                         *bytes = bytes.checked_sub(key.len()).context("result bytes")?;
@@ -505,7 +518,7 @@ impl Interpreter {
                             self.convert(&self.heap.unbox(&v), depth + 1, left, bytes)?,
                         );
                     }
-                    Json::Object(map)
+                    Export::Table(map)
                 }
                 _ => bail!("invalid guest result"),
             },

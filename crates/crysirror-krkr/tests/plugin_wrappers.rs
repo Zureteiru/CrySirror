@@ -321,14 +321,21 @@ fn launcher_draw_device_and_compat_plugins_report_their_profiles() {
 
 #[test]
 fn http_request_reaches_only_authorized_origins() {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Write as _};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming().take(3) {
             let mut stream = stream.unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            let mut lines = BufReader::new(&stream).lines();
+            let first = lines.next().unwrap().unwrap();
+            assert!(matches!(first.split_once(" HTTP/").unwrap().0,
+                "GET /sync" | "GET /async" | "PATCH /hello"));
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
             let body = "こんにちは";
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-Test: yes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
@@ -381,7 +388,10 @@ fn http_request_reaches_only_authorized_origins() {
                 global.denied.open("GET", "http://127.0.0.2:{port}/");
                 global.denied.send();
             }};
-            ok.open("GET", "http://127.0.0.1:{port}/hello");
+            var badMethod=false;
+            try {{ ok.open("bad method","http://127.0.0.1:{port}/hello"); }} catch(e) {{ badMethod=true; }}
+            if(!badMethod) throw "invalid method accepted";
+            ok.open("patch", "http://127.0.0.1:{port}/hello");
             ok.send();
         "#
         ),
@@ -1230,7 +1240,14 @@ fn clipboard_snapshots_structured_values_and_layer_pixels_without_a_presenter() 
 #[ignore = "needs a wgpu offscreen adapter"]
 fn flash_player_draws_authored_swf_and_releases_the_session() {
     // FWS v7, 16x16 stage, 24 fps, one frame with an opaque red background.
-    let swf = vec![70,87,83,7,27,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0,64,0,0,0];
+    let mut swf = vec![70,87,83,7,0,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0];
+    // AVM1 frame action: xHeld = Key.isDown(88).
+    let action = b"\x96\x16\0\0xHeld\0\x07\x58\0\0\0\x07\x01\0\0\0\0Key\0\x1c\x96\x08\0\0isDown\0\x52\x1d\0";
+    swf.extend_from_slice(&((12u16 << 6) | action.len() as u16).to_le_bytes());
+    swf.extend_from_slice(action);
+    swf.extend_from_slice(&[64,0,0,0]);
+    let size = swf.len() as u32;
+    swf[4..8].copy_from_slice(&size.to_le_bytes());
     run(&[("startup.tjs",br#"
         Plugins.link("flashPlayer.dll");
         Plugins.link("krflash.dll");
@@ -1241,8 +1258,18 @@ fn flash_player_draws_authored_swf_and_releases_the_session() {
         var p=new FlashPlayer(16,16);
         var w=new Window(),l=new Layer(w,null);
         l.setImageSize(16,16);
+        if(p.doKeyDown(88))throw "key without movie";
         if(p.initMovie("missing.swf"))throw "missing";
         if(!p.initMovie("test.swf") || p.readyState!=4 || p.totalFrames!=1)throw "init";
+        p.doKeyDown(88);p.tCallFrame("/",0);
+        if(p.getVariable("xHeld")!="true")throw "AVM1 key down "+p.getVariable("xHeld");
+        p.doKeyUp(88);p.tCallFrame("/",0);
+        if(p.getVariable("xHeld")!="false")throw "AVM1 key up "+p.getVariable("xHeld");
+        var keys=[88,90,48,57,96,111,112,135,163,186,222];
+        for(var i=0;i<keys.count;i++) {
+            if(!p.doKeyDown(keys[i])||!p.doKeyUp(keys[i])) throw "virtual key "+keys[i];
+        }
+        if(p.doKeyDown(-1)||p.doKeyUp(321))throw "invalid key";
         p.stop();p.draw(l);
         if(p.isPlaying()||l.getMainPixel(2,2)!=0xff0000)throw "frame";
         overlay.stop();overlay.close();
@@ -2144,6 +2171,18 @@ fn gpu_canvas_hosts_mesh_plugins_and_effects() {
 }
 
 #[test]
+fn squirrel_nested_receivers_preserve_identity() {
+    run(
+        &[
+            ("startup.tjs", include_bytes!("fixtures/squirrel_nested.tjs").to_vec()),
+            ("nested.nut", include_bytes!("fixtures/nested.nut").to_vec()),
+        ],
+        json!({}),
+        "SQ-nested-ok",
+    );
+}
+
+#[test]
 fn squirrel_context_constructs_tjs_class_and_overrides_callback(){
     run(&[("startup.tjs",br#"
         Plugins.link("squirrel.dll");
@@ -2188,4 +2227,49 @@ fn core_flash_avm1_controls(){
     // Authored FWS v7, one labelled frame on a 16x16 stage.
     let swf=vec![70,87,83,7,35,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0,198,10,105,110,116,114,111,0,64,0,0,0];
     run(&[("startup.tjs",include_bytes!("fixtures/flash_behavior.tjs").to_vec()),("test.swf",swf)],json!({}),"classic-ok");
+}
+
+#[cfg(all(feature="flash",not(any(target_arch="wasm32",target_os="vita",target_os="horizon"))))]
+#[test]
+#[ignore = "needs an offscreen Flash renderer"]
+fn flash_player_levels_and_nested_labels() {
+    fn tag(data: &mut Vec<u8>, id: u16, payload: &[u8]) {
+        assert!(payload.len() < 63);
+        data.extend(((id << 6) | payload.len() as u16).to_le_bytes());
+        data.extend(payload);
+    }
+    fn finish(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes.extend([64, 0, 0, 0]); // ShowFrame and End
+        let size = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+    fn overlay(label: &[u8], rgb: [u8; 3]) -> Vec<u8> {
+        let mut swf = square_swf();
+        swf[16] = 1;
+        swf.drain(18..23); // transparent outside the square
+        let i = swf.windows(7).position(|p| p == [1, 0, 0, 255, 0, 0, 16]).unwrap();
+        swf[i + 2..i + 5].copy_from_slice(&rgb);
+        swf.truncate(swf.len() - 8);
+        tag(&mut swf, 43, label);
+        finish(swf)
+    }
+    // A two-frame DefineSprite named panel on a labelled red stage.
+    let mut root = vec![70,87,83,7,0,0,0,0,80,0,160,0,10,0,0,24,1,0,67,2,255,0,0];
+    let mut panel = vec![1,0,2,0];
+    for label in [b"idle\0".as_slice(), b"pressed\0"] {
+        tag(&mut panel, 43, label);
+        tag(&mut panel, 1, &[]);
+    }
+    tag(&mut panel, 0, &[]);
+    tag(&mut root, 39, &panel);
+    tag(&mut root, 26, b"\x22\x01\0\x01\0panel\0");
+    tag(&mut root, 43, b"base\0");
+    run(&[
+        ("startup.tjs", include_bytes!("fixtures/flash_levels.tjs").to_vec()),
+        ("root.swf", finish(root)),
+        ("broken.swf", b"bad".to_vec()),
+        ("green.swf", overlay(b"green\0", [0,255,0])),
+        ("blue.swf", overlay(b"blue\0", [0,0,255])),
+    ], json!({}), "levels-ok");
 }

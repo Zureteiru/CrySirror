@@ -32,8 +32,10 @@ draw hooks without widget factories. Child windows support local input coordinat
 mouse capture and transparent forwarding.
 
 Flash controls use a Ruffle worker. On Vita and Switch a software renderer handles 2D drawing. Stage3D, Pixel Bender and bitmap cache filters are unavailable there. AVM1 targeting requires an AVM1
-movie. Loading additional SWF levels, querying nested current labels and
-hosting ActiveX browser or profiling services are unsupported. Layer pixel
+movie. FlashPlayer can load, replace and unload local AVM1 levels and read
+labels on nested clips. Additional levels share a 32 MiB uncompressed SWF
+budget with a maximum of 32 active levels. ActiveX browser hosting and
+profiling services are unsupported. Layer pixel
 tickets refer to client-owned Blob views and cannot serve as OS pointers.
 
 WIN32Dialog routes Help and F1 to the owner while keeping the modal call suspended. Lists expose visible
@@ -46,10 +48,21 @@ Custom serializers, elapsed time and collision world references do not round-tri
 Native GUI controls, additional mesh formats and independent UV sets remain unavailable. Magick++ drawing
 uses the shared canvas. Tray callbacks use the notification inside the
 game window. VBScript uses local dispatch and a bounded interpreter.
-The Rust Squirrel VM supports source, 2.2.4 and 3.2 closures, UTF-16 indexing and direct TJS class instances. SQLite-format images use the Rust Turso pager. GLSL translation
+The Rust Squirrel VM supports source, 2.2.4 and 3.2 closures, UTF-16 indexing and live TJS instances nested in arrays and tables. SQLite-format images use the Rust Turso pager. GLSL translation
 uses Naga on all hosts. WebP uses Rust codecs with approximate preprocessing,
 image hints and rate control. Multi-track audio applies the filter chain
 independently to each stereo stem before gain changes.
+
+Two Windows plug-in compatibility gaps remain in the [native API](../../native-api/krkr.md).
+
+- **WSH** — `Scripts.execWSH` and `Scripts.execStorageWSH` use built-in
+  JScript and VBScript support. RubyScript support is partial and PerlScript
+  supports scalar expressions and TJS calls. `Scripts.addProgId` maps aliases
+  to these engines. It cannot load external Windows scripting engines.
+- **WIN32OLE / ActiveX** — `WIN32OLE` supports selected ProgIDs through
+  portable implementations. It cannot instantiate arbitrary external COM
+  objects or host native ActiveX controls. Calls to `get`, `set` and `invoke`
+  on an unbound object fail.
 
 Known gaps include SWF playback on hosts without the Flash feature. The gameswf `drawSWF` scales the
 stage-sized frame instead of rendering vectors at the layer size; scroll, scanline and zoom-fade subtree
@@ -79,7 +92,7 @@ late publication of live DSP ramps, unsupported ICC colour spaces, approximate w
 presets and smart filters, unsupported Liquify grid formats, missing displacement maps,
 legacy Illustrator text and graphics state transforms,
 PDF fonts without embedded glyphs,
-nested Squirrel host-object serialization, extensions outside the supported VM and delegate set, export of mutable captures to Squirrel 2.2.4, additional OLE classes,
+extensions outside the supported Squirrel VM and delegate set, export of mutable captures to Squirrel 2.2.4, additional OLE classes,
 Steam and DMM online services, OS-level secondary windows, system menu handles,
 private Win32 control procedures, native item image lists and direct device-context drawing. Named custom buttons and toggles share the host UI and support owner draw, focus, pointer and keyboard activation. Modeless dialogs and tab children share the game canvas. Owner drawing uses the retained bitmap sampler.
 The V8 debugger hooks return immediately under Boa. Gamepad vibration is available

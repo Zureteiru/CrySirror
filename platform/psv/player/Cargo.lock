@@ -2379,6 +2379,7 @@ dependencies = [
  "crysirror-puppet-live2d",
  "crysirror-resource",
  "crysirror-richtext",
+ "crysirror-ruby",
  "crysirror-runtime",
  "crysirror-scene",
  "crysirror-shaders",

@@ -256,6 +256,42 @@ Debug.message("classic-ok");"##)
 }
 
 #[test]
+fn wsh_jscript_storage_and_inline_share_the_same_context() {
+    run_files(
+        r#"
+        Plugins.link("wsh.dll");
+        var testValue = 6;
+        Scripts.execWSH("var factor = 7;", "JScript");
+        if (Scripts.execStorageWSH("scale.JS") != 42 || testValue != 42) throw "JS storage";
+        Scripts.addProgId("calc", "JScript");
+        if (Scripts.execStorageWSH("read.calc") != 43) throw "JS alias";
+        if (Scripts.execStorageWSH("read.calc", "js") != 44) throw "explicit JS";
+        if (Scripts.execWSH("kirikiri.testValue", "JScript") != 44) throw "JS global";
+        Debug.message("classic-ok");
+        "#,
+        |assets| {
+            std::fs::write(assets.join("scale.JS"), "kirikiri.testValue *= factor;").unwrap();
+            std::fs::write(assets.join("read.calc"), "++kirikiri.testValue;").unwrap();
+        },
+    );
+}
+
+#[test]
+fn wsh_ruby_storage_and_global_dispatch() {
+    run_files(r#"
+Plugins.link("wsh.dll");
+var testValue=9;
+function twice(v) { return v*2; }
+Scripts.execStorageWSH("test.rb");
+if(testValue!=18)throw "ruby global";
+if(Scripts.execWSH("$n += 1; kirikiri.testValue + $n", "RubyScript")!=22)throw "ruby persistence";
+Scripts.addProgId("custom","RubyScript");
+if(Scripts.execWSH("6 * 7","custom")!=42)throw "ruby alias";
+Debug.message("classic-ok");"#,
+        |assets| std::fs::write(assets.join("test.rb"), "$n = 3; $kirikiri.testValue = kirikiri.twice(kirikiri.testValue)").unwrap());
+}
+
+#[test]
 fn wsh_vbs_storage_shared_environment() {
     run_files(
         r#"
@@ -1343,4 +1379,30 @@ fn pocket_layer_bytecode_worker_and_pointer() {
         host.onMouseUp(23,33,0,0);
         Debug.message("classic-ok");
     "#), |assets| std::fs::write(assets.join("app.pkb"), bytes).unwrap());
+}
+
+#[test]
+fn wsh_perl_storage_and_global_dispatch() {
+    run_files(r#"
+        Plugins.link("wsh.dll");
+        var testValue=8;
+        function twice(v) {return v*2;}
+        Scripts.execStorageWSH("test.pls");
+        if(testValue!=22)throw "PerlScript global "+testValue;
+        if(Scripts.execWSH("$n += 2; $n * 2", "PerlScript")!=10) throw "PerlScript state";
+        Scripts.addProgId("calc","PerlScript");
+        if(Scripts.execWSH("my $a=6; $a * 7", "calc")!=42)throw "perl alias";
+        var bad=false;
+        try { Scripts.execWSH("my @x;", "pl"); } catch(e) { bad=true; }
+        if(!bad)throw "unsupported PerlScript syntax";
+        if(Scripts.execWSH('my $x = "n=$n"; $x . "!"', "pl")!="n=5!")throw "perl interpolation";
+        if(Scripts.execWSH("$x", "pl")!==void)throw "lexical variable escaped";
+        bad=false;
+        try { Scripts.execWSH("$n / 0", "pls"); } catch(e) { bad=true; }
+        if(!bad||Scripts.execWSH("$n", "pl")!=5)throw "PerlScript error recovery";
+        Debug.message("classic-ok");
+    "#, |assets| {
+        std::fs::write(assets.join("test.pls"),
+            "our $n = 3; $kirikiri->{testValue} = $kirikiri->twice($kirikiri->testValue + $n);").unwrap();
+    });
 }

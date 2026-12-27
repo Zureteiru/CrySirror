@@ -4,7 +4,11 @@ Mode: `integrated`. The standalone adapter and embedded player were extracted
 from `crysirror-bgi-integrated`. Ruffle owns SWF execution and offscreen
 rendering. The engine owns scoped storage, presentation, input and PCM output.
 The embedding client owns its worker and admits one outstanding frame at a time.
-The embedded navigator only accepts the scoped companion FLV of a .flv.swf movie.
+The embedded navigator admits the scoped companion FLV of a .flv.swf movie.
+For controlled AVM1 playback, each explicit `LoadLevel` command also admits
+one validated SWF from the client's asset mount for one loader request. The
+new level shares the existing stage and clock. `TargetLabel` resolves a live
+clip path. Both operations stay on the worker.
 
 `InlineSwf::start_with` takes `InlineOptions`: `transparent` renders without
 the stage background so the host composites the frame over its own pixels,

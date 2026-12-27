@@ -2,6 +2,8 @@
 //! krkr2_extra_plugin a2b1f666, javascript and squirrel Main.cpp.
 //! Contexts live on their TJS owner, never in global/static VM slots.
 mod bindings;
+pub(crate) mod ruby;
+pub(crate) mod perl;
 mod sq_classes;
 pub(crate) use bindings::tick;
 mod exports;
@@ -10,7 +12,7 @@ pub(crate) mod vbs;
 mod threads;
 use crate::natives::Rt;
 use boa_engine::{Context, JsString, JsValue, Source, object::JsObject};
-use crysirror_squirrel::{Callable, Interpreter};
+use crysirror_squirrel::{Callable, Export, Interpreter};
 use crysirror_tjs2::{
     Result, TjsError,
     runtime::{ObjectHandle as H, Variant as V},
@@ -21,6 +23,9 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) vb: vbs::State,
+    ruby: ruby::State,
+    perl: BTreeMap<String, V>,
+    perl_running: bool,
     js: Option<Context>,
     exports: exports::Exports,
     callbacks: BTreeMap<usize, (JsObject, Option<JsObject>)>,
@@ -87,11 +92,14 @@ fn err(e: impl std::fmt::Display) -> TjsError {
     TjsError::runtime(e.to_string())
 }
 fn args(rt: &Rt, a: &[V]) -> Result<Vec<Value>> {
+    data_args(rt, a, false)
+}
+fn data_args(rt: &Rt, a: &[V], sq_text: bool) -> Result<Vec<Value>> {
     if a.len() > 64 {
         return Err(err("script argument limit"));
     }
     let mut count = 0;
-    fn value(rt: &Rt, v: &V, depth: u32, count: &mut usize) -> Result<Value> {
+    fn value(rt: &Rt, v: &V, depth: u32, count: &mut usize, sq_text: bool) -> Result<Value> {
         *count += 1;
         if depth >= 16 || *count > 16384 {
             return Err(err("script argument size or nesting limit"));
@@ -112,42 +120,54 @@ fn args(rt: &Rt, a: &[V]) -> Result<Vec<Value>> {
                     Value::Array(
                         items
                             .iter()
-                            .map(|x| value(rt, x, depth + 1, count))
+                            .map(|x| value(rt, x, depth + 1, count, sq_text))
                             .collect::<Result<_>>()?,
                     )
                 } else {
                     let mut map = serde_json::Map::new();
+                    // saveSQ snapshots the public data of a TJS instance. Neither
+                    // the bridge methods nor property accessors are stored data.
+                    let receiver = sq_text && rt.host().scripts.sq_receivers.contains_key(&h.0);
                     for (k, x) in rt.object_members(h) {
-                        map.insert(k, value(rt, &x, depth + 1, count)?);
+                        if receiver && (rt.variant_is_property(&x)
+                            || x.object_handle().is_some_and(|f| rt.object_is_callable(f)))
+                        {
+                            continue;
+                        }
+                        map.insert(k, value(rt, &x, depth + 1, count, sq_text)?);
                     }
                     Value::Object(map)
                 }
             }
         })
     }
-    a.iter().map(|v| value(rt, v, 0, &mut count)).collect()
+    a.iter().map(|v| value(rt, v, 0, &mut count, sq_text)).collect()
 }
-fn sq_value(rt: &mut Rt, v: Value) -> Result<V> {
+fn sq_value(rt: &mut Rt, v: Export) -> Result<V> {
     Ok(match v {
-        Value::Null => V::Null,
-        Value::Bool(b) => V::Integer(b.into()),
-        Value::Number(n) => n
-            .as_i64()
-            .map_or_else(|| V::Real(n.as_f64().unwrap_or_default()), V::Integer),
-        Value::String(s) => V::String(s),
-        Value::Array(items) => {
+        Export::Null => V::Null,
+        Export::Bool(b) => V::Integer(b.into()),
+        Export::Integer(i) => V::Integer(i),
+        Export::Float(n) => V::Real(n),
+        Export::String(s) => V::String(s),
+        Export::Function(id) => sq_function(rt, id),
+        Export::Receiver(ticket) => {
+            let state = &rt.host().scripts;
+            state.sq_exports.get(&ticket)
+                .filter(|v| v.object_handle().is_some_and(|h| {
+                    rt.object_valid(h) && state.sq_receivers.get(&h.0) == Some(&ticket)
+                }))
+                .cloned()
+                .ok_or_else(|| err("expired Squirrel receiver"))?
+        }
+        Export::Array(items) => {
             let a = items
                 .into_iter()
                 .map(|v| sq_value(rt, v))
                 .collect::<Result<_>>()?;
             V::Object(rt.alloc_array_object(a))
         }
-        Value::Object(map) => {
-            if map.len() == 1
-                && let Some(id) = map.get("$function").and_then(Value::as_u64)
-            {
-                return Ok(sq_function(rt, id.try_into().map_err(err)?));
-            }
+        Export::Table(map) => {
             let h = rt.alloc_dictionary_object();
             for (k, v) in map {
                 let v = sq_value(rt, v)?;
@@ -159,14 +179,9 @@ fn sq_value(rt: &mut Rt, v: Value) -> Result<V> {
 }
 fn sq_invoke(rt: &mut Rt, target: Callable<'_>, a: &[V]) -> Result<V> {
     let (params, _) = bindings::arguments(rt, a, false)?;
-    let value = bindings::enter(rt, |vm| vm.invoke_export(target, &params, 1_000_000,
-        |ticket|Ok(sq_classes::Export::Instance(ticket))));
+    let value = bindings::enter(rt, |vm| vm.invoke_typed(target, &params, 1_000_000));
     rt.host_mut().scripts.drain_notifications(None)?;
-    match value.map_err(err)? {
-        sq_classes::Export::Data(data)=>sq_value(rt,data),
-        sq_classes::Export::Instance(ticket)=>rt.host().scripts.sq_exports.get(&ticket)
-            .cloned().ok_or_else(||err("expired Squirrel receiver")),
-    }
+    sq_value(rt, value.map_err(err)?)
 }
 fn sq_function(rt: &mut Rt, id: u32) -> V {
     let h = rt.alloc_native_function(move |rt: &mut Rt, _, a: Vec<V>| {
@@ -209,7 +224,7 @@ pub(crate) fn squirrel(rt: &mut Rt) -> Result<()> {
         .global_member("Scripts")
         .object_handle()
         .ok_or_else(|| err("Scripts missing"))?;
-    let mut vm = Interpreter::with_bindings(bindings::dispatch).map_err(err)?.with_utf16_strings();
+    let mut vm = Interpreter::with_exports(bindings::dispatch).map_err(err)?.with_utf16_strings();
     vm.bind("createTJSClass", crysirror_squirrel::Argument::Host(0)).map_err(err)?;
     vm.bind("tjsNull", crysirror_squirrel::Argument::Owned(Value::Null)).map_err(err)?;
     rt.host_mut().scripts.sq = Some(vm);

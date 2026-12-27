@@ -2,13 +2,37 @@
 //! Explicit host-authorized HTTP operations, separate from asset path reads.
 use crate::{Result, state::ClientId};
 use alloc::{string::String, vec::Vec};
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
     Post,
     Put,
     Delete,
     Head,
+    /// An HTTP extension verb. The transport validates it again before sending.
+    Extension(String),
+}
+
+impl core::str::FromStr for HttpMethod {
+    type Err = crate::Error;
+
+    fn from_str(method: &str) -> Result<Self> {
+        // RFC 9110 method = token. Do not accept separators, control bytes or
+        // non-ASCII input, or copy a bad request line into the diagnostic.
+        if method.is_empty() || !method.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)
+        }) {
+            return Err(crate::Error::Unsupported("invalid HTTP method token"));
+        }
+        Ok(match method {
+            "GET" => Self::Get,
+            "POST" => Self::Post,
+            "PUT" => Self::Put,
+            "DELETE" => Self::Delete,
+            "HEAD" => Self::Head,
+            other => Self::Extension(other.into()),
+        })
+    }
 }
 /// Request admission is limited to an exact origin granted by the host owner.
 /// Bodies and URL query strings must not be copied to diagnostics.

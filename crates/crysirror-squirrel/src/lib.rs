@@ -31,7 +31,9 @@ pub enum Callable<'a> {
     Closure(u32),
 }
 
+mod export;
 mod portable;
+pub use export::Export;
 pub use portable::Interpreter;
 
 // The pinned compiler is only used as an independent ABI oracle in tests.
@@ -93,6 +95,48 @@ mod tests {
             .unwrap(),
             json!(42)
         );
+    }
+    #[test]
+    fn nested_receiver_exports_are_session_bound() {
+        let mut vm = Interpreter::with_exports(|id, args| {
+            Ok(match id {
+                0 => Argument::Class {
+                    constructor: 1,
+                    helpers: vec![],
+                },
+                1 => Argument::Instance {
+                    ticket: 2,
+                    fields: vec![],
+                },
+                3 => {
+                    assert_eq!(args, [Export::Array(vec![Export::Receiver(2)])]);
+                    Argument::Receiver(2)
+                }
+                _ => panic!(),
+            })
+        })
+        .unwrap();
+        vm.bind("makeClass", Argument::Host(0)).unwrap();
+        vm.bind("unwrap", Argument::Host(3)).unwrap();
+        let script = "local C=makeClass(); obj <- C(); return {items=[obj,unwrap([obj])]};";
+        let result = vm
+            .invoke_typed(Callable::Source(script), &[], 10000)
+            .unwrap();
+        let Export::Table(ref items) = result else {
+            panic!()
+        };
+        assert_eq!(items["items"], Export::Array(vec![Export::Receiver(2); 2]));
+        assert!(result.into_json().is_err());
+        let job = vm.fork("return [obj];", &[]).unwrap();
+        assert_eq!(
+            vm.step_typed(job, &Value::Null, 10000).unwrap(),
+            (false, Export::Array(vec![Export::Receiver(2)]))
+        );
+        vm.release_receiver(2);
+        let error = vm
+            .invoke_typed(Callable::Source("return [obj];"), &[], 10000)
+            .unwrap_err();
+        assert!(error.to_string().contains("expired host receiver"));
     }
     #[test]
     fn win32_string_units() {

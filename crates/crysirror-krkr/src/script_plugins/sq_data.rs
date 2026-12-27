@@ -51,7 +51,8 @@ pub(super) fn install(rt: &mut Rt, h: H) {
             } else {
                 String::new()
             };
-            literal(&args(rt, std::slice::from_ref(obj))?[0], nl, &mut text)?;
+            let data = data_args(rt, std::slice::from_ref(obj), true)?;
+            literal(&data[0], nl, &mut text)?;
             if !save {
                 return Ok(V::String(text));
             }
