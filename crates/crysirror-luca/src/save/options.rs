@@ -211,6 +211,13 @@ fn current(storage: &dyn ClientStorage) -> Result<Option<(String, Arc<[u8]>)>> {
 }
 
 impl Profile {
+    // 0x8FA70 stores +192 after the two bytes following window alpha.
+    pub(crate) fn vibration(&self) -> u8 {
+        self.original
+            .as_ref()
+            .map_or(2, |(_, bytes)| bytes[BODY + CONTROLS + 18])
+    }
+
     // The character panel edits the five root controls only. Child
     // values in imported files still contribute to their voices.
     pub(crate) fn child_gains(&self) -> Result<[f32; 22]> {

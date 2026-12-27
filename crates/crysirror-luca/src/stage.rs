@@ -5,12 +5,15 @@ mod arc;
 mod curve;
 mod effects;
 mod noise;
+mod plane;
 mod prepare;
-pub(crate) use prepare::{localized_id, picture, read_cz};
+pub(crate) use prepare::{Bitmap, Preloads, localized_id, picture, read_cz};
 mod quake;
 mod repeat;
 pub(crate) mod restore;
 mod sequence;
+mod shake;
+mod slots;
 mod storm;
 use crate::{
     movie::MovieLayer,
@@ -46,6 +49,12 @@ impl Address {
     }
     fn id(self) -> u32 {
         0x4c55_0000 + u32::from(self.0)
+    }
+    // The signed priority is below the group in the native sort key
+    // (0x136897). Preserve the slot as the tie breaker.
+    fn draw_order(self, priority: i16) -> [i32; 2] {
+        let [group, slot] = self.order();
+        [group.into(), i32::from(priority) * 10 + i32::from(slot)]
     }
     fn order(self) -> [u8; 2] {
         [self.0 / 10, self.0 % 10]
@@ -167,6 +176,7 @@ pub struct Stage {
     now: u64,
     pub(crate) fast_forward: bool,
     quake: Option<quake::Quake>,
+    caption_quake: Option<quake::Quake>,
     zoom: Option<quake::Zoom>,
     queued_quake: Option<quake::Quake>,
     soft_filter: bool,
@@ -174,11 +184,14 @@ pub struct Stage {
     curves: BTreeMap<u8, String>,
     arcs: BTreeMap<Address, arc::ArcMotion>,
     queued_arcs: BTreeMap<Address, arc::ArcMotion>,
+    shakes: BTreeMap<Address, shake::Active>,
+    queued_shakes: BTreeMap<Address, shake::Shake>,
     blinds: Option<String>,
     wipe: Option<String>,
     live: BTreeMap<Address, Picture>,
     // None is a queued INIT. Old pictures remain resident until DRAW.
     changes: BTreeMap<Address, Option<Picture>>,
+    secondary: BTreeMap<Address, [f32; 2]>,
     tracks: BTreeMap<(Address, Property), Change>,
     motions: BTreeMap<(Address, Property), Motion>,
     pending: Option<(Event, Gate)>,
@@ -202,6 +215,7 @@ impl Stage {
             now: 0,
             fast_forward: false,
             quake: None,
+            caption_quake: None,
             zoom: None,
             queued_quake: None,
             soft_filter: false,
@@ -209,10 +223,13 @@ impl Stage {
             curves: Default::default(),
             arcs: Default::default(),
             queued_arcs: Default::default(),
+            shakes: Default::default(),
+            queued_shakes: Default::default(),
             blinds: None,
             wipe: None,
             live: BTreeMap::new(),
             changes: BTreeMap::new(),
+            secondary: BTreeMap::new(),
             tracks: BTreeMap::new(),
             motions: BTreeMap::new(),
             pending: None,
@@ -257,8 +274,10 @@ impl Stage {
         if let Some(Some(old)) = self.changes.insert(address, picture) {
             old.release(host, self.client)?;
         }
+        self.secondary.remove(&address);
         self.effects.reset(address, loading);
         self.queued_arcs.remove(&address);
+        self.queued_shakes.remove(&address);
         self.tracks.retain(|(a, _), _| *a != address);
         Ok(())
     }
@@ -294,6 +313,7 @@ impl Stage {
                 if !self.motions.is_empty()
                     || self.plane_active()
                     || self.effects.playing()
+                    || self.shakes.values().any(|s| s.track.finite())
                     || !self.arcs.is_empty()
                 {
                     return Ok(());
@@ -379,6 +399,12 @@ impl Stage {
         };
         let gate =
             match payload {
+                Payload::Secondary(address, xy) => {
+                    if let Some(address) = address {
+                        self.move_secondary(host, address, xy)?;
+                    }
+                    Gate::Ready
+                }
                 Payload::Sequence(address, plane, frames) => {
                     let seq = frames.publish(host, self.client, address)?;
                     self.queue(
@@ -539,6 +565,27 @@ impl Stage {
                     );
                     Gate::Ready
                 }
+                Payload::Plane(address, op) => {
+                    let index = address.0 - 80;
+                    if let plane::Control::Size([w, h]) = op {
+                        let [w, h] = [w, h].map(|v| position(f32::from(v)) as u16);
+                        let mut pic = Picture::screen(index, [0, 0, w, h], 0., 0.);
+                        pic.rect = [0., 0., f32::from(w), f32::from(h)];
+                        self.queue(host, address, Some(pic))?;
+                    } else if !self
+                        .changes
+                        .get(&address)
+                        .map_or_else(|| self.live.contains_key(&address), Option::is_some)
+                    {
+                        self.queue(
+                            host,
+                            address,
+                            Some(Picture::screen(index, [0, 0, 1920, 1080], 0., 0.)),
+                        )?;
+                    }
+                    self.effects.plane_control(address, op)?;
+                    Gate::Ready
+                }
                 Payload::Scissor(address, clip) => {
                     self.queue(
                         host,
@@ -605,6 +652,38 @@ impl Stage {
                     picture.rect[3] = f32::from(height);
                     Gate::Ready
                 }
+                Payload::Shake(op, args) => {
+                    let (a, track) = shake::Shake::parse(op, &args, vm)?;
+                    if vm.lb_en() && a.0 >= 80 {
+                        // A Win32 screen addresses the complete layer group.
+                        // Apply the same list to each present child.
+                        for i in 0..10 {
+                            let target = Address(10 * (a.0 - 80) + i);
+                            if self
+                                .changes
+                                .get(&target)
+                                .map_or_else(|| self.live.contains_key(&target), Option::is_some)
+                            {
+                                self.queued_shakes.insert(target, track.clone());
+                            }
+                        }
+                    } else {
+                        self.queued_shakes.insert(a, track);
+                    }
+                    Gate::Ready
+                }
+                Payload::SkipMove(a) => {
+                    self.skip_move(host, a)?;
+                    Gate::Ready
+                }
+                Payload::SplineEnd(a, id) => {
+                    self.spline_end(host, a, vm.tables.spline_end(id)?)?;
+                    Gate::Ready
+                }
+                Payload::Swap(a, b) => {
+                    self.swap(host, a, b)?;
+                    Gate::Ready
+                }
                 Payload::ClearDelay(a) => {
                     ensure!(
                         self.changes.get(&a).is_some_and(Option::is_some)
@@ -623,6 +702,24 @@ impl Stage {
                     self.effects.stage(effects::Effect::Curve(a, id), vm)?;
                     Gate::Ready
                 }
+                Payload::Display(group, index, visible) => {
+                    // 0x198930 updates occupied slots only on a group broadcast.
+                    for i in 0..10 {
+                        if (0..10).contains(&index) && i != index {
+                            continue;
+                        }
+                        let a = Address::new(group, i)?;
+                        if self
+                            .changes
+                            .get(&a)
+                            .map_or_else(|| self.live.contains_key(&a), Option::is_some)
+                        {
+                            self.effects
+                                .stage(effects::Effect::Display(a, visible), vm)?;
+                        }
+                    }
+                    Gate::Ready
+                }
                 Payload::Effect(effect) => {
                     self.effects.stage(effect, vm)?;
                     Gate::Ready
@@ -631,6 +728,10 @@ impl Stage {
                     if !self.fast_forward {
                         self.start_zoom(host, zoom)?;
                     }
+                    Gate::Ready
+                }
+                Payload::SgQuake(target, quake) => {
+                    self.start_sg(host, target, quake)?;
                     Gate::Ready
                 }
                 Payload::Quake(quake) => {
@@ -703,7 +804,7 @@ impl Stage {
                     Gate::Ready
                 }
                 Payload::Command(command) => {
-                    self.command(host, command)?;
+                    self.command(host, command, vm.lb_en())?;
                     Gate::Ready
                 }
                 Payload::Wait(frames) => {
@@ -720,8 +821,13 @@ impl Stage {
         self.poll(vm, host, now_ms)
     }
 
-    fn command(&mut self, host: &mut dyn HostServices, command: Scene) -> Result<()> {
+    fn command(&mut self, host: &mut dyn HostServices, command: Scene, lb_en: bool) -> Result<()> {
         match command {
+            // 0x48E320 allows a negative group to initialize screen zero.
+            Scene::Init {
+                group: -1,
+                index: 0,
+            } if lb_en => self.queue(host, Address::screen(0), None)?,
             Scene::Init {
                 group: -1,
                 index: index @ 1..=3,
@@ -874,9 +980,83 @@ impl Stage {
     }
 
     // Both WAIT and MESSAGE commit deferred changes without an explicit DRAW.
+    // 0x48E8A0 stores an independent offset. Mode and duration are read
+    // but do not schedule a second pan. Resolve inherited axes at MOVE2.
+    fn move_secondary(
+        &mut self,
+        host: &mut dyn HostServices,
+        a: Address,
+        xy: [i16; 2],
+    ) -> Result<()> {
+        let picture = self
+            .changes
+            .get(&a)
+            .map_or_else(|| self.live.get(&a), Option::as_ref);
+        let Some(picture) = picture else {
+            return Ok(());
+        };
+        let pending = self
+            .changes
+            .get(&a)
+            .is_some_and(|p| p.as_ref().is_some_and(|p| !p.update));
+        let layer = if pending {
+            None
+        } else {
+            Some(serde_json::from_slice::<crysirror_scene::layer::LayerSpec>(
+                &host.query_engine(self.client, EngineQuery::Layer(a.id()))?,
+            )?)
+        };
+        let mut offset = [0.; 2];
+        for (axis, property) in [Property::X, Property::Y].into_iter().enumerate() {
+            let coordinate = if xy[axis] == i16::MIN {
+                let value = self
+                    .tracks
+                    .get(&(a, property))
+                    .and_then(|c| c.target.map(|v| v.0).or(c.initial))
+                    .or_else(|| {
+                        self.motions
+                            .get(&(a, property))
+                            .filter(|_| !pending)
+                            .map(|m| m.target)
+                    })
+                    .unwrap_or_else(|| layer.as_ref().map_or(picture.rect[axis], |l| l.rect[axis]));
+                let centered = (value + picture.pivot[axis] - [960., 540.][axis]) / 1.5;
+                centered.round()
+                    + if a.order()[0] == 1 {
+                        [640., 720.][axis]
+                    } else {
+                        0.
+                    }
+            } else {
+                f32::from(xy[axis])
+            };
+            offset[axis] = position(coordinate);
+        }
+        if let Some(layer) = layer {
+            self.send(
+                host,
+                vec![Self::secondary_transform(a, layer.transform, offset)],
+            )?;
+        } else {
+            self.secondary.insert(a, offset);
+        }
+        Ok(())
+    }
+    fn secondary_transform(
+        a: Address,
+        mut transform: crysirror_scene::layer::SpriteTransform,
+        [x, y]: [f32; 2],
+    ) -> Value {
+        let pose = transform.pose_offset.get_or_insert_with(Default::default);
+        pose.translation[0] = x;
+        pose.translation[1] = y;
+        json!({"op":"set_transform","id":a.id(),"transform":transform})
+    }
+
     pub(crate) fn flush(&mut self, host: &mut dyn HostServices) -> Result<()> {
         if self.soft_filter
             || !self.queued_arcs.is_empty()
+            || !self.queued_shakes.is_empty()
             || self.effects.dirty()
             || self.queued_quake.is_some()
             || !self.changes.is_empty()
@@ -1006,6 +1186,14 @@ impl Stage {
                 if let Resource::Sequence(seq) = &picture.resource {
                     seq.present(address, &mut commands);
                 }
+                if let Some(&offset) = self.secondary.get(&address) {
+                    let transform = crysirror_scene::layer::SpriteTransform {
+                        pivot_x: picture.pivot[0],
+                        pivot_y: picture.pivot[1],
+                        ..Default::default()
+                    };
+                    commands.push(Self::secondary_transform(address, transform, offset));
+                }
                 picture.put_soft(address, &mut commands);
                 if let Resource::Storm(storm) = &picture.resource {
                     storm.put(address, &mut commands);
@@ -1091,6 +1279,46 @@ impl Stage {
         }
         let mut effects = self.effects.clone();
         effects.draw(self, &mut commands)?;
+        let mut shakes = self.shakes.clone();
+        for (&a, p) in &self.changes {
+            if !p.as_ref().is_some_and(|p| p.update) {
+                shakes.remove(&a);
+            }
+        }
+        for (&a, track) in &self.queued_shakes {
+            let rect = match self.changes.get(&a) {
+                Some(Some(p)) if !p.update => p.rect,
+                None if self.live.contains_key(&a) => {
+                    if let Some(old) = shakes.get(&a) {
+                        old.rect
+                    } else {
+                        let layer: crysirror_scene::layer::LayerSpec = serde_json::from_slice(
+                            &host.query_engine(self.client, EngineQuery::Layer(a.id()))?,
+                        )?;
+                        layer.rect
+                    }
+                }
+                _ => bail!("LUCA shake on absent or updated slot"),
+            };
+            let active = shake::Active {
+                track: track.clone(),
+                rect,
+                start: self.now,
+            };
+            active.advance(a, self.now, false, &mut commands)?;
+            shakes.insert(a, active);
+        }
+        for a in shakes.keys() {
+            ensure!(
+                !arcs.contains_key(a)
+                    && effects.cycle(*a).is_none()
+                    && ![Property::X, Property::Y]
+                        .iter()
+                        .any(|&p| motions.contains_key(&(*a, p))
+                            || self.tracks.contains_key(&(*a, p))),
+                "LUCA shake overlaps movement"
+            );
+        }
         if frames > 0 {
             let effect = effect.unwrap_or_else(|| json!({"kind":"crossfade"}));
             commands.push(json!({"op":"transition","transition":{"effect":effect,"duration_ms":millis(frames)}}));
@@ -1101,8 +1329,11 @@ impl Stage {
         }
         self.arcs = arcs;
         self.queued_arcs.clear();
+        self.queued_shakes.clear();
+        self.shakes = shakes;
         self.effects = effects;
         self.motions = motions;
+        self.secondary.clear();
         self.tracks.clear();
         let mut retired = Vec::new();
         for (address, change) in std::mem::take(&mut self.changes) {
@@ -1153,6 +1384,12 @@ impl Stage {
         }
         self.effects
             .advance(now_ms, self.fast_forward, &mut commands)?;
+        let mut finished_shakes = Vec::new();
+        for (&a, active) in &self.shakes {
+            if !active.advance(a, now_ms, self.fast_forward, &mut commands)? {
+                finished_shakes.push(a);
+            }
+        }
         let mut ended = Vec::new();
         for (&a, arc) in &self.arcs {
             if arc.sample(now_ms, &mut commands)? {
@@ -1179,16 +1416,21 @@ impl Stage {
         for address in &retired {
             self.detach_children(*address, &mut commands);
         }
+        self.effects.detach_masks(self, &retired, &mut commands)?;
         commands.extend(retired.iter().map(|a| json!({"op":"remove","id":a.id()})));
         self.send(host, commands)?;
         next.retain(|(a, _), m| !retired.contains(a) && m.elapsed < u64::from(m.frames));
         for a in ended {
             self.arcs.remove(&a);
         }
+        for a in finished_shakes {
+            self.shakes.remove(&a);
+        }
         self.motions = next;
         self.now = now_ms;
         for address in retired {
             self.arcs.remove(&address);
+            self.shakes.remove(&address);
             self.effects.reset(address, false);
             self.effects.retire(address);
             if let Some(old) = self.live.remove(&address) {

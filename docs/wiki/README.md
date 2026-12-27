@@ -40,6 +40,8 @@ adapter, not that every release, feature or platform has been tested.
 | [AmanatsuLocation](engines/amanatsu.md) | `amanatsu` |
 | [Cocos2d](engines/cocos2d.md) | `cocos2d` |
 
+[ILLUSION legacy 3D games](engines/illusion.md) have installation recognition only.
+
 ### Visual novels and adventure engines
 
 | Engine | Adapter ID |
@@ -57,7 +59,7 @@ adapter, not that every release, feature or platform has been tested.
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |
 | [Leaf](engines/leaf.md) | `leaf` |
 | [LiveMaker](engines/livemaker.md) | `livemaker` |
-| [LUCA System](engines/luca.md) | Harmonia Full HD Edition, title menu, story and epilogue |
+| [LUCA System](engines/luca.md) | Harmonia Full HD Edition (title, story and epilogue) and Little Busters! English Edition (direct story playback) |
 | [MAGES.](engines/mages.md) | `mages` |
 | [Majiro](engines/majiro.md) | `majiro` |
 | [Malie](engines/malie.md) | `malie` |
@@ -76,6 +78,7 @@ adapter, not that every release, feature or platform has been tested.
 | [SoftPAL](engines/softpal.md) | `softpal` |
 | [SugarPot](engines/sugarpot.md) | `sugarpot` |
 | [System-NNN](engines/system-nnn.md) | `system-nnn` |
+| [elf AI5WIN and AIWIN](engines/ai5win.md) | `ai5win` |
 | [AliceSoft System 1 to 3.0](engines/system3.md) | `system3` |
 | [AliceSoft System 3.5 to 3.9](engines/system35.md) | `system35` |
 | [AliceSoft System 4](engines/system4.md) | `system4` |

@@ -15,7 +15,7 @@ fn holds_the_pc_and_rejects_another_scenarios_completion() -> Result<()> {
     let cx = DecodeContext::new(ClientId(3));
     let game = game(
         &[
-            4, 0, 26, 0, 8, 0, 1, 0, 5, 0, 255, 255, 8, 0, 72, 1, 7, 0, 30, 0, 4, 0, 25, 0,
+            4, 0, 26, 0, 8, 0, 1, 0, 65, 31, 255, 255, 8, 0, 72, 1, 7, 0, 30, 0, 4, 0, 25, 0,
         ],
         &cx,
     )?;
@@ -29,7 +29,7 @@ fn holds_the_pc_and_rejects_another_scenarios_completion() -> Result<()> {
     assert!(vm.run(&cx, |_| unreachable!()).is_err());
     vm.complete(begin)?;
     let wait = vm.run(&cx, |_| unreachable!())?.unwrap();
-    assert_eq!(vm.assigned(5), Some(-1));
+    assert_eq!(vm.assigned(8001), Some(-1));
     assert_eq!((wait.location.pc, wait.line), (12, Some(7)));
     assert!(matches!(wait.operation, Operation::Wait(30)));
     vm.complete(wait)?;

@@ -107,6 +107,7 @@ impl Menu {
             }
             backing.flush(&mut vm, &cx)?;
             Ok(Box::new(Machine {
+                preloads: Default::default(),
                 vm,
                 backing,
                 game,

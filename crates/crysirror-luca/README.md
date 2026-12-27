@@ -5,7 +5,36 @@ of *Harmonia Full HD Edition*. This workspace crate owns the scenario
 state machine, native IDs and script event semantics. It has no dependency
 on another game VM, graphics backend or output device.
 
-## Player
+## Direct scripts
+
+Set the optional client configuration field `scenario` to choose an
+explicit dialect and directory entry. It opens the named PAK at `root`
+or in `root/files`. The example opens the first story script of the Win32
+release of *Little Busters! English Edition*. Set `root` to the extracted
+installation containing `LITBUS_WIN32.exe` and `files/`. Keep the PAKs and
+`movie/` under `files/`. Scripted battles read static tables from the
+executable as an asset. CrySirror never runs it. For another release use
+its own dialect and native entry name.
+
+```json
+{
+  "language": "en",
+  "font": "default",
+  "scenario": { "dialect": "lb_en", "archive": "SCRIPT.PAK", "entry": "SEEN0513" }
+}
+```
+
+`Scenario::from_pak` exposes the same entry point to embedders.
+`Dialect::record` returns the original byte and position. `Dialect::decode`
+uses a caller-owned scratch buffer to resolve the VM operation without
+changing the backing code. `Operation::Native` carries this common dispatch
+number. Override the entire mnemonic dictionary with `scenario.opcodes`
+only for a known compatible operand layout. The array starts at byte zero.
+Use `UNKNOWN` for a hole. See the [format references](src/profile/README.md)
+and the [engine wiki](../../docs/wiki/engines/luca.md) for inspection,
+available layouts and limitations.
+
+## Harmonia FHD player
 
 With the `runtime` feature, `adapter::register` installs the `luca`
 factory for a 1920 × 1080 client. Set `root` to the asset-relative folder
@@ -14,7 +43,7 @@ and optionally set `font` to a project font alias. Installed launches set
 `title: true` and `intro: true`. Projects that omit both keep direct entry
 at chapter 1 and halt at END. Setting only `title` opens the menu immediately.
 `intro` requires `title`. Rust callers constructing `Config` literals should
-add `intro: false` to retain their existing behavior.
+set `scenario: None` and `intro: false` to retain their existing behavior.
 
 On cold boot the title worker also decodes the localized SYSCG warning.
 The owner keeps one startup image at a time in slots `0x4c556100` through
@@ -124,6 +153,13 @@ layers `0x4c550100` and `0x4c550101` for the dialogue window. A voiced
 MESSAGE waits for audio publication before accepting input. A continued
 caption keeps its voice through a staged pose change or zoom and waits
 on the matching finish record. Voice EOF alone cannot turn the page.
+
+FADE_WINDOW animates the panel and text together without blocking.
+SELECT and DIALOG hold the current script receipt while the host displays
+choices on layers starting at `0x4c550107`. Use the arrow keys and Enter
+or click a button. Escape cancels DIALOG. The `dialog` diagnostic covers
+both prompts. SELECT uses zero-based row indices. DIALOG writes one-based
+button numbers or zero on cancellation.
 
 Press A during reveal or a MESSAGE input wait to toggle auto mode.
 The timer uses host logical time, starts after reveal and voice
@@ -247,6 +283,9 @@ slot. SE_WAIT checks the optional source ID and skips looping effects.
 The owner holds one event for the whole selected group and completes it
 once all matches finish or the reader stops them. BGM_WAIT_FADE and
 SE_WAIT_FADE use the shared mixer’s incoming, gain and stop counters.
+Music uses channel 1. A replacement can use channels 28–42 while
+the previous tracks fade. BGM_ASYNC_FADE_STOP retires only stopping
+tracks. CHAR_VOLUME selects the empty override profile in FHD.
 EndRoll reserves layer IDs `0x4c553000` through `0x4c553010`. The
 worker splits both scrolling strips into tiles up to 1920 pixels high.
 The owner holds the scenario until the music and final fade are complete,
@@ -324,7 +363,7 @@ on message completion and shutdown. A failed candidate leaves the
 previous wait available. See the [player limits](../../docs/wiki/engines/luca.md)
 for unsupported saved states.
 
-## Opening a scenario
+## Opening a Harmonia FHD scenario
 
 Pass the client's readers for `files/SCRIPT.PAK` and `files/PARAM.PAK`
 and its `DecodeContext` to `Harmonia::open`. The profile checks the
@@ -354,6 +393,24 @@ An opening event resolves two image loads against the client's OTHCG bank.
 Wait for both resources before applying the pair in order and completing
 the event. A missing variant is an error.
 
+### Script state and waiting
+
+A scenario owns its signed and unsigned numeric banks, localized references,
+string storage, motion tables and random generator. Assignments and conditional
+branches share the integer expression parser. The owner supplies fast-forward
+state through #24003 and the FHD profile value through #24005. Unsupported
+host queries fail at the instruction that issued them. Use `--opcodes` with
+`luca_inspect` to inventory the installed chapter records before tracing.
+
+The session clock keeps frame counts, absolute millisecond deadlines and a
+resettable frame counter independent. SE_WAIT_COUNT observes playback without
+stopping the source. VOICE waits for publication of a numbered clip or, with
+ID zero, for the current clip to finish. Prepared speech uses the ordinary
+message speaker groups. The last PRINTF output appears in VM diagnostics.
+The resource worker retains at most 128 MiB of explicitly prefetched still
+images per client. CLOSE_PRELOAD_FILE releases the worker reference. Live
+layers keep their resources until the owner retires them.
+
 ### Opening presentation
 
 Construct `Stage::new(&vm)` once for the scenario. Reserve the client's
@@ -366,6 +423,14 @@ The host advances its media and layer clocks. Call `Stage::poll` with
 monotonic simulation milliseconds even while another service holds the
 scenario. Never resume the VM while the stage is waiting. On shutdown
 call `close` before discarding the client.
+
+The owner holds foreground MOVIE on media handle 368. It presents
+the first published picture on layer `0x4c550602`, retires the stream
+at end or skip and commits the requested ending picture. FACE uses
+message layer `0x4c55010d`. MASK follows the current publication of
+an aligned still when its source is replaced. Picture and secondary
+screen effects continue at 60 Hz while a message or timer holds the VM.
+Finite shakes release WAIT after the resting pose is restored.
 
 IMAGELOAD, INIT and FADE stage changes until DRAW, WAIT or MESSAGE.
 IMAGEUPDATE maintains the live anchor across changes in crop and canvas.
@@ -408,7 +473,9 @@ a player or writes save files.
 
 ## Provenance
 
-CrySirror-owned Rust under the workspace licence. Format and control-flow
-evidence comes from the locally supplied Harmonia FHD Win64 build and its
-data tables. The native reference identifies the branches by RVA. No game
-code, executable, fonts, scenario text or assets are bundled.
+CrySirror owns the Rust implementation under the workspace licence.
+The [opcode dictionaries](src/profile/README.md) use MIT-licensed
+LuckSystem and LucaSystemTools format tables with the original notices.
+Evidence for FHD control flow comes from the locally supplied Win64 build
+and its data tables. The native reference identifies the branches by RVA.
+No game code, executable, fonts, scenario text or assets are bundled.

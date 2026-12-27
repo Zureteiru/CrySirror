@@ -7,16 +7,25 @@ use crysirror_core::service::{
 };
 use std::ops::Range;
 const MUSIC: u32 = 1;
+pub(super) const BATTLE_VOICE: u32 = FX + 15;
 const FX: u32 = 2;
 const COUNT: u32 = 24;
+// The Win64 music owner has sixteen voices. Channels 26 and 27
+// belong to the menu. Only channel 1 participates in script saves.
+const OUTGOING: Range<u32> = 28..43;
 
 const SAVED_FX: u32 = 16;
 
 pub(super) enum Wait {
     Start(u32),
+    MusicSwap(u32, f32),
     Effect {
         channels: Range<u32>,
         source: Option<u32>,
+    },
+    Count {
+        channels: Range<u32>,
+        end_ms: u64,
     },
     Fade(Range<u32>),
 }
@@ -38,7 +47,17 @@ impl Track {
 }
 
 pub(super) enum Sound {
+    EndMusicFades,
+    Gain {
+        channels: Range<u32>,
+        gain: f32,
+        fade_ms: f32,
+    },
     Wait(Wait),
+    Count {
+        channels: Range<u32>,
+        ticks: i16,
+    },
     Play {
         // A negative SE index asks the owner for a free temporary slot.
         channel: Option<u32>,
@@ -70,9 +89,81 @@ fn fade(n: i16) -> Result<f32> {
 }
 
 impl Sound {
+    pub(super) fn battle_voice(clip: Clip) -> Self {
+        Self::Play {
+            channel: Some(BATTLE_VOICE),
+            track: Track::new(0),
+            source: clip.source,
+            parameters: AudioParameters {
+                bus: PcmBus::Voice,
+                mix_group: Some(Group::Dialogue.name().into()),
+                decode_gain: clip.gain,
+                ..Default::default()
+            },
+        }
+    }
+    // LITBUS_WIN32 0x5164A0 case 5D. The VM resolves negative
+    // selectors via their variable before applying the three-bit mask.
+    pub(super) fn koep(
+        mut args: &[u8],
+        voices: &dyn crysirror_resource::Archive,
+        effects: &dyn crysirror_resource::Archive,
+        cx: &DecodeContext,
+    ) -> Result<Self> {
+        let slot = crate::script::word(&mut args)?;
+        let id = i32::from_le_bytes(args.split_off(..4).context("short KOEP")?.try_into()?);
+        let ch = FX + u32::from(slot & 7);
+        if id == 0 {
+            let ms = if args.is_empty() {
+                0
+            } else {
+                crate::script::word(&mut args)?
+            };
+            ensure!(args.is_empty(), "trailing KOEP stop operands");
+            return Ok(Self::Stop {
+                channels: ch..ch + 1,
+                source: None,
+                fade_ms: fade((u32::from(ms) * 60 / 1000) as i16)?,
+            });
+        }
+        ensure!(args.is_empty(), "trailing KOEP operands");
+        if id < 0 {
+            return Ok(Self::Wait(Wait::Effect {
+                channels: ch..ch + 1,
+                source: None,
+            }));
+        }
+        let id = id as u32;
+        let voice = id < 100000;
+        let clip = Clip::load(if voice { voices } else { effects }, id, cx, 64 << 20)?;
+        Ok(Self::Play {
+            channel: (slot != 0).then_some(ch),
+            track: Track::new(id),
+            source: clip.source,
+            parameters: AudioParameters {
+                bus: if voice { PcmBus::Voice } else { PcmBus::Sfx },
+                mix_group: Some(
+                    if voice {
+                        Group::Dialogue
+                    } else {
+                        Group::Effects
+                    }
+                    .name()
+                    .into(),
+                ),
+                decode_gain: clip.gain,
+                ..Default::default()
+            },
+        })
+    }
+
     pub(super) fn control(opcode: u8, args: &[u8]) -> Result<Self> {
         match opcode {
+            // Case 82 observes startup only. A gain or stop fade is
+            // handled separately by the next opcode.
+            0x6c if args.is_empty() => Ok(Self::Wait(Wait::Start(MUSIC))),
             0x6d if args.is_empty() => Ok(Self::Wait(Wait::Fade(MUSIC..MUSIC + 1))),
+            0x70 if args.is_empty() => Ok(Self::EndMusicFades),
             0x72 => {
                 // Case 88 uses signed words, unlike SE_WAIT's 32-bit filter.
                 let (selector, ticks) = match args {
@@ -104,6 +195,45 @@ impl Sound {
                     channels: effect_range(index as i8, COUNT),
                     source: (id != u32::MAX).then_some(id),
                 }))
+            }
+            0x74 => {
+                let (index, ticks) = match args {
+                    [] => (0, 0),
+                    &[ch] => (ch, 0),
+                    &[ch, a, b] => (ch, i16::from_le_bytes([a, b])),
+                    _ => bail!("invalid LUCA SE_WAIT_COUNT operands"),
+                };
+                Ok(Self::Count {
+                    channels: effect_range(index as i8, COUNT),
+                    ticks,
+                })
+            }
+            0x76 => {
+                // 0x1911F4 passes a binary16 gain and an unsigned
+                // duration to the music or persistent effect envelope.
+                ensure!(
+                    matches!(args.len(), 0..=2 | 4 | 6 | 8),
+                    "invalid LUCA VOLUME length"
+                );
+                let mut fields = [0; 8];
+                fields[..args.len()].copy_from_slice(args);
+                let [bank, index, lo, hi, a, b, c, d] = fields;
+                let gain = half::f16::from_le_bytes([lo, hi]).to_f32();
+                let frames = u16::from_le_bytes([a, b]);
+                ensure!(
+                    (0.0..=1.).contains(&gain) && [c, d] == [0, 0],
+                    "unsupported LUCA VOLUME control"
+                );
+                let channels = match bank {
+                    0 => MUSIC..MUSIC + 1,
+                    1 => effect_range(index as i8, SAVED_FX),
+                    _ => bail!("unsupported LUCA VOLUME bank {bank}"),
+                };
+                Ok(Self::Gain {
+                    channels,
+                    gain,
+                    fade_ms: f32::from(frames) * 1000. / 60.,
+                })
             }
             0x75 if args.len() <= 1 => Ok(Self::Wait(Wait::Fade(effect_range(
                 args.first().copied().unwrap_or(0) as i8,
@@ -291,9 +421,43 @@ impl Mixer {
         self.channels.is_pending(MUSIC)
     }
 
-    pub(super) fn thunder(
+    // A named scene owns its VM receipt for the duration of the image.
+    // Publish its spoken line on the task voice channel without creating
+    // a second event that could advance the same instruction twice.
+    pub(super) fn task_voice(&mut self, host: &mut dyn HostServices, clip: Clip) -> Result<()> {
+        let Sound::Play {
+            channel: Some(channel),
+            track,
+            source,
+            parameters,
+        } = Sound::battle_voice(clip)
+        else {
+            bail!("invalid LUCA task voice")
+        };
+        self.channels.begin(
+            host,
+            AudioRequest::Play {
+                channel,
+                source,
+                intro: None,
+                parameters,
+            },
+        )?;
+        self.current.insert(channel, track);
+        Ok(())
+    }
+
+    pub(super) fn poll_sources(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if let Some(err) = self.channels.poll(host)?.first() {
+            bail!("LUCA sound {} failed: {:?}", err.channel, err.error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn task_effect(
         &mut self,
         host: &mut dyn HostServices,
+        id: u32,
         slot: u8,
         clip: Clip,
         gain: f32,
@@ -314,16 +478,26 @@ impl Mixer {
                 },
             },
         )?;
-        self.current.insert(channel, Track::new(horror::THUNDER));
+        self.current.insert(channel, Track::new(id));
+        Ok(())
+    }
+    pub(super) fn stop_task_effect(
+        &mut self,
+        host: &mut dyn HostServices,
+        slot: u8,
+        id: u32,
+    ) -> Result<()> {
+        let channel = FX + u32::from(slot);
+        if self.matches(channel, Some(id)) {
+            self.channels.stop(host, channel, 0.)?;
+            self.current.remove(&channel);
+        }
         Ok(())
     }
     // 0x353090 releases the two dedicated sources on task exit.
     pub(super) fn stop_thunder(&mut self, host: &mut dyn HostServices) -> Result<()> {
-        for channel in [FX + 7, FX + 8] {
-            if self.matches(channel, Some(horror::THUNDER)) {
-                self.channels.stop(host, channel, 0.)?;
-                self.current.remove(&channel);
-            }
+        for slot in [7, 8] {
+            self.stop_task_effect(host, slot, horror::THUNDER)?;
         }
         Ok(())
     }
@@ -345,6 +519,43 @@ impl Mixer {
             "stale LUCA sound"
         );
         match sound {
+            Sound::EndMusicFades => {
+                // 0x1521D0 -> cSoundCodec vtable +120 (0x155480):
+                // shorten only a stop envelope, never the incoming ramp.
+                for ch in std::iter::once(MUSIC).chain(OUTGOING) {
+                    if host
+                        .audio_info(vm.client, ch)?
+                        .is_some_and(|info| info.stopping)
+                    {
+                        self.channels.stop(host, ch, 0.)?;
+                        self.current.remove(&ch);
+                    }
+                }
+            }
+            Sound::Gain {
+                channels,
+                gain,
+                fade_ms,
+            } => {
+                for channel in channels {
+                    if host.audio_playing(vm.client, channel)? {
+                        host.submit_audio(
+                            vm.client,
+                            AudioRequest::SetGain {
+                                channel,
+                                gain,
+                                fade_ms: if skipping { 0. } else { fade_ms },
+                            },
+                        )?;
+                    }
+                }
+            }
+            Sound::Count { channels, ticks } => {
+                let duration_ms = (ticks.max(0) as u64 * 1000).div_ceil(60);
+                let end_ms = host.now_ms().saturating_add(duration_ms);
+                self.pending = Some((Wait::Count { channels, end_ms }, event));
+                return Ok(());
+            }
             Sound::Wait(wait) => {
                 self.pending = Some((wait, event));
                 return Ok(());
@@ -369,7 +580,7 @@ impl Mixer {
                 channel,
                 track,
                 source,
-                parameters,
+                mut parameters,
             } => {
                 let channel = if let Some(channel) = channel {
                     channel
@@ -393,17 +604,37 @@ impl Mixer {
                         .audio_info(vm.client, channel)?
                         .is_some_and(|v| v.source_playing && v.looping && !v.stopping)
                 {
+                    let (play_channel, wait) = if channel == MUSIC
+                        && parameters.replace_fade_ms > 0.
+                        && self.current.contains_key(&MUSIC)
+                        && host.audio_playing(vm.client, MUSIC)?
+                    {
+                        // Prepare on a free channel so decode failure leaves the old
+                        // music live. Exchange the two voices only after publication.
+                        let mut free = None;
+                        for ch in OUTGOING {
+                            if !host.audio_playing(vm.client, ch)? {
+                                free = Some(ch);
+                                break;
+                            }
+                        }
+                        let target = free.context("LUCA music voice bank full")?;
+                        let duration = std::mem::take(&mut parameters.replace_fade_ms);
+                        (target, Wait::MusicSwap(target, duration))
+                    } else {
+                        (channel, Wait::Start(channel))
+                    };
                     self.channels.begin(
                         host,
                         AudioRequest::Play {
-                            channel,
+                            channel: play_channel,
                             source,
                             intro: None,
                             parameters,
                         },
                     )?;
                     self.current.insert(channel, track);
-                    self.pending = Some((Wait::Start(channel), event));
+                    self.pending = Some((wait, event));
                     return Ok(());
                 }
             }
@@ -417,11 +648,22 @@ impl Mixer {
         advance: bool,
         skipping: bool,
     ) -> Result<bool> {
-        if let Some(err) = self.channels.poll(host)?.first() {
-            bail!("LUCA sound {} failed: {:?}", err.channel, err.error);
-        }
+        self.poll_sources(host)?;
         if let Some((wait, _)) = &self.pending {
             match wait {
+                Wait::MusicSwap(ch, duration) => {
+                    if self.channels.is_pending(*ch) {
+                        return Ok(false);
+                    }
+                    host.submit_audio(
+                        vm.client,
+                        AudioRequest::ExchangeChannels {
+                            left: MUSIC,
+                            right: *ch,
+                        },
+                    )?;
+                    self.channels.stop(host, *ch, *duration)?;
+                }
                 Wait::Start(channel) => {
                     if self.channels.is_pending(*channel) {
                         return Ok(false);
@@ -446,6 +688,19 @@ impl Mixer {
                             }
                             self.channels.stop(host, channel, 0.)?;
                             self.current.remove(&channel);
+                        }
+                    }
+                }
+                Wait::Count { channels, end_ms } => {
+                    // 0x1F4A42 observes looping sources too. Releasing
+                    // this wait leaves the selected channels playing.
+                    if !advance && host.now_ms() < *end_ms && vm.assigned(26013).unwrap_or(0) == 0 {
+                        for channel in channels.clone() {
+                            if self.channels.is_pending(channel)
+                                || host.audio_playing(vm.client, channel)?
+                            {
+                                return Ok(false);
+                            }
                         }
                     }
                 }

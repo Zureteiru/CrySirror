@@ -20,6 +20,7 @@ crysirror-mages.workspace = true
 crysirror-kid.workspace = true
 crysirror-leaf.workspace = true
 crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
+crysirror-illusion.workspace = true
 crysirror-cocos2d.workspace = true
 crysirror-tyrano.workspace = true
 crysirror-exhibit.workspace = true
@@ -55,6 +56,7 @@ crysirror-majiro = {workspace=true,features=["runtime"]}
 crysirror-silky.workspace = true
 crysirror-system-nnn = {workspace=true,features=["runtime"]}
 crysirror-system4 = {path="../crysirror-system4",features=["runtime"]}
+crysirror-ai5win = {path="../crysirror-ai5win"}
 crysirror-system3 = {path="../crysirror-system3"}
 crysirror-system35 = {path="../crysirror-system35"}
 crysirror-core.workspace = true

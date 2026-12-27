@@ -2,6 +2,8 @@
 //! DirectX .x 0302/0303. Token IDs and matrix/key conventions follow
 //! CXMeshFileLoader.cpp from the same pinned Irrlicht tree.
 use super::*;
+mod clips;
+pub use clips::{DirectXAsset, DirectXClip};
 use anyhow::bail;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Token<'a> {

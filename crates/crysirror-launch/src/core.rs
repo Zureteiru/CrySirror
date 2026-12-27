@@ -65,6 +65,7 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_avg32::register(&mut registry)?;
     crysirror_system35::register(&mut registry)?;
     crysirror_system3::register(&mut registry)?;
+    crysirror_ai5win::register(&mut registry)?;
     crysirror_aoi::adapter::register(&mut registry)?;
     crysirror_livemaker::register(&mut registry)?;
     crysirror_willplus::adapter::register(&mut registry)?;
@@ -101,6 +102,9 @@ pub fn load_project(path: &Path) -> Result<Project> {
     }
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_system3::ENGINE_ID) {
         serde_json::from_value::<crysirror_system3::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_ai5win::ENGINE_ID) {
+        serde_json::from_value::<crysirror_ai5win::Config>(c.config.clone())?.validate()?;
     }
     for client in project.clients.iter().filter(|client|client.adapter=="system-nnn") {
         serde_json::from_value::<crysirror_system_nnn::installed::Config>(client.config.clone())?.validate()?;

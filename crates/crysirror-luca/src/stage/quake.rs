@@ -6,7 +6,9 @@ use crysirror_scene::animation::{ScalarOscillator, SignalFade, Waveform};
 
 pub(super) const PLANE: u32 = 0x4c55_0500;
 
+#[derive(Clone)]
 pub(super) struct Quake {
+    phase: u64,
     signal: ScalarOscillator,
     start_ms: u64,
     full_ticks: u64,
@@ -66,6 +68,7 @@ impl Quake {
         };
         signal.validate()?;
         Ok(Self {
+            phase: 0,
             signal,
             start_ms: 0,
             full_ticks,
@@ -76,6 +79,56 @@ impl Quake {
             stop_on_skip: wave == 101,
         })
     }
+    // Win32 0x4903A0 passes tenths of a pixel to 0x46ADC0.
+    // 0x46A950 decrements the hold and twice the tail in half cycles.
+    // Both observed mode bytes use the shared triangular approximation.
+    pub(super) fn sg(data: &[u8]) -> Result<(Address, Option<Self>)> {
+        let &[group, index, _, lo, hi, a, b, axis, hold, tail] = data else {
+            bail!("short SG_QUAKE")
+        };
+        let target = if group == 255 {
+            Address::screen(index)
+        } else {
+            Address::new(group as i8, index as i8)?
+        };
+        let period = u64::from(u16::from_le_bytes([lo, hi]));
+        if period == 0 {
+            return Ok((target, None));
+        }
+        let full_ticks = (period / 2) * (u64::from(hold) + 2 * u64::from(tail));
+        let signal = ScalarOscillator {
+            waveform: Waveform::Triangle,
+            absolute: false,
+            period_ms: period,
+            duration_ms: 0,
+            delay_ms: 0,
+            sustained: true,
+            fade: SignalFade::None,
+            seed: 0,
+        };
+        signal.validate()?;
+        Ok((
+            target,
+            Some(Self {
+                signal,
+                start_ms: 0,
+                full_ticks,
+                phase: 1,
+                plane: 0,
+                paired: false,
+                horizontal: axis == 2,
+                amplitude: f32::from(i16::from_le_bytes([a, b])) * 0.075,
+                stop_on_skip: true,
+            }),
+        ))
+    }
+
+    pub(super) fn offset(&self, tick: u64) -> Result<Option<[f32; 2]>> {
+        Ok(self
+            .sample_tick(tick)?
+            .map(|v| if self.horizontal { [-v, 0.] } else { [0., v] }))
+    }
+
     // The paired screen command in this profile moves both native
     // planes identically. Apply that displacement only once to the scene.
     pub(super) fn affects(&self, plane: u8) -> bool {
@@ -94,12 +147,18 @@ impl Quake {
     }
     pub(super) fn sample(&self, now: u64) -> Result<Option<f32>> {
         let elapsed = now.saturating_sub(self.start_ms).saturating_mul(60) / 1000;
+        self.sample_tick(elapsed)
+    }
+    fn sample_tick(&self, elapsed: u64) -> Result<Option<f32>> {
         let value = if elapsed < self.full_ticks {
             let mut full = self.signal.clone();
             full.sustained = true;
             full.fade = SignalFade::None;
-            full.sample(elapsed, 0)?
+            full.sample(elapsed.saturating_add(self.phase), 0)?
         } else {
+            if self.signal.sustained {
+                return Ok(None);
+            }
             let tail = elapsed - self.full_ticks;
             if self.signal.complete(tail) {
                 return Ok(None);
@@ -190,6 +249,72 @@ impl Stage {
                 .map(|(a, _)| parent(*a, true)),
         );
     }
+    // SG_QUAKE is immediate, including when MESSAGE follows without DRAW.
+    pub(super) fn start_sg(
+        &mut self,
+        host: &mut dyn HostServices,
+        target: Address,
+        mut quake: Option<Quake>,
+    ) -> Result<()> {
+        if let Some(q) = &mut quake {
+            if self.fast_forward {
+                return Ok(());
+            }
+            q.begin(self.now);
+        }
+        if target == Address::screen(9) {
+            self.caption_quake = quake;
+        } else if target == Address::screen(0) {
+            if quake.is_none() {
+                return self.end_quake(host);
+            }
+            let mut commands = Vec::new();
+            if !self.plane_active() {
+                self.attach_plane(&mut commands);
+            }
+            self.quake = quake;
+            self.sample_plane(host, self.now, &mut commands)?;
+            self.send(host, commands)?;
+        } else {
+            ensure!(self.live.contains_key(&target), "SG_QUAKE on absent slot");
+            let rect = if let Some(old) = self.shakes.get(&target) {
+                old.rect
+            } else {
+                let spec: crysirror_scene::layer::LayerSpec = serde_json::from_slice(
+                    &host.query_engine(self.client, EngineQuery::Layer(target.id()))?,
+                )?;
+                spec.rect
+            };
+            let mut commands = Vec::new();
+            if let Some(q) = quake {
+                let active = shake::Active {
+                    track: shake::Shake::Sg(q),
+                    rect,
+                    start: self.now,
+                };
+                active.advance(target, self.now, false, &mut commands)?;
+                self.shakes.insert(target, active);
+            } else if self.shakes.remove(&target).is_some() {
+                commands.push(json!({"op":"set_rect","id":target.id(),"rect":rect}));
+            }
+            self.send(host, commands)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn caption_offset(&mut self) -> Result<Option<[f32; 2]>> {
+        let Some(q) = &self.caption_quake else {
+            return Ok(None);
+        };
+        let tick = self.now.saturating_sub(q.start_ms).saturating_mul(60) / 1000;
+        if !self.fast_forward
+            && let Some(value) = q.offset(tick)?
+        {
+            return Ok(Some(value));
+        }
+        self.caption_quake = None;
+        Ok(None)
+    }
+
     pub(super) fn start_zoom(&mut self, host: &mut dyn HostServices, mut zoom: Zoom) -> Result<()> {
         ensure!(
             !self
@@ -289,6 +414,23 @@ mod tests {
         assert_eq!(zoom.sample(1800)?, None);
         spec[6] = 0;
         assert!(Zoom::parse(&spec).is_err());
+        Ok(())
+    }
+    #[test]
+    fn win32_slot_uses_signed_tenths_and_half_cycle_counts() -> Result<()> {
+        let mut spec = [1, 0, 1, 12, 0, 0, 0, 2, 1, 1];
+        for amount in [-200i16, 200] {
+            spec[5..7].copy_from_slice(&amount.to_le_bytes());
+            let (a, q) = Quake::sg(&spec)?;
+            assert_eq!(a, Address::new(1, 0)?);
+            let q = q.unwrap();
+            let peak = f32::from(amount) * 0.075;
+            assert_eq!(q.offset(2)?, Some([peak, 0.]));
+            assert_eq!(q.offset(8)?, Some([-peak, 0.]));
+            assert!(q.offset(17)?.is_some());
+            assert!(q.offset(18)?.is_none());
+        }
+        assert!(Quake::sg(&[255, 0, 1, 0, 0, 0, 0, 0, 0, 0])?.1.is_none());
         Ok(())
     }
     #[test]

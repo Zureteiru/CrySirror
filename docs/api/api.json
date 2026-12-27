@@ -419,7 +419,7 @@
       "adapter": "luca",
       "config": [
         {
-          "doc": "Folder containing files/SCRIPT.PAK under the asset mount, empty at the root.",
+          "doc": "Asset directory containing files/ or the configured direct script archive.",
           "name": "root",
           "rust_type": "String"
         },
@@ -432,6 +432,11 @@
           "doc": "Project font alias for the plain text window.",
           "name": "font",
           "rust_type": "String"
+        },
+        {
+          "doc": "Direct LUCA script player. Omit for the native Harmonia FHD profile.",
+          "name": "scenario",
+          "rust_type": "Option<crate::profile::ScriptConfig>"
         },
         {
           "doc": "Show the Harmonia title menu before entering the story.",
@@ -32199,7 +32204,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "8ea88f9b9548fc3f",
+  "fingerprint": "bb3104d9c703d58d",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

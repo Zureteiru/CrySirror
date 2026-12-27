@@ -7,6 +7,24 @@ use crysirror_scene::animation::{ScalarTween, sample_integer_line};
 
 #[derive(Clone, Copy)]
 pub(super) enum Pattern {
+    Arc {
+        frames: u16,
+        angles: [i16; 2],
+        radii: [f32; 2],
+        pause: u16,
+    },
+    Raster {
+        power: i16,
+        half_wave: i16,
+        period: u16,
+    },
+    Shake {
+        frames: u16,
+        count: u16,
+        amplitude: [i16; 2],
+        pause: u16,
+        wave: u8,
+    },
     Drift,
     Vertical,
     Movement {
@@ -21,6 +39,113 @@ pub(super) enum Pattern {
     },
 }
 impl Pattern {
+    pub(super) fn is_raster(self) -> bool {
+        matches!(self, Self::Raster { .. })
+    }
+    pub(super) fn moves(self) -> bool {
+        matches!(
+            self,
+            Self::Movement { .. } | Self::Arc { .. } | Self::Shake { .. }
+        )
+    }
+    pub(super) fn native(op: u8, data: &[u8]) -> Result<(Address, Self)> {
+        let &[g, i, ref args @ ..] = data else {
+            bail!("missing LUCA motion target")
+        };
+        let addr = Address::new(g as i8, i as i8)?;
+        let mut args = args;
+        let word = crate::script::word;
+        let pattern = match op {
+            0x44 => {
+                let frames = word(&mut args)?;
+                let angles = [word(&mut args)? as i16, word(&mut args)? as i16];
+                let mut radii = [0.; 2];
+                for r in &mut radii {
+                    *r = f32::from_le_bytes(
+                        args.split_off(..4)
+                            .context("short MCARC radius")?
+                            .try_into()?,
+                    );
+                }
+                let pause = if args.is_empty() { 0 } else { word(&mut args)? };
+                Self::Arc {
+                    frames,
+                    angles,
+                    radii,
+                    pause,
+                }
+            }
+            0x46 => {
+                let frames = word(&mut args)?;
+                let count = word(&mut args)?;
+                let amplitude = [word(&mut args)? as i16, word(&mut args)? as i16];
+                let pause = if args.is_empty() { 0 } else { word(&mut args)? };
+                if !args.is_empty() {
+                    ensure!(word(&mut args)? == 0, "unsupported LUCA MCSHAKE motor");
+                }
+                let wave = if let Some((&v, rest)) = args.split_first() {
+                    args = rest;
+                    v
+                } else {
+                    0
+                };
+                Self::Shake {
+                    frames,
+                    count,
+                    amplitude,
+                    pause,
+                    wave,
+                }
+            }
+            0x51 => {
+                ensure!(word(&mut args)? == 1, "unsupported LUCA RASTER mode");
+                Self::Raster {
+                    power: word(&mut args)? as i16,
+                    half_wave: word(&mut args)? as i16,
+                    period: word(&mut args)?,
+                }
+            }
+            _ => bail!("unknown LUCA repeat"),
+        };
+        ensure!(args.is_empty(), "trailing LUCA motion arguments");
+        pattern.validate()?;
+        Ok((addr, pattern))
+    }
+    fn validate(self) -> Result<()> {
+        match self {
+            Self::Arc {
+                frames,
+                radii,
+                pause,
+                ..
+            } => ensure!(
+                (1..32768).contains(&frames)
+                    && pause < 32768
+                    && radii.iter().all(|r| r.abs() < 32760. && r.fract() == 0.),
+                "unsupported LUCA MCARC parameters"
+            ),
+            Self::Shake {
+                frames,
+                count,
+                pause,
+                wave,
+                ..
+            } => ensure!(
+                (1..32768).contains(&frames) && count <= frames && pause < 32768 && wave <= 5,
+                "unsupported LUCA MCSHAKE parameters"
+            ),
+            Self::Raster {
+                power,
+                half_wave,
+                period,
+            } => ensure!(
+                (1..32768).contains(&period) && half_wave > 0 && power.unsigned_abs() <= 4096,
+                "invalid LUCA RASTER parameters"
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
     pub(super) fn movement(data: &[u8]) -> Result<(Address, Self)> {
         let &[g, i, lo, hi, 0, 0, 0, 0, 0, 0, a, b, c, d] = data else {
             bail!("unsupported LUCA MCMOVE layout")
@@ -85,6 +210,24 @@ impl Pattern {
             1 if (1..=32767).contains(&frames) && f(4).abs() < 32760. => {
                 Self::Movement { frames, y: f(4) }
             }
+            3 => Self::Arc {
+                frames,
+                angles: [f(12) as i16, f(16) as i16],
+                radii: [f(0), f(4)],
+                pause: u16::from_le_bytes([row[20], row[21]]),
+            },
+            n if n & 15 == 7 && n >> 4 <= 5 => Self::Shake {
+                frames,
+                count: f(12) as u16,
+                amplitude: [f(0) as i16, f(4) as i16],
+                pause: f(16) as u16,
+                wave: (n >> 4) as u8,
+            },
+            11 if f(0) == 1. => Self::Raster {
+                power: f(12) as i16,
+                half_wave: frames as i16,
+                period: f(16) as u16,
+            },
             8 if (2..=32766).contains(&frames) && frames % 2 == 0 && f(0) <= 32767. => {
                 Self::Opacity {
                     period: frames,
@@ -95,6 +238,7 @@ impl Pattern {
             }
             _ => bail!("unsupported LUCA saved picture cycle"),
         };
+        pattern.validate()?;
         // Also reject fractional integer fields, nonzero mode, an active
         // second channel and unrecognized parameters.
         ensure!(
@@ -104,6 +248,13 @@ impl Pattern {
         Ok(Some(pattern))
     }
     fn fields(self) -> [u8; 48] {
+        fn fields(row: &mut [u8; 48], kind: u8, frames: u16, p: [f32; 2], q: [f32; 2]) {
+            row[8] = kind;
+            row[10..12].copy_from_slice(&frames.to_le_bytes());
+            for (at, n) in [0, 4, 12, 16].into_iter().zip(p.into_iter().chain(q)) {
+                row[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+        }
         let mut row = [0; 48];
         match self {
             Self::Movement { frames, y } => {
@@ -123,6 +274,39 @@ impl Pattern {
                 row[12..16].copy_from_slice(&f32::from(low).to_le_bytes());
                 row[16..20].copy_from_slice(&f32::from(high).to_le_bytes());
             }
+            Self::Arc {
+                frames,
+                angles,
+                radii,
+                pause,
+            } => {
+                fields(&mut row, 3, frames, radii, angles.map(f32::from));
+                row[20..22].copy_from_slice(&pause.to_le_bytes());
+            }
+            Self::Shake {
+                frames,
+                count,
+                amplitude,
+                pause,
+                wave,
+            } => fields(
+                &mut row,
+                7 | (wave << 4),
+                frames,
+                amplitude.map(f32::from),
+                [count, pause].map(f32::from),
+            ),
+            Self::Raster {
+                power,
+                half_wave,
+                period,
+            } => fields(
+                &mut row,
+                11,
+                half_wave as u16,
+                [1., 0.],
+                [f32::from(power), f32::from(period)],
+            ),
             Self::Drift | Self::Vertical => {}
         }
         row
@@ -180,6 +364,23 @@ impl Repeat {
         self.noise_scale = noise_scale;
         self.base_opacity = opacity;
     }
+    pub(super) fn raster_filter(&self, now: u64) -> Option<Value> {
+        let Pattern::Raster {
+            power,
+            half_wave,
+            period,
+        } = self.pattern
+        else {
+            return None;
+        };
+        // 0x1189E0 uses two temporal cycles and a quarter-period ramp.
+        let t = now.saturating_sub(self.start) as f64 * 0.06 / f64::from(period);
+        let amplitude = (4. * t).min(1.) as f32 * f32::from(power) / self.rect[2];
+        let cycles = self.rect[3] / (2. * position(f32::from(half_wave)));
+        Some(
+            json!({"distortion":{"kind":"wave","amplitude":amplitude,"cycles":cycles,"phase":(2.*t).fract()}}),
+        )
+    }
     pub(super) fn is_vertical(&self) -> bool {
         matches!(self.pattern, Pattern::Vertical)
     }
@@ -188,6 +389,7 @@ impl Repeat {
         match self.pattern {
             Pattern::Vertical => row[84] = 2,
             Pattern::Drift => row[84] = 3,
+            Pattern::Arc { .. } | Pattern::Shake { .. } | Pattern::Raster { .. } => {}
             Pattern::Movement { .. } => {
                 if let Some([x, y]) = self.noise_scale {
                     row[104..108].copy_from_slice(&x.to_le_bytes());
@@ -198,7 +400,7 @@ impl Repeat {
         }
     }
     pub(super) fn origin(&self) -> Option<[f32; 4]> {
-        matches!(self.pattern, Pattern::Movement { .. } | Pattern::Drift).then_some(self.rect)
+        (self.pattern.moves() || matches!(self.pattern, Pattern::Drift)).then_some(self.rect)
     }
     pub(super) fn advance(
         &mut self,
@@ -254,6 +456,41 @@ impl Repeat {
                     let scale = 1. + (offset_y + 364.) / 11520.;
                     commands.push(json!({"op":"set_transform","id":a.id(),"transform":{"pivot_x":self.pivot[0],"pivot_y":self.pivot[1],"scale_x":scale,"scale_y":scale}}));
                 }
+            }
+            Pattern::Arc {
+                frames,
+                angles,
+                radii,
+                pause,
+            } => {
+                // 0x116B50 samples relative to the starting angle and holds
+                // the endpoint during the extra frames at the end of a turn.
+                let n = u64::from(frames);
+                let t = tick % (n + u64::from(pause));
+                let [start, end] = angles.map(|v| f32::from(v).to_radians());
+                let angle = ScalarTween::new(start, end, 0, n, Easing::Linear)?.sample(t.min(n));
+                let mut rect = self.rect;
+                rect[0] += ((angle.cos() - start.cos()) * radii[0] * 1.5).round();
+                rect[1] += ((start.sin() - angle.sin()) * radii[1] * 1.5).round();
+                commands.push(json!({"op":"set_rect","id":a.id(),"rect":rect}));
+            }
+            Pattern::Shake {
+                frames,
+                count,
+                amplitude,
+                pause,
+                wave,
+            } => {
+                let mut rect = self.rect;
+                let value = shake_sample(tick, frames, count, pause, wave)?;
+                for axis in 0..2 {
+                    rect[axis] += value * f32::from(amplitude[axis]) * 1.5;
+                }
+                commands.push(json!({"op":"set_rect","id":a.id(),"rect":rect}));
+            }
+            Pattern::Raster { .. } => {
+                commands
+                    .push(json!({"op":"set_filter","id":a.id(),"filter":self.raster_filter(now)}));
             }
             Pattern::Drift | Pattern::Vertical => {
                 let motion = self.drift.as_mut().context("missing LUCA drift")?;
@@ -406,6 +643,93 @@ mod tests {
         }
         assert!(Pattern::opacity(&[0; 7]).is_err());
         assert!(Pattern::opacity(&[0; 8]).is_err());
+        Ok(())
+    }
+}
+
+// 0x150830 and 0x14FA90. Shapes 0–2 count half-turns, while 3–5
+// repeat the positive part of the signal over twice the frame count.
+pub(super) fn shake_sample(
+    tick: u64,
+    frames: u16,
+    count: u16,
+    pause: u16,
+    wave: u8,
+) -> Result<f32> {
+    use crysirror_scene::animation::{ScalarOscillator, SignalFade, Waveform};
+    let n = u64::from(frames);
+    let active = if wave >= 3 { 2 * n } else { n };
+    let t = tick % (active + u64::from(pause));
+    let phase = if t >= active {
+        0
+    } else {
+        t * u64::from(count.max(1)) * 4
+    };
+    let signal = ScalarOscillator {
+        waveform: if wave % 3 == 0 {
+            Waveform::Triangle
+        } else {
+            Waveform::Sine
+        },
+        absolute: wave == 3,
+        period_ms: n * 8,
+        duration_ms: 0,
+        delay_ms: 0,
+        sustained: true,
+        fade: SignalFade::None,
+        seed: 0,
+    };
+    let offset = match wave {
+        2 => 2 * n,
+        4 => 6 * n,
+        _ => 0,
+    };
+    let value = signal.sample(phase + offset, 0)?;
+    Ok(if wave >= 4 { 0.5 + 0.5 * value } else { value })
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    #[test]
+    fn arc_shake_and_raster_roundtrip_the_original_fields() -> Result<()> {
+        for (pattern, kind) in [
+            (
+                Pattern::Arc {
+                    frames: 60,
+                    angles: [0, 360],
+                    radii: [-10., 20.],
+                    pause: 5,
+                },
+                3,
+            ),
+            (
+                Pattern::Shake {
+                    frames: 60,
+                    count: 2,
+                    amplitude: [5, -4],
+                    pause: 6,
+                    wave: 1,
+                },
+                23,
+            ),
+            (
+                Pattern::Raster {
+                    power: 10,
+                    half_wave: 30,
+                    period: 120,
+                },
+                11,
+            ),
+        ] {
+            let mut row = [0; 140];
+            row[..48].copy_from_slice(&pattern.fields());
+            assert_eq!(row[8], kind);
+            assert_eq!(Pattern::saved(&row)?.unwrap().fields(), pattern.fields());
+            row[24] = 1;
+            assert!(Pattern::saved(&row).is_err());
+        }
         Ok(())
     }
 }

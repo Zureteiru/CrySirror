@@ -2,6 +2,7 @@
 //! Held MESSAGE pages. The host lays out localized text using
 //! the game's fixed-size faces or the project's explicit alias.
 use super::*;
+pub(super) mod dialog;
 mod rewind;
 use crate::save::{
     BACKLOG_LIMIT, PAGE_BYTES,
@@ -31,6 +32,7 @@ fn glyph_interval(speed: u8, language: Language) -> u32 {
     }
 }
 
+const FACE: u32 = 0x4c55_010d;
 const PANEL: u32 = 0x4c55_0100;
 const TEXT: u32 = PANEL + 1;
 const AUTO: u32 = PANEL + 5;
@@ -40,6 +42,11 @@ const IDS: [u32; 2] = [PANEL, TEXT];
 mod background;
 use background::Mode;
 pub(super) use background::{Backgrounds, backgrounds};
+
+enum Speech {
+    Publishing(Event),
+    Waiting(Event),
+}
 
 struct ReviewPage {
     voices: Box<[u16]>,
@@ -54,8 +61,11 @@ pub(super) struct Window {
     pub(super) auto: auto::AutoRead,
     pub(super) keep_voice: bool,
     voice: PreparedAudioChannels,
+    speech: Option<Speech>,
     closing: Option<u64>,
+    portrait: Option<String>,
     visible: bool,
+    shifted: bool,
     mode: Mode,
     backgrounds: Option<Backgrounds>,
     paths: [Option<String>; 2],
@@ -81,6 +91,31 @@ fn submit(host: &mut dyn HostServices, client: ClientId, layers: serde_json::Val
 }
 
 impl Window {
+    pub(super) fn record_log(&mut self, event: &Event, language: Language) -> Result<()> {
+        let Operation::Text(line) = &event.operation else {
+            bail!("invalid LUCA log receipt")
+        };
+        let page = line.localized(language);
+        if !page.is_empty() {
+            let voices = if line.voice == 0 {
+                vec![]
+            } else {
+                vec![line.voice]
+            };
+            ensure!(
+                self.history.record_with(
+                    page.to_owned(),
+                    ReviewPage {
+                        voices: voices.into_boxed_slice(),
+                        bookmark: self.backlog.finished(None)
+                    }
+                ),
+                "LUCA history page outside budget"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn new(machine: &Machine, appearance: TextOptions) -> Self {
         let client = machine.vm.client;
         Self {
@@ -91,8 +126,11 @@ impl Window {
             auto: Default::default(),
             keep_voice: false,
             voice: PreparedAudioChannels::new(client),
+            speech: None,
             closing: None,
+            portrait: None,
             visible: false,
+            shifted: false,
             mode: Mode::Dialogue,
             backgrounds: machine.banks.windows.clone(),
             paths: [None, None],
@@ -122,6 +160,52 @@ impl Window {
             Some(s) => speakers::GROUPS[s.speaker(id)?],
             None => Group::Dialogue.name(),
         })
+    }
+
+    fn voice_request(&self, id: u16, clip: Clip) -> Result<AudioRequest> {
+        Ok(AudioRequest::Play {
+            channel: 0,
+            source: clip.source,
+            intro: None,
+            parameters: AudioParameters {
+                bus: PcmBus::Voice,
+                decode_gain: clip.gain,
+                mix_group: Some(self.voice_group(id)?.into()),
+                ..Default::default()
+            },
+        })
+    }
+
+    pub(super) fn speech(
+        &mut self,
+        host: &mut dyn HostServices,
+        vm: &Scenario,
+        event: Event,
+        id: u16,
+        clip: Clip,
+    ) -> Result<()> {
+        ensure!(
+            vm.owns(&event) && self.speech.is_none(),
+            "stale LUCA speech"
+        );
+        let request = self.voice_request(id, clip)?;
+        self.stop_voice(host)?;
+        self.voice.begin(host, request)?;
+        self.speech = Some(Speech::Publishing(event));
+        Ok(())
+    }
+
+    pub(super) fn wait_speech(&mut self, vm: &Scenario, event: Event) -> Result<()> {
+        ensure!(
+            vm.owns(&event) && self.speech.is_none(),
+            "stale LUCA speech wait"
+        );
+        self.speech = Some(Speech::Waiting(event));
+        Ok(())
+    }
+
+    pub(super) fn speech_waiting(&self) -> bool {
+        matches!(self.speech, Some(Speech::Waiting(_)))
     }
 
     pub(super) fn show(
@@ -157,6 +241,7 @@ impl Window {
     }
 
     fn save_page(&self, vm: &Scenario) -> Result<(&Event, &[crate::save::StoryCaption])> {
+        ensure!(self.portrait.is_none(), "unsupported LUCA save with FACE");
         let (event, None) = self.held.as_ref().context("LUCA save outside dialogue")? else {
             bail!("LUCA save during window close")
         };
@@ -325,7 +410,8 @@ impl Window {
         ensure!(
             matches!(line.kind, Kind::Message)
                 && (line.voice != 0) == source.is_some()
-                && matches!(line.control, 0x03 | 0x05 | 0x0b),
+                && (matches!(line.control, 0x03 | 0x05 | 0x0b)
+                    || vm.lb_en() && matches!(line.control, 1 | 2 | 4)),
             "unsupported LUCA message voice or controls"
         );
         // Win64 0x1AB9D0 calls bit 1 "wait" and bit 3 "finish".
@@ -342,22 +428,30 @@ impl Window {
             self.held = Some((event, None));
             return Ok(None);
         }
-        if line.control == 0x05 && restored_split.is_none() {
+        // LB_EN 0x491DB0 stores wait, continue and finish in bits 0..2.
+        // Control 5 completes a manual page without a split receipt.
+        if line.control == 0x05 && !vm.lb_en() && restored_split.is_none() {
             ensure!(
                 source.is_some() && self.page.is_empty(),
                 "unsupported LUCA continued message"
             );
             self.continuation = Some(line.value.context("LUCA continuation ID")?);
         }
-        let finish = line.control & 8 != 0 || line.control == 0x05;
-        let body = if finish {
+        let finish = if vm.lb_en() {
+            line.control & 4 != 0 || line.control == 11
+        } else {
+            line.control & 8 != 0 || line.control == 0x05
+        };
+        let body = if finish || vm.lb_en() {
             text
         } else {
             text.strip_suffix('\n').context("LUCA page break")?
         };
         ensure!(
-            !body.is_empty()
-                && !body.chars().any(char::is_control)
+            (!body.is_empty() || vm.lb_en() && !self.page.is_empty())
+                && !body
+                    .chars()
+                    .any(|ch| ch.is_control() && !(vm.lb_en() && ch == '\n'))
                 && self.page.len() + text.len() <= PAGE_BYTES,
             "unsupported LUCA formatted message"
         );
@@ -365,6 +459,7 @@ impl Window {
         // 0x1D523D reads the scenario word even for a single MESSAGE.
         // Reduced scripts can also open pages with explicit row breaks.
         self.mode = match vm.assigned(30009).unwrap_or(0) {
+            0 if vm.lb_en() => Mode::Dialogue,
             0 if finish && self.page.is_empty() => Mode::Dialogue,
             0 | 1 => Mode::Page,
             2 => Mode::Intertitle,
@@ -375,24 +470,20 @@ impl Window {
         let request = if let Some(clip) = source {
             ensure!(self.page_voices.len() < 64, "LUCA page voice count");
             self.page_voices.push(line.voice);
-            Some(AudioRequest::Play {
-                channel: 0,
-                source: clip.source,
-                intro: None,
-                parameters: AudioParameters {
-                    bus: PcmBus::Voice,
-                    decode_gain: clip.gain,
-                    mix_group: Some(self.voice_group(line.voice)?.into()),
-                    ..Default::default()
-                },
-            })
+            Some(self.voice_request(line.voice, clip)?)
         } else {
             None
         };
         self.page.push_str(text);
         // Completion may mark this record read before the next row arrives.
         // Freeze each row's ink decision for the lifetime of this page.
-        self.read.push(read);
+        if vm.lb_en() {
+            // A fragment can append to the last row or open several rows.
+            self.read
+                .resize(self.page.split_inclusive('\n').count(), read);
+        } else {
+            self.read.push(read);
+        }
         if finish {
             // A split caption is committed only at its empty finish wait.
             self.finished = Some(std::mem::take(&mut self.page));
@@ -495,6 +586,45 @@ impl Window {
         Ok(())
     }
 
+    // 0x18DA90 dispatches to cFadeCore<int> + 64 (0x253B0). This changes the
+    // current opacity without retiring the caption or holding the script.
+    pub(super) fn fade(
+        &self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        alpha: u8,
+        frames: u16,
+    ) -> Result<()> {
+        ensure!(
+            self.visible && self.closing.is_none(),
+            "LUCA fade requires an open window"
+        );
+        self.animate_opacity(host, client, alpha, frames)?;
+        Ok(())
+    }
+
+    fn animate_opacity(
+        &self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        alpha: u8,
+        frames: u16,
+    ) -> Result<u64> {
+        let duration = (u64::from(frames) * 1000).div_ceil(60);
+        let commands: Vec<_> = IDS
+            .into_iter()
+            .chain(self.portrait.as_ref().map(|_| FACE))
+            .map(|id| {
+                json!({
+                    "op":"begin_motion", "id":id,
+                    "track":{"property":"opacity","to":alpha,"duration":duration}
+                })
+            })
+            .collect();
+        submit(host, client, json!(commands))?;
+        Ok(host.now_ms().saturating_add(duration))
+    }
+
     pub(super) fn hide(
         &mut self,
         host: &mut dyn HostServices,
@@ -511,9 +641,7 @@ impl Window {
             self.clear(host, vm.client)?;
             return vm.complete(event);
         }
-        let duration = (u64::from(frames) * 1000).div_ceil(60);
-        submit(host,vm.client,json!(IDS.map(|id|json!({"op":"begin_motion","id":id,"track":{"property":"opacity","to":0,"duration":duration}}))))?;
-        let until = host.now_ms().saturating_add(duration);
+        let until = self.animate_opacity(host, vm.client, 0, frames)?;
         if overlap {
             self.closing = Some(until);
             return vm.complete(event);
@@ -564,6 +692,32 @@ impl Window {
         Ok(())
     }
 
+    // Approximate Win32 screen 9 with the two caption layers. Always
+    // derive geometry from the resting bounds so repeated ticks cannot drift.
+    pub(super) fn shift(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        offset: Option<[f32; 2]>,
+    ) -> Result<()> {
+        if !self.visible || (offset.is_none() && !self.shifted) {
+            return Ok(());
+        }
+        let [x, y] = offset.unwrap_or_default();
+        let (panel, text, _) = self.bounds();
+        let move_layer = |id, rect: [u32; 4]| {
+            let [left, top, w, h] = rect;
+            json!({"op":"set_rect","id":id,"rect":[left as f32+x,top as f32+y,w,h]})
+        };
+        submit(
+            host,
+            client,
+            json!([move_layer(PANEL, panel), move_layer(TEXT, text)]),
+        )?;
+        self.shifted = offset.is_some();
+        Ok(())
+    }
+
     pub(super) fn advance(&mut self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
         if self.closing.is_some_and(|end| host.now_ms() >= end) {
             self.clear(host, client)?;
@@ -603,15 +757,30 @@ impl Window {
             self.update_reveal(host, vm.client, true)?;
         }
         self.advance(host, vm.client)?;
-        let Some((_, deadline)) = &self.held else {
+        if self.held.is_none() && self.speech.is_none() {
             return Ok(true);
-        };
+        }
         if let Some(failure) = self.voice.poll(host)?.first() {
             bail!("LUCA message voice failed: {:?}", failure.error)
         }
         if self.voice.is_pending(0) {
             return Ok(false);
         }
+        // VOICE with ID zero re-enters until playback ends or is skipped.
+        // A nonzero ID releases the script as soon as the clip is published.
+        if self.speech_waiting() && host.audio_playing(vm.client, 0)? {
+            if !advance {
+                return Ok(false);
+            }
+            if !self.keep_voice {
+                self.stop_voice(host)?;
+            }
+        }
+        if let Some(Speech::Publishing(event) | Speech::Waiting(event)) = self.speech.take() {
+            vm.complete(event)?;
+            return Ok(true);
+        }
+        let (_, deadline) = self.held.as_ref().context("missing LUCA message")?;
         if self.continuation.is_some() {
             let (event, _) = self.held.take().context("missing LUCA continued message")?;
             vm.complete(event)?;
@@ -625,6 +794,10 @@ impl Window {
                 return Ok(false);
             }
             self.clear(host, vm.client)?;
+        } else if vm.lb_en()
+            && matches!(&self.held,Some((Event{operation:Operation::Text(line),..},_)) if line.control&1==0)
+        {
+            // A non-waiting fragment proceeds after its reveal.
         } else if self.auto.enabled {
             let playing = host.audio_playing(vm.client, 0)?;
             if !self.auto.armed() {
@@ -645,7 +818,11 @@ impl Window {
         }
         // Keep unsupported pages readable, without a jump target.
         let bookmark = self.finished.is_some().then(|| {
-            let frame = self.snapshot(vm, host, stage, mixer).ok();
+            let frame = if vm.system.is_some() {
+                self.snapshot(vm, host, stage, mixer).ok()
+            } else {
+                None
+            };
             self.backlog.finished(frame)
         });
         if !self.keep_voice {
@@ -879,6 +1056,7 @@ impl Window {
             && !self.revealing()
             && !self.voice.is_pending(0)
             && matches!(self.held, Some((_, None)))
+            && !matches!(&self.held,Some((Event{operation:Operation::Text(line),..},_)) if matches!(line.control,2|4))
     }
     pub(super) fn stop_voice(&mut self, host: &mut dyn HostServices) -> Result<()> {
         self.voice.shutdown(host)?;
@@ -903,7 +1081,49 @@ impl Window {
         if !self.keep_voice {
             self.stop_voice(host)?;
         }
+        self.clear_text(host, client)
+    }
+
+    // FACE uses group 8, slot 0. The message window commits it
+    // immediately (0x1D6F00), independent of a pending scene DRAW.
+    pub(super) fn set_face(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        picture: Option<crate::stage::Bitmap>,
+    ) -> Result<()> {
+        let next = if let Some(p) = picture {
+            let upload = host.publish_image_resource(client, FACE, p.image)?;
+            let path = upload.path.relative().to_owned();
+            if let Err(e) = submit(
+                host,
+                client,
+                json!([{"op":"put","layer":{"id":FACE,"order":[8,0],"rect":p.rect,"paint":{"kind":"image","asset":path}}}]),
+            ) {
+                host.release_image_resource(client, &path)?;
+                return Err(e);
+            }
+            Some(path)
+        } else {
+            if self.portrait.is_some() {
+                submit(host, client, json!([{"op":"remove","id":FACE}]))?;
+            }
+            None
+        };
+        if let Some(old) = std::mem::replace(&mut self.portrait, next) {
+            host.release_image_resource(client, &old)?;
+        }
+        Ok(())
+    }
+
+    // MESSAGE_CLEAR erases the page independently of the voice channel.
+    pub(super) fn clear_text(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+    ) -> Result<()> {
         self.disarm(host, client)?;
+        self.set_face(host, client, None)?;
         self.closing = None;
         self.continuation = None;
         self.reveal = None;

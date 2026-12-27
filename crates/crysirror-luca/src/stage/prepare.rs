@@ -16,10 +16,12 @@ use std::sync::Arc;
 pub struct Pictures<'a> {
     pub(super) by_id: BTreeMap<u32, (&'a dyn Archive, bool)>,
     pub(super) other: &'a dyn Archive,
+    preloads: Option<&'a Preloads>,
+    lb_en: bool,
 }
 
-pub(super) struct Bitmap {
-    pub address: Address,
+pub(crate) struct Bitmap {
+    pub(super) address: Address,
     pub id: u16,
     pub plane: u8,
     pub rect: [f32; 4],
@@ -28,6 +30,7 @@ pub(super) struct Bitmap {
 }
 
 pub(super) enum Payload {
+    Secondary(Option<Address>, [i16; 2]),
     Bitmaps(Vec<Bitmap>),
     Sequence(Address, u8, sequence::Frames),
     Update(Bitmap, bool),
@@ -37,12 +40,19 @@ pub(super) enum Payload {
     Movie(Address, MovieSource),
     Solid(Address, [u8; 4], u16),
     Quake(quake::Quake),
+    SgQuake(Address, Option<quake::Quake>),
     Zoom(quake::Zoom),
     Stop(i8, i8),
     Effect(effects::Effect),
+    Display(i8, i8, bool),
     Curve(Address, u8, Option<Arc<RgbaImage>>),
     Crop(Address, u16),
     ClearDelay(Address),
+    SkipMove(Address),
+    Plane(Address, plane::Control),
+    Shake(u8, Vec<u8>),
+    SplineEnd(Address, u16),
+    Swap(Address, Address),
     VerticalDrift(Address),
     Rotation(Address, u16, i16),
     Scissor(Address, [u16; 4]),
@@ -84,6 +94,7 @@ pub(super) fn storm_images(parts: &dyn Archive, cx: &DecodeContext) -> Result<Ve
 // Built-in fills at RVA 0x2D5430.
 pub(super) fn solid(id: u16) -> Option<[u8; 4]> {
     Some(match id {
+        // Also initialized by LITBUS_WIN32 at 0x5139A2 and 0x5139E7.
         65000 => [255; 4],
         65001 => [0, 0, 0, 255],
         65002 => [255, 0, 0, 255],
@@ -113,6 +124,14 @@ pub(super) fn color_bg(data: &[u8], id: u16) -> Result<[u8; 4]> {
 }
 
 impl Prepared {
+    pub(crate) fn interlude_exit(event: Event, client: ClientId) -> Result<Self> {
+        Ok(Self {
+            client,
+            event,
+            payload: Payload::Solid(Address::new(0, 0)?, [0, 0, 0, 255], 65001),
+        })
+    }
+
     pub(crate) fn color_bg(
         event: Event,
         game: &crate::Harmonia,
@@ -215,9 +234,26 @@ impl Prepared {
         })
     }
 
-    pub(crate) fn command(event: Event, cx: &DecodeContext) -> Result<Self> {
+    pub(crate) fn command(event: Event, cx: &DecodeContext, lb_en: bool) -> Result<Self> {
         cx.check_cancelled()?;
         let payload = match &event.operation {
+            Operation::Native {
+                opcode: crate::profile::LB_MOVE2,
+                operands,
+            } if lb_en => {
+                let &[g, i, _, _, _, xl, xh, yl, yh] = operands.as_slice() else {
+                    bail!("invalid LB_EN MOVE2")
+                };
+                let address = if (g as i8) < 0 {
+                    None
+                } else {
+                    Some(Address::new(g as i8, i as i8)?)
+                };
+                Payload::Secondary(
+                    address,
+                    [i16::from_le_bytes([xl, xh]), i16::from_le_bytes([yl, yh])],
+                )
+            }
             Operation::Native {
                 opcode: 0x63,
                 operands,
@@ -245,6 +281,20 @@ impl Prepared {
                 )
             }
             Operation::Native {
+                opcode: 0x45,
+                operands,
+            } if operands.first() == Some(&255) => {
+                let (a, control) = plane::parse(0x45, operands)?;
+                Payload::Plane(a, control)
+            }
+            Operation::Native {
+                opcode: op @ (0x3d | 0x42 | 0x53 | 0x55),
+                operands,
+            } => {
+                let (a, control) = plane::parse(*op, operands)?;
+                Payload::Plane(a, control)
+            }
+            Operation::Native {
                 opcode: 0x4f,
                 operands,
             } => {
@@ -254,6 +304,39 @@ impl Prepared {
                 let rect = [[a, b], [c, d], [e, f], [g, h]].map(u16::from_le_bytes);
                 validate_clip(rect)?;
                 Payload::Scissor(Address::screen(index), rect)
+            }
+            Operation::Native {
+                opcode: 0x3b,
+                operands,
+            } => {
+                let &[g, i] = operands.as_slice() else {
+                    bail!("unsupported LUCA MOVE_SKIP options")
+                };
+                Payload::SkipMove(Address::new(g as i8, i as i8)?)
+            }
+            Operation::Native {
+                opcode: 0x56,
+                operands,
+            } => {
+                let &[g, i, 0, 0, lo, hi] = operands.as_slice() else {
+                    bail!("unsupported LUCA timed SPLINE")
+                };
+                Payload::SplineEnd(
+                    Address::new(g as i8, i as i8)?,
+                    u16::from_le_bytes([lo, hi]),
+                )
+            }
+            Operation::Native {
+                opcode: 0x5d,
+                operands,
+            } => {
+                let &[g, i, h, j] = operands.as_slice() else {
+                    bail!("unsupported LUCA SWAP options")
+                };
+                Payload::Swap(
+                    Address::new(g as i8, i as i8)?,
+                    Address::new(h as i8, j as i8)?,
+                )
             }
             Operation::Native {
                 opcode: 0x50,
@@ -273,13 +356,48 @@ impl Prepared {
                 operands,
             } if operands.as_slice() == [0, 0, 2, 0] => Payload::VerticalDrift(Address(0)),
             Operation::Native {
-                opcode: op @ (0x43 | 0x47 | 0x52 | 0x54 | 0x5a..=0x5c | 0x65),
+                opcode: op @ (0x40 | 0x41),
+                operands,
+            } => Payload::Shake(*op, operands.clone()),
+            Operation::Native {
+                opcode: 0x57,
+                operands,
+            } => {
+                let &[g, i, ref rest @ ..] = operands.as_slice() else {
+                    bail!("short LUCA DISP")
+                };
+                ensure!(g < 8 && rest.len() <= 1, "invalid LUCA DISP");
+                Payload::Display(
+                    g as i8,
+                    i as i8,
+                    rest.first().copied().unwrap_or(0) & 1 != 0,
+                )
+            }
+            Operation::Native {
+                opcode:
+                    op @ (0x43..=0x47
+                    | 0x51
+                    | 0x58
+                    | 0x64
+                    | 0x52
+                    | 0x54
+                    | 0x5a..=0x5c
+                    | 0x60..=0x62
+                    | 0x65
+                    | 0x66),
                 operands,
             } => Payload::Effect(effects::Effect::parse(*op, operands)?),
             Operation::Native {
                 opcode: 0x88,
                 operands,
             } => Payload::Zoom(quake::Zoom::parse(operands)?),
+            Operation::Native {
+                opcode: crate::profile::LB_QUAKE,
+                operands,
+            } if lb_en => {
+                let (address, quake) = quake::Quake::sg(operands)?;
+                Payload::SgQuake(address, quake)
+            }
             Operation::Native {
                 opcode: 0x6a,
                 operands,
@@ -295,15 +413,20 @@ impl Prepared {
             }
             Operation::Scene(Scene::Draw {
                 frames,
-                effect: 3,
+                effect: effect @ (3 | 10002),
                 option: 0,
-            }) => {
+            }) if (*effect == 10002) == lb_en => {
                 // Win64 0x111BE0 draws the remaining OLD scene from the
                 // right edge of each 60 px band. There is an extra offscreen
                 // iteration at x=1920. In tenths of a pixel the first new
                 // column opens after (32+2)*10 - 32*8 = 84 out of 920.
-                let mask =
-                    crysirror_image::sprite_alpha::staggered_blinds(1920, 60, 84, 10, 8, 920)?;
+                // LB_EN 0x4B3A70 -> 0x4556A0. 42 full 30px strips
+                // and a partial strip, traversed from right to left.
+                let mask = if *effect == 10002 {
+                    crysirror_image::sprite_alpha::staggered_blinds(1280, 30, 104, 10, 8, 720)?
+                } else {
+                    crysirror_image::sprite_alpha::staggered_blinds(1920, 60, 84, 10, 8, 920)?
+                };
                 Payload::Blinds(
                     *frames,
                     Arc::new(RgbaImage::new(
@@ -344,7 +467,22 @@ impl<'a> Pictures<'a> {
                 );
             }
         }
-        Ok(Self { by_id, other })
+        Ok(Self {
+            by_id,
+            other,
+            preloads: None,
+            lb_en: false,
+        })
+    }
+
+    pub(crate) fn with_lb_en(mut self, lb_en: bool) -> Self {
+        self.lb_en = lb_en;
+        self
+    }
+
+    pub(crate) fn with_preloads(mut self, preloads: &'a Preloads) -> Self {
+        self.preloads = Some(preloads);
+        self
     }
 
     pub fn accepts(op: &Operation) -> bool {
@@ -352,18 +490,16 @@ impl<'a> Pictures<'a> {
             op,
             Operation::Media(Media::Image(_) | Media::Update(_) | Media::Opening(_))
                 | Operation::Native {
-                    opcode: 0x36
-                        | 0x39
+                    opcode: crate::profile::LB_MOVE2 | 0x36
+                        | 0x39 | 0x3b
                         | 0x3c
-                        | 0x43
-                        | 0x47
+                        | 0x3d | 0x40..=0x47 | 0x51 | 0x53 | 0x55 | 0x64
                         | 0x4b
                         | 0x4f
                         | 0x50
                         | 0x52
                         | 0x54
-                        | 0x5a
-                        ..=0x5c | 0x63 | 0x65 | 0x67 | 0x6a | 0x88,
+                        | 0x56..=0x58 | 0x5a..=0x5d | 0x60..=0x63 | 0x65..=0x67 | 0x6a | 0x88 | crate::profile::LB_QUAKE,
                     ..
                 }
                 | Operation::Scene(_)
@@ -462,7 +598,7 @@ impl<'a> Pictures<'a> {
                             MovieSource::prepare(load, bank, cx)?,
                         )
                     } else {
-                        Payload::Bitmaps(vec![bitmap(load, bank, language, cx)?])
+                        Payload::Bitmaps(vec![self.bitmap(load, bank, language, cx)?])
                     }
                 }
             }
@@ -485,17 +621,17 @@ impl<'a> Pictures<'a> {
                     id: load.id,
                     options: vec![],
                 };
-                Payload::Update(bitmap(&base, bank, language, cx)?, conditional)
+                Payload::Update(self.bitmap(&base, bank, language, cx)?, conditional)
             }
             Operation::Media(Media::Opening(opening)) => {
                 let pair = opening.images(self.other, language)?;
                 Payload::Bitmaps(
                     pair.iter()
-                        .map(|load| bitmap(load, self.other, language, cx))
+                        .map(|load| self.bitmap(load, self.other, language, cx))
                         .collect::<Result<_>>()?,
                 )
             }
-            op if Self::accepts(op) => return Prepared::command(event, cx),
+            op if Self::accepts(op) => return Prepared::command(event, cx, self.lb_en),
             _ => bail!("not a LUCA presentation request at {:?}", event.location),
         };
         cx.check_cancelled()?;
@@ -528,55 +664,179 @@ pub(super) fn display_position(offsets: [f32; 2]) -> Result<[f32; 2]> {
     Ok(xy)
 }
 
-pub(super) fn bitmap(
-    load: &ImageLoad,
+// 0x189E40 cases 107/108. A Machine owns decoded resources for one
+// language and client. Only the resource worker populates or evicts them.
+#[derive(Default)]
+pub(crate) struct Preloads(BTreeMap<u16, (Placement, Arc<RgbaImage>)>);
+impl Preloads {
+    pub(crate) fn update(
+        &mut self,
+        pictures: &Pictures<'_>,
+        language: Language,
+        cx: &DecodeContext,
+        opcode: u8,
+        mut args: &[u8],
+    ) -> Result<()> {
+        let mode = if args.is_empty() {
+            0
+        } else {
+            crate::script::word(&mut args)?
+        };
+        let count = if args.is_empty() {
+            0
+        } else {
+            crate::script::word(&mut args)? as usize
+        };
+        let audio = opcode == 0x86 && mode == 1;
+        ensure!(
+            opcode == 0x85 || mode <= 1,
+            "unsupported LUCA preload bank {mode}"
+        );
+        ensure!(
+            args.len() == count * if audio { 4 } else { 2 },
+            "invalid LUCA preload list"
+        );
+        // Audio streams have no retained file cache in this adapter.
+        if audio {
+            return Ok(());
+        }
+        let mut staged = BTreeMap::new();
+        let size = |p: Placement| p.visible[0] as u64 * p.visible[1] as u64 * 4;
+        let mut bytes: u64 = self.0.values().map(|(p, _)| size(*p)).sum();
+        for _ in 0..count {
+            cx.check_cancelled()?;
+            let id = crate::script::word(&mut args)?;
+            if opcode == 0x86 {
+                self.0.remove(&id);
+            } else if !self.0.contains_key(&id) && !staged.contains_key(&id) {
+                let &(bank, movie) = pictures
+                    .by_id
+                    .get(&u32::from(id))
+                    .context("missing LUCA prefetch texture")?;
+                ensure!(
+                    !movie && sequence::placement(id).is_none(),
+                    "LUCA prefetch requires a still"
+                );
+                let entry = decoded(bank, id, language, cx)?;
+                bytes += size(entry.0);
+                ensure!(
+                    bytes <= IMAGE_BUDGET as u64,
+                    "LUCA prefetch budget exceeded"
+                );
+                staged.insert(id, entry);
+            }
+        }
+        self.0.append(&mut staged);
+        Ok(())
+    }
+}
+
+fn decoded(
     bank: &dyn Archive,
+    id: u16,
     language: Language,
     cx: &DecodeContext,
-) -> Result<Bitmap> {
-    let address = Address::new(load.slot, load.mode)?;
-    let mut plane = 0;
-    let [x, y] = match load.options.as_slice() {
-        [] | [0] => [0., 0.],
-        [id @ 0..=3, 0, rest @ ..] if rest.len() == 8 => {
-            plane = *id;
-            let offsets = [
-                f32::from_le_bytes(rest[..4].try_into()?),
-                f32::from_le_bytes(rest[4..].try_into()?),
-            ];
-            display_position(offsets)?
-        }
-        _ => bail!("unsupported LUCA IMAGELOAD options"),
-    };
-    let id = localized_id(bank, u32::from(load.id), language)?;
+) -> Result<(Placement, Arc<RgbaImage>)> {
+    let id = localized_id(bank, u32::from(id), language)?;
     let (place, surface) = picture(bank, id, cx)?;
-    let [w, h] = place.visible;
-    let [cw, ch] = place.canvas;
-    ensure!(
-        cw > 0 && ch > 0 && cw <= 8192 && ch <= 8192,
-        "unsupported LUCA virtual canvas"
-    );
-    let rect = [
-        x + f32::from(place.origin[0]) + (1920. - cw as f32) * 0.5,
-        y + f32::from(place.origin[1]) + (1080. - ch as f32) * 0.5,
-        w as f32,
-        h as f32,
-    ];
     let image = Arc::new(RgbaImage::new(
         cx.client,
         place.visible,
         surface.rgba.into(),
     )?);
-    Ok(Bitmap {
-        id: load.id,
-        address,
-        plane,
-        pivot: [960. + x - rect[0], 540. + y - rect[1]],
-        rect,
-        image,
-    })
+    Ok((place, image))
 }
 
+impl Pictures<'_> {
+    pub(crate) fn after_movie(
+        &self,
+        event: Event,
+        id: u16,
+        language: Language,
+        cx: &DecodeContext,
+    ) -> Result<Prepared> {
+        let payload = if let Some(color) = solid(id) {
+            Payload::Solid(Address(0), color, id)
+        } else {
+            Payload::Bitmaps(vec![self.still(id, language, cx)?])
+        };
+        Ok(Prepared {
+            client: cx.client,
+            event,
+            payload,
+        })
+    }
+
+    pub(crate) fn still(&self, id: u16, language: Language, cx: &DecodeContext) -> Result<Bitmap> {
+        let &(bank, is_movie) = self
+            .by_id
+            .get(&u32::from(id))
+            .with_context(|| format!("missing LUCA still {id}"))?;
+        ensure!(
+            !is_movie && sequence::placement(id).is_none(),
+            "expected LUCA still {id}"
+        );
+        self.bitmap(
+            &ImageLoad {
+                slot: 0,
+                mode: 0,
+                id,
+                options: vec![],
+            },
+            bank,
+            language,
+            cx,
+        )
+    }
+    pub(super) fn bitmap(
+        &self,
+        load: &ImageLoad,
+        bank: &dyn Archive,
+        language: Language,
+        cx: &DecodeContext,
+    ) -> Result<Bitmap> {
+        let address = Address::new(load.slot, load.mode)?;
+        let mut plane = 0;
+        let [x, y] = match load.options.as_slice() {
+            [] | [0] => [0., 0.],
+            [id @ 0..=3, 0, rest @ ..] if rest.len() == 8 => {
+                plane = *id;
+                let offsets = [
+                    f32::from_le_bytes(rest[..4].try_into()?),
+                    f32::from_le_bytes(rest[4..].try_into()?),
+                ];
+                display_position(offsets)?
+            }
+            _ => bail!("unsupported LUCA IMAGELOAD options"),
+        };
+        let (place, image) = match self.preloads.and_then(|preloads| preloads.0.get(&load.id)) {
+            Some(pair) => pair.clone(),
+            None => decoded(bank, load.id, language, cx)?,
+        };
+        let [w, h] = place.visible;
+        let [cw, ch] = place.canvas;
+        ensure!(
+            cw > 0 && ch > 0 && cw <= 8192 && ch <= 8192,
+            "unsupported LUCA virtual canvas"
+        );
+        let scale = if self.lb_en { 1.5 } else { 1. };
+        // display_position has already converted logical script units.
+        let rect = [
+            x + scale * f32::from(place.origin[0]) + (1920. - scale * cw as f32) * 0.5,
+            y + scale * f32::from(place.origin[1]) + (1080. - scale * ch as f32) * 0.5,
+            scale * w as f32,
+            scale * h as f32,
+        ];
+        Ok(Bitmap {
+            id: load.id,
+            address,
+            plane,
+            pivot: [960. + x - rect[0], 540. + y - rect[1]],
+            rect,
+            image,
+        })
+    }
+}
 use crysirror_image::{ImageSurface, keyed_over::keyed_over, luca_cz::Placement};
 
 pub(crate) fn read_cz(bank: &dyn Archive, id: u32, cx: &DecodeContext) -> Result<CzImage> {

@@ -2,12 +2,19 @@
 //! Installed Harmonia Full HD client. A single cancellable job owns
 //! chapter execution and asset reads. Only the owner commits side effects.
 mod album;
+mod anime;
 mod auto;
+mod battle;
 mod credits;
+mod densen;
+mod film;
 mod font;
 mod horror;
+mod interlude;
+mod moji;
 mod panel;
 mod restore;
+mod scene;
 mod settings;
 mod slots;
 mod speakers;
@@ -15,7 +22,9 @@ use crate::save::options::TextOptions;
 use panel::Panel;
 use settings::{Group, Settings};
 mod sound;
+mod timing;
 mod title;
+mod vibration;
 mod window;
 mod worker;
 
@@ -52,13 +61,16 @@ pub const CANVAS: [u32; 2] = [1920, 1080];
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Folder containing files/SCRIPT.PAK under the asset mount, empty at the root.
+    /// Asset directory containing files/ or the configured direct script archive.
     #[serde(default)]
     pub root: String,
     /// Select both pictures and dialogue with ja, en or zh-CN.
     pub language: Language,
     /// Project font alias for the plain text window.
     pub font: String,
+    /// Direct LUCA script player. Omit for the native Harmonia FHD profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<crate::profile::ScriptConfig>,
     /// Show the Harmonia title menu before entering the story.
     #[serde(default)]
     pub title: bool,
@@ -71,6 +83,13 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        if let Some(scenario) = &self.scenario {
+            ensure!(
+                !self.title && !self.intro,
+                "LUCA direct scripts have no Harmonia title"
+            );
+            scenario.compile()?;
+        }
         ensure!(!self.intro || self.title, "LUCA intro requires title mode");
         if !self.root.is_empty() {
             VfsPath::new(Mount::Asset, &self.root)?;
@@ -88,15 +107,27 @@ struct Output {
     menu: Option<title::Menu>,
     panel: Option<Panel>,
     stage: Stage,
+    battle: battle::Scene,
+    anime: anime::Track,
+    densen: densen::Track,
+    moji: moji::Track,
+    scenes: scene::Director,
+    interlude: Option<interlude::Task>,
+    frozen: Option<interlude::Frozen>,
     credits: Option<credits::Roll>,
     horror: Option<horror::Horror>,
     voice: VoiceChannel,
     mixer: Mixer,
+    timing: timing::Timing,
+    movie: Option<film::Playback>,
+    dialog: Option<window::dialog::Dialog>,
+    pulse: Option<vibration::Pulse>,
     window: Window,
     startup: bool,
     skip_inhibited: bool,
     jump_point: Option<Location>,
     trophy: Option<u16>,
+    undispatched: Option<(&'static str, Location)>,
     gallery: std::collections::BTreeSet<u16>,
 }
 impl Output {
@@ -106,15 +137,27 @@ impl Output {
             panel: None,
             menu: None,
             stage: Stage::new(vm),
+            battle: Default::default(),
+            anime: Default::default(),
+            densen: Default::default(),
+            moji: Default::default(),
+            scenes: Default::default(),
+            interlude: None,
+            frozen: None,
             credits: None,
             horror: None,
             voice: VoiceChannel::new(vm, 0),
             mixer: Mixer::new(vm.client),
+            timing: Default::default(),
+            movie: None,
+            dialog: None,
+            pulse: None,
             window: Window::new(machine, text),
             startup: false,
             skip_inhibited: false,
             jump_point: None,
             trophy: None,
+            undispatched: None,
             gallery: Default::default(),
         }
     }
@@ -124,9 +167,27 @@ impl Output {
         host: &mut dyn HostServices,
         config: &Config,
         command: Command,
+        held: bool,
     ) -> Result<()> {
         let now = host.now_ms();
         match command {
+            Command::Moji(event, sheet) => self.moji.admit(vm, host, event, sheet),
+            Command::Scene(event, mut plan) => {
+                let voice = plan.voice.take();
+                self.scenes.admit(vm, host, event, *plan, &config.font)?;
+                if !self.stage.fast_forward
+                    && let Some(clip) = voice
+                {
+                    self.mixer.task_voice(host, clip)?;
+                }
+                Ok(())
+            }
+            Command::Densen(event, frames) => {
+                ensure!(vm.owns(&event), "stale Densen event");
+                self.densen.start(host, vm.client, frames)?;
+                vm.complete(event)
+            }
+            Command::Anime(event, frames) => self.anime.admit(vm, host, event, frames),
             Command::Credits(event, assets) => {
                 ensure!(
                     vm.owns(&event) && self.credits.is_none() && !self.stage.waiting(),
@@ -140,6 +201,29 @@ impl Output {
                     &mut self.mixer,
                 )
             }
+            Command::Battle(event, action) => {
+                self.battle
+                    .admit(host, vm, event, action, &config.font, &mut self.mixer)
+            }
+            Command::Interlude(event, assets) => {
+                ensure!(
+                    vm.owns(&event) && self.interlude.is_none() && !self.stage.waiting(),
+                    "unexpected LUCA Interlude"
+                );
+                self.stage.flush(host)?;
+                let result = matches!(event.task, Some(crate::vm::LbTask::Mgna(1)));
+                let update = matches!(&event.task,Some(crate::vm::LbTask::Popup(p)) if p.mode==5);
+                ensure!(
+                    self.frozen.as_ref().map(|s| s.1)
+                        == if update || result { Some(update) } else { None },
+                    "unpaired MgNA or Popup phase"
+                );
+                if let Some(scene) = self.frozen.take() {
+                    scene.close(host, vm.client)?;
+                }
+                self.interlude = Some(interlude::Task::begin(host, vm.client, event, *assets)?);
+                Ok(())
+            }
             Command::Horror(event, source) => {
                 ensure!(
                     self.horror.is_none() && vm.owns(&event),
@@ -149,6 +233,19 @@ impl Output {
                 self.horror = Some(horror::Horror::new(source));
                 vm.complete(event)
             }
+            Command::Movie(request) => {
+                ensure!(
+                    self.movie.is_none() && !self.stage.waiting(),
+                    "overlapping LUCA MOVIE"
+                );
+                self.stage.flush(host)?;
+                self.movie = Some(request.begin(host)?);
+                Ok(())
+            }
+            Command::Face(event, picture) => {
+                self.window.set_face(host, vm.client, picture)?;
+                vm.complete(event)
+            }
             Command::Picture(job) => self.stage.submit(vm, host, job, now),
             Command::Sound(event, sound) => {
                 self.mixer
@@ -156,17 +253,77 @@ impl Output {
             }
             Command::Voice(line) => {
                 self.window.stop_voice(host)?;
+                if vm.lb_en() {
+                    self.window.record_log(line.event(), config.language)?;
+                }
                 let group = self.window.voice_group(line.id())?;
                 self.voice.begin_grouped(vm, host, line, Some(group))
+            }
+            Command::Speech(event, id, clip) => {
+                ensure!(self.voice.idle(), "LUCA speech during opening log");
+                self.window.speech(host, vm, event, id, clip)
             }
             Command::Message(event, source) => {
                 ensure!(self.voice.idle(), "LUCA message during opening log");
                 self.stage.flush(host)?;
                 self.window.show(host, vm, event, config, source)
             }
+            Command::PreparedOnly(event) => vm.complete(event),
             Command::Owner(event) => match &event.operation {
-                Operation::Text(_) => self.voice.begin_silent(vm, event),
+                Operation::Text(_) => {
+                    if vm.lb_en() {
+                        self.window.record_log(&event, config.language)?;
+                    }
+                    self.voice.begin_silent(vm, event)
+                }
+                Operation::Native {
+                    opcode: crate::profile::LB_UNDO,
+                    ..
+                } if vm.lb_en() => {
+                    // 0x5164A0 drops rollback references without erasing the readable log.
+                    self.window.backlog = Default::default();
+                    self.skip_inhibited |= self.stage.fast_forward;
+                    self.stage.fast_forward = false;
+                    vm.complete(event)
+                }
                 Operation::LogEnd { .. } => self.voice.end(vm, event),
+                Operation::Native {
+                    opcode: 0x2e,
+                    operands,
+                } if matches!(operands.as_slice(), [] | [0, 0] | [0, 0, 0, 0]) => {
+                    self.window.wait_speech(vm, event)
+                }
+                Operation::Native {
+                    opcode: 0x28 | 0x7e | crate::profile::LB_ACCESSORY,
+                    ..
+                } => {
+                    self.window.cancel_auto(host, vm.client)?;
+                    self.dialog = Some(window::dialog::Dialog::open(host, vm, config, event)?);
+                    Ok(())
+                }
+                Operation::Native {
+                    opcode: 0x2a,
+                    operands,
+                } => {
+                    let (alpha, frames) = match operands.as_slice() {
+                        [] => (0, 0),
+                        &[a, b] => (i16::from_le_bytes([a, b]), 0),
+                        &[a, b, c, d] => (i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])),
+                        _ => bail!("invalid LUCA FADE_WINDOW operands"),
+                    };
+                    ensure!(frames >= 0, "unsupported LUCA FADE_WINDOW duration");
+                    self.window.fade(
+                        host,
+                        vm.client,
+                        alpha.clamp(0, 255) as u8,
+                        if self.stage.fast_forward {
+                            0
+                        } else {
+                            frames as u16
+                        },
+                    )?;
+                    vm.complete(event)
+                }
                 Operation::Native {
                     opcode: 0x29,
                     operands,
@@ -182,33 +339,98 @@ impl Output {
                     );
                     self.window.hide(host, vm, event, frames, overlap)
                 }
+                Operation::Native {
+                    opcode: 0x26 | 0x30..=0x33 | 0x49 | 0x68 | 0x69,
+                    ..
+                } => {
+                    let ending = matches!(event.operation, Operation::Native { opcode: 0x69, .. });
+                    self.timing.begin(vm, event, now, self.stage.fast_forward)?;
+                    if self.timing.forced() {
+                        self.skip_inhibited = true;
+                        self.stage.fast_forward = false;
+                    } else if ending {
+                        self.stage.fast_forward = held && !self.skip_inhibited;
+                    }
+                    Ok(())
+                }
                 Operation::Native { opcode, operands } => {
                     // Ordinary play. Save/restore and backlog replay have their
                     // own startup and JUMPPOINT branches in the original.
                     match opcode {
+                        // 0x2D9AD0 handles EX 998 only in the unattended
+                        // demo loop. Ordinary scenario playback just consumes it.
+                        0x79 if operands.as_slice() == 998i16.to_le_bytes() => {}
+                        id @ (0x02 | 0x4c..=0x4e) => {
+                            let name = match id {
+                                0x02 => "EQUV",
+                                0x4c => "FRAMEON",
+                                0x4d => "FRAMEOFF",
+                                _ => "FW",
+                            };
+                            // 0x17D5D0 has set the next PC before dispatch. In
+                            // 0x1F4E10 both return paths continue at that PC.
+                            // Only admit the four known empty FHD records.
+                            ensure!(
+                                operands.is_empty(),
+                                "unsupported LUCA operands for {name} ({id:#04x})"
+                            );
+                            self.undispatched = Some((name, event.location));
+                        }
                         0x1a if !self.startup && operands.is_empty() => self.startup = true,
                         0x1b if self.startup && operands.is_empty() => self.startup = false,
                         0x18 if !self.startup && operands.is_empty() => {
                             self.jump_point = Some(event.location);
-                            self.window
-                                .checkpoint(vm, &event, host, &self.stage, &self.mixer);
+                            if config.scenario.is_none() {
+                                self.window
+                                    .checkpoint(vm, &event, host, &self.stage, &self.mixer);
+                            }
                         }
-                        // FFSTOP -1 and 3 clear active fast-forward. A held key
+                        // FFSTOP clears active fast-forward. A held key
                         // cannot start another skip until it is released.
-                        0x34 if matches!(operands.as_slice(), [0xff | 3]) => {
+                        // LB_EN 0x48A270 case 41 also stops fast-forward for mode 4.
+                        0x34 if matches!(operands.as_slice(), [] | [0xff | 0 | 1 | 3])
+                            || (vm.lb_en() && operands.as_slice() == [4]) =>
+                        {
                             self.skip_inhibited = true;
                             self.stage.fast_forward = false;
                         }
+                        0x2c if operands.is_empty() => {
+                            if self.stage.fast_forward {
+                                self.skip_inhibited = true;
+                                self.stage.fast_forward = false;
+                            }
+                        }
+                        0x25 if operands.is_empty() => {
+                            self.window.clear_text(host, vm.client)?;
+                        }
                         0x2f if operands.is_empty() && self.voice.idle() => {
+                            self.window.stop_voice(host)?;
                             self.voice.stop(host)?
                         }
                         // Keep explicit SETCGFLAG diagnostics distinct from the
                         // full native bitmap updated on successful completion.
-                        0x78 if operands.len() == 2 => {
+                        0x78 if matches!(operands.len(), 2 | 3) => {
                             if vm.assigned(30022).unwrap_or(0) == 0 {
-                                self.gallery
-                                    .insert(u16::from_le_bytes([operands[0], operands[1]]));
+                                let id = u16::from_le_bytes([operands[0], operands[1]]);
+                                if operands.get(2) == Some(&0) {
+                                    self.gallery.remove(&id);
+                                } else {
+                                    self.gallery.insert(id);
+                                }
                             }
+                        }
+                        // Commit the flag with the event's point in Scenario::complete.
+                        0x7b if matches!(operands.len(), 4 | 5) => {}
+                        0x7f => {
+                            let next = vibration::Pulse::parse(operands, now)?;
+                            self.pulse = if self.stage.fast_forward { None } else { next };
+                            if self.pulse.is_none() {
+                                host.set_controller_rumble(vm.client, &[]);
+                            }
+                        }
+                        0x81 if operands.is_empty() => {
+                            self.pulse = None;
+                            host.set_controller_rumble(vm.client, &[]);
                         }
                         // 0x2B6400 returns without publishing if Steam is unavailable.
                         0x7a if operands.len() == 2 => {
@@ -245,8 +467,56 @@ impl Output {
     ) -> Result<bool> {
         let now = host.now_ms();
         self.stage.poll(vm, host, now)?;
+        self.densen
+            .advance(host, vm.client, self.stage.fast_forward)?;
+        let scenes = self.scenes.poll(
+            vm,
+            host,
+            input,
+            &mut self.mixer,
+            font,
+            self.stage.fast_forward,
+        )?;
+        let moji = self.moji.poll(vm, host, self.stage.fast_forward)?;
+        let anime = self.anime.poll(vm, host, self.stage.fast_forward)?;
+        if !(scenes && moji && anime) {
+            self.mixer.poll_sources(host)?;
+            return Ok(false);
+        }
+        self.window
+            .shift(host, vm.client, self.stage.caption_offset()?)?;
         self.flash(host, vm.client, self.stage.horror_live())?;
 
+        if let Some(movie) = &mut self.movie {
+            let skip = self.stage.fast_forward || input.buttons_pressed & ADVANCE != 0;
+            if !movie.poll(host, vm.client, skip)? {
+                return Ok(false);
+            }
+            let next = self
+                .movie
+                .take()
+                .context("missing LUCA MOVIE")?
+                .close(host, vm.client)?;
+            let skip = self.stage.fast_forward;
+            std::mem::replace(&mut self.stage, Stage::new(vm)).close(host)?;
+            self.stage.fast_forward = skip;
+            self.window.clear_text(host, vm.client)?;
+            self.stage.submit(vm, host, next, now)?;
+            self.stage.flush(host)?;
+            return Ok(true);
+        }
+        if let Some(dialog) = &mut self.dialog {
+            self.stage.fast_forward = false;
+            self.skip_inhibited = input.buttons_down & buttons::CTRL != 0;
+            if !dialog.poll(host, vm, input, font)? {
+                return Ok(false);
+            }
+            self.dialog
+                .take()
+                .context("missing LUCA dialog")?
+                .finish(vm)?;
+            return Ok(true);
+        }
         if self.window.input()
             && self
                 .window
@@ -269,6 +539,48 @@ impl Output {
         {
             return Ok(false);
         }
+        if !self
+            .battle
+            .poll(host, vm, advance, self.stage.fast_forward)?
+        {
+            return Ok(false);
+        }
+        if let Some(task) = &mut self.interlude {
+            if !task.poll(
+                host,
+                vm,
+                &mut self.mixer,
+                font,
+                input,
+                advance,
+                self.stage.fast_forward,
+            )? {
+                return Ok(false);
+            }
+            if task.holds_scene() {
+                let (event, scene) = self.interlude.take().context("missing interlude")?.freeze();
+                self.frozen = Some(scene);
+                vm.complete(event)?;
+                return Ok(true);
+            }
+            let overlay = task.overlay();
+            let event = self
+                .interlude
+                .take()
+                .context("missing Interlude")?
+                .close(host, vm.client)?;
+            if overlay {
+                vm.complete(event)?;
+                return Ok(true);
+            }
+            let skip = self.stage.fast_forward;
+            std::mem::replace(&mut self.stage, Stage::new(vm)).close(host)?;
+            self.stage.fast_forward = skip;
+            self.stage
+                .submit(vm, host, Prepared::interlude_exit(event, vm.client)?, now)?;
+            self.stage.flush(host)?;
+            return Ok(true);
+        }
         if let Some(roll) = &mut self.credits {
             if !roll.done(host, vm, &self.mixer)? {
                 return Ok(false);
@@ -280,10 +592,20 @@ impl Output {
             && !self.voice.waiting()
             && self
                 .window
-                .poll(host, vm, advance, font, &self.stage, &self.mixer)?)
+                .poll(host, vm, advance, font, &self.stage, &self.mixer)?
+            && self.timing.poll(
+                vm,
+                now,
+                advance,
+                self.stage.fast_forward,
+                self.window.revealing(),
+            )?)
     }
 
     fn close(mut self, client: ClientId, host: &mut dyn HostServices) -> Result<()> {
+        if self.pulse.take().is_some() {
+            host.set_controller_rumble(client, &[]);
+        }
         let credits = self
             .credits
             .take()
@@ -291,7 +613,31 @@ impl Output {
             .transpose();
         let panel = self.panel.take().map(|a| a.close(host)).transpose();
         credits
+            .and(
+                self.interlude
+                    .take()
+                    .map(|t| t.close(host, client))
+                    .transpose(),
+            )
+            .and(
+                self.frozen
+                    .take()
+                    .map(|s| s.close(host, client))
+                    .transpose(),
+            )
+            .and(self.anime.close(host, client))
+            .and(self.densen.close(host, client))
+            .and(self.moji.close(host, client))
+            .and(self.scenes.close(host, client))
+            .and(self.battle.close(host, client))
             .and(panel)
+            .and(self.movie.take().map(|p| p.close(host, client)).transpose())
+            .and(
+                self.dialog
+                    .take()
+                    .map(|dialog| dialog.close(host, client))
+                    .transpose(),
+            )
             .and(self.menu.take().map(|t| t.close(host)).transpose())
             .and(self.flash(host, client, false))
             .and(self.window.stop_voice(host))
@@ -557,7 +903,8 @@ impl LucaVm {
         } else {
             None
         };
-        if (slot_mode.is_some() || input.buttons_pressed & buttons::KEY_C != 0)
+        if self.settings.config.scenario.is_none()
+            && (slot_mode.is_some() || input.buttons_pressed & buttons::KEY_C != 0)
             && output.window.input()
             && !output.window.reviewing()
             && self.job.is_none()
@@ -578,7 +925,11 @@ impl LucaVm {
         if !held {
             output.skip_inhibited = false;
         }
-        output.stage.fast_forward = held && !output.skip_inhibited && !output.window.reviewing();
+        output.stage.fast_forward = output
+            .timing
+            .skipping(held, input.buttons_pressed & ADVANCE != 0)
+            && !output.skip_inhibited
+            && !output.window.reviewing();
         let mut input = input;
         // 0x1C8830 consumes the manual advance edge when cancelling auto.
         // Route cancellation even while the scenario belongs to the worker.
@@ -611,8 +962,26 @@ impl LucaVm {
             if let Some(task) = &mut self.job {
                 let now = host.now_ms();
                 output.stage.advance(host, now)?;
+                output
+                    .anime
+                    .advance(host, self.client, output.stage.fast_forward)?;
+                output
+                    .densen
+                    .advance(host, self.client, output.stage.fast_forward)?;
+                output
+                    .moji
+                    .advance(host, self.client, output.stage.fast_forward)?;
+                output.scenes.advance(
+                    host,
+                    self.client,
+                    &self.settings.config.font,
+                    output.stage.fast_forward,
+                )?;
                 output.flash(host, self.client, output.stage.horror_live())?;
                 output.window.advance(host, self.client)?;
+                output
+                    .window
+                    .shift(host, self.client, output.stage.caption_offset()?)?;
                 let Some((mut machine, command)) = task.poll_owner()? else {
                     return Ok(wake);
                 };
@@ -641,7 +1010,7 @@ impl LucaVm {
                 }
                 let at = machine.vm.location();
                 output
-                    .admit(&mut machine.vm, host, &self.settings.config, command)
+                    .admit(&mut machine.vm, host, &self.settings.config, command, held)
                     .with_context(|| format!("LUCA chapter {} PC {}", at.chapter, at.pc))?;
                 self.machine = Some(machine);
                 // A press on the previous picture must not acknowledge a
@@ -666,6 +1035,10 @@ impl LucaVm {
             )? {
                 return Ok(
                     if output.window.input()
+                        && !output.anime.running()
+                        && !output.densen.running()
+                        && !output.moji.running()
+                        && !output.scenes.running()
                         && !output.window.auto.enabled
                         && !output.window.loading_review()
                     {
@@ -712,6 +1085,26 @@ impl VmAdapter for LucaVm {
         budget: u32,
     ) -> crysirror_core::Result<VmYield> {
         let mut result = self.run(host, input, budget);
+        if let Some(output) = self.output.as_mut()
+            && output.pulse.is_some()
+            && result.is_ok()
+        {
+            let setting = self
+                .settings
+                .profile
+                .as_ref()
+                .map_or(2, |profile| profile.vibration());
+            vibration::Pulse::publish(
+                &mut output.pulse,
+                host,
+                self.client,
+                setting,
+                output.panel.is_some() || output.menu.is_some() || output.window.reviewing(),
+            );
+            if output.pulse.is_some() && matches!(result, Ok(VmYield::WaitForInput)) {
+                result = Ok(VmYield::WaitUntil(host.now_ms().saturating_add(1)));
+            }
+        }
         if matches!(result, Ok(VmYield::Halted) | Err(_)) {
             self.halted = true;
             self.boot = None;
@@ -745,6 +1138,7 @@ impl VmAdapter for LucaVm {
     }
     fn diagnostics(&self) -> Vec<u8> {
         serde_json::to_vec(&json!({"adapter":ENGINE_ID,"mode":"adopt","language":self.settings.config.language,
+            "dialect":self.settings.config.scenario.as_ref().map_or("harmonia",|cfg|cfg.dialect.as_str()),
             "options":{"text_speed":self.settings.text.speed,"font_style":self.settings.fonts.as_ref().map(|_|self.settings.style()),"window_alpha":self.settings.text.window_alpha,"mark_read":self.settings.text.mark_read,"read_color":self.settings.text.color,"levels":self.settings.levels,"speakers":self.settings.speakers,"keep_voice":self.settings.keep_voice,"skip_read_only":self.settings.skip_read_only,"auto_timing":self.settings.config.auto_timing},
             "chapter":self.location.map(|at|at.chapter),"pc":self.location.map(|at|at.pc),
             "revealing_text": self.output.as_ref().is_some_and(|o|o.window.revealing()),
@@ -753,14 +1147,30 @@ impl VmAdapter for LucaVm {
             "system_menu":self.output.as_ref().and_then(|o|o.menu.as_ref()).filter(|m|m.in_story()).map(title::Menu::diagnostics),
             "album":self.output.as_ref().and_then(|o|match &o.panel {Some(Panel::Album(a))=>Some(a.diagnostics()),_=>None}),
             "slots":self.output.as_ref().and_then(|o|match &o.panel {Some(Panel::Slots(s))=>Some(s.diagnostics()),_=>None}),
+            "movie_wait":self.output.as_ref().is_some_and(|o|o.movie.is_some()),
+            "dialog":self.output.as_ref().is_some_and(|o|o.dialog.is_some()),
+            "voice_wait":self.output.as_ref().is_some_and(|o|o.window.speech_waiting()),
+            "battle":self.output.as_ref().is_some_and(|o|o.battle.active()),
+            "battle_vs":self.output.as_ref().and_then(|o|o.interlude.as_ref()).is_some_and(|task|task.battle_vs()),
+            "popup":self.output.as_ref().and_then(|o|o.interlude.as_ref()).is_some_and(|task|task.popup()),
+            "training_results":self.output.as_ref().and_then(|o|o.interlude.as_ref()).is_some_and(|task|task.results()),
+            "practice":self.output.as_ref().and_then(|o|o.interlude.as_ref()).and_then(|task|task.practice()),
+            "mgna":self.output.as_ref().and_then(|o|o.interlude.as_ref()).and_then(|task|task.mgna()),
+            "info_select":self.output.as_ref().and_then(|o|o.interlude.as_ref()).and_then(|task|task.selection()),
+            "mission":self.output.as_ref().and_then(|o|o.interlude.as_ref()).is_some_and(|task|task.mission()),
+            "meigen":self.output.as_ref().and_then(|o|o.interlude.as_ref()).is_some_and(|task|task.meigen()),
+            "calendar":self.output.as_ref().and_then(|o|o.interlude.as_ref()).is_some_and(|task|task.calendar()),
             "log_wait":self.output.as_ref().is_some_and(|o|o.voice.waiting()),
+            "timer_wait":self.output.as_ref().is_some_and(|o|o.timing.waiting()),
             "audio_wait":self.output.as_ref().is_some_and(|o|o.mixer.waiting()),
             "auto":self.output.as_ref().is_some_and(|o|o.window.auto.enabled),
             "review_voices":self.output.as_ref().and_then(|o|o.window.review_voices()),
             "reviewing":self.output.as_ref().is_some_and(|o|o.window.reviewing()),
             "rewind":self.output.as_ref().and_then(|o|o.window.rewind_status()),
             "gallery_flags":self.output.as_ref().map(|o|&o.gallery),
+            "last_undispatched":self.output.as_ref().and_then(|o|o.undispatched).map(|(name,at)| (name,at.chapter,at.pc)),
             "trophy_request":self.output.as_ref().and_then(|o|o.trophy),"jump_point":self.output.as_ref().and_then(|o|o.jump_point).map(|v|[v.chapter as usize,v.pc]),
+            "printf":self.machine.as_ref().and_then(|m|m.vm.last_print.as_deref()),
             "error":self.error})).unwrap_or_default()
     }
 }

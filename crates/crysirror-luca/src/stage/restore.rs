@@ -18,11 +18,18 @@ enum Source {
 }
 // 0x1AC700 initializes the translation origin to zero. 0x1AC7F0
 // resets scales, opacity and flags. The active byte (+96) is runtime-only.
-fn screen_row(xy: [i16; 2], clip: [u16; 4], tint: u8) -> [u8; 96] {
+fn screen_row(xy: [i16; 2], clip: [u16; 4], tint: u8, geometry: plane::Geometry) -> [u8; 96] {
     let mut row = [0; 96];
     for (offset, v) in [36, 38].into_iter().zip(xy) {
         row[offset..offset + 2].copy_from_slice(&v.to_le_bytes());
     }
+    for (at, v) in [40, 42].into_iter().zip(geometry.base) {
+        row[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    for (at, v) in [44, 46].into_iter().zip(geometry.size) {
+        row[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    row[52..54].copy_from_slice(&geometry.spin.to_le_bytes());
     row[50] = 255;
     for (bytes, value) in row[60..68].chunks_exact_mut(2).zip(clip) {
         bytes.copy_from_slice(&value.to_le_bytes());
@@ -37,6 +44,7 @@ fn screen_row(xy: [i16; 2], clip: [u16; 4], tint: u8) -> [u8; 96] {
 }
 
 struct Screen {
+    geometry: plane::Geometry,
     xy: [i16; 2],
     clip: [u16; 4],
     tint: u8,
@@ -46,20 +54,48 @@ impl Screen {
         let word = |n: usize| u16::from_le_bytes([row[n], row[n + 1]]);
         let xy = [word(36) as i16, word(38) as i16];
         let clip = [word(60), word(62), word(64), word(66)];
+        let geometry = plane::Geometry {
+            base: [word(40) as i16, word(42) as i16],
+            size: [word(44), word(46)],
+            spin: word(52) as i16,
+        };
+        ensure!(
+            geometry.size == [0, 0]
+                || ((1..=1280).contains(&geometry.size[0])
+                    && (1..=720).contains(&geometry.size[1])),
+            "invalid saved LUCA SIZE"
+        );
         if index == 0 {
+            ensure!(
+                geometry == Default::default(),
+                "unsupported LUCA primary screen geometry"
+            );
             ensure!(
                 xy == [0; 2] && clip == [0; 4],
                 "unsupported primary LUCA screen transform"
             );
         } else {
-            prepare::validate_clip(clip)?;
+            if clip != [0; 4] {
+                prepare::validate_clip(clip)?;
+            } else {
+                ensure!(
+                    geometry != Default::default(),
+                    "missing LUCA screen rectangle"
+                );
+            }
         }
         let tint = row[94];
         ensure!(
-            xy.iter().all(|v| v.unsigned_abs() < 32760) && *row == screen_row(xy, clip, tint),
+            xy.iter().all(|v| v.unsigned_abs() < 32760)
+                && *row == screen_row(xy, clip, tint, geometry),
             "unsupported saved LUCA screen transform"
         );
-        Ok(Self { xy, clip, tint })
+        Ok(Self {
+            xy,
+            clip,
+            tint,
+            geometry,
+        })
     }
 }
 
@@ -97,6 +133,11 @@ pub(crate) struct SavedScene {
     palette: [u8; 9],
 }
 struct SavedPicture {
+    mask: (u8, bool),
+    scroll: bool,
+    visible: bool,
+    priority: i16,
+    adjustments: effects::Adjustments,
     cycle: Option<repeat::Pattern>,
     plane: u8,
     tint: u8,
@@ -151,24 +192,44 @@ impl Pictures<'_> {
                     .iter()
                     .chain(&row[64..72])
                     .chain(&row[78..84])
-                    .chain(&row[92..94])
                     .chain(&row[102..104])
-                    .chain(&row[120..122])
                     .chain(&row[124..125])
                     .chain(&row[126..134])
                     .chain(&row[138..])
                     .all(|&v| v == 0)
-                    && row[118..120] == [0, 60]
                     && matches!(row[134], 0 | 32)
-                    && row[135] == 15
-                    && row[136] == 6,
+                    && (row[135] < 10 || row[135] == 15)
+                    && (row[136] & 8 == 0 || (row[135] < 10 && row[135] != address.0 % 10))
+                    && row[136] & !15 == 0,
                 "unsupported saved LUCA transform or task on {group}:{index}"
             );
+            let visible = row[136] & 2 != 0;
+            let priority = i16::from_le_bytes([row[92], row[93]]);
+            let adjustments = effects::Adjustments {
+                saturation: u16::from_le_bytes([row[118], row[119]]),
+                contrast: u16::from_le_bytes([row[120], row[121]]),
+                negative: row[136] & 1 != 0,
+            };
+            if adjustments != effects::Adjustments::default() {
+                adjustments.filter()?;
+                ensure!(
+                    row[125] == 0
+                        && row[137] == 0
+                        && row[72..76] == [0; 4]
+                        && screens.get(&row[123]).is_none_or(|screen| screen.tint == 0),
+                    "overlapping saved LUCA color effects"
+                );
+            }
             let plane = row[123];
             let placement = sequence::placement(id);
             // Rain uses plane 1 for paired quake selection. It is not a
             // SCISSOR child and has no screen table entry of its own.
             let gain = effects::Gain::parse(&row[112..118])?;
+            ensure!(
+                adjustments == effects::Adjustments::default()
+                    || gain == effects::Gain::UNIT && placement.is_none(),
+                "unsupported saved LUCA adjustments"
+            );
             if let Some((key, expected_plane)) = placement {
                 ensure!(
                     [group, index] == key
@@ -264,7 +325,7 @@ impl Pictures<'_> {
                     id,
                     options,
                 };
-                let bitmap = prepare::bitmap(&load, bank, language, cx)?;
+                let bitmap = self.bitmap(&load, bank, language, cx)?;
                 bytes += bitmap.rect[2] as usize * bitmap.rect[3] as usize * 4;
                 ensure!(bytes <= IMAGE_BUDGET, "LUCA restored images exceed budget");
                 Source::Still(bitmap)
@@ -275,6 +336,11 @@ impl Pictures<'_> {
                 "LUCA motion on unsupported saved picture"
             );
             pictures.push(SavedPicture {
+                mask: (row[135], row[136] & 8 != 0),
+                scroll: row[136] & 4 != 0,
+                visible,
+                priority,
+                adjustments,
                 cycle,
                 color,
                 plane,
@@ -353,7 +419,24 @@ impl Stage {
             }
             let address = Address::screen(index);
             let [x, y] = screen.xy.map(|v| position(f32::from(v)));
-            let picture = Picture::screen(index, screen.clip, x, y);
+            let geo = screen.geometry;
+            let [w, h] = geo.extent();
+            let clip = if screen.clip == [0; 4] {
+                [0, 0, w as u16, h as u16]
+            } else {
+                screen.clip
+            };
+            let mut picture = Picture::screen(index, clip, x, y);
+            picture.rect = [x, y, w, h];
+            if geo.size != [0; 2] {
+                effects.plane_control(address, plane::Control::Size(geo.size))?;
+            }
+            if geo.base != [0; 2] {
+                effects.plane_control(address, plane::Control::Base(geo.base))?;
+            }
+            if geo.spin != 0 {
+                effects.plane_control(address, plane::Control::Spin(geo.spin))?;
+            }
             layers.push(picture.put(address));
             self.live.insert(address, picture);
             if screen.tint != 0 {
@@ -365,6 +448,11 @@ impl Stage {
             .iter()
             .any(|picture| matches!(picture.source, Source::Noise(_)));
         for SavedPicture {
+            mask,
+            scroll,
+            visible,
+            priority,
+            adjustments,
             cycle,
             color,
             plane,
@@ -423,6 +511,19 @@ impl Stage {
             };
             let mut put = picture.put(address);
             put["layer"]["opacity"] = json!(opacity);
+            if mask.0 != 15 {
+                effects.stage(Effect::Mask(address, mask.0, mask.1), vm)?;
+            }
+            if !scroll {
+                effects.stage(Effect::Scroll(address, false), vm)?;
+            }
+            put["layer"]["visible"] = json!(visible);
+            put["layer"]["order"] = json!(address.draw_order(priority));
+            if adjustments != effects::Adjustments::default() {
+                effects.stage(Effect::Negative(address, adjustments.negative), vm)?;
+                effects.stage(Effect::Saturation(address, adjustments.saturation), vm)?;
+                effects.stage(Effect::Contrast(address, adjustments.contrast), vm)?;
+            }
             put["layer"]["transform"]["scale_x"] = json!(scale[0]);
             put["layer"]["transform"]["scale_y"] = json!(scale[1]);
             layers.push(put);
@@ -515,7 +616,10 @@ impl Stage {
             self.arcs.is_empty() && self.queued_arcs.is_empty(),
             "LUCA layer motion still active"
         );
-        ensure!(self.effects.can_save(), "LUCA picture effects still active");
+        ensure!(
+            self.shakes.is_empty() && self.queued_shakes.is_empty() && self.effects.can_save(),
+            "LUCA picture effects still active"
+        );
         // draw has already published the destination layers. A shared
         // crossfade or wipe only composites them with the outgoing frame.
         // Capture the destination for history even on a fast click. Slot
@@ -526,7 +630,8 @@ impl Stage {
         };
         let screen = self.effects.saved_screen(host, self.client)?;
         if screen != 0 {
-            rows.planes.push((0, screen_row([0; 2], [0; 4], screen)));
+            rows.planes
+                .push((0, screen_row([0; 2], [0; 4], screen, Default::default())));
         }
         for (&address, picture) in &self.live {
             // MOVE (0x194CD0), FADE (0x1940F0) and DRAW (0x194240)
@@ -569,19 +674,22 @@ impl Stage {
             }
             let id = match picture.resource {
                 Resource::Screen(clip) => {
+                    let geometry =
+                        self.effects
+                            .planes
+                            .geometry(address, self.now, layer.transform)?;
                     ensure!(
                         address == Address::screen(plane)
                             && layer.visible
                             && layer.opacity == 255
-                            && layer.rect[2..] == [1920., 1080.]
+                            && layer.rect[2..] == geometry.extent()
                             && layer.parent.is_none()
                             && layer.clip == Some(clip.map(f32::from))
                             && layer.viewport_clip.is_none()
                             && layer.source_crop.is_none()
                             && layer.filter.is_none()
                             && layer.uv.is_none()
-                            && layer.blend == Blend::Normal
-                            && layer.transform == SpriteTransform::default(),
+                            && layer.blend == Blend::Normal,
                         "unsupported LUCA screen state"
                     );
                     let xy = [layer.rect[0], layer.rect[1]].map(|v| (v / 1.5).round() as i16);
@@ -590,8 +698,16 @@ impl Stage {
                             && xy.map(|v| position(f32::from(v))) == layer.rect[..2],
                         "inexact LUCA screen position"
                     );
-                    rows.planes
-                        .push((plane, screen_row(xy, clip, self.effects.plane_tint(plane))));
+                    let implicit = [0, 0, layer.rect[2] as u16, layer.rect[3] as u16];
+                    let clip = if geometry != Default::default() && clip == implicit {
+                        [0; 4]
+                    } else {
+                        clip
+                    };
+                    rows.planes.push((
+                        plane,
+                        screen_row(xy, clip, self.effects.plane_tint(plane), geometry),
+                    ));
                     continue;
                 }
                 Resource::Sequence(ref sequence) => {
@@ -685,8 +801,9 @@ impl Stage {
                     );
                 }
             }
+            let priority = i16::try_from(layer.order[1].div_euclid(10))?;
             ensure!(
-                layer.visible
+                layer.order == address.draw_order(priority)
                     && [t.scale_x, t.scale_y].iter().all(|n| *n > 0. && *n <= 16.)
                     && layer.parent == parent
                     && layer.clip.is_none()
@@ -745,14 +862,21 @@ impl Stage {
             row[104..108].copy_from_slice(&t.scale_x.to_le_bytes());
             row[108..112].copy_from_slice(&t.scale_y.to_le_bytes());
             gain.write(&mut row);
-            row[118..120].copy_from_slice(&[0, 60]);
+            let adjustments = self.effects.adjustments(address);
+            row[92..94].copy_from_slice(&priority.to_le_bytes());
+            row[118..120].copy_from_slice(&adjustments.saturation.to_le_bytes());
+            row[120..122].copy_from_slice(&adjustments.contrast.to_le_bytes());
             row[122] = layer.opacity;
             row[123] = plane;
             row[125] = tint;
             row[134] = if layer.blend == Blend::Add { 32 } else { 0 };
             row[137] = curve;
-            row[135] = 15;
-            row[136] = 6;
+            let (mask, enabled) = self.effects.mask(address);
+            row[135] = mask;
+            row[136] = u8::from(enabled) << 3
+                | u8::from(self.effects.scroll(address)) << 2
+                | u8::from(layer.visible) << 1
+                | u8::from(adjustments.negative);
             if let Some(cycle) = cycle {
                 ensure!(
                     matches!(picture.resource, Resource::Still(..)),

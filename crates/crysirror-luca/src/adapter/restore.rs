@@ -49,6 +49,7 @@ impl Input {
         }
         let event = vm.restored_message()?;
         let machine = Machine {
+            preloads: Default::default(),
             vm,
             banks: self.banks,
             game: self.game,
@@ -105,6 +106,10 @@ pub(super) fn begin(
     live: &LucaVm,
     bytes: Arc<[u8]>,
 ) -> Result<Box<dyn OriginalRestorePreparation>> {
+    ensure!(
+        live.settings.config.scenario.is_none(),
+        "no original save layout for LUCA direct scripts"
+    );
     let machine = live.machine.as_ref().context("LUCA worker busy")?;
     let output = live.output.as_ref().context("LUCA output not ready")?;
     ensure!(

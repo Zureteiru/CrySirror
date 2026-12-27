@@ -5,7 +5,7 @@
 use super::{DecodeContext, Harmonia, Reader, read_all};
 use anyhow::{Result, bail, ensure};
 
-const NAMES: &[u8] = b"task::AllOut\0task::SandStorm\0task::SionaHorrorFlash\0task::CollapseNoise\0task::SoftFilter\0task::EndRoll\0";
+pub(crate) const NAMES: &[u8] = b"task::AllOut\0task::SandStorm\0task::SionaHorrorFlash\0task::CollapseNoise\0task::SoftFilter\0task::EndRoll\0";
 
 // The first bit belongs to the scenario. The first of the next four
 // bits per task indicates activation. Other flags require host state.

@@ -2,6 +2,281 @@
 
 [Adapter](../../crates/crysirror-luca/README.md) · [Engine Wiki](../wiki/engines/luca.md)
 
+## Script dialects
+
+The adapter selects the [opcode dictionary and operand layout](../../crates/crysirror-luca/src/profile/README.md)
+explicitly. It indexes original records before executing an entry. Branches,
+calls, returns and pending events keep the native byte PC. Crossing scripts
+resolves a directory name to its archive ID and validates the target against
+that entry's record boundaries.
+
+| Dialects | Header and directory |
+| --- | --- |
+| `island`, `flowers_psv`, `flowers2_psv`, `flowers3_psv` | Opcode, size in two-byte units and line word. Shift-JIS directory. |
+| `cl`, `flowers`, `flowers4_psv`, `tawl` | Byte size, opcode and fixed word count. END discounts one word. LOG count 7 carries three words. Shift-JIS directory except for TAWL. |
+| `lb_en`, `sp` | Byte size, opcode and a fixed parameter indicator. A nonzero value supplies one word and values of two or greater supply two. Shift-JIS directory. |
+| `air`, `butterflyspoisonbc`, `cartagrahd`, `harmonia`, `kanon`, `loopers`, `lunaria`, `planetariansg`, `summerpocketsrb` | Byte size, opcode and field flags with counted text. UTF-8 directory. |
+
+The direct player uses the common message fields. LB_EN supplies two
+NUL-terminated UTF-16 strings. SP supplies one counted string. In the
+five-column Planetarian layout the fourth string supplies zh-CN. Missing
+language columns fall back to the Japanese column. For older messages
+without a voice or control field the adapter uses an unvoiced manual
+advance. Text and character indices are never treated as voice IDs.
+Missing four-byte message values default to zero in the direct layouts
+that omit them. Common SELECT handles plain choices with no history
+writes. SP requires three zero option words. LB_EN preserves non-default
+options for the choice owner.
+The VM reads the original language for expressions on VARSTR_SET data.
+
+## Little Busters! English Edition executable
+
+Addresses here are Win32 VAs in `LITBUS_WIN32.exe` (image base
+`0x400000`, file length 5,065,216). The title dispatcher at `0x515190`
+precedes the common handlers. Opcode numbers below are the original bytes.
+
+- The dialogue art and system controls have separate owners. `0x546930`
+  loads PARTS 64091–64093 (`SS_MW00_A`, `SS_MW00_D`, `SS_MW00_D2`).
+  These 1280×188 panels contain no save controls. `task::cSystemMenu`
+  at `0x5383F0` resolves `task::SaveLoad`, `task::ConfigWin`,
+  `task::Status` and `task::Keyword` at `0x538570`. Its layout at
+  `0x538670` uses 160×166 cells from PARTS 64115 (`SYSTEM_ICON`).
+  The first two columns in the top row are Save and Load. The two
+  rows for each action hold the normal and highlighted images.
+- The Win32 fetch at `0x488FE0` advances the byte PC before dispatch.
+  EQUV (02), FRAMEON (40), FRAMEOFF (41) and GM (63) have no matching
+  case in the common or title switches. EX (57) consumes an optional
+  signed word at `0x5164A0` and falls through. The built-in dictionary
+  ends with a literal UNKNOWN (6A). Only its empty record follows this
+  path. An unlisted byte, a custom UNKNOWN or a trailing payload fails.
+- TALKNAME_SET (1A) writes a signed nonnegative slot and a terminated
+  UTF-16 name in a separate table (`0x4894A0`, `0x4B9D00`).
+  SAYAVOICETEXT (69) supplies a slot below 400 and a Japanese and
+  English UTF-16 pair in `_SAYAVOICE` (`0x5E4CD0`). At `0x5E4FF0` and
+  `0x5E5080`, voice IDs 38670–38680 select slots 0–10 and 40898–41247
+  select slots 11–360. The shooting tasks expand name references when
+  preparing the corresponding localized reactions.
+- LOG (23) reads an unsigned voice word and two terminated strings
+  (`0x48A270`, `0x49C580`). Neither the FHD mode prefix nor a trailing
+  control byte is present. LOG_END (25) takes an optional signed word.
+  UNDO_CLEAR (5F) resets rollback and skip state at `0x5164A0`. The
+  player keeps historical text and drops references to rewind snapshots.
+- MOVE2 (30) reads group, slot and mode bytes, a duration word and
+  two signed coordinates without alignment padding. A missing axis or
+  −32768 inherits the primary coordinate. `0x48E8A0` writes distinct
+  secondary coordinates immediately, with no interpolation. The player
+  applies these through the layer pose offset, preserving the primary pan.
+- FW (42) selects a still with a word, signed opacity byte and reflection
+  flags. ID zero removes it. The frame sits at (0, 520) on the 1280×720
+  canvas (`0x4AED30`, `0x547760`). Sprite byte +1227 uses bit 0 for X
+  reflection and bit 1 for Y (`0x5C7CB0`).
+- At `0x4894A0`, EQUN (01) defaults an omitted right operand to zero.
+  VARSTR (0B) uses up to eight replacement pairs. ONGOTO (0F) reads
+  a NUL-terminated Shift-JIS expression followed by 32-bit byte offsets.
+  Nonpositive targets fall through. SHAKELIST_SET (1E) refers to `_QUAKE`.
+- FARCALL (15) evaluates up to ten expressions before writing arguments
+  to 20011–20020 (table `0x79B260`). The locals 20001–20020 follow call
+  depth and inherit the caller's values (`0x44B740`, `0x44B960`,
+  `0x44BED0`). A negative return selector clears the stack and continues.
+  DEL_CALLSTACK (64) takes a signed depth count, default zero.
+- MESSAGE (1F) uses the low control bits for wait, continuation and finish
+  (`0x48A270`, `0x491DB0`). Control 5 completes a manual page.
+  The VM expands `$(slot,lane)` from the active bilingual VARSTR pair,
+  `$V(expr)` and `$v(expr)` into full-width and ASCII digits, and `$d`
+  into a line break. Literal line feeds also start a new row.
+- SELECT (21, `0x5164A0`) follows two UTF-16 lists with a mode (0 or 1),
+  a history cell count and a reserved zero word. At `0x4C4DE0` the
+  optional `[show,disable]` prefix omits a row when the first expression
+  is false and locks it when the second is true. The answer and history
+  keep the source index. Mode 1 gives the player 180 frames before
+  returning the original row count. CLOSE_WINDOW (22)
+  defaults to 20 ticks. FFSTOP (29) also accepts mode 4.
+- LBBG (`0x516FA6`) loads image 225 on slot zero and updates variable
+  8001. HAIKEI_SET (`0x516FEA`) reuses the unsigned word there. IDs
+  65000 and 65001 select white and black (`0x5139A2`, `0x5139E7`).
+  DRAW 10002 uses staggered blinds (`0x4B3A70`, `0x4556A0`).
+- SG_QUAKE (4D, `0x48B985`, `0x4903A0`) takes group, slot, mode,
+  a period word, signed displacement in tenths of a pixel, axis, hold
+  and tail. It starts immediately even if a message precedes the next
+  DRAW. Group −1 targets a screen. The player maps 0 to the stage and
+  9 to the caption layers. Other groups target individual slots.
+  `0x46ADC0` halves the displacement before applying viewport scale.
+  Axis 0 starts upward and 2 rightward for positive amplitudes.
+  `0x46A950` counts hold + 2 × tail half cycles using the truncated
+  half period. Zero period, displacement and counts stop the target.
+  The player uses a shared triangle oscillator for modes 1 and 5.
+- TASK (5A) uses a one-based word index into the NUL-separated `_TASK`
+  table (`0x491580`). Index 21 selects `task::BattleVS` in this build.
+  Task numbers must be resolved against the mounted release.
+  `task::BattleVS` (`0x5796C0`, `0x579970`, `0x57A6C0`) takes a word,
+  reads opponents from 6169 and 6168, uses BATTLE entries 30228–30229
+  and cues 201395–201396, and returns through black. `task::Calender`
+  (`0x548CD0`, `0x548FF0`) uses month, date and weekday in 6002–6004
+  with OTHCG entries 25863–25865. `task::Meigen` (`0x551060`,
+  `0x5517E0`) combines OTHCG 25209–25210 with one of seven language
+  pairs starting at 25211 and plays cue 201445. The reveal and pan
+  use approximate layer transforms. `task::Mission` (`0x551D50`) overlays
+  strip 25191 or 25192 and label 25193 + index. Indices 1–3 add cue
+  201437 + index. The banner enters over 30 ticks, waits up to 120
+  ticks and leaves over 30 ticks without clearing the story layers.
+- `task::InfoSelect` (`0x54EC00`, `0x54EE20`) takes a mode from 0 to 4.
+  Mode 3 starts on the middle of three buttons. Other modes start on
+  the first of two. Confirmation writes the zero-based index to 6001.
+  The OTHCG panel is 25171 + 2 × mode + language (0 Japanese, 1 English).
+  Buttons use 25183–25190 and navigation and confirmation use SYSSE 3–4.
+- `task::MgNA` (`0x592260`, `0x592560`, `0x593250`) has two phases.
+  Phase 0 runs two triangular meters. Each cycle lasts 24 + 2 × (draw
+  modulo 18) ticks (`0x591C40`). Scoring uses the internal peak of 301
+  even though the visible height stops at 300. Stopping the meters writes
+  6005. Both at least 270 score 0, otherwise both at least 94 score 1.
+  A left level at most 93 with right at least 243 scores 3, and the
+  mirror case scores 4. All other combinations score 2. The frozen
+  meters remain under the story window until phase 1 uses the score to
+  select result frames from OTHCG 25555–25567. The two phases use cues
+  201890–201894 with approximate layer timing.
+- `task::Anime` (`0x5CE450`, `0x5CE740`) loads frames on the resource
+  worker. Mode 1 reads signed x and y words followed by OTHCG ID,
+  opacity and hold time in milliseconds, all words. Mode 2 supplies
+  zoom percent, screen pivot, tick count and easing. Mode 3 rotates
+  around the image centre in tenths of a degree. Mode 4 consumes packed
+  opacity bytes and millisecond words. Mode 0 starts playback on the
+  host clock. Mode −1 keeps the PC until the running sequence ends.
+- `task::Densen` (`0x5CFAC0`, `0x5CFC90`, `0x5D0830`) starts three
+  consecutive OTHCG layers ten ticks apart without holding dialogue.
+  Base 25985 zooms to 150% in eight ticks. Base 25988 zooms to 200%
+  in eighteen ticks with a shared half-turn over twelve ticks.
+- `task::Moji` (`0x5527C0`, `0x552B20`, `0x552DF0`) reads a duration
+  word in milliseconds, an index byte, optional mode and slot bytes,
+  then an optional signed backdrop word. The Japanese OTHCG sheet is
+  25669 + twice the index. English uses the following entry. Each has
+  sixteen vertical frames. Slot 2 adds a second line. Mode 3 offsets
+  the two lines vertically. A zero index clears the pair. Clear mode 2
+  waits for the reverse animation, ordinary clear allows the VM to run.
+- BTFUNC (5B, `0x515190`) starts with destination and selector words.
+  `SEEN8500` and `SEEN8501` begin with a zero length, flag 1 and a
+  line word. Selector 0 consumes 142 equipment entries with three
+  bytes followed by two NUL-terminated UTF-16 strings per entry.
+  Selector 1 consumes 746 pairs of strings. No padding separates
+  rows. Each table ends immediately before an ordinary END record.
+  Selector 100 weights accessories (`0x5174C0`). Selector 101 reads
+  the equipment index from a variable, then copies bytes 1 and 2
+  into 6182 and 6183. Direct entry loads `SEEN8500` on demand.
+  Selector 102
+  (`0x51AB40`, `0x51B250`) uses day 6036 and eligibility data at
+  `0x8926C0`. Side decks begin at 22122 + 30 × side and counts at
+  6254 + side. Selector 103 reduces the deck. Selector 104 (`0x51B9C0`)
+  uses turn order 6226–6227, refreshes bounds (`0x51B8B0`) and rolls
+  attacks into 22031–22050 and 22071–22090, flags 317–324 and counters
+  22091–22093. Selector 105 (`0x51CFD0`) replaces counts 6244–6245
+  and scales damage by five before adding a random bit. Selectors 107
+  and 108 shuffle fixed sets and 200 picks an eligible actor.
+  Selector 201 (`0x517870`) reads source, recipient and mode through
+  three variable IDs. It writes one-based title IDs at 8017 and 8032
+  plus the recipient. Each pool normally excludes its previous title.
+  Empty pools write zero. Source 6 and source 9 in mode 1 draw both
+  halves. Source 10 uses mood and turn count. Sequence counters
+  6052–6061 advance only for a selected title in their own range.
+  Selector 106 (`0x51D5E0`) updates
+  lead, recent damage and mood in 6170–6175. Selector 300 (`0x515884`)
+  indexes the dwords at `0x7693B0` with a literal word, even when that
+  word looks like a variable number. Reads are limited to the 14 class
+  slots and the indices 6168, 6197 and 6199 used by `SEEN8590`.
+  The table reader checks
+  the Win32 PE layout, timestamp `0x5AB8E714` and file length.
+- PT (61) evaluates three narrow NUL-terminated expressions in order
+  for the day, lighting and drill. The worker prepares PT.PAK assets.
+  The host owns the pitch clock and swing input. Day 20 publishes gains
+  without pitching. PTFUNC (60) selector 0 takes the same expressions
+  and commits growth directly. At `0x59D090` and `0x59CFF0` the actor
+  and stat select weighted growth capped at nine. Each stat occupies
+  a 15-slot row starting at 6076. Permanent stats start at 8047.
+- `task::PtParameterUp` takes a word 0–2. It displays active players in
+  the order at `0x76A150`. The completion receipt applies nonnegative
+  gains once and clears the consumed slots, including on fast-forward.
+  Day 20 filters by the active roster (`0x5C8620`).
+- `task::Popup` (`0x558E50`) reads a mode and tone. Mode 0 supplies a
+  pair of UTF-16 strings. Modes 1 and 6 insert equipment names. Modes
+  2 and 3 combine title references from 8017 and 8032 plus actor ID.
+  Mode 3 resets those references to 721 and −1. Modes 4 and 5 retain
+  and update the overlay across waits. A lone mode 5 clears it.
+- GMFUNC (62, `0x515190`) uses the match banks for roster, stamina,
+  pitching, fielding, steals and runner decisions. Selectors 1–4
+  (`0x51E070`–`0x51E7C0`) and 8–29 (`0x51FD30`–`0x522B90`)
+  take no expressions. Selector 30 classifies a play once using flag
+  372 (`0x522E90`). Selector 100 evaluates two expressions and searches
+  batting and fielding order independently (`0x523080`).
+- `task::Gm` (`0x57CF40`) controls the board, lineup, announcement,
+  portraits, ball and cut-ins. Score cells start at 6168 with five
+  innings per side. Totals start at 6166. Selector 230 compares the
+  active portrait and writes 22001. Selectors 32 and 210 take the
+  native default return. Selector 998 stores the resume point. Confirming
+  a concession (`0x580680`) restores it and sets 20001. Selectors −1
+  and −2 discard it. `GmMeeting` (`0x5858A0`, `0x585EA0`) edits
+  batting and fielding order starting at 6490 and 6508. `BattleRanking`
+  and `BtRankWin` display the rank table and individual rank badges.
+- `task::Lb` (`0x5D70C0`, `0x5D74E0`) uses coordinates 6073–6074
+  and direction 6075. The 20×20 map at `0x5D6A00` has 260 addressable
+  rooms. Reads of 24005 and 24006 give the dense index and the byte at
+  6076 plus that index. The high nibble blocks movement by direction.
+  `LbEventMap`, `LbFloorIO`, `LbKaifuku`, `LbGameStart` and
+  `LbGameOver` share the room, health and replay state.
+- The shooting tasks `MgGs1` (`0x5E6480`) and `MgGs2` (`0x5EC700`)
+  combine word arguments with a 20-byte target list in the latter.
+  `MgGsT`, `MgGsN`, `MgGsTK` and `MgGsE` handle tutorial, event,
+  challenge and effect scenes. Result receipts update HP at 8003, the
+  outcome at 6005 and optional flags 6370–6387. `MgHZ` (`0x58BE10`)
+  maps the timing score to a result in 6005.
+- Named effects including `Tnr` (`0x55B750`), `VcName` (`0x55C840`),
+  episode titles, Moji variants, room effects and ending rolls use
+  independent layer groups. Positive `Tnr` modes take a duration in
+  milliseconds and an unsigned voice ID. Zero omits the spoken line.
+  The resource worker prepares image and voice data.
+  The host owns animation time, input and image handles until completion
+  or explicit removal. Only the matching VM event can commit a result.
+- LBFUNC (66) selectors 0, 1 and 4 query flags, 2, 3 and 5 compare route
+  progress, and 6 clears 6076–6345. The two route coordinates come
+  from byte tables at `0x79B234` and `0x79B20C` with the alternate
+  route 80 bytes earlier.
+- BT_ACCESSORY_SELECT (5E, `0x5164A0`) preserves the three slots at
+  6411, 6426 and 6441. The 6001 bank stores the low byte. Reads in
+  6405–6450 preserve unsigned item IDs and the signed −1 sentinel
+  (`0x44BC80`, `0x44BC20`). Values 141 and 255 disable a row. Mode 0 evaluates
+  an incoming item expression. Mode 1 adds a cancel row. The choice
+  owner writes the original zero-based index to the destination word.
+- BATTLE (5C, `0x56C1A0`) owns a scene from selector 1 to signed −1.
+  BATTLE and CHARCG provide its images (`0x56FEF0`). The 450-pixel HP
+  bars use 8188–8189 over 8190–8191 (`0x5750C0`). Pose tables differ
+  for the small and full characters (`0x57B290`, `0x57B3B0`).
+  Selectors 2–6 control banners (`0x57ABA0`), 100–103 the log and
+  110–114 speech waits and cues. At `0x56C8DE` paired UTF-16 fragments
+  alternate with narrow NUL-terminated expressions. Selectors 101–102
+  insert bilingual actor names from `0x769770` and 103 inserts numbers.
+  The player handles 200–203, 210–215, 220–223, 230–234, 240–245,
+  250–253, 260–263 and 300–302 for poses, waits and impacts. The speaker
+  indicator uses three rows of 30158 (`0x5760E0`), with 214 neutral.
+  Selector 234 falls through the native switch without an action.
+  Selector 400 steps stat 8192 + 2 × stat + side (`0x572390`). Selector
+  410 refreshes bounds and animates 30419. Selector 420 clamps HP + 1
+  to the target and adds one more before writing back, including on the
+  final tick. Selector 10 runs two weapon reels from the side decks
+  and writes the chosen IDs to 8162–8163. Selector 500 uses 30175–30179
+  for the animated sight (`0x5761C0`). Selector 510 uses atlas 30180.
+- KOEP (5D, `0x5164A0`) resolves a negative signed channel word through
+  its variable before masking to three bits. A positive signed dword
+  plays a clip, zero stops with an optional fade and a negative value waits.
+- MOVIE (55, `0x48A270`) takes a narrow basename and two control bytes.
+  For (0,2) playback ends on black. For (0,1) a word names the end image.
+  The player looks in `files/movie/`, preferring the English `_en.webm`
+  variant when available. Both streams use the host media service.
+
+Classic numeric PAK directories can omit filenames. Voice IDs below
+65000 use `VOICE0.PAK`, higher IDs use `VOICE2.PAK`. An OGGPAK entry
+starts with a NUL-terminated signature followed by repeated little-endian
+32-bit sample rate and byte length pairs, each with its own Vorbis stream.
+The adapter prefers 48 kHz and submits a single stream for decoding.
+
+## Harmonia FHD executable
+
 This profile covers the Windows x64 trilingual *Harmonia Full HD Edition*.
 Addresses below are RVAs in the supplied `HarmoniaFHD.exe`. The script
 reader and control interpreter use byte PCs. The edition dispatches the
@@ -123,55 +398,144 @@ lengths and truncated operands.
 
 | Hex | Native operation | Current boundary |
 | --- | --- | --- |
-| 01 | EQUN | Direct signed word assignment. Indexed destinations require a separate implementation. |
-| 0B | VARSTR | Mode zero assigns three language-specific string IDs. A later -1 repeats the first ID. |
-| 0F, 12, 13 | GOTO, IFY, IFN | Absolute little-endian u32 byte target. IFY branches on nonzero and IFN on zero for a single parenthesized variable reference. |
+| 00, 01 | EQU, EQUN | An expression or signed word. Negative destinations introduce an index expression. |
+| 03–09 | ADD, SUB, MUL, DIV, MOD, AND, OR | Update a destination from an expression. DIV and MOD store zero on a zero divisor. MUL, DIV and MOD omit the leading index. |
+| 0A | RANDOM | Inclusive expression bounds. Equal bounds consume no draw. |
+| 0B | VARSTR | Mode zero sets three language references. Missing or −1 entries repeat the first reference, initially zero. Dynamic modes 1 and 2 take literals and references. |
+| 0C | VARSTR_ADD | Append UTF-16 literals or fixed variable references up to the allocated capacity. |
+| 0D, 0E | SET, FLAGCLR | Write consecutive unsigned bytes or fill an inclusive range with a signed word defaulting to zero. |
+| 0F, 12, 13 | GOTO, IFY, IFN | Absolute little-endian u32 byte target. IFY branches on nonzero and IFN on zero for an integer expression. |
+| 10 | ONGOTO | Select a zero-based chapter name and PC pair. Add 256 once to negative indices. An empty name keeps the chapter. An absent entry or negative PC falls through. |
 | 11, 16 | GOSUB, FARCALL | Read a signed label and u32 byte target. FARCALL inserts a chapter name before the target. This profile has no call arguments. |
 | 14, 17 | RETURN, FARRETURN | Pop the caller and restore its chapter and byte PC. An empty stack ends the scenario. |
 | 15, 19 | JUMP, END | Resolve a named chapter with optional absolute start PC, or halt. |
 | 18 | JUMPPOINT | Capture the first pending chapter checkpoint until the next complete page. |
 | 1A, 1B | Startup begin and end | Enclose the startup assignments. Restore and conditional configuration refresh at `0x2D7620` remain outside ordinary play. |
+| 1C | TASKSCRVAR | NUL-terminated task name, selector byte 0–5 and counted string. The six FHD tasks ignore string callbacks. |
+| 1D, 1E | VARSTR_SET, VARSTR_ALLOC | Define counted literals from ID 201 or allocate three capacities for a dynamic slot from ID 101. |
+| 1F | ARFLAGSET | Check a positive chapter ID and four bank sizes against the registered layout. Nonpositive IDs clear or fill all aligned read banks. |
 | 20 | COLORBG_SET | Register an image ID with alpha, red, green and blue bytes from the initialization table. |
+| 21, 22 | SPLINE_SET, SHAKELIST_SET | Register a byte list at a word index below 1000. |
+| 23 | SCISSOR_TRIANGLELIST_SET | Append a numbered list of triangles with six signed coordinates each. Registration alone does not apply a clip. |
 | 24, 2B | MESSAGE, LOG_BEGIN | Yield three language strings, voice ID, control byte and optional message suffix. A log starts with an additional signed byte. |
+| 25–27 | MESSAGE_CLEAR, MESSAGE_WAIT, MESSAGE_AR_SET | Clear the page while retaining voice, wait for text feed with a nonpositive count, or mark displayed rows read. The adapter commits each row on completion. |
+| 28 | SELECT | Destination, history ID −1, two zero words, three matching lists of labels separated by `$d` and up to two trailing zero words. The selected index starts at zero. |
 | 29 | CLOSE_WINDOW | Fade the narration panel and text for the supplied frame count. |
+| 2A | FADE_WINDOW | Two signed words set the opacity and duration in frames on an open window. Omitted words default to zero. The script continues during the fade. |
+| 2C | LOG_BREAK | Cancel active fast-forward in ordinary play. |
 | 2D | LOG_END | Signed mode followed by three optional signed timing words in milliseconds. Missing words default to zero. |
+| 2E | VOICE | A nonzero word starts speech with MESSAGE speaker routing. ID zero waits for completion or advance. |
 | 2F | VOICE_STOP | Stop voice playback. The epilogue uses the form without operands. |
-| 34 | FFSTOP | Signed byte −1 or 3 stops fast-forward until the player releases the key. Mode 3 also clears held input before EndRoll. |
+| 30, 49 | WAIT_COUNT, WAIT_BSKIP | Nonnegative 60 Hz count and optional signed mode. A negative mode prevents early release. |
+| 31 | WAIT_TIME | A zero u32 resets a millisecond origin. Positive deadlines are relative to this origin. |
+| 32 | WAIT_TEXTFEED | Observe the current text reveal. |
+| 33 | COUNTER_WAIT | Mode zero initializes a signed frame counter. Other modes wait for its target or skip. |
+| 34 | FFSTOP | Signed byte −1, 0, 1 or 3 stops fast-forward until the player releases the key. Mode 3 also clears held input before EndRoll. |
 | 35 | INIT | Stage removal of a signed group and index. Index −1 addresses the entire group. |
 | 36 | STOP | Signed group and slot. Screen slot (−1, 0) resets scene motion. |
 | 37 | IMAGELOAD | Yield signed slot and mode, unsigned image ID and the remaining native options. |
 | 38 | IMAGEUPDATE | Replace a still in place, retaining the active layer's placement and motion. |
 | 39 | ARC | A forced half-turn from 0 to 180 degrees offsets a still vertically for the specified frame count. |
 | 3A | MOVE | Group, index, lane, mode, frame count and two absolute float coordinates. |
+| 3B | MOVE_SKIP | Settle both position tracks without ending opacity or scale motion. |
 | 3C | ROT | Signed group and slot, duration word, two zero words and signed Z angle in degrees. |
+| 3D | PEND | Screen 1–3, duration and even half-turn count, zero X/Y angles, signed Z angle and optional force word. Count zero repeats. |
 | 3E | FADE | Group, index and byte opacity. Optional frame duration, two flags, signed delay and final reset byte. |
 | 3F | SCALE | Timed scale with separate horizontal and vertical float factors. |
+| 40 | SHAKE | Picture or secondary screen, duration, count and signed X/Y amplitudes. Accept force, zero motor, waveform 0–5, nonnegative delay, default lane and no exclusive flag. |
+| 41 | SHAKELIST | Picture or secondary screen, loop word, registered list ID and optional zero motor word. Follow the cumulative durations of the signed coordinate pairs. |
+| 42 | BASE | Screen 1–3 and a signed logical pivot pair. |
 | 43 | MCMOVE | Repeat the vertical movement of a slot. The script supplies duration, zero mode word and X and Y floats. X must be zero. |
+| 44 | MCARC | Duration, two signed degree values, two integral f32 radii and optional pause. Repeat relative to the initial angle. |
+| 45 | MCROT | A signed period controls rotation direction. Zero cancels and index −1 selects the group. |
+| 46 | MCSHAKE | Repeat a counted oscillation with signed amplitudes, optional pause, zero motor word and waveform 0–5. |
 | 47 | MCFADE | Group, index, period word, low and high opacity bytes and pause word. |
 | 48 | WAIT | Count nonnegative frames or wait for presentation effects with the default −1. |
 | 4A | DRAW | Commit staged changes. Optional frame duration, effect and option. Default effect −1 uses a shared crossfade for positive durations. |
 | 4B | WIPE | Mode 13, OTHCG mask ID and duration in frames, each a little-endian word. |
 | 4F | SCISSOR | Group −1, plane 1–3 and four words for the clip rectangle in display pixels. |
 | 50 | DELAY | Zero delay on a freshly staged slot with no timed tracks. |
+| 51 | RASTER | Mode 1 with signed power, positive half wavelength and period. Ramp the wave during the first quarter period. |
 | 52 | TONE | Group, index and three binary16 RGB multipliers. Unity restores the base curve. Zero on all channels produces black. |
+| 53 | SCALECOSSIN | Oscillate a secondary screen between two percentages with separate periods. Support mode zero, a duration limit and sine or cosine phase. |
 | 54 | BMODE | Set a slot to normal (0) or additive (1) blending. |
+| 55 | SIZE | Set a secondary screen's logical extent up to 1280 × 720. |
+| 56 | SPLINE | Immediate mode applies the last signed pair relative to the destination. |
+| 57 | DISP | Change visibility on one slot or all occupied slots of a group. |
+| 58 | MASK | Group and slot, optional source index and enable flag. Mode 1 binds the alpha of an aligned still, mode 0 disables it. |
+| 59 | FACE | Publish a localized still by u16 ID in the message group without waiting for DRAW. Zero clears it. |
 | 5A | SEPIA | Set the amount on a slot, the scene (−1, 0) or a plane (−1, 1–3). Zero clears that override. |
 | 5B | SEPIA_COLOR | Set three RGB triples for gain, offset and exponent. |
 | 5C | CUSTOMMOVE | Mode 1 stages a flash. Mode 2 adds vertical jitter to an active pan. Mode 3 repeats small displacements on both axes. |
+| 5D | SWAP | Exchange static stills or fills, keeping destination draw keys. |
+| 5E, 5F | ADDCOLOR, SUBCOLOR | Win64 consumes two selectors and three RGB bytes with zero defaults then returns without a render call. |
+| 60, 61 | SATURATION, CONTRAST | Per-slot binary16 desaturation and contrast reduction. |
+| 62 | PRIORITY | Signed priority word within a group. Slot order breaks ties. |
 | 63 | UVWH | Group, index and four words in texture pixels. Only origin-aligned full-width crops of fills are supported. |
+| 64 | EVSCROLL | Preserve the slot's scroll permission in bit 2 of byte 136. |
 | 65 | COLORLEVEL | Group and index alone clear the effect. Optional amount and RGB bytes select a target color. |
+| 66 | NEGA | Use the low bit of the slot inversion byte. |
 | 67 | TONECURVE | Group, index and a curve ID word. Zero removes the lookup. |
+| 68, 69 | SKIP_SCOPE_BEGIN, SKIP_SCOPE_END | Latch skip input until the scope ends, then resume held-key state. |
 | 6A | QUAKE | Stage screen displacement with a native period and hold and decay counts. |
 | 6B, 71 | BGM, SE | Yield u32 source ID and options. SE starts with a signed channel and BGM can carry a signed fade word. An omitted source defaults to zero. |
+| 6C | BGM_WAIT_START | Wait for publication independently of the music gain ramp. |
 | 6D | BGM_WAIT_FADE | No operands. Keep the event pending during a music fade or pending stop. Fast-forward stops the track. |
+| 6E, 6F | BGM_PUSH, BGM_POP | Both return without changing music state in this build. |
+| 70 | BGM_ASYNC_FADE_STOP | End the stopping music voices, leaving incoming and steady playback intact. |
 | 72 | Stop selected SE | Signed selector word, optional signed fade ticks. The default selector −1 stops temporary effects. |
 | 73 | SE_WAIT | Signed channel byte, optional u32 source ID. Wait for matching nonlooping effects. |
+| 74 | SE_WAIT_COUNT | Signed channel byte and signed frame count. Advance, timeout or playback end releases the wait without stopping the source. Loops participate. |
 | 75 | SE_WAIT_FADE | Signed channel byte, default 0. Wait for a fade or pending stop on the selected persistent effects. Fast-forward stops them. |
+| 76 | VOLUME | Bank 0 selects music. Bank 1 selects one persistent effect or all sixteen for a negative index. Apply binary16 gain and optional frame duration independently of group volume. |
+| 77 | MOVIE | Counted BGMOVIE name, mode 0, control 3, optional end picture and binary16 gain. Hold the VM until end or skip, then display the end picture. |
 | 78 | SETCGFLAG | A little-endian image ID selects a bit via the gallery table. The omitted value defaults to set. |
+| 79 | EX | Signed word 998 falls through during ordinary play. The unattended demo branch is outside this profile. |
 | 7A | TROPHY | Retain the request ID in diagnostics. The native call through `0x2B62E0` and `0x2B6400` returns without publication when Steam is unavailable. |
+| 7B | SETBGMFLAG | A u32 resource ID and optional set byte update the music bitmap. Zero clears the bit. |
 | 7C | TASK | `0x1A9B00` resolves a one-based index in the SCRIPT entry `_task`. Tasks 2–6 select SandStorm, SionaHorrorFlash, CollapseNoise, SoftFilter and EndRoll. |
+| 7D | PRINTF | Channel word, terminated UTF-16 format, one expression per decimal, unsigned or hex field. Retain the latest result in diagnostics. |
+| 7E | DIALOG | Destination word, type word and counted string. Type 0 binds two buttons and type 2 binds one. A button stores its one-based index. Cancel stores zero. Destination zero skips writeback. |
+| 7F, 81 | VIB_PLAY, VIB_STOP | Single float intensity and optional signed frame count. Zero strength or STOP cancels both motors. Zero duration holds until stopped. |
+| 80, 83, 84 | VIB_FILE, SCENE_REPLAY_END, SAVE_THUMBNAIL | Return success immediately on Win64. |
+| 82 | CHAR_VOLUME | Select profile zero from the single empty FHD override table. Speaker settings remain in effect. |
+| 85, 86 | TEXTURE_PREFETCH, CLOSE_PRELOAD_FILE | Predecode localized still IDs on the worker and release cached references by ID. Audio has no retained file cache. |
 | 87 | EF_001010 | One signed word selects a pair of opening images. This profile accepts indices 0 through 14. |
 | 88 | FULLQUAKE_ZOOM | Centered oscillating scale on the screen plane. |
+
+Each row describes specific layouts. The common and presentation switches do
+not route EQUV (02) or FRAMEON, FRAMEOFF and FW (4C–4E) in this profile.
+These names have no separate command semantics here. The fetch at
+`0x17D5D0` sets the next PC to the aligned end of the record before
+dispatch. The ordinary loop at `0x1F4E10` continues after a zero return
+from `0x189E40`. For these four empty records the owner reports the name,
+chapter and PC as `last_undispatched` and continues. Payloads from other
+layouts and unknown opcodes still fail.
+
+The common handler at `0x187780` resolves TASKSCRVAR names through
+`0x1A3920` with ASCII case folding. Slots 15, 16 and 19 return directly.
+Slots 17 and 18 test integer lifecycle codes, which the string argument
+does not supply. The extension switch at `0x2D9AD0` checks the demo flag
+before stopping or retrying EX 998. Unknown task tables, target names and
+extension selectors produce an error.
+
+The integer parser follows the tiers at `0x4526D0`. From low to high they
+are logical, bitwise, comparison, shift, addition and multiplication.
+Both shift tokens reach a left shift at `0xBE640`. Numeric references accept
+a bracketed index. String expressions support `$n.size` in UTF-16 units and
+ASCII case-insensitive equality or inequality with another string or a quoted
+literal. Arithmetic commands accept a trailing signed displacement. Writes
+clamp to the destination bank before readback (`0x101CC0`). The generator
+at `0x276BC0` and `0x276C30` uses signed shifts. The adapter uses a fixed
+seed for repeatable runs. Windows obtains the seed from the timer.
+
+The wait loop at `0x1F30D0` checks variable 26013 before allowing input
+to interrupt a count. The owner holds the scenario receipt until completion
+and uses the host simulation clock. In the 140-byte saved image row,
+priority is at +92, saturation and contrast at +118 and +120, and the
+low two bits at +136 are inversion and visibility. The adapter retains
+the half words on save and quantizes them for display using `0x1EF570`
+and `0x1EF610`.
 
 The main scenario branch for EF_001010 at `0x2D9AD0` checks both image
 IDs before dispatching either load. It loads `EF_001010_%02db` in slot 3,
@@ -429,6 +793,13 @@ float `0x3C00` (conversion at `0x1A9100` and `0x1355B0`). Looping sources
 use Vorbis LOOPSTART and LOOPEND in decoded frames. End 0 or −1 selects
 the end of the stream.
 
+Music replacements use a spare client channel until the new decoder
+publishes. The owner exchanges it with channel 1 and starts the outgoing
+fade. At `0x1521D0` and `0x155480` the asynchronous stop selects only
+voices already in the stopping state. CHAR_VOLUME uses the profile list
+at `0x1F0294`. PARAM entry `_char_volume` contains one profile with zero
+role bytes in this build.
+
 Case 88 reads signed words at `0x1A9D60`. A negative selector targets
 16–23, 0–23 names one slot and 1000 or greater matches the source ID
 across all 24 slots. The intervening range has no target. The fade
@@ -545,7 +916,22 @@ and holds during the pause. CUSTOMMOVE mode 3 at `0x2DAB30` chooses
 each target offset as `(random % 4 - 2) / 1.25` and interpolates over
 `2 + random % 8` ticks. Neither effect blocks dialogue.
 
+At `0x199110` the low nibble of picture byte 135 and bit 3 of byte 136
+select the MASK source. The live index reaches the renderer through
+`0x109640` and `0x11BF80`. For coincident stills the adapter multiplies
+the target alpha by the referenced alpha. FACE calls IMAGELOAD for
+group 8, index 0 followed by the message-group commit at `0x1D6F00`.
+EVSCROLL at `0x199FF0` changes only the slot flag and its saved bit.
+
 ### Screen effects
+
+Secondary screen rows retain the logical BASE coordinates at 40 and 42
+(`0x1984A0`), SIZE at 44 and 46 (`0x198550`) and signed MCROT period
+at 52 (`0x196C40`). The adapter restarts the rotation clock on load.
+PEND starts at rest and takes half a step to reach the first peak.
+SCALECOSSIN uses the lower bound for cosine and the midpoint for sine.
+A zero Y period leaves the second axis unchanged.
+
 
 Effect 3, option 0 in `0x1E4CD0` uses the remaining transition time in
 `0x111BE0`. The old picture occupies the right part of each 60-pixel
@@ -671,8 +1057,11 @@ FULLQUAKE_ZOOM at `0x2D9AD0` passes the scale percentage, period,
 repeat count twice and center to `0x178FC0`. In `0x178100` the counter
 falls from the positive count to its negative. Scale peaks halfway
 through each period and returns to unity. The player combines zoom and
-displacement on a common parent, excluding the message window. Optional
-controller vibration is disabled.
+displacement on a common parent, excluding the message window. The optional quake vibration remains disabled.
+Explicit VIB_PLAY uses the first admitted controller. The config byte at
+body offset 166 defaults to 2. Values 0 through 3 select zero, 40%, 70%
+and full strength at `0x2761E0`. The adapter supplies equal 16-bit motor
+levels as in the dual-motor branch at `0x57330`.
 
 ### Picture tasks
 
@@ -806,6 +1195,14 @@ these metrics to the shared fixed-size font service. Save files carry
 script locations, so a load resolves text and faces in the active language.
 
 ## Background movies
+
+MOVIE uses a foreground wait. The worker resolves a named MVT in
+BGMOVIE and prepares the selected end image before playback. The owner
+plays once, publishes the surface after the first decoded frame and
+releases the handle before advancing. The named task at `0x8B8C0`
+uses black (65001) for an omitted or zero end image. The remaining
+options accept the default −1 word followed by a zero word and two
+zero audio IDs.
 
 An IMAGELOAD may target the image bank `BGMOVIE.PAK`. The MVT branch at
 `0x28C470` reads little-endian visible width and height at offsets 4 and 6
@@ -1087,19 +1484,26 @@ the in-memory entry are outside this record.
 | 72–75 | COLORLEVEL RGB target and amount at `0x19A070` |
 | 76 | u16 image ID |
 | 84, 88 | Signed CUSTOMMOVE mode word and 32-bit argument |
+| 92 | Signed priority word |
 | 94–100 | Four u16 UVWH fields at `0x199EA0`, all zero or (0, 0, 1920, height) for a cropped fill |
 | 104, 108 | X and Y scale as f32, reset to one |
 | 112–117 | Three finite, nonnegative binary16 TONE gains, kept as original bits |
-| 118–119 | Fourth binary16 value, required to be one |
+| 118, 120 | Binary16 saturation and contrast adjustments |
 | 122 | Opacity byte |
 | 123 | Screen index, zero for direct placement |
 | 125 | Local SEPIA strength |
 | 134 | BMODE at `0x1988D0` in the upper three bits, 0 normal or 0x20 additive. Low five option bits must be zero |
+| 135 | Low nibble stores the MASK source index, 15 for none |
+| 136 | Inversion, visibility, scroll permission and mask enable in bits 0–3 |
 | 137 | PARTS curve index at `0x19A250`, zero for none |
 
 The first channel holds the type and duration at offsets 8 and 10 as
 u16 values. MCMOVE at `0x196650` writes logical X and Y floats at 0
 and 4 and mode at 12. The supported vertical cycle has X and mode zero.
+MCARC uses type 3, radii at 0 and 4, angles at 12 and 16 and a pause
+word at 20. MCSHAKE uses type 7 plus sixteen times the waveform, with
+amplitude at 0 and 4, count at 12 and pause at 16. RASTER uses type 11
+with mode at 0, half wavelength at 10, power at 12 and period at 16.
 MCFADE at `0x197280` writes the pause at 0 and low and high opacity at
 12 and 16 as integer-valued floats. The adapter stores the base anchor,
 scale and opacity independently of the current sample. It starts the

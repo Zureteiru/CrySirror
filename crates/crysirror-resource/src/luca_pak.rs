@@ -12,13 +12,49 @@ use crysirror_core::{
 use std::{collections::BTreeMap, sync::Arc};
 
 pub struct LucaPak;
+
+/// Select one complete Vorbis stream from a LUCA OGGPAK directory.
+/// The Win32 banks contain separate 44.1 and 48 kHz encodings, each
+/// preceded by a sample rate and byte length. Never concatenate them.
+pub fn ogg_variant(data: &[u8], preferred: u32) -> Result<&[u8]> {
+    let mut rest = data
+        .strip_prefix(b"OGGPAK\0")
+        .context("missing OGGPAK signature")?;
+    let mut selected = None;
+    let mut rates = std::collections::BTreeSet::new();
+    while !rest.is_empty() {
+        let head = rest.split_off(..8).context("short OGGPAK header")?;
+        let rate = word(head, 0);
+        ensure!(
+            (8000..=192000).contains(&rate) && rates.len() < 16 && rates.insert(rate),
+            "invalid OGGPAK rate table"
+        );
+        let stream = rest
+            .split_off(..word(head, 4) as usize)
+            .context("truncated OGGPAK stream")?;
+        ensure!(
+            stream.starts_with(b"OggS\0\x02")
+                && stream.len() >= 44
+                && stream[26] == 1
+                && stream[27] >= 30
+                && stream.len() >= 28 + usize::from(stream[27])
+                && &stream[28..35] == b"\x01vorbis"
+                && word(stream, 40) == rate,
+            "invalid OGGPAK Vorbis header"
+        );
+        if selected.is_none() || rate == preferred {
+            selected = Some(stream);
+        }
+    }
+    selected.context("empty OGGPAK")
+}
 const PREFIX: usize = 34;
 
 fn word(data: &[u8], pos: usize) -> u32 {
     u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap())
 }
 
-fn prefix(source: &dyn AssetReader) -> Result<Option<[u8; PREFIX]>> {
+fn prefix(source: &dyn AssetReader, classic: bool) -> Result<Option<[u8; PREFIX]>> {
     let total = source.len()?;
     if total < PREFIX as u64 {
         return Ok(None);
@@ -34,8 +70,8 @@ fn prefix(source: &dyn AssetReader) -> Result<Option<[u8; PREFIX]>> {
         && count > 0
         && count <= size / 8
         && word(&bytes, 8).checked_add(count - 1).is_some()
-        && matches!(bytes[32], 1..=8)
-        && matches!(bytes[33], 6 | 7)
+        && (matches!(bytes[32], 1..=8) && matches!(bytes[33], 6 | 7)
+            || classic && bytes[32] <= 8 && matches!(bytes[33], 0..=3 | 6 | 7))
         && bytes[20..32] == [0; 12];
     Ok(valid.then_some(bytes))
 }
@@ -45,7 +81,7 @@ impl ArchiveFormat for LucaPak {
         "luca/pak"
     }
     fn probe(&self, source: &dyn AssetReader) -> Result<Probe> {
-        Ok(if prefix(source)?.is_some() {
+        Ok(if prefix(source, false)?.is_some() {
             Probe { confidence: 80 }
         } else {
             Probe::NO
@@ -53,8 +89,27 @@ impl ArchiveFormat for LucaPak {
     }
 
     fn open(&self, source: Arc<dyn AssetReader>, cx: &DecodeContext) -> Result<Box<dyn Archive>> {
+        Self::open_named(source, cx, false)
+    }
+}
+
+impl LucaPak {
+    /// Classic numeric or Shift-JIS directories, including the pre-attribute layout.
+    /// Only use for releases with an explicit legacy script profile.
+    pub fn open_classic(
+        source: Arc<dyn AssetReader>,
+        cx: &DecodeContext,
+    ) -> Result<Box<dyn Archive>> {
+        Self::open_named(source, cx, true)
+    }
+
+    fn open_named(
+        source: Arc<dyn AssetReader>,
+        cx: &DecodeContext,
+        classic: bool,
+    ) -> Result<Box<dyn Archive>> {
         cx.check_cancelled()?;
-        let h = prefix(source.as_ref())?.context("unsupported LUCA PAK header")?;
+        let h = prefix(source.as_ref(), classic)?.context("unsupported LUCA PAK header")?;
         let size = word(&h, 0) as usize;
         let count = word(&h, 4) as usize;
         let first = word(&h, 8);
@@ -76,14 +131,22 @@ impl ArchiveFormat for LucaPak {
                 0
             })
             .context("LUCA directory size")?;
-        ensure!(fixed < size, "truncated LUCA PAK directory");
+        let named = h[33] & 2 != 0;
+        ensure!(
+            fixed < size || (!named && fixed == size),
+            "truncated LUCA PAK directory"
+        );
         let mut data = vec![0; size];
         data[..PREFIX].copy_from_slice(&h);
         read_exact_at(source.as_ref(), PREFIX as u64, &mut data[PREFIX..])?;
         let names = word(&data, start) as usize;
         let extra = word(&h, 16) as usize;
         ensure!(
-            names >= fixed && (extra == 0 && names == fixed || extra == fixed),
+            if named {
+                names >= fixed && names < size && (extra == 0 && names == fixed || extra == fixed)
+            } else {
+                names == 0 && extra == 0
+            },
             "LUCA PAK name table overlaps index"
         );
         let mut end = size;
@@ -102,7 +165,11 @@ impl ArchiveFormat for LucaPak {
             let width = data[at + 1] as usize;
             let offset = word(&data, at + 2) as usize;
             ensure!(
-                width != 0 && offset > names && offset <= size && count <= (size - offset) / width,
+                width != 0
+                    && offset >= fixed
+                    && offset > names
+                    && offset <= size
+                    && count <= (size - offset) / width,
                 "LUCA PAK attribute range"
             );
             if data[at] == 1 && width == 2 {
@@ -136,7 +203,21 @@ impl ArchiveFormat for LucaPak {
                 cx.check_cancelled()?;
             }
             let id = first + index as u32;
-            let path = std::str::from_utf8(strings.next().context("missing LUCA name")?)?;
+            let raw = if named {
+                strings.next().context("missing LUCA name")?
+            } else {
+                &[]
+            };
+            let path = if !named {
+                std::borrow::Cow::Owned(id.to_string())
+            } else if classic {
+                encoding_rs::SHIFT_JIS
+                    .decode_without_bom_handling_and_without_replacement(raw)
+                    .context("invalid LUCA Shift-JIS name")?
+            } else {
+                std::borrow::Cow::Borrowed(std::str::from_utf8(raw)?)
+            };
+            let path = path.as_ref();
             ensure!(
                 !path.is_empty()
                     && !path.contains(['/', '\\'])
@@ -187,7 +268,14 @@ impl ArchiveFormat for LucaPak {
             });
         }
         ensure!(
-            strings.next() == Some(&[][..]) && strings.next().is_none(),
+            if !named {
+                true
+            } else if classic {
+                data.get(names..end).is_some_and(|s| s.last() == Some(&0))
+                    && strings.all(|part| part.is_empty())
+            } else {
+                strings.next() == Some(&[][..]) && strings.next().is_none()
+            },
             "LUCA PAK name terminator"
         );
         Ok(Box::new(Pak {
@@ -317,6 +405,91 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn classic_names_require_explicit_profile_and_valid_terminators() -> Result<()> {
+        let cx = DecodeContext::new(ClientId(3));
+        let mut data = vec![0u8; 56];
+        for (pos, value) in [
+            (0, 52u32),
+            (4, 1),
+            (8, 42),
+            (12, 4),
+            (32, 0x200),
+            (36, 48),
+            (40, 13),
+            (44, 4),
+        ] {
+            data[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data[48..50].copy_from_slice(&[0x82, 0xa0]);
+        assert!(open(data.clone(), &cx).is_err());
+        let classic =
+            |v: Vec<u8>| LucaPak::open_classic(Arc::new(MemoryAssetReader(v.into())), &cx);
+        let bank = classic(data.clone())?;
+        assert_eq!(bank.resolve("あ"), Some(42));
+        assert!(bank.open(42, &DecodeContext::new(ClientId(1))).is_err());
+        for (at, value) in [(49, 0), (51, 1), (36, 20), (44, 80), (48, b'/')] {
+            let mut invalid = data.clone();
+            invalid[at] = value;
+            assert!(classic(invalid).is_err(), "{at}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn numeric_directory_keeps_archive_ids_and_attribute_offsets() -> Result<()> {
+        let cx = DecodeContext::new(ClientId(2));
+        let mut bytes = vec![0u8; 60];
+        for (pos, n) in [
+            (0, 56u32),
+            (4, 1),
+            (8, 65000),
+            (12, 4),
+            (36, 52),
+            (44, 14),
+            (48, 4),
+        ] {
+            bytes[pos..pos + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        bytes[32..36].copy_from_slice(&[1, 0, 1, 2]);
+        bytes[52] = 42;
+        let mount = |v: Vec<u8>| LucaPak::open_classic(Arc::new(MemoryAssetReader(v.into())), &cx);
+        let bank = mount(bytes.clone())?;
+        assert_eq!(bank.resolve("65000"), Some(65000));
+        assert_eq!(bank.entry_metadata(65000)["luca_link"], 42);
+        assert!(open(bytes.clone(), &cx).is_err());
+        bytes[36] = 48;
+        assert!(mount(bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ogg_variant_checks_every_length_and_rate_before_returning() -> Result<()> {
+        fn header(rate: u32) -> Vec<u8> {
+            let mut stream = vec![0; 58];
+            stream[..6].copy_from_slice(b"OggS\0\x02");
+            stream[26..35].copy_from_slice(b"\x01\x1e\x01vorbis");
+            stream[40..44].copy_from_slice(&rate.to_le_bytes());
+            [
+                rate.to_le_bytes().to_vec(),
+                58u32.to_le_bytes().to_vec(),
+                stream,
+            ]
+            .concat()
+        }
+        let first = header(44100);
+        let second = header(48000);
+        let mut bytes = [b"OGGPAK\0".as_slice(), &first, &second].concat();
+        assert_eq!(ogg_variant(&bytes, 48000)?, &second[8..]);
+        assert_eq!(ogg_variant(&bytes, 32000)?, &first[8..]);
+        assert!(ogg_variant(&bytes[..bytes.len() - 1], 44100).is_err());
+        let mut truncated = bytes.clone();
+        truncated[7 + 8 + 27] = 31;
+        assert!(ogg_variant(&truncated, 48000).is_err());
+        bytes.extend(first);
+        assert!(ogg_variant(&bytes, 48000).is_err());
+        Ok(())
+    }
+
     #[test]
     fn damaged_offsets_names_and_payloads_fail() {
         let cx = DecodeContext::new(ClientId(2));

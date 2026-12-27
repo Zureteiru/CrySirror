@@ -17,6 +17,7 @@ crysirror-tasks.workspace = true
 crysirror-audio.workspace = true
 serde.workspace = true
 anyhow.workspace = true
+encoding_rs = "0.8"
 crysirror-core.workspace = true
 crysirror-resource.workspace = true
 crysirror-video = { path = "../crysirror-video" }

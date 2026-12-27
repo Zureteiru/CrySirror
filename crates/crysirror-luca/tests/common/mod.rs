@@ -90,7 +90,7 @@ pub fn param_pak(voices: Option<&[u8]>) -> Arc<MemoryAssetReader> {
     } else {
         "a"
     };
-    let param = ["_cggallery", second, "b", "c", "_movie_adjust"].map(str::to_owned);
+    let param = ["_cggallery", second, "_char_volume", "c", "_movie_adjust"].map(str::to_owned);
     let gallery: Vec<_> = [
         0u16, 0, 0, 1, 1, 1, 65535, 0, 1, 2, 101, 102, 101, 0, 2, 9, 10,
     ]
@@ -100,6 +100,8 @@ pub fn param_pak(voices: Option<&[u8]>) -> Arc<MemoryAssetReader> {
     pak_rows(990, &param, |i| {
         if i == 1 {
             voices.unwrap_or(&gallery)
+        } else if i == 2 {
+            &[1, 0, 0, 0, 0, 0, 0, 0]
         } else {
             &gallery
         }

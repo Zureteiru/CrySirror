@@ -2,6 +2,108 @@
 
 [Engine Wiki](../README.md) · [Adapter](../../../crates/crysirror-luca/README.md) · [Native reference](../../native-api/luca.md)
 
+## Selecting a script format
+
+Use the explicit `scenario` object in the [client configuration](../../../crates/crysirror-luca/README.md#direct-scripts)
+for a named script entry outside the Harmonia FHD installation profile.
+The player uses the project's font and the common 1920 × 1080 canvas.
+It opens optional image, voice, music and effect archives under the usual
+subdirectories when present. A referenced asset must exist. Title, intro,
+Harmonia settings, original saves and gallery access are disabled.
+
+The inspector can list dictionaries and unbound opcode bytes without a game.
+With a dialect and a PAK path it lists entry names. Append one or more
+scenario names to count original instructions and report conversion errors.
+Choose actual scenario entries from that directory. Auxiliary data such as
+`_varnum` is not executable.
+
+```sh
+cargo run --locked --release -p crysirror-luca --example luca_inspect -- --dialects
+cargo run --locked --release -p crysirror-luca --example luca_inspect -- --unmapped
+cargo run --locked --release -p crysirror-luca --example luca_inspect -- --dialect lb_en /games/example/SCRIPT.PAK
+cargo run --locked --release -p crysirror-luca --example luca_inspect -- --dialect lb_en /games/example/SCRIPT.PAK SEEN0513
+cargo run --locked --release -p crysirror-luca --example luca_inspect -- --dialect lb_en /games/example/SCRIPT.PAK --all-seen
+cargo run --locked --release -p crysirror-luca --example luca_inspect -- --dialect lb_en /games/example/SCRIPT.PAK _SAYAVOICE
+```
+
+Scanning never runs a script. Use `--all-seen` to scan entries named
+`SEEN` followed by four digits. The inspector counts broken record
+boundaries, operand conversion failures and missing player bindings
+separately. A broken boundary stops that entry. For LB_EN the binding
+check resolves each TASK against the local `_TASK` directory, checks
+BTFUNC selectors, and reports game calls without a player handler.
+It prints the first failure per opcode in each category and exits with
+an error if any were found. Variable values, branches and resource
+availability still require execution.
+
+## Little Busters! English Edition
+
+Pass the extracted game directory or `LITBUS_WIN32.exe` to `play`.
+The launcher validates `SEEN0513` in `files/SCRIPT.PAK` and opens the
+story in English. Use `--nls ja` for Japanese.
+
+```sh
+crysirror play ~/Downloads/game-luca-Little-Busters-English-Edition/
+crysirror play ~/Downloads/game-luca-Little-Busters-English-Edition/LITBUS_WIN32.exe --nls ja
+```
+
+For an explicit project select `lb_en` with language `en` or `ja` and
+entry `SEEN0513`. Set the project root to the installation containing
+`LITBUS_WIN32.exe` and `files/`. Keep the flat image, battle, music, sound
+and split voice PAKs alongside `files/SCRIPT.PAK`, and the WebM clips in
+`files/movie/`. The direct player starts in the story with the project
+font. It reads static battle tables from the recognized Win32 executable
+without running it. It leaves installation settings and saves alone.
+
+The LB_EN dictionary covers bytes 00–6A. Empty records for EQUV,
+FRAMEON, FRAMEOFF, GM and the reserved final slot advance the PC.
+EX consumes its optional word. Unknown bytes and malformed records
+still report errors. The player loads `_TALKNAME` and `_SAYAVOICE` when
+present. Shooting tasks use the latter for localized damage reactions.
+LOG adds a review entry and UNDO_CLEAR preserves the text. MOVE2 changes
+a secondary offset independently of MOVE. FW retains its image until
+the script replaces or clears it.
+
+The story player resolves tasks by name. `task::BattleVS` introduces
+the opponents and `task::Calender` shows the date. `task::Meigen` uses
+language-specific image pairs and `task::Mission` overlays a banner.
+Scripted battles use character poses, animated stats and HP meters,
+bilingual logs, voices and timed effects. Ordinary choices retain answers
+within the session.
+
+For `task::InfoSelect`, use the arrow keys and Enter or Space, or click a
+button. Fast-forward leaves this choice to the player. For `task::MgNA`,
+press Enter, Space or the left mouse button to dismiss the instructions.
+Press again while the two meters are moving to stop them together. The
+meters stay visible during dialogue until the result animation starts.
+
+In baseball practice, press Enter, Space or the left mouse button to
+start pitching. Press again as each ball reaches the plate to swing.
+Escape or the right mouse button ends the drill early. Confirm the
+`task::PtParameterUp` results to return to the story. `task::Popup` shows
+localized messages, equipment and titles. The battle VM assigns primary
+and secondary titles from the release's own tables. `task::Anime` plays
+timed OTHCG overlays during dialogue and supports explicit waits.
+`task::Densen` plays three staggered overlays. `task::Moji` shows
+animated Japanese or English captions on one or two lines.
+
+In a match meeting, switch between batting and fielding with Left and
+Right. Use Up and Down to select a player, then confirm two rows to swap
+them. Confirm the last row to finish. During a match, choose a tactic
+from the available rows. When the script permits conceding, press Escape
+during a match animation, then Enter to give up or Escape to resume.
+
+In the maze, Left and Right turn, Up moves forward and Down backs up.
+Aim with the mouse or arrow keys and fire with a click, Enter or Space.
+In the timing game, confirm when the indicator crosses the green area.
+For a timed story choice the script receives the timeout branch after
+three seconds.
+
+In a weapon draw, confirm to slow the reels and confirm again when both
+stop. Use the arrows and Enter or click to choose an accessory. Empty
+slots keep their original positions and cannot be selected.
+See the [native records](../../native-api/luca.md) for selector coverage.
+
 ## Harmonia Full HD Edition
 
 The Windows release with Japanese, English and Simplified Chinese text
@@ -239,7 +341,7 @@ player leaves the slot files untouched.
 For read-only inspection from the repository root, run
 
 ```sh
-cargo run --locked --release -p crysirror-luca --example luca_inspect -- "/games/Harmonia Full HD Edition" --trace --images --audio --movies
+cargo run --locked --release -p crysirror-luca --example luca_inspect -- "/games/Harmonia Full HD Edition" --opcodes --trace --images --audio --movies
 ```
 
 Without options the inspector checks archive entry ranges, chapter labels
@@ -254,6 +356,9 @@ checks use the installation and any explicitly supplied save directory.
   368 × 208 RGB thumbnail and looks up image, music, sound effect and
   voice references from the current record and both history rings in
   the installation. Slot 255 is reserved.
+- `--opcodes` counts each opcode byte across the nine chapters, including
+  branches skipped during normal play. It reports operand lengths, chapter
+  counts and the first matching byte PC. Auxiliary tables are separate.
 - `--trace` follows both values of the system condition used by the story,
   checks media IDs and opening image pairs for all three languages, and
   acknowledges external events immediately.
@@ -340,11 +445,69 @@ Keep a backup of both files together.
 
 ## Known gaps
 
+The [direct script layouts](../../native-api/luca.md#script-dialects)
+share the VM's numeric banks, expression rules and presentation handlers.
+Per-release variable initialization, alternate audio and image banks,
+canvas sizes and native save layouts require separate verification.
+LB_EN uses a generic dialogue panel. The Windows game places Save and
+Load in a separate system menu. The direct player has no LB_EN system
+menu, title screen, native save or load support, persistent choice
+history or support for some battle controls. Baseball contact, fielding,
+training bonuses, weapon reel timing and battle effects are approximate.
+The side scripts for weapon commentary, inline popup icons and the
+original title-history flags for LBFUNC are missing. Random draws use a
+fixed seed. Animation easing, opacity, Densen fade timing and Moji
+backdrop colours are approximate. The maze uses a top-down view.
+Shooting trajectories, damage intervals, timing windows, scoreboard
+layout and ending scroll speed are approximations. Inline message
+styles and scene-specific audio cues vary from the Windows release.
+BTFUNC 300 accepts class indices and the literal indices used in
+`SEEN8590`. SG_QUAKE approximates
+screen 9 with the text and panel layers and uses a triangular waveform
+for modes 1 and 5.
+
+The CL text format, legacy LOG operands,
+FLOWERS CS2 commands and release-specific task handlers remain unbound.
+Unsupported operations stop at the original PC. The built-in language
+selection exposes Japanese, English and Simplified Chinese. Extra French
+and traditional Chinese columns are consumed only during decoding.
+
+The [native operation table](../../native-api/luca.md#scenario) describes
+the accepted layouts for Harmonia FHD. EQUV (02), FRAMEON (4C), FRAMEOFF
+(4D) and FW (4E) have names but no confirmed dispatch in this executable.
+The player records their location and follows the FHD loop for empty
+records. Nonempty layouts fail. Other LUCA builds may differ.
+
+TASKSCRVAR recognizes the six installed tasks. EX accepts 998 during
+ordinary play. Demo control and alternate character volume profiles
+remain unsupported. MOVIE handles named MVT entries in BGMOVIE, default
+control and an optional final still or fill. External sound IDs, other
+movie containers and alternate control modes remain unsupported.
+
+MASK supports aligned stills in the same group. The source channel,
+sampling at moving edges, FACE placement and RASTER amplitude still
+need comparison with native output. EVSCROLL retains the permission
+bit. The host has no matching manual pan control. SHAKE and SHAKELIST
+accept zero motor strength. MCARC requires integral radii. PEND and
+SCALECOSSIN target secondary screens. Saves reject active portraits,
+picture rotation cycles, shakes, pendulums and oscillating scale.
+
+Named expression functions, the two host string slots, task suspension
+with WAIT_COUNT −1, positive MESSAGE_WAIT timing, timed voice waits and
+delayed volume envelopes remain unsupported. Motion list registration
+does not provide timed spline playback or triangle clipping. SELECT accepts plain lists of up to nine choices. Conditional
+rows, persistent choice history and read tracking remain unsupported.
+DIALOG supports modes 0 and 2. Mode 8 and the original artwork, cues and
+transitions for these overlays remain unsupported.
+Dynamic strings and modified literal tables cannot be saved in FHD slots.
+
 The adapter handles the story's specific task layouts and screen planes.
 Arbitrary secondary screen motion and general UVWH cropping remain
-unsupported. TONE accepts finite, nonnegative RGB gains. The fourth
-saved component must be one. Lightning, drift and noise use fixed
-random seeds. Combined color effects, per-child plane tint,
+unsupported. TONE accepts finite, nonnegative RGB gains. Layer saturation
+and contrast support reductions.
+Enhancement, screen-wide inversion and combinations with curves or tint
+remain unsupported. SWAP accepts static stills and fills. Lightning, drift and
+noise use fixed random seeds. Combined color effects, per-child plane tint,
 SoftFilter, flash composition, wipe edges, rain and the credit fades need
 native pixel comparison. Replay-specific credit controls are missing.
 The mixer uses floating-point gain. Native rounding, limiting at high
@@ -356,8 +519,8 @@ Story loads require the main title or a manual dialogue wait, an
 available dialogue font and a saved
 MESSAGE with control 3 or 11. A split wait requires a matching voiced
 control 5 caption and a recognized sequence of intervening commands.
-Loading supports translated, clipped screens 1 through 3 and a global
-tint on screen zero. Textured crops, simultaneous motion channels,
+Loading supports translation, clipping, size, pivot and repeated rotation
+on screens 1 through 3 and a global tint on screen zero. Textured crops, simultaneous motion channels,
 movies, an active EndRoll task
 and unknown private task data cannot be restored. The player tracks
 up to 30 chapter checkpoints. Jumps use completed dialogue pages.
@@ -389,6 +552,7 @@ line breaks and speaker presentation. The original label layout, exact
 baseline placement and antialiasing need comparison. The shared glyph
 cache quantizes alpha to 65 levels.
 Auto timing uses plain text lengths and the observed mixer end time.
-Controller vibration is disabled and Steam achievements stay local to
-diagnostics. Exact blending, window timing, skip behavior and motion
+Controller vibration supports simple pulses on the first connected pad.
+Shaped envelopes, device selection and physical response need comparison.
+Steam achievements stay local to diagnostics. Exact blending, window timing, skip behavior and motion
 curves still need comparison with the native window.

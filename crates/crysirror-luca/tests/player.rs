@@ -28,11 +28,18 @@ fn boot_profile(
     title: bool,
     intro: bool,
 ) -> Result<Runtime> {
+    boot_config(
+        root,
+        state,
+        serde_json::json!({"language":language,"font":"default","title":title,"intro":intro}),
+    )
+}
+fn boot_config(root: &Path, state: &Path, config: serde_json::Value) -> Result<Runtime> {
     let mut registry = crysirror_runtime::AdapterRegistry::default();
     crysirror_luca::adapter::register(&mut registry)?;
     let project = serde_json::from_value(serde_json::json!({
         "schema":2,"name":"Harmonia","content_revision":"1","assets":"game","canvas":[1920,1080],
-        "clients":[{"name":"game","game":"game","adapter":"luca","config":{"language":language,"font":"default","title":title,"intro":intro}}]
+        "clients":[{"name":"game","game":"game","adapter":"luca","config":config}]
     }))?;
     let mut rt = Runtime::with_asset_root(project, root, state, registry)?;
     let until = Instant::now() + Duration::from_secs(30);
@@ -371,7 +378,10 @@ fn temporary_tracks_take_free_slots_without_stealing_and_stop_by_resource_or_gro
 fn music_wait_tracks_the_incoming_fade_and_skip_stops_the_source() -> Result<()> {
     for skipping in [false, true] {
         let temp = tempfile::tempdir()?;
-        let (mut rt, at) = sound_game(&temp, &[(0x6b, &[161, 134, 1, 0, 60, 0]), (0x6d, &[])])?;
+        let (mut rt, at) = sound_game(
+            &temp,
+            &[(0x6b, &[161, 134, 1, 0, 60, 0]), (0x6c, &[]), (0x6d, &[])],
+        )?;
         let client = ClientId(1);
         wait_for_audio_command(&mut rt, at)?;
         rt.tick(50, InputFrame::default())?;
@@ -2380,7 +2390,10 @@ fn gallery_inhibit_is_consumed_by_one_command_and_survives_reload_as_flags() -> 
     let state = temp.path().join("state");
     std::fs::create_dir_all(&files)?;
     let (pak, original) = system::script(vec![
-        4, 0, 0x1a, 0, 4, 0, 0x1b, 0, 8, 0, 1, 0, 0x46, 0x75, 1, 0, // EQUN 30022,1
+        4, 0, 0x1a, 0, 4, 0, 0x1b, 0, 6, 0, 0x78, 0, 101, 0, 7, 0, 0x78, 0, 101, 0, 0,
+        0, // set then clear CG
+        8, 0, 0x7b, 0, 161, 134, 1, 0, 9, 0, 0x7b, 0, 161, 134, 1, 0, 0, 0, // same for music
+        9, 0, 0x7b, 0, 162, 134, 1, 0, 1, 0, 8, 0, 1, 0, 0x46, 0x75, 1, 0, // EQUN 30022,1
         6, 0, 0x78, 0, 101, 0, 6, 0, 0x78, 0, 102, 0, 4, 0, 0x19, 0,
     ])?;
     std::fs::write(files.join("SCRIPT.PAK"), &pak)?;
@@ -2421,8 +2434,10 @@ fn gallery_inhibit_is_consumed_by_one_command_and_survives_reload_as_flags() -> 
             .filter_map(|(i, (a, b))| (a != b).then_some((i, a ^ b)))
             .collect::<Vec<_>>();
         // The CG bitmap begins at byte 43. Flag 10 is the third bit in byte 44.
-        assert_eq!(changes, [(44, 4)]);
+        assert_eq!(changes, [(44, 4), (297, 2)]);
         let after = crysirror_luca::save::SystemData::parse(&game, &cx, saved)?;
+        assert!(!after.music_unlocked(100001)?);
+        assert!(after.music_unlocked(100002)?);
         assert!(!after.cg_unlocked(101));
         assert!(after.cg_unlocked(102));
         assert_eq!(after.gallery_preview(0, 0), Some(102));
@@ -4768,7 +4783,9 @@ fn screen_planes_validate_before_publication_and_preserve_the_live_scene() -> Re
         slot(1, row, Some((113, 0x7c))), // infinite red gain
         slot(1, row, Some((115, 0x7e))), // NaN green gain
         slot(1, row, Some((117, 0xbc))), // negative blue gain
-        slot(1, row, Some((119, 0))),    // fourth channel must be one
+        slot(1, row, Some((119, 0x7e))), // NaN saturation
+        slot(1, row, Some((121, 0xfc))), // infinite contrast
+        slot(1, row, Some((136, 8))),    // unknown display flag
         slot(1, row, Some((134, 64))),
         slot(1, row, Some((137, 255))),
     ];
@@ -7922,5 +7939,1997 @@ fn native_text_speed_round_trips_and_auto_waits_for_full_ink() -> Result<()> {
     rt.tick(999, press(0))?;
     assert_eq!(native(&rt)["pc"], prev.next);
     assert_eq!(native(&rt)["input"], true);
+    Ok(())
+}
+
+#[test]
+fn fade_window_keeps_both_layers_and_advances_during_the_ramp() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut caption = vec![0, 0];
+    for _ in 0..3 {
+        caption.extend([2, 0, b'Y', 0, 10, 0, 0, 0]);
+    }
+    caption.extend([3, 0, 0, 0, 0]);
+    let (mut rt, last) = sound_game(
+        &temp,
+        &[
+            (0x24, &caption),
+            (0x2a, &[0, 0, 60, 0]),
+            (0x30, &[90, 0]),
+            (0x2a, &[140, 0]),
+            (0x30, &[90, 0]),
+        ],
+    )?;
+    wait_for_message(&mut rt)?;
+    rt.tick(1000, InputFrame::default())?;
+    rt.tick(
+        1,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+    )?;
+    sound_until(&mut rt, |v| v["timer_wait"] == true)?;
+    let opacity = |rt: &Runtime| {
+        [0x4c55_0100, 0x4c55_0101].map(|id| {
+            rt.host
+                .engine
+                .layers
+                .get(ClientId(1), id)
+                .expect("window retained")
+                .opacity
+        })
+    };
+    rt.tick(500, InputFrame::default())?;
+    assert!(opacity(&rt).iter().all(|a| (120..=130).contains(a)));
+    rt.tick(500, InputFrame::default())?;
+    assert_eq!(opacity(&rt), [0; 2]);
+    rt.tick(500, InputFrame::default())?;
+    sound_until(&mut rt, |v| v["pc"] == last && v["timer_wait"] == true)?;
+    assert_eq!(opacity(&rt), [140; 2]);
+    Ok(())
+}
+
+#[test]
+fn count_wait_releases_on_advance_unless_forced_or_inhibited() -> Result<()> {
+    for (mode, inhibit) in [(0, 0), (0, 1), (255, 0)] {
+        let temp = tempfile::tempdir()?;
+        let (mut rt, at) = sound_game(
+            &temp,
+            &[
+                (0x01, &[157, 101, inhibit, 0]), // #26013
+                (0x25, &[]),
+                (0x32, &[]),
+                (0x26, &[]),
+                (0x27, &[]),
+                (0x30, &[6, 0, mode, mode]),
+            ],
+        )?;
+        sound_until(&mut rt, |v| v["pc"] == at && v["timer_wait"] == true)?;
+        rt.tick(
+            99,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            rt.inspect()["sessions"][0]["native"]["timer_wait"],
+            inhibit != 0 || mode != 0
+        );
+        rt.tick(1, InputFrame::default())?;
+        sound_until(&mut rt, |v| v["input"] == true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn clock_origins_and_skip_scope_have_session_lifetime() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut rt, at) = sound_game(
+        &temp,
+        &[
+            (0x33, &[0, 0, 250, 255]), // counter starts at -6
+            (0x33, &[1, 0, 0, 0]),
+            (0x31, &[]),
+            (0x31, &[100, 0, 0, 0, 0]),
+            (0x68, &[]),
+            (0x49, &[240, 0]),
+            (0x30, &[240, 0]),
+            (0x69, &[]),
+            (0x30, &[6, 0]),
+        ],
+    )?;
+    for pc in [20, 32, 46] {
+        sound_until(&mut rt, |v| v["pc"] == pc && v["timer_wait"] == true)?;
+        if pc == 46 {
+            rt.tick(
+                1,
+                InputFrame {
+                    buttons_pressed: buttons::ENTER,
+                    ..Default::default()
+                },
+            )?;
+        } else {
+            rt.tick(70, InputFrame::default())?;
+            assert_eq!(rt.inspect()["sessions"][0]["native"]["timer_wait"], true);
+            rt.tick(30, InputFrame::default())?;
+        }
+    }
+    sound_until(&mut rt, |v| v["pc"] == at && v["timer_wait"] == true)?;
+    rt.tick(100, InputFrame::default())?;
+    sound_until(&mut rt, |v| v["input"] == true)?;
+    Ok(())
+}
+
+#[test]
+fn se_count_releases_without_stopping_the_loop() -> Result<()> {
+    for key in [0, buttons::ENTER] {
+        let temp = tempfile::tempdir()?;
+        let (mut rt, at) = sound_game(
+            &temp,
+            &[
+                (0x71, &[1, 233, 3, 0, 0, 2]),
+                (0x74, &[0, 240, 0]),
+                (0x74, &[255, 6, 0]),
+            ],
+        )?;
+        wait_for_audio_command(&mut rt, at)?;
+        rt.tick(
+            99,
+            InputFrame {
+                buttons_pressed: key,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            rt.inspect()["sessions"][0]["native"]["audio_wait"],
+            key == 0
+        );
+        rt.tick(1, InputFrame::default())?;
+        sound_until(&mut rt, |v| v["input"] == true)?;
+        assert!(rt.host.audio_playing(ClientId(1), 3)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_voice_wait_releases_on_eof_or_advance() -> Result<()> {
+    for skip in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let mut rt = message_fixture_with_scene(
+            &temp,
+            true,
+            None,
+            &[
+                6, 0, 0x2e, 0, 2, 0, 4, 0, 0x2e, 0, 4, 0, 0x2f, 0, 4, 0, 0x2c, 0, 6, 0, 0x30, 0,
+                60, 0,
+            ],
+        )?;
+        sound_until(&mut rt, |v| v["voice_wait"] == true)?;
+        assert!(rt.host.audio_playing(ClientId(1), 0)?);
+        rt.tick(100, InputFrame::default())?;
+        assert_eq!(rt.inspect()["sessions"][0]["native"]["voice_wait"], true);
+        if skip {
+            rt.tick(
+                1,
+                InputFrame {
+                    buttons_pressed: buttons::ENTER,
+                    ..Default::default()
+                },
+            )?;
+        } else {
+            for _ in 0..2 {
+                rt.tick(100, InputFrame::default())?;
+            }
+        }
+        sound_until(&mut rt, |v| v["timer_wait"] == true)?;
+        assert!(!rt.host.audio_playing(ClientId(1), 0)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn arflag_updates_all_four_banks_without_unlocking_media() -> Result<()> {
+    for value in [0, 1] {
+        let temp = tempfile::tempdir()?;
+        let (mut rt, _) = sound_game(
+            &temp,
+            &[
+                (0x1f, &[1, 0, 73, 0, 0, 0, 1, 0, 0, 0]),
+                (0x1f, &[0, 0, 1 - value, 0]),
+                (0x1f, &[0, 0, value, 0]),
+                (0x01, &[225, 46, 1, 0]),
+            ],
+        )?;
+        let client = ClientId(1);
+        let storage = rt.host.storage(client)?;
+        sound_until(&mut rt, |v| v["input"] == true)?;
+        rt.tick(
+            16,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+        )?;
+        let until = Instant::now() + Duration::from_secs(10);
+        while !rt.vm_sessions_halted() {
+            ensure!(Instant::now() < until, "ARFLAGSET timeout");
+            rt.tick(16, InputFrame::default())?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        use crysirror_core::path::{Mount, VfsPath};
+        let cx = crysirror_resource::DecodeContext::new(client);
+        let game = crysirror_luca::Harmonia::open(
+            storage.open_read(&VfsPath::new(Mount::Asset, "files/SCRIPT.PAK")?)?,
+            storage.open_read(&VfsPath::new(Mount::Asset, "files/PARAM.PAK")?)?,
+            &cx,
+        )?;
+        let after = crysirror_luca::save::SystemData::parse(
+            &game,
+            &cx,
+            storage.read(&VfsPath::new(Mount::Save, "data000.dat")?)?,
+        )?;
+        for (chapter, point) in [(1, 72), (2, 1032), (9, 0x8001), (10, 0x8002)] {
+            assert_eq!(after.is_read(chapter, point)?, value == 1);
+        }
+        assert!(!after.cg_unlocked(101));
+        assert!(!after.music_unlocked(100001)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn display_priority_and_color_controls_survive_native_restore() -> Result<()> {
+    use crysirror_core::path::{Mount, VfsPath};
+    let temp = tempfile::tempdir()?;
+    let mut rt = message_fixture_with_scene(
+        &temp,
+        false,
+        None,
+        &[
+            8, 0, 0x37, 0, 0, 1, 0xe8, 0xfd, 8, 0, 0x37, 0, 0, 2, 0xe9, 0xfd, 7, 0, 0x57, 0, 0,
+            255, 0, 0, 7, 0, 0x57, 0, 0, 1, 1, 0, 8, 0, 0x62, 0, 0, 1, 254, 255, 8, 0, 0x60, 0, 0,
+            1, 0, 0x38, 8, 0, 0x61, 0, 0, 1, 0, 0xb8, 7, 0, 0x66, 0, 0, 1, 1, 0, 4, 0, 0x4a, 0,
+        ],
+    )?;
+    restore_font(&mut rt)?;
+    rt.set_canvas_image_presenter(true);
+    wait_for_message(&mut rt)?;
+    let client = ClientId(1);
+    for pass in 0..2 {
+        let layer = rt.host.engine.layers.get(client, 0x4c55_0001).unwrap();
+        assert!(layer.visible);
+        assert_eq!(layer.order, [0, -19]);
+        let filter = layer.filter.as_ref().unwrap();
+        assert_eq!(
+            (filter.mono, filter.invert, filter.color_rate),
+            (0.5, 1., 0.5)
+        );
+        assert!(
+            !rt.host
+                .engine
+                .layers
+                .get(client, 0x4c55_0002)
+                .unwrap()
+                .visible
+        );
+        if pass == 0 {
+            panel_action("slots", &mut rt, buttons::F1, [0, 0])?;
+            confirm_blank_quick_save(&mut rt)?;
+            let bytes = rt
+                .host
+                .storage(client)?
+                .read(&VfsPath::new(Mount::Save, "data121.dat")?)?;
+            let (ticket, status) = poll_restore(&mut rt, bytes)?;
+            assert_eq!(
+                status,
+                crysirror_core::native_restore::OriginalRestoreStatus::Ready
+            );
+            rt.commit_original_save_restore(client, ticket)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_preloaded_textures_keeps_published_images_alive() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = [
+        b'C', b'Z', b'0', 0, 28, 0, 0, 0, 1, 0, 1, 0, 32, 0, 4, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 1, 2, 3, 255,
+    ];
+    let parts = common::pak(300, &["sample".into()], &data);
+    let mut rt = message_fixture_with_scene(
+        &temp,
+        false,
+        Some(parts.0.to_vec()),
+        &[
+            12, 0, 0x85, 0, 0, 0, 2, 0, 44, 1, 44, 1, 8, 0, 0x37, 0, 0, 3, 44, 1, 4, 0, 0x4a, 0,
+            10, 0, 0x86, 0, 0, 0, 1, 0, 44, 1, 8, 0, 0x37, 0, 0, 4, 44, 1, 4, 0, 0x4a, 0,
+        ],
+    )?;
+    wait_for_message(&mut rt)?;
+    for slot in [3, 4] {
+        let layer = rt
+            .host
+            .engine
+            .layers
+            .get(ClientId(1), 0x4c55_0000 + slot)
+            .unwrap();
+        assert_eq!(layer.rect, [959.5, 539.5, 1., 1.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn registered_spline_uses_last_offset_and_swap_preserves_draw_order() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut rt, _) = sound_game(
+        &temp,
+        &[
+            (0x21, &[7, 0, 1, 0, 50, 0, 48, 0, 1, 0, 10, 0, 20, 0, 0, 0]),
+            (0x22, &[7, 0, 0, 0]),
+            (0x23, &[0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]),
+            (0x37, &[0, 1, 0xe8, 0xfd]),
+            (0x37, &[0, 2, 0xe9, 0xfd]),
+            (0x56, &[0, 1, 0, 0, 7, 0]),
+            (0x4a, &[]),
+            (0x5d, &[0, 1, 0, 2]),
+        ],
+    )?;
+    wait_for_message(&mut rt)?;
+    let first = rt.host.engine.layers.get(ClientId(1), 0x4c55_0001).unwrap();
+    let second = rt.host.engine.layers.get(ClientId(1), 0x4c55_0002).unwrap();
+    assert_eq!(first.order, [0, 1]);
+    assert_eq!(second.order, [0, 2]);
+    assert_eq!(first.rect[..2], [0., 0.]);
+    assert_eq!(second.rect[..2], [15., 30.]);
+    Ok(())
+}
+
+#[test]
+fn move_skip_settles_both_axes_and_printf_evaluates_on_the_worker() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut p = vec![0, 0];
+    p.extend(
+        "%04X %d %u"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes),
+    );
+    for expr in ["#8001", "-2", "-1"] {
+        p.extend((-(expr.len() as i16)).to_le_bytes());
+        p.extend(expr.bytes());
+        p.push(0);
+    }
+    let mut movement = vec![0, 1, 0, 0, 120, 0];
+    movement.extend(10f32.to_le_bytes());
+    movement.extend((-20f32).to_le_bytes());
+    let (mut rt, _) = sound_game(
+        &temp,
+        &[
+            (1, &[65, 31, 42, 0]),
+            (0x7d, &p),
+            (0x37, &[0, 1, 0xe8, 0xfd]),
+            (0x3a, &movement),
+            (0x4a, &[]),
+            (0x3b, &[0, 1]),
+        ],
+    )?;
+    wait_for_message(&mut rt)?;
+    assert_eq!(
+        rt.inspect()["sessions"][0]["native"]["printf"],
+        "002a -2 4294967295"
+    );
+    let layer = rt.host.engine.layers.get(ClientId(1), 0x4c55_0001).unwrap();
+    assert_eq!(layer.rect[..2], [15., -30.]);
+    Ok(())
+}
+
+#[test]
+fn vibration_reaches_only_the_first_controller_and_expires_or_stops() -> Result<()> {
+    use crysirror_core::service::{ControllerInputSample, InputSourcesFrame};
+    for stop in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let mut ops: Vec<(u8, &[u8])> = vec![(0x7f, &[0, 0, 128, 63, 12, 0]), (0x30, &[3, 0])];
+        if stop {
+            ops.push((0x81, &[]));
+        }
+        ops.push((0x30, &[60, 0]));
+        let (mut rt, at) = sound_game(&temp, &ops)?;
+        let sample = InputSourcesFrame {
+            controller_backend: true,
+            controllers: [7, 12]
+                .map(|id| ControllerInputSample {
+                    id,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        for pc in [22, at] {
+            loop {
+                rt.host.publish_input_sources(sample.clone())?;
+                rt.tick(1, InputFrame::default())?;
+                let inspect = rt.inspect();
+                let vm = &inspect["sessions"][0]["native"];
+                if vm["timer_wait"] == true && vm["pc"] == pc {
+                    break;
+                }
+                ensure!(Instant::now() < until, "LUCA vibration timeout");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let motors = rt.host.controller_rumble();
+            if pc == at && stop {
+                assert!(motors.is_empty());
+            } else {
+                assert_eq!(motors.into_iter().collect::<Vec<_>>(), [(7, [45874; 2])]);
+            }
+        }
+        rt.host.publish_input_sources(sample)?;
+        rt.tick(200, InputFrame::default())?;
+        assert!(rt.host.controller_rumble().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn volume_ramps_music_and_persistent_effects_independently() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut rt, at) = sound_game(
+        &temp,
+        &[
+            (0x6b, &[161, 134, 1, 0]),
+            (0x71, &[1, 233, 3, 0, 0, 2]),
+            (0x71, &[16, 233, 3, 0, 0, 2]),
+            (0x76, &[0, 0, 0, 0x38]), // music at half gain
+            (0x76, &[1, 255, 0, 0x34, 12, 0]),
+            (0x75, &[1]),
+        ],
+    )?;
+    wait_for_audio_command(&mut rt, at)?;
+    let client = ClientId(1);
+    let info = rt.host.audio_info(client, 3)?.unwrap();
+    assert!(info.gain_fade_frames > 0);
+    assert_eq!(info.gain_target, 0.25);
+    rt.tick(220, InputFrame::default())?;
+    wait_for_message(&mut rt)?;
+    for (ch, gain) in [(1, 0.5), (3, 0.25), (18, 1.)] {
+        let info = rt.host.audio_info(client, ch)?.unwrap();
+        assert_eq!(info.gain_target, gain);
+        assert_eq!(info.gain_fade_frames, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn dialog_waits_for_a_fresh_choice_and_writes_the_native_button_number() -> Result<()> {
+    for (mode, select, key, answer) in [
+        (0, false, buttons::ENTER, "1"),
+        (0, true, buttons::SPACE, "2"),
+        (0, false, buttons::MOUSE_LEFT, "2"),
+        (0, false, buttons::ESCAPE, "0"),
+        (2, false, buttons::ENTER, "1"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let prompt = vec![65, 31, mode, 0, 2, 0, b'Y', 0, b'?', 0, 0, 0];
+        let print = [
+            0, 0, b'%', 0, b'd', 0, 0, 0, 251, 255, b'#', b'8', b'0', b'0', b'1', 0,
+        ];
+        let (mut rt, _) = sound_game(
+            &temp,
+            &[(1, &[65, 31, 9, 0]), (0x7e, &prompt), (0x7d, &print)],
+        )?;
+        sound_until(&mut rt, |v| v["dialog"] == true)?;
+        let client = ClientId(1);
+        assert!(rt.host.engine.layers.get(client, 0x4c55_0107).is_some());
+        rt.tick(
+            250,
+            InputFrame {
+                buttons_pressed: if select {
+                    buttons::RIGHT
+                } else {
+                    buttons::MOUSE_LEFT
+                },
+                pointer_x: 0,
+                pointer_y: 0,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(rt.inspect()["sessions"][0]["native"]["dialog"], true);
+        rt.tick(
+            1,
+            InputFrame {
+                buttons_pressed: key,
+                pointer_x: 1100,
+                pointer_y: 650,
+                ..Default::default()
+            },
+        )?;
+        wait_for_message(&mut rt)?;
+        assert_eq!(rt.inspect()["sessions"][0]["native"]["printf"], answer);
+        assert!(
+            (0x4c55_0107..=0x4c55_010c).all(|id| rt.host.engine.layers.get(client, id).is_none())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn select_uses_localized_rows_and_zero_based_results() -> Result<()> {
+    use crysirror_scene::layer::Paint;
+    for (steps, answer) in [(0, "0"), (1, "1"), (2, "2")] {
+        let temp = tempfile::tempdir()?;
+        let mut options = vec![65, 31, 255, 255, 0, 0, 0, 0];
+        for text in ["一$d二$d三", "A$dB$dC$d", "甲$d乙$d丙"] {
+            options.extend((text.encode_utf16().count() as u16).to_le_bytes());
+            options.extend(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        options.extend([0; 4]);
+        let print = [
+            0, 0, b'%', 0, b'd', 0, 0, 0, 251, 255, b'#', b'8', b'0', b'0', b'1', 0,
+        ];
+        let (mut rt, _) = sound_game(
+            &temp,
+            &[(1, &[65, 31, 9, 0]), (0x28, &options), (0x7d, &print)],
+        )?;
+        sound_until(&mut rt, |v| v["dialog"] == true)?;
+        let client = ClientId(1);
+        let label = rt
+            .host
+            .engine
+            .layers
+            .get(client, 0x4c55_010a)
+            .context("missing second choice")?;
+        assert!(matches!(&label.paint, Paint::Text {text,..} if text=="B"));
+        rt.tick(
+            1,
+            InputFrame {
+                buttons_pressed: buttons::ESCAPE,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(rt.inspect()["sessions"][0]["native"]["dialog"], true);
+        for _ in 0..steps {
+            rt.tick(
+                1,
+                InputFrame {
+                    buttons_pressed: buttons::DOWN,
+                    ..Default::default()
+                },
+            )?;
+        }
+        rt.tick(
+            1,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+        )?;
+        wait_for_message(&mut rt)?;
+        assert_eq!(rt.inspect()["sessions"][0]["native"]["printf"], answer);
+        assert!(
+            (0x4c55_0107..=0x4c55_010c).all(|id| rt.host.engine.layers.get(client, id).is_none())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_cycles_apply_while_waiting_and_keep_the_script_clock() -> Result<()> {
+    use crysirror_scene::layer::Distortion;
+    let temp = tempfile::tempdir()?;
+    let mut arc = vec![0, 1, 60, 0, 0, 0, 104, 1];
+    for f in [10f32, 20.] {
+        arc.extend(f.to_le_bytes());
+    }
+    let (mut rt, after_draw) = sound_game(
+        &temp,
+        &[
+            (0x37, &[0, 1, 232, 253]),
+            (0x44, &arc),
+            (0x37, &[0, 2, 233, 253]),
+            (0x45, &[0, 2, 60, 0]),
+            (0x37, &[0, 3, 232, 253]),
+            (0x46, &[0, 3, 60, 0, 2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]),
+            (0x37, &[0, 4, 233, 253]),
+            (0x51, &[0, 4, 1, 0, 8, 0, 120, 0, 60, 0]),
+            (0x64, &[0, 4, 0]),
+            (0x4a, &[]),
+            (0x30, &[240, 0]),
+        ],
+    )?;
+    // DRAW publishes this PC before the next worker job starts.
+    // Sampling from timer admission would include worker latency.
+    sound_until(&mut rt, |v| v["pc"] == after_draw)?;
+    rt.tick(246, InputFrame::default())?;
+    assert_eq!(
+        rt.host
+            .engine
+            .layers
+            .get(ClientId(1), 0x4c55_0001)
+            .unwrap()
+            .rect[..2],
+        [-13., -30.]
+    );
+    rt.tick(4, InputFrame::default())?;
+    let layer = |i: u32| {
+        rt.host
+            .engine
+            .layers
+            .get(ClientId(1), 0x4c55_0000 + i)
+            .unwrap()
+    };
+
+    assert_eq!(layer(1).rect[..2], [-15., -30.]);
+    assert!((layer(2).transform.rotate - std::f32::consts::FRAC_PI_2).abs() < 0.04);
+    assert!((layer(3).rect[0] - 12.).abs() < 0.2);
+    assert!(
+        matches!(&layer(4).filter.as_ref().unwrap().distortion,Some(Distortion::Wave{amplitude,..}) if *amplitude>0.)
+    );
+    Ok(())
+}
+
+#[test]
+fn finite_shakes_restore_the_resting_position_and_release_wait() -> Result<()> {
+    for (op, params) in [
+        (0x40, vec![0, 1, 60, 0, 2, 0, 8, 0, 0, 0]),
+        (0x41, vec![0, 1, 0, 0, 5, 0]),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let (mut rt, _) = sound_game(
+            &temp,
+            &[
+                (0x22, &[5, 0, 15, 0, 8, 0, 0, 0, 45, 0, 0, 0, 0, 0, 0, 0]),
+                (0x37, &[0, 1, 232, 253]),
+                (op, &params),
+                (0x4a, &[]),
+                (0x48, &[]),
+            ],
+        )?;
+        sound_until(&mut rt, |v| v["pc"] == 12 + 20 + 8 + 4 + params.len() + 4)?;
+        let x = |rt: &Runtime| {
+            rt.host
+                .engine
+                .layers
+                .get(ClientId(1), 0x4c55_0001)
+                .unwrap()
+                .rect[0]
+        };
+        rt.tick(250, InputFrame::default())?;
+        assert!((x(&rt) - 12.).abs() < 0.1);
+        rt.tick(750, InputFrame::default())?;
+        wait_for_message(&mut rt)?;
+        assert_eq!(x(&rt), 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn secondary_plane_origin_extent_pend_and_scale_stay_local() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut rt, after_draw) = sound_game(
+        &temp,
+        &[
+            (0x55, &[255, 1, 128, 2, 104, 1]),
+            (0x42, &[255, 1, 64, 1, 180, 0]),
+            (0x3d, &[255, 1, 30, 0, 0, 0, 0, 0, 0, 0, 30, 0]),
+            (
+                0x53,
+                &[
+                    255, 1, 0, 0, 0, 0, 60, 0, 60, 0, 100, 0, 0, 0, 120, 0, 0, 0, 0, 0,
+                ],
+            ),
+            (0x37, &[0, 1, 232, 253]),
+            (0x4a, &[]),
+            (0x30, &[240, 0]),
+        ],
+    )?;
+    // DRAW publishes this PC before the next worker job starts.
+    // Sampling from timer admission would include worker latency.
+    sound_until(&mut rt, |v| v["pc"] == after_draw)?;
+    rt.tick(250, InputFrame::default())?;
+    let layer = rt
+        .host
+        .engine
+        .layers
+        .get(ClientId(1), 0x4c55_0051)
+        .context("plane")?;
+    assert_eq!(layer.rect, [0., 0., 960., 540.]);
+    let t = &layer.transform;
+    assert_eq!([t.pivot_x, t.pivot_y], [480., 270.]);
+    assert!((t.rotate.to_degrees() - 30.).abs() < 0.1);
+    assert!((t.scale_x - 1.1).abs() < 0.01 && t.scale_x == t.scale_y);
+    let other = rt.host.engine.layers.get(ClientId(1), 0x4c55_0001).unwrap();
+    assert_eq!(other.transform.rotate, 0.);
+    assert_eq!(other.transform.scale_x, 1.);
+    Ok(())
+}
+
+#[test]
+fn async_music_stop_retires_only_outgoing_voices() -> Result<()> {
+    for stop in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let (mut rt, _) = sound_game(
+            &temp,
+            &[
+                (0x6b, &[161, 134, 1, 0, 0, 0]),
+                (0x6b, &[162, 134, 1, 0, 60, 0, 2, 0, 60, 1]),
+                (if stop { 0x70 } else { 0x6c }, &[]),
+                (0x30, &[120, 0]),
+            ],
+        )?;
+        sound_until(&mut rt, |v| v["timer_wait"] == true)?;
+        let c = ClientId(1);
+        rt.tick(50, InputFrame::default())?;
+        assert!(rt.host.audio_playing(c, 1)?);
+        assert!(rt.host.audio_fade_in_frames(c, 1)?.unwrap() > 0);
+        assert_eq!(rt.host.audio_playing(c, 28)?, !stop);
+        rt.tick(1000, InputFrame::default())?;
+        assert!(!rt.host.audio_playing(c, 28)?);
+        assert!(rt.host.audio_playing(c, 1)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn task_string_and_profile_controls_validate_before_resuming() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut rt, _) = sound_game(
+        &temp,
+        &[
+            (0x1c, b"Task::AllOut\0\x03\xff\xffX\0"),
+            (0x1c, b"task::endroll\0\x02\x01\0Y\0\0\0"),
+            (0x79, &998i16.to_le_bytes()),
+            (0x82, &[0, 0]),
+            (0x30, &[60, 0]),
+        ],
+    )?;
+    sound_until(&mut rt, |v| v["timer_wait"] == true)?;
+    for (op, args, expected) in [
+        (0x1c, &b"bad\0\x02\0\0"[..], "TASKSCRVAR target"),
+        (0x82, &[1, 0], "CHAR_VOLUME"),
+        (0x79, &[0, 0], "0x79"),
+        (2, &[1], "EQUV"),
+        (0x4c, &[1], "FRAMEON"),
+        (0x4d, &[1], "FRAMEOFF"),
+        (0x4e, &[1], "FW"),
+        (0x89, &[], "0x89"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let (mut rt, _) = sound_game(&temp, &[(op, args), (0x30, &[60, 0])])?;
+        let err = sound_until(&mut rt, |v| v["timer_wait"] == true).unwrap_err();
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fhd_undispatched_empty_records_keep_the_next_pc_and_report_their_location() -> Result<()> {
+    for (op, name) in [
+        (2, "EQUV"),
+        (0x4c, "FRAMEON"),
+        (0x4d, "FRAMEOFF"),
+        (0x4e, "FW"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let (mut rt, after) = sound_game(&temp, &[(op, &[]), (0x30, &[60, 0])])?;
+        sound_until(&mut rt, |v| v["timer_wait"] == true)?;
+        let state = rt.inspect();
+        let vm = &state["sessions"][0]["native"];
+        assert_eq!(
+            vm["last_undispatched"],
+            serde_json::json!([name, 1, after - 4])
+        );
+        assert_eq!(vm["pc"], after);
+        assert!(!rt.host.media.has_resources());
+    }
+    Ok(())
+}
+
+#[test]
+fn face_and_mask_use_independent_image_publications() -> Result<()> {
+    let data = [
+        b'C', b'Z', b'0', 0, 28, 0, 0, 0, 1, 0, 1, 0, 32, 0, 4, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 1, 2, 3, 128,
+    ];
+    for remove in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let mut setup = vec![
+            8, 0, 0x37, 0, 0, 3, 44, 1, 8, 0, 0x37, 0, 0, 4, 44, 1, 8, 0, 0x58, 0, 0, 3, 4, 1, 4,
+            0, 0x4a, 0, 6, 0, 0x59, 0, 44, 1,
+        ];
+        if remove {
+            setup.extend([6, 0, 0x59, 0, 0, 0, 6, 0, 0x58, 0, 0, 3, 4, 0, 0x4a, 0]);
+        }
+        let parts = common::pak(300, &["test".into()], &data);
+        let mut rt = message_fixture_with_scene(&temp, false, Some(parts.0.to_vec()), &setup)?;
+        wait_for_message(&mut rt)?;
+        let layer = |id| rt.host.engine.layers.get(ClientId(1), id);
+        let mask = layer(0x4c55_0003)
+            .unwrap()
+            .filter
+            .as_ref()
+            .and_then(|f| f.mask.as_ref());
+        assert_eq!(mask.is_some(), !remove);
+        assert_eq!(layer(0x4c55_010d).is_some(), !remove);
+        if let Some(mask) = mask {
+            assert!(mask.preserve_source_alpha);
+            assert_eq!(mask.channel, crysirror_scene::layer::MaskChannel::Alpha);
+            assert_eq!(layer(0x4c55_010d).unwrap().rect, [959.5, 539.5, 1., 1.]);
+        }
+    }
+    Ok(())
+}
+
+fn movie_game(temp: &tempfile::TempDir, installed: bool) -> Result<Runtime> {
+    let root = temp.path().join("game");
+    let files = root.join("files");
+    banks(&files)?;
+    let movie = files.join("image/BGMOVIE.PAK");
+    let param = files.join("PARAM.PAK");
+    if installed {
+        let game = std::path::PathBuf::from(
+            std::env::var_os("CRYSIRROR_TEST_HARMONIA_FHD").context("installation")?,
+        );
+        std::fs::copy(game.join("files/image/BGMOVIE.PAK"), movie)?;
+        std::fs::copy(game.join("files/PARAM.PAK"), param)?;
+        std::fs::copy(
+            game.join("files/voice/VOICE.PAK"),
+            files.join("voice/VOICE.PAK"),
+        )?;
+    } else {
+        let clip = include_bytes!("../../crysirror-video/tests/fixtures/matte_vp9.webm");
+        let mut data = b"MVT\0".to_vec();
+        for n in [32u16, 32, 1920, 1080, 0, 0, 0, 0, 15, 257, 0, 0, 0] {
+            data.extend(n.to_le_bytes());
+        }
+        data.extend((clip.len() as u32).to_le_bytes());
+        data.extend(clip);
+        std::fs::write(movie, &common::pak(701, &["intro1".into()], &data).0)?;
+        std::fs::write(param, &common::param_pak(None).0)?;
+    }
+    let mut code = vec![
+        4, 0, 0x1a, 0, 4, 0, 0x1b, 0, 4, 0, 0x18, 0, 6, 0, 0x82, 0, 0, 0, 17, 0, 0x77, 0, 250, 255,
+    ];
+    code.extend(b"intro1\0");
+    code.extend([0, 3, 232, 253, 0, 6, 0, 0x30, 0, 120, 0, 4, 0, 0x19, 0]);
+    std::fs::write(files.join("SCRIPT.PAK"), system::script(code)?.0)?;
+    boot(&root, &temp.path().join("state"), Language::English)
+}
+
+fn check_movie_playback(installed: bool, skip: bool) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut rt = movie_game(&temp, installed)?;
+    let client = ClientId(1);
+    sound_until(&mut rt, |v| v["movie_wait"] == true)?;
+    let until = Instant::now() + Duration::from_secs(30);
+    while rt.host.engine.layers.get(client, 0x4c55_0602).is_none() {
+        rt.tick(1, InputFrame::default())?;
+        ensure!(Instant::now() < until, "no LUCA MOVIE first frame");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(rt.host.media_info(client, 368)?.published_frames > 0);
+    assert_eq!(rt.inspect()["sessions"][0]["native"]["movie_wait"], true);
+    let mut input = InputFrame::default();
+    if skip {
+        input.buttons_pressed = buttons::ENTER;
+    }
+    while rt.inspect()["sessions"][0]["native"]["movie_wait"] == true {
+        rt.tick(50, input)?;
+        input = InputFrame::default();
+        ensure!(Instant::now() < until, "LUCA MOVIE timeout");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    sound_until(&mut rt, |v| v["timer_wait"] == true)?;
+    assert!(rt.host.engine.layers.get(client, 0x4c55_0602).is_none());
+    assert!(rt.host.engine.layers.get(client, 0x4c55_0000).is_some());
+    assert!(rt.host.media_info(client, 368).is_err());
+    Ok(())
+}
+
+#[test]
+fn foreground_movie_overrides_loop_and_commits_end_picture() -> Result<()> {
+    check_movie_playback(false, false)?;
+    check_movie_playback(false, true)
+}
+
+#[test]
+#[ignore = "requires installed Harmonia FHD"]
+fn foreground_movie_uses_installed_bank_and_character_profile() -> Result<()> {
+    check_movie_playback(true, false)?;
+    check_movie_playback(true, true)
+}
+
+#[test]
+fn mask_and_raster_rebind_images_on_native_restore() -> Result<()> {
+    use crysirror_core::path::{Mount, VfsPath};
+    let temp = tempfile::tempdir()?;
+    let data = [
+        b'C', b'Z', b'0', 0, 28, 0, 0, 0, 1, 0, 1, 0, 32, 0, 4, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 1, 2, 3, 128,
+    ];
+    let parts = common::pak(300, &["test".into()], &data);
+    let mut rt = message_fixture_with_scene(
+        &temp,
+        false,
+        Some(parts.0.to_vec()),
+        &[
+            10, 0, 0x55, 0, 255, 1, 128, 2, 104, 1, 10, 0, 0x42, 0, 255, 1, 160, 0, 90, 0, 8, 0,
+            0x45, 0, 255, 1, 196, 255, 8, 0, 0x37, 0, 0, 1, 44, 1, 8, 0, 0x37, 0, 0, 2, 44, 1, 8,
+            0, 0x37, 0, 0, 3, 44, 1, 8, 0, 0x58, 0, 0, 1, 2, 1, 14, 0, 0x51, 0, 0, 3, 1, 0, 1, 0,
+            3, 0, 60, 0, 7, 0, 0x64, 0, 0, 3, 0, 0, 4, 0, 0x4a, 0,
+        ],
+    )?;
+    restore_font(&mut rt)?;
+    rt.set_canvas_image_presenter(true);
+    wait_for_message(&mut rt)?;
+    let client = ClientId(1);
+    let mut first = None;
+    for pass in 0..2 {
+        let filter = |slot: u32| {
+            rt.host
+                .engine
+                .layers
+                .get(client, 0x4c55_0000 + slot)
+                .unwrap()
+                .filter
+                .as_ref()
+                .unwrap()
+        };
+        let screen = rt
+            .host
+            .engine
+            .layers
+            .get(client, 0x4c55_0051)
+            .context("saved screen")?;
+        assert_eq!(screen.rect, [0., 0., 960., 540.]);
+        assert_eq!(
+            [screen.transform.pivot_x, screen.transform.pivot_y],
+            [240., 135.]
+        );
+        let asset = &filter(1).mask.as_ref().unwrap().asset;
+        assert!(filter(3).distortion.is_some());
+        if pass == 0 {
+            first = Some(asset.clone());
+            panel_action("slots", &mut rt, buttons::F1, [0, 0])?;
+            confirm_blank_quick_save(&mut rt)?;
+            let bytes = rt
+                .host
+                .storage(client)?
+                .read(&VfsPath::new(Mount::Save, "data121.dat")?)?;
+            let (ticket, status) = poll_restore(&mut rt, bytes)?;
+            assert_eq!(
+                status,
+                crysirror_core::native_restore::OriginalRestoreStatus::Ready
+            );
+            rt.commit_original_save_restore(client, ticket)?;
+        } else {
+            assert_ne!(Some(asset), first.as_ref());
+            rt.tick(250, InputFrame::default())?;
+            let screen = rt.host.engine.layers.get(client, 0x4c55_0051).unwrap();
+            assert!((screen.transform.rotate + std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_script_opens_without_harmonia_files_or_saves() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    std::fs::create_dir(&root)?;
+    // LB_EN MESSAGE, two terminated UTF-16 fields, control, alignment and END.
+    let bytes = [
+        15, 0, 0x1f, 0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5, 0, 4, 0, 0x18, 0,
+    ];
+    let pak = common::pak(31, &["opening".into()], &bytes);
+    std::fs::write(root.join("Scenario.Pak"), &pak.0)?;
+    let state = temp.path().join("state");
+    let mut rt = boot_config(
+        &root,
+        &state,
+        serde_json::json!({
+            "font":"default","language":"en",
+            "scenario":{"dialect":"lb_en","entry":"opening","archive":"scenario.pak"}
+        }),
+    )?;
+    wait_for_message(&mut rt)?;
+    assert!(!state.join("game/data000.info").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CRYSIRROR_TEST_LB_EN with the Win32 English edition"]
+fn lb_en_installation_runs_battles_movie_choice_and_mgna() -> Result<()> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CRYSIRROR_TEST_LB_EN").context("LB_EN installation")?,
+    );
+    let tmp = tempfile::tempdir()?;
+    let mut rt = boot_config(
+        &root,
+        tmp.path(),
+        serde_json::json!({
+            "language":"en","font":"default","scenario":{"dialect":"lb_en","entry":"SEEN0513"}
+        }),
+    )?;
+    wait_for_message(&mut rt)?;
+    let state = rt.inspect();
+    let native = &state["sessions"][0]["native"];
+    assert_eq!(native["dialect"], "lb_en");
+    assert!(native["error"].is_null());
+    assert_eq!(native["chapter"], 1);
+    assert_eq!(native["pc"], 8730);
+    let mut count = 1;
+    let mut last = 8730;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut voiced = false;
+    let mut battle_frames = 0;
+    let mut entered = false;
+    let mut resumed = false;
+    let mut calendar = false;
+    let mut encounters = 0;
+    let mut next_day = false;
+    let mut choice_step = 0;
+    let mut meigen = 0;
+    let mut in_meigen = false;
+    let mut mission = false;
+    let mut info_step = 0;
+    let mut meters = false;
+    let mut result = None;
+    let mut resumed_after_game = false;
+    let mut branch = false;
+    let mut third_day = false;
+    let mut practice = std::collections::BTreeSet::new();
+    let (mut popup, mut results) = (false, false);
+    let mut merged = false;
+    let mut after_mission = false;
+    let mut movie = false;
+    let mut was_active = false;
+    let mut hit = false;
+    loop {
+        let s = rt.inspect();
+        let n = &s["sessions"][0]["native"];
+        ensure!(n["error"].is_null(), "LB_EN player error at {last}");
+        if n["battle_vs"] == true {
+            battle_frames += 1;
+            hit |= rt
+                .host
+                .audio_info(ClientId(1), 23)?
+                .is_some_and(|a| a.source_peak > 0.);
+        }
+        if n["battle"] == true {
+            entered = true;
+        }
+        if entered && !resumed && n["battle"] == false && n["chapter"] == 1 && n["input"] == true {
+            assert_eq!(n["pc"], 33228);
+            assert_eq!(count, 117);
+            resumed = true;
+        }
+        if !was_active && n["battle"] == true {
+            encounters += 1;
+        }
+        was_active = n["battle"] == true;
+        calendar |= n["calendar"] == true;
+        if n["meigen"] == true && !in_meigen {
+            assert_eq!(
+                n["pc"],
+                [92832, 95508, 98416, 101086, 101910, 103916, 104518][meigen]
+            );
+            meigen += 1;
+        }
+        in_meigen = n["meigen"] == true;
+        if n["mission"] == true {
+            if !mission {
+                assert_eq!(n["pc"], 113720);
+            }
+            assert_eq!(meigen, 7);
+            mission = true;
+        }
+        if !next_day && n["chapter"] == 2 && n["input"] == true && n["revealing_text"] == false {
+            assert!(calendar);
+            assert_eq!(encounters, 2);
+            assert_eq!(count, 225);
+            assert_eq!(n["pc"], 170);
+            next_day = true;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "LB_EN timeout after {count} messages at {last}, chapter {} PC {} battle {} practice {}",
+            n["chapter"],
+            n["pc"],
+            n["battle"],
+            n["practice"]
+        );
+        voiced |= rt
+            .host
+            .audio_info(ClientId(1), 0)?
+            .is_some_and(|a| a.source_peak > 0.);
+        let pressed = if n["movie_wait"] == true {
+            if rt.host.media_info(ClientId(1), 368)?.published_frames > 0 {
+                movie = true;
+                buttons::ENTER
+            } else {
+                0
+            }
+        } else if n["mgna"]["phase"] == "intro" {
+            assert!(third_day);
+            assert_eq!(n["pc"], 14254);
+            buttons::ENTER
+        } else if n["mgna"]["phase"] == "timing" {
+            let left = n["mgna"]["levels"][0].as_u64().unwrap();
+            if left > 100 {
+                meters = true;
+                buttons::ENTER
+            } else {
+                0
+            }
+        } else if n["mgna"]["phase"] == "result" {
+            assert!(meters);
+            assert_eq!(n["pc"], 14686);
+            result = Some(n["mgna"]["result"].as_u64().context("MgNA score")? as usize);
+            0
+        } else if n["popup"] == true {
+            popup |= n["pc"] == 148688;
+            buttons::ENTER
+        } else if n["training_results"] == true {
+            assert_eq!(n["pc"], 150474);
+            results = true;
+            buttons::ENTER
+        } else if n["practice"].is_object() {
+            let state = &n["practice"];
+            let id = state["drill"].as_u64().unwrap();
+            if state["hits"] == 1 {
+                practice.insert(id);
+            }
+            if state["ready"] == true
+                || (state["swung"] == false && state["elapsed"].as_u64().unwrap() >= 60)
+            {
+                buttons::ENTER
+            } else {
+                0
+            }
+        } else if third_day && (n["dialog"] == true || n["info_select"].is_number()) {
+            buttons::ENTER
+        } else if n["info_select"].is_number() {
+            assert_eq!(n["pc"], 152302);
+            match info_step {
+                0 => {
+                    assert_eq!(n["info_select"], 0);
+                    info_step = 1;
+                    buttons::RIGHT
+                }
+                1 => {
+                    assert_eq!(n["info_select"], 1);
+                    info_step = 2;
+                    buttons::ENTER
+                }
+                _ => 0,
+            }
+        } else if n["dialog"] == true && mission {
+            assert_eq!(n["pc"], 119226);
+            buttons::ENTER
+        } else if n["dialog"] == true {
+            assert!(movie);
+            assert_eq!(n["chapter"], 2);
+            assert_eq!(n["pc"], 28708);
+            choice_step += 1;
+            if choice_step == 1 {
+                buttons::DOWN
+            } else {
+                buttons::ENTER
+            }
+        } else if n["input"] == true && n["revealing_text"] == false {
+            if choice_step == 2 {
+                assert_eq!(n["pc"], 43296);
+                choice_step = 3;
+            }
+            if mission && !after_mission {
+                assert_eq!(n["pc"], 113730);
+                after_mission = true;
+            }
+            if !third_day && n["chapter"] == 3 {
+                assert_eq!(n["pc"], 218);
+                assert_eq!(info_step, 2);
+                assert!(encounters >= 3);
+                third_day = true;
+            }
+            let pc = n["pc"].as_u64().context("LB_EN PC")?;
+            if let Some(score) = result {
+                if !resumed_after_game {
+                    assert_eq!(pc, 14696);
+                    resumed_after_game = true;
+                }
+                if pc > 14830 && !branch {
+                    assert_eq!(pc, [14852, 15818, 19224, 20984, 20984][score]);
+                    branch = true;
+                }
+                if pc >= 23074 && !merged {
+                    assert!(branch);
+                    assert_eq!(pc, 23284);
+                    merged = true;
+                }
+                if pc >= 150582 && n["chapter"] == 3 {
+                    assert!(
+                        popup && results,
+                        "missing Popup or PtParameterUp at {pc} ({popup}, {results})"
+                    );
+                    assert_eq!(practice.into_iter().collect::<Vec<_>>(), [0, 10, 11, 12]);
+                    break;
+                }
+            }
+            if pc != last {
+                count += 1;
+                last = pc;
+            }
+            buttons::ENTER
+        } else {
+            0
+        };
+        rt.tick(
+            80,
+            InputFrame {
+                buttons_pressed: pressed,
+                ..Default::default()
+            },
+        )
+        .with_context(|| {
+            format!(
+                "LB_EN after {count} messages at {last} {}",
+                rt.inspect()["media"]
+            )
+        })?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ensure!(resumed && battle_frames > 0 && hit, "BattleVS missing");
+    assert!(next_day && movie && choice_step == 3 && meigen == 7);
+    ensure!(voiced, "LB_EN opening speech missing");
+    Ok(())
+}
+
+#[test]
+fn lb_en_screen_and_caption_quakes_do_not_wait_for_draw() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    std::fs::create_dir(&root)?;
+    let mut code = vec![];
+    for plane in [0, 9] {
+        code.extend([14, 0, 0x4d, 0, 255, plane, 1, 60, 0, 200, 0, 0, 3, 1]);
+    }
+    code.extend([
+        15, 0, 0x1f, 0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5, 0, 4, 0, 0x18, 0,
+    ]);
+    let pak = common::pak(31, &["opening".into()], &code);
+    std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+    let mut rt = boot_config(
+        &root,
+        &temp.path().join("state"),
+        serde_json::json!({
+            "font":"default","language":"en","scenario":{"dialect":"lb_en","entry":"opening"}
+        }),
+    )?;
+    wait_for_message(&mut rt)?;
+    let y = |rt: &Runtime, id| {
+        rt.host
+            .engine
+            .layers
+            .get(ClientId(1), id)
+            .map(|l| l.rect[1])
+    };
+    let mut moved = false;
+    let mut observed = vec![];
+    for _ in 0..12 {
+        rt.tick(50, InputFrame::default())?;
+        moved |= y(&rt, 0x4c55_0500).is_some_and(|v| v.abs() > 1.);
+        observed.push([y(&rt, 0x4c55_0100).unwrap(), y(&rt, 0x4c55_0101).unwrap()]);
+    }
+    assert!(moved);
+    for _ in 0..15 {
+        rt.tick(200, InputFrame::default())?;
+    }
+    assert!(y(&rt, 0x4c55_0500).is_none());
+    let rest = [y(&rt, 0x4c55_0100).unwrap(), y(&rt, 0x4c55_0101).unwrap()];
+    assert!(observed.iter().any(|v| (v[0] - rest[0]).abs() > 1.));
+    for pos in observed {
+        assert!(((pos[0] - rest[0]) - (pos[1] - rest[1])).abs() < 0.01);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CRYSIRROR_TEST_LB_EN with the Win32 English edition"]
+fn lb_en_installation_weapon_reels_sight_and_popup_cleanup() -> Result<()> {
+    let source = std::path::PathBuf::from(std::env::var("CRYSIRROR_TEST_LB_EN")?);
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("game");
+    std::fs::create_dir(&root)?;
+    std::fs::copy(source.join("files/BATTLE.PAK"), root.join("BATTLE.PAK"))?;
+    let mut code = vec![];
+    let mut emit = |op: u8, body: &[u8]| {
+        code.extend([4 + body.len() as u8, 0, op, 0]);
+        code.extend(body);
+        code.resize(code.len().next_multiple_of(2), 0);
+    };
+    for (id, n) in [
+        (6254u16, 2u16),
+        (6255, 1),
+        (22122, 3),
+        (22123, 4),
+        (22152, 5),
+    ] {
+        emit(1, &[id.to_le_bytes(), n.to_le_bytes()].concat());
+    }
+    for sel in [1u16, 10, 500, u16::MAX] {
+        emit(0x5c, &sel.to_le_bytes());
+    }
+    for (mode, label) in [(4, 65), (5, 66)] {
+        emit(0x5a, &[1, 0, mode, 0, 0, 0, label, 0, 0, 0, label, 0, 0, 0]);
+        emit(0x27, &[30, 0]);
+    }
+    emit(0x5a, &[1, 0, 5, 0]);
+    emit(0x1f, &[0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5]);
+    emit(0x18, &[]);
+    let pak = common::pak_rows(31, &["opening".into(), "_TASK".into()], |i| {
+        if i == 0 { &code } else { b"task::Popup\0" }
+    });
+    std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+    let mut rt = boot_config(
+        &root,
+        &tmp.path().join("state"),
+        serde_json::json!({
+            "font":"default","language":"en","scenario":{"dialect":"lb_en","entry":"opening"}
+        }),
+    )?;
+    let mut reels = false;
+    let mut sight = false;
+    let mut popup = false;
+    for _ in 0..2000 {
+        let state = rt.inspect();
+        let n = &state["sessions"][0]["native"];
+        let layer = |id| rt.host.engine.layers.get(ClientId(1), id).is_some();
+        reels |= layer(0x4c55_4100 + 64 + 30);
+        sight |= layer(0x4c55_4100 + 64 + 4);
+        popup |= layer(0x4c55_4001);
+        if n["input"] == true {
+            assert!(reels && sight && popup);
+            assert!(!layer(0x4c55_4100 + 64) && !layer(0x4c55_4001));
+            return Ok(());
+        }
+        rt.tick(
+            80,
+            InputFrame {
+                buttons_pressed: if n["battle"] == true {
+                    buttons::ENTER
+                } else {
+                    0
+                },
+                ..Default::default()
+            },
+        )?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    anyhow::bail!("reels={reels} sight={sight} popup={popup}")
+}
+
+#[test]
+fn lb_en_accessory_dialog_skips_empty_slots_and_preserves_row_numbers() -> Result<()> {
+    use crysirror_scene::layer::Paint;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("game");
+    std::fs::create_dir(&root)?;
+    let mut code = vec![];
+    for (id, n) in [(6411u16, 1u16), (6426, 141), (6441, 2)] {
+        code.extend([8, 0, 1, 0]);
+        code.extend(id.to_le_bytes());
+        code.extend(n.to_le_bytes());
+    }
+    code.extend([14, 0, 0x5e, 0, 0x71, 0x17, 0, 0, 0, 0, 1, 0, 65, 0]);
+    // IFN skips the message when the result is not the third native slot.
+    let condition = b"(#6001==2)\0";
+    code.extend([(8 + condition.len()) as u8, 0, 0x12, 0]);
+    code.extend(condition);
+    let end = (code.len() + 4).next_multiple_of(2) + 16;
+    code.extend((end as u32).to_le_bytes());
+    code.resize(code.len().next_multiple_of(2), 0);
+    code.extend([
+        15, 0, 0x1f, 0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5, 0, 4, 0, 0x18, 0,
+    ]);
+    let mut table = vec![0, 0, 0x5b, 1, 1, 0, 0, 0, 0, 0];
+    for _ in 0..142 {
+        table.extend([0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0]);
+    }
+    table.extend([4, 0, 0x18, 0]);
+    let pak = common::pak_rows(31, &["opening".into(), "SEEN8500".into()], |i| {
+        if i == 0 { &code } else { &table }
+    });
+    std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+    let mut rt = boot_config(
+        &root,
+        &tmp.path().join("state"),
+        serde_json::json!({
+            "font":"default","language":"en","scenario":{"dialect":"lb_en","entry":"opening"}
+        }),
+    )?;
+    sound_until(&mut rt, |v| v["dialog"] == true)?;
+    let label = rt
+        .host
+        .engine
+        .layers
+        .get(ClientId(1), 0x4c55_010e)
+        .context("cancel row")?;
+    assert!(matches!(&label.paint,Paint::Text{text,..} if text=="Cancel"));
+    for key in [buttons::DOWN, buttons::ENTER] {
+        rt.tick(
+            1,
+            InputFrame {
+                buttons_pressed: key,
+                ..Default::default()
+            },
+        )?;
+    }
+    wait_for_message(&mut rt)?;
+    Ok(())
+}
+
+#[test]
+fn lb_en_anime_lifetime_and_wait() -> Result<()> {
+    anime_sequence(None)
+}
+
+#[test]
+#[ignore = "requires CRYSIRROR_TEST_LB_EN with original OTHCG.PAK"]
+fn lb_en_installation_anime() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var("CRYSIRROR_TEST_LB_EN")?);
+    anime_sequence(Some(&root.join("files/OTHCG.PAK")))
+}
+
+fn anime_sequence(original: Option<&Path>) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    std::fs::create_dir(&root)?;
+    let archive = root.join("OTHCG.PAK");
+    if let Some(original) = original {
+        std::fs::copy(original, archive)?;
+    } else {
+        let mut frame = vec![b'C', b'Z', b'0', 0, 28, 0, 0, 0, 4, 0, 4, 0, 32];
+        frame.resize(28, 0);
+        frame[14] = 3;
+        frame[20..28].copy_from_slice(&[4, 0, 4, 0, 4, 0, 4, 0]);
+        frame.resize(28 + 4 * 4 * 4, 255);
+        let mut sheet = frame.clone();
+        for at in [10, 22, 26] {
+            sheet[at..at + 2].copy_from_slice(&512u16.to_le_bytes());
+        }
+        sheet.resize(28 + 4 * 512 * 4, 255);
+        let names = (25671..=25990).map(|i| format!("a{i}")).collect::<Vec<_>>();
+        std::fs::write(
+            archive,
+            &common::pak_rows(25671, &names, |i| if i < 299 { &sheet } else { &frame }).0,
+        )?;
+    }
+    let mut code = vec![];
+    let mut task = |body: &[u8]| {
+        code.extend([6 + body.len() as u8, 0, 0x5a, 0, 1, 0]);
+        code.extend(body);
+        code.resize(code.len().next_multiple_of(2), 0);
+    };
+    for pass in 0..2 {
+        let load = [
+            1, 149i16, -80, 25972, 128, 100, 25971, 255, 100, 25970, 128, 100,
+        ]
+        .map(i16::to_le_bytes)
+        .concat();
+        task(&load);
+        if pass == 0 {
+            task(&[2, 0, 200, 0, 128, 2, 104, 1, 12, 0, 2, 0]);
+            task(&[3, 0, 44, 1]);
+            task(&[4, 0, 0, 30, 0, 255, 150, 0, 0, 50, 0]);
+        }
+        task(&[0, 0]);
+        task(&[255, 255]);
+    }
+    for base in [25985u16, 25988] {
+        code.extend([8, 0, 0x5a, 0, 2, 0]);
+        code.extend(base.to_le_bytes());
+        code.extend([6, 0, 0x27, 0, 120, 0]);
+    }
+    for args in [
+        &[200, 0, 1, 2, 0, 128, 255][..],
+        &[200, 0, 0, 2],
+        &[200, 0, 75, 3, 0],
+        &[200, 0, 76, 3, 2],
+        &[200, 0, 0],
+    ] {
+        code.extend([6 + args.len() as u8, 0, 0x5a, 0, 3, 0]);
+        code.extend(args);
+        code.resize(code.len().next_multiple_of(2), 0);
+    }
+    code.extend([6, 0, 0x27, 0, 18, 0]);
+    code.extend([
+        15, 0, 0x1f, 0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5, 0, 4, 0, 0x18, 0,
+    ]);
+    let pak = common::pak_rows(31, &["opening".into(), "_TASK".into()], |i| {
+        if i == 0 {
+            &code
+        } else {
+            b"task::Anime\0task::Densen\0task::Moji\0"
+        }
+    });
+    std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+    let mut rt = boot_config(
+        &root,
+        &temp.path().join("state"),
+        serde_json::json!({
+            "font":"default","language":"en","scenario":{"dialect":"lb_en","entry":"opening"}
+        }),
+    )?;
+    let (mut zoom, mut reset, mut faded) = (false, false, false);
+    let (mut stagger, mut spin) = (false, false);
+    let (mut rows, mut pair, mut reverse) = (0u16, false, false);
+    for _ in 0..3000 {
+        rt.tick(10, InputFrame::default())?;
+        let id = 0x4c55_4200;
+        let base = 0x4c55_4300;
+        let moji = 0x4c55_4400;
+        if let Some(line) = rt.host.engine.layers.get(ClientId(1), moji + 1) {
+            let row = (line.uv.unwrap()[1] * 16.) as u16;
+            if rt.host.engine.layers.get(ClientId(1), moji).is_some() {
+                reverse |= rows == u16::MAX && row < 15;
+                rows |= 1 << row;
+            }
+            if let Some(bottom) = rt.host.engine.layers.get(ClientId(1), moji + 2) {
+                assert_eq!(row, 15);
+                pair |= bottom.opacity == 255 && bottom.uv.unwrap()[1] == 15. / 16.;
+            }
+        }
+        if let Some(first) = rt.host.engine.layers.get(ClientId(1), base) {
+            let second = rt.host.engine.layers.get(ClientId(1), base + 1).unwrap();
+            let third = rt.host.engine.layers.get(ClientId(1), base + 2).unwrap();
+            stagger |= first.opacity > second.opacity
+                && second.opacity > third.opacity
+                && first.transform.scale_x == 1.5;
+            spin |=
+                first.transform.rotate > 3. && third.opacity > 0 && first.transform.scale_x == 2.;
+        }
+        if let Some(layer) = rt.host.engine.layers.get(ClientId(1), id) {
+            if layer.transform.rotate != 0. {
+                assert!((layer.transform.rotate - 30f32.to_radians()).abs() < 0.001);
+                zoom |= layer.transform.scale_x > 1.5;
+                faded |= zoom && layer.opacity == 0;
+            } else {
+                assert_eq!(layer.transform.scale_x, 1.);
+                reset |= layer.opacity == 255;
+            }
+        }
+        if rt.inspect()["sessions"][0]["native"]["input"] == true {
+            assert!(
+                zoom && reset && faded && stagger && spin,
+                "zoom={zoom} reset={reset} faded={faded} stagger={stagger} spin={spin}"
+            );
+            assert!(
+                pair && reverse,
+                "pair={pair} reverse={reverse} rows={rows:x}"
+            );
+            for first in [base, moji] {
+                assert!(
+                    (0..3).all(|i| rt.host.engine.layers.get(ClientId(1), first + i).is_none())
+                );
+            }
+            assert!(rt.host.engine.layers.get(ClientId(1), id).is_none());
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    anyhow::bail!("Anime sequence did not release its wait")
+}
+
+#[test]
+#[ignore = "requires CRYSIRROR_TEST_LB_EN"]
+fn lb_en_installation_named_scenes() -> Result<()> {
+    use crysirror_core::service::MemoryAssetReader;
+    use crysirror_luca::profile::Dialect;
+    use crysirror_resource::{DecodeContext, read_all};
+    use std::{collections::BTreeSet, sync::Arc};
+    let source = std::path::PathBuf::from(std::env::var("CRYSIRROR_TEST_LB_EN")?).join("files");
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    std::fs::create_dir(&root)?;
+    let d = Dialect::named("lb_en")?;
+    let cx = DecodeContext::new(ClientId(1));
+    let bank = d.open_archive(
+        Arc::new(MemoryAssetReader(
+            std::fs::read(source.join("SCRIPT.PAK"))?.into(),
+        )),
+        &cx,
+    )?;
+    let table = read_all(
+        &*bank.open(bank.resolve("_task").context("_TASK")?, &cx)?,
+        1 << 20,
+    )?;
+    let names = table
+        .split(|b| *b == 0)
+        .map(std::str::from_utf8)
+        .collect::<Result<Vec<_>, _>>()?;
+    // This standalone task sequence skips the story prologue. Supply the
+    // two player-name references used by _SAYAVOICE before entering a task.
+    let mut code = vec![
+        10, 0, 0x19, 0, 1, 0, 74, 0, 0, 0, 10, 0, 0x19, 0, 2, 0, 69, 0, 0, 0, 10, 0, 0x0b, 0, 1, 0,
+        1, 0, 2, 0,
+    ];
+    let mut visited = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    let mut offsets = std::collections::BTreeMap::new();
+    for (id, v) in [(6073u16, 3u16), (6074, 0), (6076, 1), (8003, 680)] {
+        code.extend([8, 0, 1, 0]);
+        code.extend(id.to_le_bytes());
+        code.extend(v.to_le_bytes());
+    }
+    for row in bank.entries().iter().filter(|r| {
+        r.path.len() == 8
+            && r.path.starts_with("SEEN")
+            && r.path.as_bytes()[4..].iter().all(u8::is_ascii_digit)
+    }) {
+        let bytes = read_all(&*bank.open(row.id, &cx)?, 4 << 20)?;
+        let mut pc = 0;
+        while pc < bytes.len() {
+            let raw = d.record(&bytes, pc)?;
+            pc = raw.next;
+            if raw.opcode != 0x5a {
+                continue;
+            }
+            let body = raw.operands;
+            let name = names[usize::from(u16::from_le_bytes([body[0], body[1]])) - 1];
+            if matches!(
+                name,
+                "task::Calender"
+                    | "task::Meigen"
+                    | "task::InfoSelect"
+                    | "task::Popup"
+                    | "task::Mission"
+                    | "task::Densen"
+                    | "task::Anime"
+                    | "task::Moji"
+                    | "task::PtParameterUp"
+                    | "task::MgNA"
+                    | "task::BattleVS"
+            ) {
+                continue;
+            }
+            if !visited.insert(body.to_vec()) {
+                continue;
+            }
+            seen_names.insert(name);
+            offsets.insert(code.len(), (name, row.id, raw.pc));
+            code.extend((4 + body.len() as u16).to_le_bytes());
+            code.extend([0x5a, 0]);
+            code.extend(body);
+            code.resize(code.len().next_multiple_of(2), 0);
+        }
+    }
+    assert_eq!((seen_names.len(), visited.len()), (57, 581));
+    code.extend([
+        15, 0, 0x1f, 0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5, 0, 4, 0, 0x18, 0,
+    ]);
+    let captions = read_all(
+        &*bank.open(bank.resolve("_SAYAVOICE").context("_SAYAVOICE")?, &cx)?,
+        1 << 20,
+    )?;
+    let pak = common::pak_rows(
+        31,
+        &["opening".into(), "_TASK".into(), "_SAYAVOICE".into()],
+        |i| match i {
+            0 => &code,
+            1 => &table,
+            _ => &captions,
+        },
+    );
+    std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+    for name in ["GM.PAK", "BATTLE.PAK", "OTHCG.PAK"] {
+        std::fs::copy(source.join(name), root.join(name))?;
+    }
+    // VOICE0 is several gigabytes. Mount it read-only through the
+    // test asset root without duplicating it on the same volume.
+    for name in ["VOICE0.PAK", "VOICE2.PAK"] {
+        if std::fs::hard_link(source.join(name), root.join(name)).is_err() {
+            std::fs::copy(source.join(name), root.join(name))?;
+        }
+    }
+    for lang in ["en", "ja"] {
+        let mut rt = boot_config(
+            &root,
+            &temp.path().join(lang),
+            serde_json::json!({"font":"default","language":lang,"scenario":{"dialect":"lb_en","entry":"opening"}}),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(200);
+        let mut spoken = false;
+        loop {
+            let pc = rt.inspect()["sessions"][0]["native"]["pc"]
+                .as_u64()
+                .unwrap_or(0) as usize;
+            let at = offsets.range(..=pc).last();
+            ensure!(
+                Instant::now() < deadline,
+                "named scene timeout {lang} {at:?}"
+            );
+            let voice_task = at.is_some_and(|(_, (name, _, _))| *name == "task::Tnr");
+            rt.tick(
+                if voice_task { 50 } else { 1000 },
+                InputFrame {
+                    buttons_pressed: buttons::ESCAPE,
+                    ..Default::default()
+                },
+            )
+            .with_context(|| format!("scene {lang} {at:?}"))?;
+            if voice_task {
+                spoken |= rt
+                    .host
+                    .audio_info(ClientId(1), 17)?
+                    .is_some_and(|info| info.source_peak > 0.);
+            }
+            if rt.inspect()["sessions"][0]["native"]["input"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ensure!(spoken, "missing Tnr speech for {lang}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CRYSIRROR_TEST_LB_EN"]
+fn lb_en_installation_match() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var("CRYSIRROR_TEST_LB_EN")?);
+    let tmp = tempfile::tempdir()?;
+    let mut rt = boot_config(
+        &root,
+        tmp.path(),
+        serde_json::json!({"language":"en","font":"default","scenario":{"dialect":"lb_en","entry":"SEEN8030"}}),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let mut played = false;
+    let mut tactics = false;
+    loop {
+        let state = rt.inspect();
+        let n = &state["sessions"][0]["native"];
+        let (entry, pc) = (
+            n["chapter"].as_u64().unwrap_or_default(),
+            n["pc"].as_u64().unwrap_or_default(),
+        );
+        played |= entry == 103 && pc > 3000;
+        tactics |= entry == 111 && n["dialog"] == true;
+        // SEEN8030 draws the cleared scoreboard and waits before FARRETURN.
+        if entry == 103 && (2750..2769).contains(&pc) {
+            ensure!(played && tactics, "match ended without play or tactics");
+            return Ok(());
+        }
+        ensure!(
+            n["error"].is_null() && Instant::now() < deadline,
+            "match {entry} {pc} {:?}",
+            n["error"]
+        );
+        rt.tick(
+            500,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+        )
+        .with_context(|| format!("match {entry} {pc}"))?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "requires CRYSIRROR_TEST_LB_EN with GM.PAK"]
+fn lb_en_installation_match_concession() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("game");
+    std::fs::create_dir(&root)?;
+    let original = std::path::PathBuf::from(std::env::var("CRYSIRROR_TEST_LB_EN")?);
+    std::fs::copy(original.join("files/GM.PAK"), root.join("GM.PAK"))?;
+    let mut code = vec![];
+    for (id, value) in [(1012u16, 1u16), (20001, 0)] {
+        code.extend([8, 0, 1, 0]);
+        code.extend(id.to_le_bytes());
+        code.extend(value.to_le_bytes());
+    }
+    // Take a checkpoint. Reaching the final message requires returning
+    // through that checkpoint with the confirmed concession flag set.
+    code.extend([8, 0, 0x5a, 0, 1, 0, 0xe6, 3]);
+    let condition = b"(#20001==0)\0";
+    code.extend([(8 + condition.len()) as u8, 0, 0x12, 0]);
+    code.extend(condition);
+    let target = (code.len() + 4).next_multiple_of(2) + 12 + 4;
+    code.extend((target as u32).to_le_bytes());
+    code.resize(code.len().next_multiple_of(2), 0);
+    code.extend([12, 0, 0x5a, 0, 1, 0, 10, 0, b'1', 0, b'0', 0, 4, 0, 0x18, 0]);
+    code.extend([
+        15, 0, 0x1f, 0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5, 0, 4, 0, 0x18, 0,
+    ]);
+    let pak = common::pak_rows(31, &["opening".into(), "_TASK".into()], |i| {
+        if i == 0 { &code } else { b"task::Gm\0" }
+    });
+    std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+    let mut rt = boot_config(
+        &root,
+        &tmp.path().join("state"),
+        serde_json::json!({"language":"en","font":"default","scenario":{"dialect":"lb_en","entry":"opening"}}),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let client = ClientId(1);
+    const BOARD: u32 = 0x4c56_0000 + 66 * 512;
+    const PROMPT: u32 = 0x4c56_0000 + 85 * 512;
+    while rt.host.engine.layers.get(client, BOARD).is_none() {
+        ensure!(
+            Instant::now() < deadline,
+            "match checkpoint skipped the board"
+        );
+        rt.tick(1, InputFrame::default())?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for (key, prompt) in [
+        (buttons::ESCAPE, true),
+        (buttons::ESCAPE, false),
+        (buttons::ESCAPE, true),
+        (buttons::ENTER, false),
+    ] {
+        rt.tick(
+            1,
+            InputFrame {
+                buttons_pressed: key,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(rt.host.engine.layers.get(client, PROMPT).is_some(), prompt);
+    }
+    wait_for_message(&mut rt)?;
+    assert!(rt.host.engine.layers.get(client, BOARD).is_none());
+    Ok(())
+}
+
+#[test]
+fn lb_en_select_keeps_source_rows_and_has_a_separate_timeout_answer() -> Result<()> {
+    for (key, expected) in [(buttons::ENTER, 2), (0, 3)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("game");
+        std::fs::create_dir(&root)?;
+        let mut code = vec![8, 0, 1, 0, 0x72, 0x17, 1, 0];
+        let mut select = vec![0, 0, 0x21, 0, 0x71, 0x17, 3, 0, 1, 0, 0, 0];
+        for _ in 0..2 {
+            select.extend(
+                "[(#6002==0),]hidden$d[,(#6002==1)]locked$d$S024visible"
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes),
+            );
+        }
+        select.extend([1, 0, 4, 0, 0, 0]);
+        let size = select.len() as u16;
+        select[..2].copy_from_slice(&size.to_le_bytes());
+        code.extend(select);
+        let condition = format!("(#6001=={expected})\0");
+        code.extend([(8 + condition.len()) as u8, 0, 0x12, 0]);
+        code.extend(condition.bytes());
+        let end = (code.len() + 4).next_multiple_of(2) + 16;
+        code.extend((end as u32).to_le_bytes());
+        code.resize(code.len().next_multiple_of(2), 0);
+        code.extend([
+            15, 0, 0x1f, 0, 0, 0, 74, 0, 0, 0, 69, 0, 0, 0, 5, 0, 4, 0, 0x18, 0,
+        ]);
+        let pak = common::pak(31, &["opening".into()], &code);
+        std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+        let mut rt = boot_config(
+            &root,
+            &tmp.path().join("state"),
+            serde_json::json!({"language":"en","font":"default","scenario":{"dialect":"lb_en","entry":"opening"}}),
+        )?;
+        sound_until(&mut rt, |v| v["dialog"] == true)?;
+        rt.tick(1500, InputFrame::default())?;
+        rt.tick(1499, InputFrame::default())?;
+        assert_eq!(rt.inspect()["sessions"][0]["native"]["dialog"], true);
+        rt.tick(
+            if key == 0 { 1 } else { 0 },
+            InputFrame {
+                buttons_pressed: key,
+                ..Default::default()
+            },
+        )?;
+        wait_for_message(&mut rt)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lb_en_secondary_move_frame_and_log_reach_the_player() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    std::fs::create_dir(&root)?;
+    let mut frame = vec![b'C', b'Z', b'0', 0, 28, 0, 0, 0, 4, 0, 4, 0, 32];
+    frame.resize(28, 0);
+    frame[14] = 3;
+    frame[20..28].copy_from_slice(&[4, 0, 4, 0, 4, 0, 4, 0]);
+    frame.resize(28 + 64, 255);
+    let id = 25201u16;
+    let [lo, hi] = id.to_le_bytes();
+    std::fs::write(
+        root.join("OTHCG.PAK"),
+        &common::pak(id.into(), &["image".into()], &frame).0,
+    )?;
+    for clear in [false, true] {
+        let mut code = vec![];
+        let mut emit = |op, data: &[u8]| {
+            code.extend([4 + data.len() as u8, 0, op, 0]);
+            code.extend(data);
+            code.resize(code.len().next_multiple_of(2), 0);
+        };
+        emit(0x2c, &[1, 0, lo, hi, 0, 0, 128, 2, 208, 2]);
+        emit(0x30, &[1, 0, 0, 12, 0, 7, 0, 253, 255]);
+        emit(0x3e, &[]);
+        emit(0x42, &[lo, hi, 111, 2]);
+        if clear {
+            emit(0x42, &[0, 0]);
+            emit(0x30, &[1, 0, 0, 0, 0, 0, 128]);
+        }
+        emit(0x23, &[0, 0, 74, 0, 0, 0, 69, 0, 0, 0]);
+        emit(0x24, &[]);
+        emit(0x23, &[0, 0, 75, 0, 0, 0, 70, 0, 0, 0]);
+        emit(0x25, &[]);
+        emit(0x5f, &[]);
+        emit(0x1f, &[0, 0, 65, 0, 0, 0, 66, 0, 0, 0, 5]);
+        emit(0x18, &[]);
+        let pak = common::pak(31, &["opening".into()], &code);
+        std::fs::write(root.join("SCRIPT.PAK"), &pak.0)?;
+        let mut rt = boot_config(
+            &root,
+            &temp.path().join(format!("state{clear}")),
+            serde_json::json!({
+                "font":"default","language":"en","scenario":{"dialect":"lb_en","entry":"opening"}
+            }),
+        )?;
+        wait_for_message(&mut rt)?;
+        let client = ClientId(1);
+        let layer = rt
+            .host
+            .engine
+            .layers
+            .get(client, 0x4c55_000a)
+            .context("image")?;
+        assert_eq!(layer.rect, [957., 537., 6., 6.]);
+        assert_eq!(
+            layer
+                .transform
+                .pose_offset
+                .as_ref()
+                .context("MOVE2")?
+                .translation,
+            if clear {
+                [960., 1080., 0.]
+            } else {
+                [10., -4., 0.]
+            }
+        );
+        let fw = rt.host.engine.layers.get(client, 0x4c56_0000 + 60 * 512);
+        if clear {
+            assert!(fw.is_none());
+        } else {
+            let fw = fw.context("FW")?;
+            assert_eq!(fw.opacity, 111);
+            assert_eq!([fw.transform.scale_x, fw.transform.scale_y], [1., -1.]);
+            assert_eq!(fw.rect, [0., 780., 6., 6.]);
+        }
+        review_key(&mut rt, buttons::PAGE_UP)?;
+        let layer = rt
+            .host
+            .engine
+            .layers
+            .get(client, 0x4c55_0104)
+            .context("log was lost after UNDO_CLEAR")?;
+        assert!(
+            matches!(&layer.paint,crysirror_scene::layer::Paint::Text{text,..} if text.starts_with("2 / 2"))
+        );
+    }
     Ok(())
 }

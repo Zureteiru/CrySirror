@@ -618,9 +618,19 @@ fn play(options: PlayOptions) -> Result<()> {
     };
     // Connecting, directory metadata and format probes all stay off the host
     // event thread. The source identity below never contains SMB credentials.
-    let (dir, mut plan) = std::thread::Builder::new()
+    let detection = std::thread::Builder::new()
         .name("crysirror-detect".into())
         .spawn(move || -> Result<_> {
+            // A quoted or escaped ~/ reaches the player literally. Keep
+            // an existing relative path named "~" ahead of the shorthand.
+            let input = if let Ok(rest) = input.strip_prefix("~")
+                && !input.try_exists()?
+                && let Some(home) = std::env::home_dir()
+            {
+                home.join(rest)
+            } else {
+                input
+            };
             let mut dir = source_path::SourcePath::from_input(&input)?;
             let entry = if dir.metadata()?.is_file() {
                 let name = dir.file_name().and_then(|s| s.to_str()).map(str::to_owned);
@@ -633,7 +643,15 @@ fn play(options: PlayOptions) -> Result<()> {
         })
         .context("spawn engine detection worker")?
         .join()
-        .map_err(|_| anyhow::anyhow!("engine detection worker panicked"))??;
+        .map_err(|_| anyhow::anyhow!("engine detection worker panicked"))?;
+    if detect_only
+        && let Err(error) = &detection
+        && let Some(report) = error.downcast_ref::<detect::RecognitionOnly>()
+    {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    let (dir, mut plan) = detection?;
     log::info!("detected {} game in {}", plan.engine, dir.display());
     if let Some(path) = qlie_pc_system_data {
         set_qlie_pc_seed(&mut plan.project, &path)?;

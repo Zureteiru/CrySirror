@@ -29,6 +29,7 @@ mod com3d2;
 mod cmvs;
 mod system_nnn;
 mod system4;
+mod ai5win;
 mod system3;
 mod system35;
 mod bgi;
@@ -49,6 +50,7 @@ mod luca;
 mod mages;
 mod kid;
 mod leaf;
+mod illusion;
 mod livemaker;
 mod yuris;
 use anyhow::{bail, ensure, Context, Result};
@@ -56,6 +58,26 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use crate::source_path::SourcePath;
 use crysirror_translation::siglus as scene_patches;
+
+/// Installation identified from its on-disk structure without an executable
+/// runtime. Kept separate from Plan so no caller can start a placeholder VM.
+#[derive(Debug, serde::Serialize)]
+pub struct RecognitionOnly {
+    engine: &'static str,
+    profile: &'static str,
+    playable: bool,
+    executable: String,
+    evidence: Value,
+}
+
+impl std::fmt::Display for RecognitionOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recognized {} ({}, {}), but this engine profile has no runtime yet",
+               self.engine, self.profile, self.executable)
+    }
+}
+
+impl std::error::Error for RecognitionOnly {}
 
 /// What `play` runs.
 #[derive(Debug, serde::Serialize)]
@@ -298,6 +320,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = system4::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = system35::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = system3::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = ai5win::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = majiro::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = silky::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = cmvs::detect(dir, &names, &name)? { return Ok(plan); }
@@ -319,7 +342,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = pasture::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = livemaker::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = yuris::detect(dir, &name)? { return Ok(plan); }
-    if let Some(plan) = luca::harmonia(dir, &names, explicit_exe, &name)? { return Ok(plan); }
+    if let Some(plan) = luca::detect(dir, &names, explicit_exe, &name)? { return Ok(plan); }
     if let Some(plan) = mages::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = kid::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = leaf::detect(dir, &names, &name)? { return Ok(plan); }
@@ -482,6 +505,9 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = flash::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(feature = "unity-player")]
     if let Some(plan) = unity::detect(dir, &names, &name, _unity_executable)? { return Ok(plan); }
+    if let Some(report) = illusion::recognize(dir, &names, entry)? {
+        return Err(report.into());
+    }
     bail!("no supported game engine recognized in {}", dir.display())
 }
 

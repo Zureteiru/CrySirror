@@ -3,7 +3,6 @@
 //! Resolve script identities, labels and the thumbnail on the save worker.
 use super::story::HistoryCursor;
 use super::*;
-use crate::script;
 use crysirror_core::{image_processing::ImageResource, service::CivilTime};
 use std::{collections::VecDeque, sync::Weak};
 
@@ -262,6 +261,10 @@ impl Snapshot {
                 _ => {}
             }
         }
+        ensure!(
+            vm.strings_saveable(),
+            "LUCA dynamic strings do not fit the FHD save profile"
+        );
         banks.extend(4u16.to_le_bytes());
         for id in 1..=3 {
             for word in vm.string_ids(id).unwrap_or_default() {
@@ -368,7 +371,8 @@ impl Snapshot {
         story.prepare_scenario(cx)?.restored_message()?;
         story.previous_lines()?;
         let mut info = SlotInfo::system(time)?;
-        let titles = titles(game, cx, story.current().string_ids(1).unwrap_or_default())?;
+        let titles =
+            vm::Scenario::titles(game, cx, story.current().string_ids(1).unwrap_or_default())?;
         for (i, title) in titles.into_iter().enumerate() {
             let mut text = story
                 .captions
@@ -403,42 +407,6 @@ impl Snapshot {
     }
 }
 
-fn titles(game: &Harmonia, cx: &DecodeContext, ids: [u16; 3]) -> Result<[String; 3]> {
-    let mut labels = [const { String::new() }; 3];
-    if ids == [0; 3] {
-        return Ok(labels);
-    }
-    ensure!(
-        game.scripts.resolve("_varstr") == Some(13),
-        "LUCA title table"
-    );
-    let table = read_all(&*game.scripts.open(13, cx)?, 64 << 10)?;
-    let mut pc = 0;
-    while pc < table.len() {
-        let record = script::Record::at(&table, pc)?;
-        ensure!(
-            record.opcode == 0x1d && record.flags == 1,
-            "unexpected LUCA title record"
-        );
-        pc = record.next;
-        let mut body = record.operands;
-        let id = script::word(&mut body)?;
-        let title = script::string(&mut body)?;
-        ensure!(body.is_empty(), "trailing LUCA title operands");
-        for (i, &wanted) in ids.iter().enumerate() {
-            if wanted == id {
-                labels[i] = title.clone()
-            }
-        }
-    }
-    ensure!(
-        ids.iter()
-            .zip(&labels)
-            .all(|(&id, label)| id == 0 || !label.is_empty()),
-        "missing LUCA title"
-    );
-    Ok(labels)
-}
 // Serialize writers sharing the same cache. Storage without leases still
 // checks every part against its preview or exclusively reserves new names.
 fn slot_writer(

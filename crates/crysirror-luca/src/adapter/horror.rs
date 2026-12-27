@@ -83,7 +83,7 @@ impl Horror {
             && let Some((at, v)) = self.sound_at
             && now >= at
         {
-            mixer.thunder(host, self.channel, self.source.clone(), gain(v))?;
+            mixer.task_effect(host, THUNDER, self.channel, self.source.clone(), gain(v))?;
             self.channel = if self.channel == 7 { 8 } else { 7 };
             self.sound_at = None;
         }

@@ -13,7 +13,7 @@ pub fn options(adapter: &str) -> &'static [&'static str] {
         "rfvp" | "softpal" | "cmvs" => &["sjis", "gbk", "utf8"],
         "nscripter" => &["sjis", "utf8"],
         "bgi" => &["sjis", "gbk"],
-        "system3" | "system35" => &["sjis", "gbk", "utf8"],
+        "ai5win" | "system3" | "system35" => &["sjis", "gbk", "utf8"],
         _ => &[],
     }
 }
@@ -44,7 +44,7 @@ pub fn apply(project: &mut Value, selected: Option<&str>) -> Result<()> {
             "luca" => config["language"] = json!(selected),
             "rfvp" | "softpal" => config["nls"] = json!(selected),
             "bgi" => config["gbk"] = json!(selected == "gbk"),
-            "system3" | "system35" => config["encoding"] = json!(selected),
+            "ai5win" | "system3" | "system35" => config["encoding"] = json!(selected),
             _ => bail!("native NLS configuration unavailable"),
         }
     }
@@ -75,6 +75,7 @@ mod tests {
             ("kid", "encoding", json!("gbk")),
             ("leaf", "encoding", json!("gbk")),
             ("bgi", "gbk", json!(true)),
+            ("ai5win", "encoding", json!("gbk")),
             ("system3", "encoding", json!("gbk")),
             ("system35", "encoding", json!("gbk")),
         ] {

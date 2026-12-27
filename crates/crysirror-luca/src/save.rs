@@ -12,7 +12,7 @@ use xxhash_rust::xxh64::xxh64;
 pub(crate) mod options;
 mod story;
 mod tasks;
-pub(crate) use tasks::SceneTask;
+pub(crate) use tasks::{NAMES as TASK_NAMES, SceneTask};
 pub(crate) mod write;
 pub use story::{
     ChapterIdentity, StoryAsset, StoryAudio, StoryCaption, StoryEffect, StoryFrame, StoryReturn,
@@ -557,9 +557,17 @@ impl SystemData {
     fn cg_flag(&self, id: u16) -> Option<(usize, u8)> {
         self.cg.locate(usize::from(self.gallery.flag(id)?)).ok()
     }
-    pub(crate) fn unlock_cg(&mut self, id: u16) {
+    pub(crate) fn set_cg(&mut self, id: u16, enabled: bool) {
         if let Some((byte, mask)) = self.cg_flag(id) {
-            self.bytes[byte] |= mask;
+            self.bytes[byte] = (self.bytes[byte] & !mask) | if enabled { mask } else { 0 };
+        }
+    }
+    // 0x156D90 ignores numbers outside the native music bitmap.
+    pub(crate) fn set_music(&mut self, id: u32, enabled: bool) {
+        if let Some(index) = id.checked_sub(100001)
+            && let Ok((byte, mask)) = self.music.locate(index as usize)
+        {
+            self.bytes[byte] = (self.bytes[byte] & !mask) | if enabled { mask } else { 0 };
         }
     }
     pub fn music_unlocked(&self, id: u32) -> Result<bool> {
@@ -583,6 +591,7 @@ fn seal_system(bytes: &mut [u8]) {
 
 #[derive(Clone)]
 enum Profile {
+    ScriptOnly,
     Fresh,
     AwaitClock,
     Existing(Vec<u8>),
@@ -649,6 +658,13 @@ fn create_files(storage: &dyn ClientStorage, entries: &[(&str, &[u8])]) -> Resul
 }
 
 impl Backing {
+    pub(crate) fn script_only(storage: Arc<dyn ClientStorage>) -> Self {
+        Self {
+            storage,
+            profile: Profile::ScriptOnly,
+            original: 0,
+        }
+    }
     pub(crate) fn open(
         storage: Arc<dyn ClientStorage>,
         game: &Harmonia,
@@ -703,6 +719,9 @@ impl Backing {
     }
 
     pub(crate) fn flush(&mut self, vm: &mut vm::Scenario, cx: &DecodeContext) -> Result<()> {
+        if matches!(self.profile, Profile::ScriptOnly) {
+            return cx.check_cancelled();
+        }
         let s = vm.system.as_mut().context("missing LUCA system profile")?;
         cx.check_cancelled()?;
         seal_system(&mut s.bytes);
@@ -729,6 +748,38 @@ impl Backing {
 }
 
 impl SystemData {
+    // 0x187780 case 31. Positive IDs describe the _arflag layout
+    // already registered at startup. Other IDs fill the aligned banks.
+    pub(crate) fn arflag(&mut self, mut args: &[u8]) -> Result<()> {
+        let mut next = || -> Result<i16> {
+            if args.is_empty() {
+                Ok(0)
+            } else {
+                Ok(crate::script::word(&mut args)? as i16)
+            }
+        };
+        let id = next()?;
+        if id > 0 {
+            let row = self
+                .chapters
+                .get(id as usize - 1)
+                .context("LUCA ARFLAGSET chapter")?;
+            for bank in row {
+                ensure!(
+                    next()? as usize == bank.bits,
+                    "LUCA ARFLAGSET layout mismatch"
+                );
+            }
+            ensure!(args.is_empty(), "trailing LUCA ARFLAGSET layout");
+        } else {
+            let fill = if next()? == 0 { 0 } else { 255 };
+            ensure!(args.is_empty(), "trailing LUCA ARFLAGSET value");
+            for bank in self.chapters.iter().flatten() {
+                self.bytes[bank.offset..bank.offset + bank.bits.div_ceil(8)].fill(fill);
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn completed(
         &mut self,
         chapter: u32,

@@ -146,7 +146,8 @@ pub trait AudioCaptureSource: Send + Sync {
 #[derive(Clone)]
 pub struct PcmAudio {
     rate: u32,
-    frames: Arc<[[f32; 2]]>,
+    // Share the owned allocation. Converting Vec to Arc<[T]> copies every frame.
+    frames: Arc<alloc::boxed::Box<[[f32; 2]]>>,
     storage: Option<Arc<dyn Send + Sync>>,
 }
 impl PcmAudio {
@@ -166,7 +167,7 @@ impl PcmAudio {
         }
         Ok(Self {
             rate,
-            frames: frames.into(),
+            frames: Arc::new(frames.into_boxed_slice()),
             storage: None,
         })
     }

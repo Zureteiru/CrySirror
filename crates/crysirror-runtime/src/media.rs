@@ -35,7 +35,9 @@ pub const MAX_MEDIA_PER_CLIENT: usize = 16;
 pub const VIDEO_QUEUE_FRAMES: usize = 4;
 pub const MAX_ENCODED_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_QUEUED_VIDEO_BYTES: usize = 256 * 1024 * 1024;
-pub const MAX_AUDIO_SAMPLES: usize = 16 * 1024 * 1024;
+/// Interleaved input bound for a full stereo PCM allocation. The frame and
+/// shared retained-byte limits also apply independently of channel count.
+pub const MAX_AUDIO_SAMPLES: usize = 2 * crysirror_core::service::MAX_PCM_FRAMES;
 pub const MAX_RETAINED_AUDIO_BYTES: usize = 128 * 1024 * 1024;
 
 /// Presentation time source. External samples select a caller-owned monotonic
@@ -794,12 +796,10 @@ impl Workers {
                             return Ok(());
                         }
                         let track = if let Some(builder) = builder {
-                            // Arc conversion may coexist with the staging allocation.
-                            // The final lease follows mixer/update clones, not the slot.
-                            let final_reservation = audio_budget.reserve(builder.byte_len())?;
+                            // PcmAudio takes ownership of the builder's frame buffer.
+                            // Transfer its lease to the mixer/update clones with it.
                             let mut pcm = builder.finish()?;
-                            pcm.retain_storage(Arc::new(final_reservation));
-                            drop(reservation);
+                            pcm.retain_storage(Arc::new(reservation));
                             Some(AudioTrack { pcm, first_pts_ms })
                         } else {
                             None
@@ -2646,6 +2646,9 @@ mod tests {
     #[test]
     fn media_pcm_reservation_follows_published_voice_past_resource_stop() {
         let mut manager = MediaManager::default();
+        // Enough for one stereo track from the fixture, but not two.
+        // Publication must transfer the decoder's lease to the PCM.
+        manager.audio_budget = ByteBudget::new(160 * 1024);
         manager
             .play(
                 ClientId(1),
@@ -2674,8 +2677,8 @@ mod tests {
         };
         manager.stop(ClientId(1), 1).unwrap();
         assert!(
-            budget.used.load(Ordering::Acquire) > 0,
-            "queued PCM lost its receipt"
+            budget.used.load(Ordering::Acquire) > budget.limit / 2,
+            "queued PCM must retain the fixture's single sample allocation"
         );
         let mut audio = crysirror_audio::channels::ChannelAudio::default();
         for play in plays {

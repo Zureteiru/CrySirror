@@ -2291,6 +2291,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-ai5win"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-system35",
+ "serde",
+]
+
+[[package]]
 name = "crysirror-amanatsu"
 version = "0.1.0"
 dependencies = [
@@ -3077,6 +3089,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-illusion"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-physics",
+ "crysirror-puppet",
+ "crysirror-scene",
+ "glam 0.27.0",
+]
+
+[[package]]
 name = "crysirror-image"
 version = "0.2.0"
 dependencies = [
@@ -3227,6 +3253,7 @@ dependencies = [
  "arboard",
  "bzip2",
  "core-foundation 0.10.1",
+ "crysirror-ai5win",
  "crysirror-amanatsu",
  "crysirror-aoi",
  "crysirror-artemis",
@@ -3245,6 +3272,7 @@ dependencies = [
  "crysirror-exhibit",
  "crysirror-flash",
  "crysirror-formats-arc",
+ "crysirror-illusion",
  "crysirror-kid",
  "crysirror-krkr",
  "crysirror-leaf",
@@ -3382,6 +3410,7 @@ dependencies = [
  "crysirror-tasks",
  "crysirror-text",
  "crysirror-video",
+ "encoding_rs",
  "half",
  "serde",
  "serde_json",

@@ -121,7 +121,153 @@ fn inspect_saves(
     Ok(())
 }
 
+// Scan the original records without executing commands or dumping strings.
+// Keep going after an unmapped opcode. A bad boundary ends only that entry.
+fn inspect_dialect(path: &Path, name: &str, entries: &[String]) -> Result<()> {
+    use crysirror_luca::profile::Dialect;
+    let d = Dialect::named(name)?;
+    let path = path.canonicalize()?;
+    let cx = DecodeContext::new(ClientId(1));
+    let bank = d.open_archive(open(path.parent().context("PAK directory")?, &path)?, &cx)?;
+    if entries.is_empty() {
+        for row in bank.entries() {
+            println!("{} {:?} {} bytes", row.id, row.path, row.size);
+        }
+        return Ok(());
+    }
+    let all_seen;
+    let entries = if entries == ["--all-seen"] {
+        all_seen = bank
+            .entries()
+            .iter()
+            .filter(|row| {
+                let path = row.path.as_bytes();
+                path.len() == 8
+                    && path[..4].eq_ignore_ascii_case(b"SEEN")
+                    && path[4..].iter().all(u8::is_ascii_digit)
+            })
+            .map(|row| row.path.clone())
+            .collect::<Vec<_>>();
+        ensure!(!all_seen.is_empty(), "archive has no SEENnnnn scripts");
+        all_seen.as_slice()
+    } else {
+        entries
+    };
+    let tasks = if name.eq_ignore_ascii_case("lb_en") {
+        bank.resolve("_task")
+            .map(|id| {
+                crysirror_resource::read_all(
+                    &*bank.open(id, &cx)?,
+                    cx.limits.max_entry_size.min(1 << 20),
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut bindings = [0u64; 256];
+    let mut counts = [0u64; 256];
+    let mut failures = [0u64; 256];
+    let mut bad = 0;
+    let mut scratch = Vec::new();
+    for name in entries {
+        let id = bank
+            .resolve(name)
+            .with_context(|| format!("missing LUCA script {name:?}"))?;
+        let bytes = crysirror_resource::read_all(
+            &*bank.open(id, &cx)?,
+            cx.limits.max_entry_size.min(4 << 20),
+        )?;
+        let mut pc = 0;
+        while pc < bytes.len() {
+            let raw = match d.record(&bytes, pc) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("entry {id} PC {pc}: {e:#}");
+                    bad += 1;
+                    break;
+                }
+            };
+            let i = usize::from(raw.opcode);
+            counts[i] += 1;
+            match d.decode(&bytes, pc, &mut scratch) {
+                Err(e) => {
+                    if failures[i] == 0 {
+                        eprintln!("entry {id} PC {pc}: {e:#}");
+                    }
+                    failures[i] += 1;
+                }
+                Ok(decoded) => {
+                    if let Err(e) = d.check_native_binding(&decoded, tasks.as_deref()) {
+                        if bindings[i] == 0 {
+                            eprintln!("entry {id} PC {pc}: {e:#}");
+                        }
+                        bindings[i] += 1;
+                    }
+                }
+            }
+            pc = raw.next;
+        }
+    }
+    for (i, n) in counts.iter().enumerate().filter(|(_, n)| **n > 0) {
+        println!(
+            "{i:02X} {} records={n} conversion_errors={} binding_errors={}",
+            d.mnemonic(i as u8).unwrap_or("?"),
+            failures[i],
+            bindings[i]
+        );
+    }
+    println!(
+        "scripts={} records={} boundary_errors={bad} conversion_errors={} binding_errors={}",
+        entries.len(),
+        counts.iter().sum::<u64>(),
+        failures.iter().sum::<u64>(),
+        bindings.iter().sum::<u64>()
+    );
+    ensure!(
+        bad == 0 && failures.iter().chain(&bindings).all(|n| *n == 0),
+        "LUCA script scan found incompatible records"
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("--unmapped") => {
+            use crysirror_luca::profile::Dialect;
+            for name in Dialect::names() {
+                let d = Dialect::named(name)?;
+                let missing = d
+                    .unmapped()
+                    .map(|(op, mnemonic)| format!("{op:02X}={mnemonic}"))
+                    .collect::<Vec<_>>();
+                println!("{name} {} {}", missing.len(), missing.join(" "));
+            }
+            return Ok(());
+        }
+        Some("--dialects") => {
+            for name in crysirror_luca::profile::Dialect::names() {
+                println!("{name}");
+            }
+            return Ok(());
+        }
+        Some("--dialect") => {
+            let dialect = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .context("expected dialect")?;
+            let archive = args.next().context("expected SCRIPT.PAK path")?;
+            let entries = args
+                .map(|v| {
+                    v.into_string()
+                        .map_err(|_| anyhow::anyhow!("expected UTF-8 entry name"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return inspect_dialect(Path::new(&archive), &dialect, &entries);
+        }
+        _ => {}
+    }
     let dir = std::env::args_os()
         .nth(1)
         .context("supply the Harmonia FHD directory")?;
@@ -312,12 +458,27 @@ fn main() -> Result<()> {
         gallery.pages().iter().map(Vec::len).sum::<usize>(),
         gallery.mapped_images().count()
     );
+    let show_opcodes = std::env::args_os().skip(2).any(|arg| arg == "--opcodes");
+    let mut opcodes = std::collections::BTreeMap::new();
     for id in CHAPTERS {
         let bytes = game.chapter(id, &cx)?;
         let (mut pc, mut count, mut lines, mut logs, mut empty) = (0, 0, 0, 0, 0);
         let mut last = 0;
         while pc < bytes.len() {
             let op = Record::at(&bytes, pc).with_context(|| format!("chapter {id} PC {pc}"))?;
+            if show_opcodes {
+                let (total, _, chapters, lengths) = opcodes.entry(op.opcode).or_insert_with(|| {
+                    (
+                        0usize,
+                        (id, pc),
+                        std::collections::BTreeSet::new(),
+                        std::collections::BTreeSet::new(),
+                    )
+                });
+                *total += 1;
+                chapters.insert(id);
+                lengths.insert(op.operands.len());
+            }
             if let Some(line) = op
                 .dialogue()
                 .with_context(|| format!("chapter {id} PC {pc}"))?
@@ -341,6 +502,20 @@ fn main() -> Result<()> {
         println!(
             "script {id} | {count} records | {lines} messages | {logs} log entries | {empty} empty"
         );
+    }
+    if show_opcodes {
+        let records: usize = opcodes.values().map(|v| v.0).sum();
+        println!(
+            "chapter inventory | {records} records | {} distinct opcodes",
+            opcodes.len()
+        );
+        for (opcode, (total, (chapter, pc), chapters, lengths)) in opcodes {
+            println!(
+                "0x{opcode:02X} | {total} records | {} chapters | {} operand lengths | first chapter {chapter} PC {pc}",
+                chapters.len(),
+                lengths.len()
+            );
+        }
     }
     if std::env::args_os().skip(2).any(|arg| arg == "--trace") {
         // This is a control-flow probe. Record and acknowledge external

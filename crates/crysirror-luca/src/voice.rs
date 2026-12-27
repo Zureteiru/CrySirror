@@ -32,6 +32,10 @@ pub struct LogVoice {
 }
 
 impl LogVoice {
+    pub(crate) fn event(&self) -> &Event {
+        &self.event
+    }
+
     pub(crate) fn id(&self) -> u16 {
         self.id
     }
@@ -128,7 +132,7 @@ impl VoiceChannel {
         group: Option<&str>,
     ) -> Result<()> {
         ensure!(
-            matches!(self.state, State::Idle)
+            self.accepts_log(vm)
                 && self.client == voice.client
                 && Arc::ptr_eq(&self.session, &vm.session)
                 && vm.owns(&voice.event),
@@ -159,7 +163,7 @@ impl VoiceChannel {
     // a voice when the log has no ID. Case 19 still checks the channel.
     pub(crate) fn begin_silent(&mut self, vm: &mut Scenario, event: Event) -> Result<()> {
         ensure!(
-            self.idle() && Arc::ptr_eq(&self.session, &vm.session),
+            self.accepts_log(vm) && Arc::ptr_eq(&self.session, &vm.session) && vm.owns(&event),
             "unexpected silent LUCA log"
         );
         vm.complete(event)?;
@@ -171,21 +175,35 @@ impl VoiceChannel {
         ensure!(
             Arc::ptr_eq(&self.session, &vm.session)
                 && vm.owns(&event)
-                && matches!(
-                    (&self.state, &event.operation),
-                    (State::Playing, Operation::LogEnd { mode: 1, .. })
-                        | (
-                            State::Silent,
-                            Operation::LogEnd {
-                                mode: 0,
-                                timing_ms: [0, 0, 0]
-                            }
-                        )
-                ),
+                && (vm.lb_en()
+                    && matches!(self.state, State::Idle | State::Playing | State::Silent)
+                    && matches!(
+                        event.operation,
+                        Operation::LogEnd {
+                            timing_ms: [0, 0, 0],
+                            ..
+                        }
+                    )
+                    || matches!(
+                        (&self.state, &event.operation),
+                        (State::Playing, Operation::LogEnd { mode: 1, .. })
+                            | (
+                                State::Silent,
+                                Operation::LogEnd {
+                                    mode: 0,
+                                    timing_ms: [0, 0, 0]
+                                }
+                            )
+                    )),
             "unexpected LUCA voice end"
         );
         self.state = State::AwaitingEnd(event);
         Ok(())
+    }
+
+    // Win32 can publish consecutive LOG records before one LOG_END.
+    fn accepts_log(&self, vm: &Scenario) -> bool {
+        self.idle() || vm.lb_en() && matches!(self.state, State::Playing | State::Silent)
     }
 
     pub(crate) fn unread(&self) -> bool {

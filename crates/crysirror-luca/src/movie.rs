@@ -21,6 +21,23 @@ pub struct MovieSource {
 }
 
 impl MovieSource {
+    pub(crate) fn webm(source: Arc<dyn AssetReader>, cx: &DecodeContext) -> Result<Self> {
+        cx.check_cancelled()?;
+        let info = crysirror_video::webm::info(AssetIo::new(source.clone())?)?;
+        cx.check_cancelled()?;
+        ensure!(info.width > 0 && info.height > 0, "invalid LUCA WebM size");
+        Ok(Self {
+            client: cx.client,
+            source,
+            layout: Mvt {
+                size: [info.width, info.height],
+                display: crate::adapter::CANVAS,
+                flags: [0; 4],
+                parameter: 0,
+            },
+        })
+    }
+
     /// Pass the client's BGMOVIE bank after resolving the image ID.
     pub fn prepare(load: &ImageLoad, bank: &dyn Archive, cx: &DecodeContext) -> Result<Self> {
         ensure!(
@@ -44,23 +61,47 @@ impl MovieSource {
     /// The owner supplies an unused client-local handle. Keep the previous
     /// layer until this one has published a picture.
     pub fn play(self, host: &mut dyn HostServices, id: u32) -> Result<MovieLayer> {
+        let looping = self.layout.flags[0] != 0;
+        self.start(
+            host,
+            id,
+            MediaSourceOptions {
+                looping,
+                audio: false,
+                gain: 1.,
+            },
+        )
+    }
+
+    pub(crate) fn play_once(
+        self,
+        host: &mut dyn HostServices,
+        id: u32,
+        gain: f32,
+    ) -> Result<MovieLayer> {
+        self.start(
+            host,
+            id,
+            MediaSourceOptions {
+                looping: false,
+                audio: true,
+                gain,
+            },
+        )
+    }
+
+    fn start(
+        self,
+        host: &mut dyn HostServices,
+        id: u32,
+        options: MediaSourceOptions,
+    ) -> Result<MovieLayer> {
         match host.media_info(self.client, id) {
             Ok(_) => anyhow::bail!("LUCA movie handle already occupied"),
             Err(crysirror_core::Error::NotFound) => {}
             Err(e) => return Err(e.into()),
         }
-        let path = host.media_reader(
-            self.client,
-            id,
-            self.source,
-            MediaSourceOptions {
-                // MVT byte 22 reaches the end-of-stream branch at RVA 0x58DC0
-                // through 0x58940. BGM/SE are separate scenario commands.
-                looping: self.layout.flags[0] != 0,
-                audio: false,
-                gain: 1.,
-            },
-        )?;
+        let path = host.media_reader(self.client, id, self.source, options)?;
         Ok(MovieLayer {
             client: self.client,
             id,

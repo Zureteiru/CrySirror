@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Only select this adapter after checking the Harmonia FHD script profile.
+//! Match the executable and validate the corresponding LUCA script profile.
 use super::{FileEvidence, Plan, SourcePath, find, listing, project};
 use crate::source_path::SourceFile;
 use anyhow::{Context, Result, ensure};
@@ -8,14 +8,17 @@ use crysirror_luca::adapter;
 use crysirror_resource::DecodeContext;
 use serde_json::json;
 
-pub(super) fn harmonia(
+pub(super) fn detect(
     root: &SourcePath,
     names: &[String],
     executable: Option<&str>,
     name: &str,
 ) -> Result<Option<Plan>> {
-    const EXE: &str = "HarmoniaFHD.exe";
-    if executable.is_some_and(|e| !e.eq_ignore_ascii_case(EXE)) || find(names, EXE).is_none() {
+    let matches = |exe: &str| {
+        executable.is_none_or(|entry| entry.eq_ignore_ascii_case(exe)) && find(names, exe).is_some()
+    };
+    let harmonia = matches("HarmoniaFHD.exe");
+    if !harmonia && !matches("LITBUS_WIN32.exe") {
         return Ok(None);
     }
     let Some(dir) = find(names, "files") else {
@@ -28,8 +31,7 @@ pub(super) fn harmonia(
         "LUCA resource folder outside installation"
     );
     let contents = listing(&folder)?;
-    let (Some(script), Some(param)) = (find(&contents, "SCRIPT.PAK"), find(&contents, "PARAM.PAK"))
-    else {
+    let Some(script) = find(&contents, "SCRIPT.PAK") else {
         return Ok(None);
     };
     let open = |name: &String| -> Result<_> {
@@ -41,23 +43,39 @@ pub(super) fn harmonia(
         Ok(SourceFile::open(path)?.into_reader())
     };
     let cx = DecodeContext::new(ClientId(1));
-    let game = crysirror_luca::Harmonia::open(open(script)?, open(param)?, &cx)
-        .context("Harmonia FHD scenario profile")?;
-    game.chapter(1, &cx)?;
+    let mut archives = vec![script];
+    let config = if harmonia {
+        let Some(param) = find(&contents, "PARAM.PAK") else {
+            return Ok(None);
+        };
+        let game = crysirror_luca::Harmonia::open(open(script)?, open(param)?, &cx)
+            .context("Harmonia FHD scenario profile")?;
+        game.chapter(1, &cx)?;
+        archives.push(param);
+        json!({"root":"","language":"zh-CN","font":"default","title":true,"intro":true})
+    } else {
+        // LB_EN starts directly in the story. Its script has a different
+        // record layout and does not use the FHD title or PARAM.PAK.
+        let scenario = crysirror_luca::profile::ScriptConfig {
+            dialect: "lb_en".into(),
+            entry: "SEEN0513".into(),
+            archive: script.clone(),
+            opcodes: vec![],
+        };
+        crysirror_luca::vm::Scenario::from_pak(open(script)?, &scenario, &cx)
+            .context("Little Busters! English Edition scenario profile")?;
+        json!({"root":"","language":"en","font":"default","scenario":scenario})
+    };
     Ok(Some(Plan {
         engine: "LUCA System",
-        project: project(
-            name,
-            adapter::CANVAS,
-            adapter::ENGINE_ID,
-            json!({"root":"","language":"zh-CN","font":"default","title":true,"intro":true}),
-        ),
-        evidence: [script, param]
+        project: project(name, adapter::CANVAS, adapter::ENGINE_ID, config),
+        evidence: archives
+            .into_iter()
             .map(|file| FileEvidence {
                 path: format!("{dir}/{file}"),
                 identity: None,
             })
-            .into(),
+            .collect(),
         profiles: Default::default(),
         mounts: Vec::new(),
     }))
@@ -111,15 +129,103 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let dir = SourcePath::local(folder.path());
         std::fs::write(folder.path().join("HarmoniaFHD.exe"), [])?;
-        assert!(harmonia(&dir, &listing(&dir)?, None, "game")?.is_none());
+        assert!(detect(&dir, &listing(&dir)?, None, "game")?.is_none());
         let files = folder.path().join("FiLeS");
         std::fs::create_dir(&files)?;
         for p in ["script.pak", "param.pak"] {
             std::fs::write(files.join(p), [0; 96])?;
         }
-        assert!(harmonia(&dir, &listing(&dir)?, None, "game").is_err());
-        assert!(harmonia(&dir, &listing(&dir)?, Some("other.exe"), "game")?.is_none());
+        assert!(detect(&dir, &listing(&dir)?, None, "game").is_err());
+        assert!(detect(&dir, &listing(&dir)?, Some("other.exe"), "game")?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn lb_en_requires_its_opening_script_and_honors_the_selected_executable() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let dir = SourcePath::local(folder.path());
+        std::fs::write(folder.path().join("litbus_win32.EXE"), [])?;
+        let files = folder.path().join("FiLeS");
+        std::fs::create_dir(&files)?;
+        let names = listing(&dir)?;
+        assert!(detect(&dir, &names, None, "game")?.is_none());
+        let script = files.join("script.pak");
+        std::fs::write(&script, [0; 96])?;
+        assert!(detect(&dir, &names, None, "game").is_err());
+        assert!(detect(&dir, &names, Some("other.exe"), "game")?.is_none());
+
+        // One four-byte END record in an authored LUCA archive.
+        let mut pak = vec![0; 72];
+        for (at, value) in [
+            (0, 72u32),
+            (4, 1),
+            (8, 1),
+            (12, 4),
+            (36, 61),
+            (40, 52),
+            (44, 18),
+            (48, 4),
+        ] {
+            pak[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        pak[32..36].copy_from_slice(&[1, 6, 10, 8]);
+        pak[52..60].copy_from_slice(b"SEEN0000");
+        pak.extend([4, 0, 0x18, 0]);
+        std::fs::write(&script, &pak)?;
+        assert!(detect(&dir, &names, None, "game").is_err());
+        pak[52..60].copy_from_slice(b"SEEN0513");
+        std::fs::write(&script, pak)?;
+        for entry in [None, Some("LITBUS_WIN32.exe")] {
+            let plan = super::super::detect_source_with_entry(&dir, entry)?;
+            let client = &plan.project["clients"][0];
+            assert_eq!(client["adapter"], adapter::ENGINE_ID);
+            let config: adapter::Config = serde_json::from_value(client["config"].clone())?;
+            config.validate()?;
+            assert_eq!(client["config"]["language"], "en");
+            let scenario = config.scenario.context("missing LB_EN profile")?;
+            assert_eq!(scenario.dialect, "lb_en");
+            assert_eq!(scenario.entry, "SEEN0513");
+            assert_eq!(scenario.archive, "script.pak");
+            assert_eq!(plan.evidence[0].path, "FiLeS/script.pak");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CRYSIRROR_TEST_LB_EN"]
+    fn installed_lb_en_reaches_the_first_interactive_message() -> Result<()> {
+        use crysirror_core::service::InputFrame;
+        use std::time::{Duration, Instant};
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CRYSIRROR_TEST_LB_EN").context("installation")?,
+        );
+        let temp = tempfile::tempdir()?;
+        let plan = super::super::detect(&root)?;
+        let runtime = crysirror_runtime::Runtime::with_asset_root(
+            serde_json::from_value(plan.project.clone())?,
+            &root,
+            temp.path(),
+            crate::core::adapter_registry()?,
+        )?;
+        let mut core = crate::core::bootstrap(runtime, &plan)?;
+        let rt = core.rt();
+        crate::core::load_fonts(rt, None)?;
+        crate::core::settle_vm_preparations(rt)?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            rt.tick(40, InputFrame::default())?;
+            let state = rt.inspect();
+            let native = &state["sessions"][0]["native"];
+            ensure!(native["error"].is_null(), "LB_EN startup error: {native}");
+            if native["input"] == true {
+                assert_eq!(native["dialect"], "lb_en");
+                assert_eq!(native["chapter"], 1);
+                assert_eq!(native["pc"], 8730);
+                return Ok(());
+            }
+            ensure!(Instant::now() < deadline, "LB_EN startup timeout: {native}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

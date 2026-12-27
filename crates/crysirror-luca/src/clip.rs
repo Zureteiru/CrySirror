@@ -29,6 +29,11 @@ impl Clip {
     ) -> Result<Self> {
         let reader = bank.open(id, cx)?;
         let bytes = read_all(&*reader, cx.limits.max_entry_size.min(limit))?;
+        let bytes = if bytes.starts_with(b"OGGPAK") {
+            std::sync::Arc::from(crysirror_resource::luca_pak::ogg_variant(&bytes, 48_000)?)
+        } else {
+            bytes.into()
+        };
         cx.check_cancelled()?;
         let meta = bank.entry_metadata(id);
         // Attribute 1 has a different meaning in image banks. The audio
@@ -43,7 +48,7 @@ impl Clip {
         );
         Ok(Self {
             source: EncodedAudio {
-                bytes: bytes.into(),
+                bytes,
                 frame_limit: None,
             },
             gain,
