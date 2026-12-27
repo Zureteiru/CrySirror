@@ -9,6 +9,7 @@ use glam::Vec3;
 mod state;
 pub use state::{PointGroups, Settings12};
 mod model;
+mod objm;
 pub use model::{Model, ModelInstance};
 mod gmap;
 pub use gmap::{GroundMap, Mesh, Node, Plane};
@@ -129,3 +130,6 @@ mod tests;
 pub mod tracks;
 
 pub mod stage;
+
+/// Jinkou Shoujo 2 (October 2004) native scene and behavior scheduling.
+pub mod ai2;

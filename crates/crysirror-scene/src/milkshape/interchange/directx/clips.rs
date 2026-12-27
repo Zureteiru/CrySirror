@@ -27,15 +27,33 @@ pub struct DirectXAsset {
 }
 
 impl DirectXAsset {
+    /// Read a frame hierarchy without requiring any mesh. Each entry contains
+    /// its name, the parent index and the composed bind transform in file space.
+    pub fn frames(bytes: &[u8]) -> Result<Vec<(String, Option<usize>, Mat4)>> {
+        let mut builder = Builder::default();
+        document(bytes, &mut builder, &mut Vec::new(), false, true)?;
+        let mut frames: Vec<(String, Option<usize>, Mat4)> = Vec::new();
+        for joint in builder.joints {
+            let transform = match joint.parent {
+                Some(index) => frames.get(index).context("invalid X frame order")?.2 * joint.bind,
+                None => joint.bind,
+            };
+            ensure!(transform.is_finite(), "invalid X frame transform");
+            frames.push((joint.name, joint.parent, transform));
+        }
+        ensure!(!frames.is_empty(), "empty X frame hierarchy");
+        Ok(frames)
+    }
+
     /// Resolve animation targets only after reading all frames. Optional
     /// separate motion must reference joints in the supplied mesh.
     pub fn parse(mesh: &[u8], motion: Option<&[u8]>) -> Result<Self> {
         let mut builder = Builder::default();
         let mut clips = Vec::new();
-        document(mesh, &mut builder, &mut clips, false)?;
+        document(mesh, &mut builder, &mut clips, false, false)?;
         if let Some(bytes) = motion {
             let count = clips.len();
-            document(bytes, &mut builder, &mut clips, true)?;
+            document(bytes, &mut builder, &mut clips, true, false)?;
             ensure!(clips.len() > count, "X motion contains no animation sets");
         }
         Ok(Self {
@@ -87,6 +105,7 @@ fn document(
     b: &mut Builder,
     clips: &mut Vec<DirectXClip>,
     motion: bool,
+    bind_only: bool,
 ) -> Result<()> {
     ensure!(
         bytes.starts_with(b"xof ") && bytes.len() <= 64 << 20,
@@ -128,6 +147,9 @@ fn document(
             b"Animation" => bail!("X animation outside an AnimationSet"),
             _ => stream.skip()?,
         }
+    }
+    if bind_only {
+        return Ok(());
     }
     for (name, body) in sets {
         let mut set = Stream(body);

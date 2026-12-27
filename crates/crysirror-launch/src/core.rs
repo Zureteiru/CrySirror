@@ -86,6 +86,7 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_pasture::adapter::register(&mut registry)?;
     #[cfg(feature = "unity-player")]
     crysirror_unity::player::register(&mut registry)?;
+    crate::illusion::register(&mut registry)?;
     crysirror_naughty_dog::register(&mut registry)?;
     crysirror_srpgstudio::adapter::register(&mut registry)?;
     crysirror_artemis::adapter::register(&mut registry)?;

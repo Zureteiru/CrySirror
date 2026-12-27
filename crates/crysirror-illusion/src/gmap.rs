@@ -41,6 +41,19 @@ pub struct GroundMap {
 }
 
 impl GroundMap {
+    pub(crate) fn nearest(&self, point: Vec3) -> Result<usize> {
+        ensure!(point.is_finite(), "invalid AI2 target");
+        self.nodes
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                a.position
+                    .distance_squared(point)
+                    .total_cmp(&b.position.distance_squared(point))
+            })
+            .map(|(i, _)| i)
+            .ok_or_else(|| anyhow::anyhow!("empty ground map"))
+    }
     /// Bound input before any count-driven allocation. The length equation
     /// also distinguishes unrelated headerless .dat files from this layout.
     pub const MAX_BYTES: usize = 64 * 1024 * 1024;

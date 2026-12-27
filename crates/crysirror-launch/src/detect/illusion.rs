@@ -255,6 +255,132 @@ pub(super) fn recognize(
     }))
 }
 
+/// Offer direct scene playback only for the paired AI2 layout. Other builds
+/// retain their recognition report, including installations with only indices.
+pub(super) fn scene_plan(
+    dir: &SourcePath,
+    names: &[String],
+    name: &str,
+    report: &RecognitionOnly,
+) -> Result<Option<super::Plan>> {
+    if report.profile != "jinkou-shoujo-2" {
+        return Ok(None);
+    }
+    let Some(folder) = find(names, "data") else {
+        return Ok(None);
+    };
+    let data = contained(dir, folder)?;
+    let files = listing(&data)?;
+    let Some(pack) = find(&files, "ai2_01.pp") else {
+        return Ok(None);
+    };
+    let Some(maps) = (0..10)
+        .map(|id| {
+            let path = format!("{folder}/gmap{id:02}.dat");
+            report.evidence["maps"]
+                .as_array()?
+                .iter()
+                .filter_map(|v| v["file"].as_str())
+                .find(|file| file.eq_ignore_ascii_case(&path))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let mut src = SourceFile::open(&contained(&data, pack)?)?;
+    if !(16..=64 << 20).contains(&src.metadata()?.len()) {
+        return Ok(None);
+    }
+    let mut header = [0u8; 16];
+    src.read_exact(&mut header)?;
+    if &header[..4] != b"OBJM" || header[4..12] != [0; 8] || &header[12..] != b"MATE" {
+        return Ok(None);
+    }
+    let pack = format!("{folder}/{pack}");
+    let opening = ["ai2_07_00.pp", "ai2_03_01.pp", "ai2_03_00.pp"]
+        .into_iter()
+        .map(|key| find(&files, key).map(|file| format!("{folder}/{file}")))
+        .collect::<Option<Vec<_>>>();
+    let points = find(&files, "ai2_08_02.pp").map(|file| format!("{folder}/{file}"));
+    let call = find(&files, "call.wav").map(|file| format!("{folder}/{file}"));
+    let mut editor = std::collections::BTreeMap::new();
+    if opening.is_some() {
+        for (_, key) in crysirror_illusion::ai2::editor::EditorAsset::FILES {
+            if let Some(file) = find(&files, key)
+                && contained(&data, file)?.is_file()
+            {
+                editor.insert(key, format!("{folder}/{file}"));
+            }
+        }
+    }
+    let hair = find(&files, "ai2_05_00.pp").map(|file| format!("{folder}/{file}"));
+    let mut saves = Vec::new();
+    if let Some(save_dir) = find(&files, "DataFile").filter(|_| opening.is_some()) {
+        let root = contained(&data, save_dir)?;
+        if root.is_dir() {
+            let mut dirs = listing(&root)?;
+            dirs.sort();
+            for dir_name in dirs.into_iter().take(128) {
+                let dir = contained(&root, &dir_name)?;
+                if !dir.is_dir() {
+                    continue;
+                }
+                let children = listing(&dir)?;
+                for slot in 0..=10 {
+                    if let Some(file) = find(&children, &format!("{dir_name}_d{slot:02}.aid")) {
+                        let path = contained(&dir, file)?;
+                        if path.is_file()
+                            && path.metadata()?.len()
+                                == crysirror_illusion::ai2::checkpoint::NativeSlot::BYTES as u64
+                        {
+                            saves.push(format!("{folder}/{save_dir}/{dir_name}/{file}"));
+                        }
+                    }
+                }
+                if saves.len() >= 64 {
+                    break;
+                }
+            }
+            saves.truncate(64);
+        }
+    }
+    let mode = if opening.is_some() {
+        "ai2"
+    } else {
+        "ai2-scene"
+    };
+    let project = super::project(
+        name,
+        crysirror_illusion::ai2::player::SIZE,
+        "illusion",
+        json!({"mode":mode,"pack":pack,"maps":maps,"opening":opening,"hair":hair,"editor":editor,"points":points,"call":call,"saves":saves}),
+    );
+    let evidence = [report.executable.as_str(), &pack]
+        .into_iter()
+        .chain(maps)
+        .chain(opening.iter().flatten().map(String::as_str))
+        .chain(
+            points
+                .iter()
+                .chain(hair.iter())
+                .chain(call.iter())
+                .chain(editor.values())
+                .map(String::as_str),
+        )
+        .map(|path| super::FileEvidence {
+            path: path.to_owned(),
+            identity: None,
+        })
+        .collect();
+    Ok(Some(super::Plan {
+        engine: report.engine,
+        project,
+        profiles: Default::default(),
+        mounts: Vec::new(),
+        evidence,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +408,70 @@ mod tests {
         index[512 + 512] = 2;
         fs::write(data.join("ai2_03_00.IX"), index)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn direct_scene_needs_a_full_set_and_an_objm_header() -> Result<()> {
+        let root = install()?;
+        let dir = SourcePath::local(root.path());
+        let data = root.path().join("DaTa");
+        let mut map = vec![0; 84 + 27 + 256];
+        map[0] = 1;
+        for id in 0..10 {
+            fs::write(data.join(format!("GMAP{id:02}.dat")), &map)?;
+        }
+        assert!(
+            detect_source_with_entry(&dir, None)
+                .unwrap_err()
+                .is::<RecognitionOnly>()
+        );
+        fs::write(data.join("ai2_01.pp"), b"OBJM\0\0\0\0\0\0\0\0MATE")?;
+        for entry in [None, Some(EXE)] {
+            let plan = detect_source_with_entry(&dir, entry)?;
+            let client = &plan.project["clients"][0];
+            assert_eq!(client["adapter"], "illusion");
+            assert_eq!(client["config"]["maps"][9], "DaTa/GMAP09.dat");
+            assert_eq!(client["config"]["mode"], "ai2-scene");
+            assert_eq!(plan.project["canvas"], json!([1280, 960]));
+        }
+        for name in [
+            "ai2_03_01.PP",
+            "AI2_07_00.pp",
+            "ai2_05_00.pp",
+            "AI2_08_02.pp",
+            "aix_03_00.PP",
+            "AI2_05_01.pp",
+            "AI2_08_00.PP",
+            "CALL.Wav",
+        ] {
+            fs::write(data.join(name), [0])?;
+        }
+        let slot = data.join("DataFile/Example");
+        fs::create_dir_all(&slot)?;
+        fs::File::create(slot.join("Example_d02.aid"))?
+            .set_len(crysirror_illusion::ai2::checkpoint::NativeSlot::BYTES as u64)?;
+        fs::write(slot.join("Example_d01.aid"), [0])?;
+        let plan = detect_source_with_entry(&dir, None)?;
+        let cfg = &plan.project["clients"][0]["config"];
+        assert_eq!(cfg["mode"], "ai2");
+        assert_eq!(
+            cfg["saves"],
+            json!(["DaTa/DataFile/Example/Example_d02.aid"])
+        );
+        assert_eq!(cfg["editor"]["aix_03_00.pp"], "DaTa/aix_03_00.PP");
+        assert_eq!(cfg["editor"]["ai2_05_01.pp"], "DaTa/AI2_05_01.pp");
+        assert_eq!(cfg["points"], "DaTa/AI2_08_02.pp");
+        assert_eq!(cfg["call"], "DaTa/CALL.Wav");
+        assert_eq!(cfg["editor"]["ai2_08_00.pp"], "DaTa/AI2_08_00.PP");
+        assert_eq!(cfg["editor"]["ai2_00_01.pp"], "DaTa/ai2_00_01.PP");
+        assert_eq!(cfg["hair"], "DaTa/ai2_05_00.pp");
+        fs::remove_file(data.join("GMAP07.dat"))?;
+        assert!(
+            detect_source_with_entry(&dir, None)
+                .unwrap_err()
+                .is::<RecognitionOnly>()
+        );
+        Ok(())
     }
 
     #[test]

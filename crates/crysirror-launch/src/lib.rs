@@ -10,6 +10,7 @@ mod rgss_fonts;
 pub mod core;
 pub mod desktop_provider;
 pub mod detect;
+mod illusion;
 pub mod input_track;
 pub mod integrated_roots;
 pub mod nls;

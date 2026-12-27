@@ -506,6 +506,9 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     #[cfg(feature = "unity-player")]
     if let Some(plan) = unity::detect(dir, &names, &name, _unity_executable)? { return Ok(plan); }
     if let Some(report) = illusion::recognize(dir, &names, entry)? {
+        if let Some(plan) = illusion::scene_plan(dir, &names, &name, &report)? {
+            return Ok(plan);
+        }
         return Err(report.into());
     }
     bail!("no supported game engine recognized in {}", dir.display())
