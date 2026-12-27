@@ -80,6 +80,9 @@ pub struct Config {
     /// Loose asset paths in the game folder that shadow packed archive entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loose_overrides: Vec<String>,
+    /// Read-only, game-relative source for an empty local SystemData profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_system_data_path: Option<String>,
 }
 #[derive(Default)]
 struct EmbeddedMedia {
@@ -381,6 +384,9 @@ impl QlieVm {
             "QLIE parameter budget"
         );
         VfsPath::new(Mount::Asset, &config.script)?;
+        if let Some(path) = &config.pc_system_data_path {
+            VfsPath::new(Mount::Asset, path).context("QLIE PC SystemData asset path")?;
+        }
         for (path, value) in &config.assets {
             ensure!(
                 valid_asset_catalog_mapping(path, value)?,
@@ -2160,6 +2166,7 @@ mod dispatch_slot_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap()

@@ -815,6 +815,7 @@ mod tests {
                 parameters: Vec::new(),
                 executable: Some("Game.EXE".into()),
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();

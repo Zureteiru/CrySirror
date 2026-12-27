@@ -85,6 +85,9 @@ struct PlayOptions {
     game: Option<PathBuf>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// Seed a new QLIE profile from a read-only SystemData.dat relative to the game folder.
+    #[arg(long = "qlie-pc-system-data", alias = "pc-system-data", value_name = "ASSET_PATH")]
+    qlie_pc_system_data: Option<String>,
     #[arg(long)]
     font: Option<PathBuf>,
     /// Native text encoding override (options depend on the detected engine).
@@ -527,6 +530,58 @@ fn installed_font_follows_the_game_then_its_native_text_profile() -> Result<()> 
     Ok(())
 }
 
+fn set_qlie_pc_seed(project: &mut serde_json::Value, path: &str) -> Result<()> {
+    use crysirror_core::path::{Mount, VfsPath};
+    let client = project["clients"]
+        .as_array_mut()
+        .and_then(|clients| clients.iter_mut().find(|c| c["adapter"] == "qlie"))
+        .context("--qlie-pc-system-data requires a QLIE game")?;
+    let asset = VfsPath::new(Mount::Asset, &path.replace('\\', "/"))
+        .context("--qlie-pc-system-data expects a game-relative asset path")?;
+    client["config"]["pc_system_data_path"] = asset.relative().into();
+    Ok(())
+}
+
+fn installed_save_identity(project: &Project) -> Result<String> {
+    let mut identity = project.clone();
+    for client in &mut identity.clients {
+        let Some(config) = client.config.as_object_mut() else { continue };
+        match client.adapter.as_str() {
+            "qlie" => {
+                config.remove("pc_system_data_path");
+            }
+            "krkr" => {
+                config.remove("arguments");
+                config.remove("offline_steam_app_id");
+                config.remove("locale");
+            }
+            _ => {}
+        }
+    }
+    identity.fingerprint()
+}
+
+#[test]
+fn qlie_pc_seed_cli_preserves_installed_save_identity() -> Result<()> {
+    let args = Args::try_parse_from([
+        "crysirror", "play", "game", "--qlie-pc-system-data", r"import\PC.dat",
+    ])?;
+    let Some(Command::Play(opts)) = args.command else { panic!("expected play") };
+    let mut plan = serde_json::json!({
+        "schema":2, "name":"fixture", "content_revision":"1", "assets":"game", "canvas":[64,64],
+        "clients":[{"name":"game","game":"fixture","adapter":"qlie","config":{"script":"startup.s"}}]
+    });
+    let before: Project = serde_json::from_value(plan.clone())?;
+    set_qlie_pc_seed(&mut plan, opts.qlie_pc_system_data.as_deref().unwrap())?;
+    assert_eq!(plan["clients"][0]["config"]["pc_system_data_path"], "import/PC.dat");
+    let after: Project = serde_json::from_value(plan.clone())?;
+    assert_eq!(installed_save_identity(&before)?, installed_save_identity(&after)?);
+    assert!(set_qlie_pc_seed(&mut plan, "../file").is_err());
+    plan["clients"][0]["adapter"] = "krkr".into();
+    assert!(set_qlie_pc_seed(&mut plan, "import/PC.dat").is_err());
+    Ok(())
+}
+
 /// `crysirror play`: engine detection, then the ordinary scripted host with
 /// the game folder as the explicit asset root.
 fn play(options: PlayOptions) -> Result<()> {
@@ -537,6 +592,7 @@ fn play(options: PlayOptions) -> Result<()> {
         audio_capture_file,
         game,
         data_dir,
+        qlie_pc_system_data,
         font,
         detect_only,
         start_task,
@@ -579,6 +635,9 @@ fn play(options: PlayOptions) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("engine detection worker panicked"))??;
     log::info!("detected {} game in {}", plan.engine, dir.display());
+    if let Some(path) = qlie_pc_system_data {
+        set_qlie_pc_seed(&mut plan.project, &path)?;
+    }
     if let Some(task) = start_task {
         let client = plan.project["clients"].as_array_mut()
             .and_then(|clients| clients.iter_mut().find(|c| c["adapter"] == "naughty-dog"))
@@ -612,17 +671,7 @@ fn play(options: PlayOptions) -> Result<()> {
             // Player launch options do not change the installed game's save
             // directory. Keep the previous identity while the actual project
             // fingerprint still validates framework snapshots independently.
-            let mut identity_project = project.clone();
-            for client in &mut identity_project.clients {
-                if client.adapter == "krkr" {
-                    if let Some(config) = client.config.as_object_mut() {
-                        config.remove("arguments");
-                        config.remove("offline_steam_app_id");
-                        config.remove("locale");
-                    }
-                }
-            }
-            let fingerprint = identity_project.fingerprint()?;
+            let fingerprint = installed_save_identity(&project)?;
             state_dir_base()
                 .join("CrySirror")
                 .join(format!("{}-{folder:016x}", &fingerprint[..8]))

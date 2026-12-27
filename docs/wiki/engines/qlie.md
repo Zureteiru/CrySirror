@@ -2,6 +2,10 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `qlie`
 
+A new profile can [import PC progress](../../../crates/crysirror-qlie/README.md)
+from a read-only game asset. The adapter identifies settings by variable name
+and script declarations. A game using custom names may need additional rules.
+
 ## Game status
 
 | Game or project | Status and evidence | What the test reached |
