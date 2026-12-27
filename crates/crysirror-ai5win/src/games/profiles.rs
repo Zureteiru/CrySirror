@@ -90,6 +90,13 @@ impl Profile {
 
 pub fn profile(game: Game) -> Profile {
     match game {
+        Game::WordsWorth => Profile {
+            animation: Animation::A8,
+            drawing: 17,
+            sheet: 7,
+            surfaces: vec![VGA; 10],
+            ..remake(game)
+        },
         Game::Shangrlia | Game::Shangrlia2 => classic(game),
         Game::Unknown(Media::Gp4) => Profile {
             game,
@@ -467,12 +474,18 @@ fn remake(game: Game) -> Profile {
             VGA,
         ]
     } else {
+        let atlas = if game == Game::DragonKnight4 {
+            // TITLE_P.MMO keeps its buttons below the two logo rows.
+            (992, 1648)
+        } else {
+            (992, 816)
+        };
         let all = [
             VGA,
             VGA,
             (1920, 600),
             BIG,
-            (992, 816),
+            atlas,
             BIG,
             BIG,
             (1920, 1280),

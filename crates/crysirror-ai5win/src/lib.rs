@@ -3,6 +3,7 @@
 
 #[cfg(feature = "runtime")]
 mod adapter;
+mod ai6;
 mod aiwin;
 mod anim;
 mod audio;
@@ -19,6 +20,8 @@ pub mod ini;
 mod map;
 pub mod memory;
 mod menu;
+mod movie;
+mod nanpa;
 pub mod profile;
 mod save;
 pub mod script;

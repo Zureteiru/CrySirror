@@ -53,7 +53,7 @@ to find games, VNDB links and the furthest point verified in CrySirror.
 | --- | --- | --- | --- |
 | [AliceSoft System 1 to 3.0](docs/wiki/engines/system3.md), [3.5 to 3.9](docs/wiki/engines/system35.md), [System 4](docs/wiki/engines/system4.md) | [Custom Maid 3D 2](docs/wiki/engines/cm3d2.md) | [N-System](docs/wiki/engines/nsystem.md) | [SoftPAL](docs/wiki/engines/softpal.md) |
 | [AmanatsuLocation](docs/wiki/engines/amanatsu.md) | [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) | [Pasture / Prison](docs/wiki/engines/pasture.md) | [SRPG Studio](docs/wiki/engines/srpgstudio.md) |
-| [Aoi / AGS](docs/wiki/engines/aoi.md) | [elf AI5WIN / AIWIN](docs/wiki/engines/ai5win.md) | [QLIE](docs/wiki/engines/qlie.md) | [SugarPot](docs/wiki/engines/sugarpot.md) |
+| [Aoi / AGS](docs/wiki/engines/aoi.md) | [elf AI5 / AI5WIN / AIWIN / AI6WIN](docs/wiki/engines/ai5win.md) | [QLIE](docs/wiki/engines/qlie.md) | [SugarPot](docs/wiki/engines/sugarpot.md) |
 | [Artemis](docs/wiki/engines/artemis.md) | [ExHibit](docs/wiki/engines/exhibit.md) | [RealLive](docs/wiki/engines/reallive.md) | [System-NNN](docs/wiki/engines/system-nnn.md) |
 | [AVG32](docs/wiki/engines/avg32.md) | [Flash](docs/wiki/engines/flash.md) | [Ren'Py](docs/wiki/engines/renpy.md) | [TyranoScript](docs/wiki/engines/tyrano.md) |
 | [BGI / Ethornell](docs/wiki/engines/bgi.md) | [KID](docs/wiki/engines/kid.md) | [RFVP / FAVORITE View Point](docs/wiki/engines/rfvp.md) | [Unity](docs/wiki/engines/unity.md) |

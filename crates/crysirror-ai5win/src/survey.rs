@@ -1,6 +1,9 @@
 //! Checks an owned copy, as the survey of System 3.5 does. The report holds
 //! numbers and names of calls, never text of the game.
 
+mod ai6win;
+pub use ai6win::is_ai6win;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -22,7 +25,13 @@ const LISTED: usize = 20;
 
 /// Archives and formats of a game.
 pub fn files(folder: Rc<dyn Folder>, chosen: Option<Game>, out: &mut String) -> Result<()> {
+    if chosen.is_none() && is_ai6win(folder.as_ref()) {
+        return ai6win::report(folder.as_ref(), out);
+    }
     let (found, files) = services::open(folder, chosen)?;
+    if found.program.as_deref() == Some("nanpa2.exe") {
+        return nanpa_files(&files, out);
+    }
     writeln!(out, "title: {}, by {}", title::id(found.game), found.by)?;
     writeln!(
         out,
@@ -117,11 +126,19 @@ pub fn play(
     let io = SharedIo::default();
     let (found, files) = services::open(folder, chosen)?;
     let options = title::options(&found, &files, encoding, seed);
-    let scripts = files
-        .archives(Kind::Script)
-        .iter()
-        .map(|a| a.index.entries.len())
-        .sum();
+    let scripts = if found.program.as_deref() == Some("nanpa2.exe") {
+        files
+            .names()
+            .iter()
+            .filter(|s| s.to_ascii_uppercase().ends_with(".MES"))
+            .count()
+    } else {
+        files
+            .archives(Kind::Script)
+            .iter()
+            .map(|a| a.index.entries.len())
+            .sum()
+    };
     let engine = Engine::new(
         io.clone(),
         files,
@@ -131,4 +148,48 @@ pub fn play(
     );
     let end = drive(&io, &mut engine.start(), seed, steps);
     summary(&io, seed, scripts, end, out)
+}
+
+fn nanpa_files(files: &Files, out: &mut String) -> Result<()> {
+    use crate::formats::{nanpa, u16_at};
+    let mut totals = BTreeMap::<String, usize>::new();
+    let mut failures = Vec::new();
+    for path in files.names().into_iter().filter(|n| n.starts_with("DATA/")) {
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_uppercase();
+        let check = |data: &[u8]| -> Option<()> {
+            if ext == "MES" {
+                let at = u16_at(data, 0)? as usize;
+                return ((2..data.len()).contains(&at) && data.last() == Some(&0)).then_some(());
+            }
+            let d = nanpa::unpack(data)?;
+            let mut at = 0;
+            if ext == "ANI" {
+                at = u16_at(&d, 0)? as usize + 2;
+            }
+            nanpa::picture(d.get(at..)?)?;
+            Some(())
+        };
+        if !matches!(ext.as_str(), "GP4" | "ANI" | "MES") {
+            continue;
+        }
+        if files.loose(&path).as_deref().and_then(check).is_some() {
+            *totals.entry(ext).or_default() += 1;
+        } else {
+            failures.push(path)
+        }
+    }
+    anyhow::ensure!(
+        !totals.is_empty() || !failures.is_empty(),
+        "no loose AI5 resources listed"
+    );
+    writeln!(out, "title: nanpa2, loose AI5 (Big5)")?;
+    writeln!(
+        out,
+        "MES headers, GP4 pictures and ANI sheets: {totals:?}, {} failed",
+        failures.len()
+    )?;
+    for name in failures.iter().take(LISTED) {
+        writeln!(out, "  {name}")?;
+    }
+    Ok(())
 }

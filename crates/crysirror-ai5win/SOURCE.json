@@ -21,8 +21,8 @@
       "commit": "527ce3c49899e139b29f9ae6600f7999261e5050",
       "license": "no licence file; the part below derives from ai5-sdl2, GPL-2.0-or-later",
       "credit": "Plastic-time; ai5-sdl2 by nunuhara; GCC decoder after GARbro by morkt, MIT",
-      "paths": ["ai5_engine/ai5-sdl2/"],
-      "scope": "titles that ai5-sdl2 does not have, AIWIN, the remakes, how titles are told apart; behaviour only, no code was copied"
+      "paths": ["ai5_engine/ai5-sdl2/", "engine/ai6_vm.c", "engine/ai6_runtime.c", "engine/ai6_save.c"],
+      "scope": "titles that ai5-sdl2 does not have, AIWIN, the remakes, how titles are told apart, AI6WIN stack, save layout and service arguments. The Rust implementation uses the observed behaviour only."
     },
     {
       "repository": "https://github.com/morkt/GARbro",

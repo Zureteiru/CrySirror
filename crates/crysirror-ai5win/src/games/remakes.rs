@@ -3,6 +3,7 @@
 //! system calls. The utility calls are known for 同級生 and in part for the
 //! others.
 
+mod dk4;
 mod windows;
 
 use super::{doukyuusei, pages, shared};
@@ -58,6 +59,7 @@ const BAR: Rect = rect(0, 0, 640, 32);
 
 #[derive(Default)]
 pub(crate) struct Remakes {
+    dk4: dk4::State,
     /// Entries of the choices, in groups: code and number.
     groups: Vec<Vec<(usize, usize, u32)>>,
     group: usize,
@@ -244,6 +246,11 @@ pub(crate) async fn system(e: &mut Engine, no: u32, p: &Params) -> R<bool> {
             2 => e.start_fade(MUSIC, SILENT, p.or(1, 10).saturating_mul(50), true),
             _ => return Ok(false),
         },
+        7 if e.game() == Game::DragonKnight4 => return Ok(dk4::voice(e, p)),
+        23 if e.game() == Game::DragonKnight4 => return dk4::movie(e, p).await,
+        24 if e.game() == Game::DragonKnight4 => return dk4::records(e, p),
+        31 if e.game() == Game::DragonKnight4 => return dk4::scene(e, p).await,
+        32 if e.game() == Game::DragonKnight4 => return dk4::fade(e, p).await,
         6 | 7 => return Ok(sound(e, no, p)),
         8 => return data(e, p).await,
         9 => {
@@ -696,6 +703,12 @@ pub(crate) async fn util(e: &mut Engine, no: u32, p: &Params) -> R<bool> {
             _ => return Ok(false),
         },
         Game::DragonKnight4 => match no {
+            10 => return dk4::message(e, p).await,
+            11 => dk4::command(e, p),
+            26 => return dk4::loading(e, p).await,
+            // 0x42ec40 falls through the extension dispatcher for 41.
+            41 => {}
+            31 => return dk4::title(e, p).await,
             2 => {
                 for i in p.u(1)..=p.u(2).min(e.p.layout.flag_count - 1) {
                     e.m.set_flag(i, p.n(3) as u8);
@@ -706,8 +719,15 @@ pub(crate) async fn util(e: &mut Engine, no: u32, p: &Params) -> R<bool> {
                     shared::picture_at(e, name, None);
                 }
             }
-            200..=205 => cross(e, 32).await?,
-            // The battles are played by the program itself.
+            21 => return dk4::notice::joined(e, p).await,
+            204 => return dk4::notice::item(e, p).await,
+            205 => return dk4::notice::recruit(e, p).await,
+            23 => return dk4::world::battle::banner(e, p),
+            202 => return dk4::town(e, p),
+            203 => return dk4::inset(e, p).await,
+            400 => return dk4::world::cinematic(e, p).await,
+            10000 => return dk4::world::battle::dispatch(e, p).await,
+            11000 => return dk4::world::dispatch(e, p).await,
             _ => return Ok(false),
         },
         _ => match no {

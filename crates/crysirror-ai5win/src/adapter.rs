@@ -94,6 +94,11 @@ impl adapter::Title for Config {
         let encoding = self.text()?;
         let folder = Assets::open(launch.storage.clone(), &self.root, encoding)?;
         let (found, files) = services::open(folder.clone(), self.game()?)?;
+        ensure!(
+            self.title.as_deref() != Some("nanpa2")
+                || found.program.as_deref() == Some("nanpa2.exe"),
+            "nanpa2 requires loose AI5 data"
+        );
         let options = title::options(&found, &files, encoding, launch.seed);
         let saves = Saves {
             folder: ENGINE_ID,

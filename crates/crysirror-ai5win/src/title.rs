@@ -14,7 +14,8 @@ use crate::ini::Ini;
 use crate::profile::{Game, Media, Profile};
 
 /// Games by their short names.
-pub const TITLES: [(&str, Game); 37] = [
+pub const TITLES: [(&str, Game); 38] = [
+    ("words-worth", Game::WordsWorth),
     ("yuno", Game::Yuno),
     ("yuno-eng", Game::YunoEnglish),
     ("shangrlia", Game::Shangrlia),
@@ -55,6 +56,9 @@ pub const TITLES: [(&str, Game); 37] = [
 ];
 
 pub fn by_id(id: &str) -> Option<Game> {
+    if id == "nanpa2" {
+        return Some(Game::Doukyuusei2);
+    }
     TITLES.iter().find(|t| t.0 == id).map(|t| t.1)
 }
 pub fn id(game: Game) -> &'static str {
@@ -532,6 +536,33 @@ fn has_scripts(files: &Files) -> bool {
 /// Find the game of a folder. `chosen` is a title that the user named.
 pub fn find(folder: &Rc<dyn Folder>, codecs: &dyn Codecs, chosen: Option<Game>) -> Option<Found> {
     let names = folder.names();
+    if chosen == Some(Game::WordsWorth)
+        || (chosen.is_none()
+            && names.iter().any(|n| n.eq_ignore_ascii_case("AI6WIN.INI"))
+            && crate::ai6::settings(folder.as_ref()).is_some())
+    {
+        return crate::ai6::identify(folder.as_ref());
+    }
+    if names.iter().any(|n| n.eq_ignore_ascii_case("nanpa2.exe"))
+        && chosen.is_none_or(|g| g == Game::Doukyuusei2)
+        && crate::nanpa::matches(folder.as_ref())
+    {
+        let game = Game::Doukyuusei2;
+        let mut profile = games::profile(game);
+        profile.view = (640, 400);
+        profile.shadow = crate::profile::Shadow::None;
+        profile.surfaces = vec![(640, 400), (640, 1800), (640, 400), (640, 400)];
+        return Some(Found {
+            game,
+            profile,
+            name: "Doukyuusei 2".into(),
+            ini: Ini::default(),
+            ini_name: None,
+            program: Some("nanpa2.exe".into()),
+            chinese: false,
+            by: "NANPA2 and loose AI5 scripts",
+        });
+    }
     let ini_name = settings(folder.as_ref(), &names);
     let ini = ini_name
         .as_deref()
@@ -614,7 +645,14 @@ pub fn find(folder: &Rc<dyn Folder>, codecs: &dyn Codecs, chosen: Option<Game>) 
 /// Open the archives as the title packs them.
 pub fn files(folder: Rc<dyn Folder>, found: &Found) -> Files {
     let (game, ini) = (found.game, &found.ini);
+    if game == Game::WordsWorth {
+        return crate::ai6::open(folder, ini);
+    }
     let mut files = Files::open(folder, ini);
+    if found.program.as_deref() == Some("nanpa2.exe") {
+        files.packing = Packing::default();
+        return files;
+    }
     let late = matches!(game, Game::Kisaku | Game::Hagesaku | Game::Kawarazakike);
     let plain = late || game == Game::RefrainBlue;
     let packed = game.is_remake() || matches!(game, Game::Datsuijan2 | Game::Hyakki);
@@ -652,7 +690,12 @@ pub fn options(found: &Found, files: &Files, encoding: Encoding, seed: u32) -> O
         Game::RefrainBlue => "MAIN.MES",
         _ => "START.MES",
     };
-    let named = found.ini.first(&START).map(<[u8]>::to_vec);
+    let named = if found.game == Game::WordsWorth {
+        found.ini.get("SCRIPT", "STARTUP")
+    } else {
+        found.ini.first(&START)
+    }
+    .map(<[u8]>::to_vec);
     let there = |n: &[u8]| files.has_script(n);
     let start = named.filter(|n| there(n)).unwrap_or_else(|| {
         let mut all = std::iter::once(start).chain(STARTS);

@@ -149,6 +149,16 @@ impl Engine {
         }
     }
     pub(crate) fn play_sound(&mut self, c: Channel, sound: Sound, name: String) {
+        self.play_with_repeat(c, sound, name, false);
+    }
+    /// A VM may request looping the whole file even without embedded loop points.
+    pub(crate) fn play_with_repeat(
+        &mut self,
+        c: Channel,
+        sound: Sound,
+        name: String,
+        repeat: bool,
+    ) {
         self.stop_sound(c);
         self.audio.own[c.index()] = Level::default();
         self.audio.names[c.index()] = Some(name);
@@ -160,7 +170,7 @@ impl Engine {
         self.send(SoundCommand::Play(Play {
             voice: c.output(),
             source: SoundSource::Encoded(Arc::clone(&sound.data)),
-            passes: if sound.repeat.is_some() {
+            passes: if repeat || sound.repeat.is_some() {
                 None
             } else {
                 Some(1)

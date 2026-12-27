@@ -33,6 +33,7 @@ pub enum Game {
     Doukyuusei2008,
     Nonomura2008,
     DragonKnight4,
+    WordsWorth,
     Kakyuusei2,
     HanaToHebi,
     Datsuijan3,

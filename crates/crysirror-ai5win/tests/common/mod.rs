@@ -221,6 +221,12 @@ pub fn pack(d: &[u8]) -> Vec<u8> {
 
 struct Data(Vec<u8>);
 impl Source for Data {
+    #[cfg(feature = "runtime")]
+    fn asset(&self) -> Option<Arc<dyn crysirror_core::service::AssetReader>> {
+        Some(Arc::new(crysirror_core::service::MemoryAssetReader(
+            self.0.as_slice().into(),
+        )))
+    }
     fn len(&self) -> u64 {
         self.0.len() as u64
     }
@@ -321,6 +327,9 @@ impl Setup {
         self
     }
     pub fn run(self) -> Host {
+        self.run_with_program("AI5WIN.EXE")
+    }
+    pub fn run_with_program(self, program: &str) -> Host {
         let io = SharedIo::default();
         let ini = Ini::read(&self.ini);
         let mut files = Files::open(Rc::new(self.disk), &ini);
@@ -332,7 +341,7 @@ impl Setup {
             start: b"START.MES".to_vec(),
             resident: None,
             ini,
-            program: Some("AI5WIN.EXE".into()),
+            program: Some(program.into()),
             seed: 7,
         };
         let store = Rc::new(Store(self.saves.clone()));

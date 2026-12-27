@@ -22,6 +22,8 @@ pub struct DirectXClip {
 
 /// One bind mesh and independent animation channels, shared by all takes.
 pub struct DirectXAsset {
+    textures: Vec<Option<String>>,
+    materials: Vec<Option<usize>>,
     rig: Model,
     clips: Vec<DirectXClip>,
 }
@@ -48,20 +50,35 @@ impl DirectXAsset {
     /// Resolve animation targets only after reading all frames. Optional
     /// separate motion must reference joints in the supplied mesh.
     pub fn parse(mesh: &[u8], motion: Option<&[u8]>) -> Result<Self> {
+        Self::load(mesh, motion, false)
+    }
+    /// Read static scenery without resolving animation targets.
+    pub fn bind_mesh(mesh: &[u8]) -> Result<Self> {
+        Self::load(mesh, None, true)
+    }
+    fn load(mesh: &[u8], motion: Option<&[u8]>, bind_only: bool) -> Result<Self> {
         let mut builder = Builder::default();
         let mut clips = Vec::new();
-        document(mesh, &mut builder, &mut clips, false, false)?;
+        document(mesh, &mut builder, &mut clips, false, bind_only)?;
         if let Some(bytes) = motion {
             let count = clips.len();
             document(bytes, &mut builder, &mut clips, true, false)?;
             ensure!(clips.len() > count, "X motion contains no animation sets");
         }
         Ok(Self {
+            textures: std::mem::take(&mut builder.x_textures),
+            materials: std::mem::take(&mut builder.x_materials),
             rig: builder.finish()?,
             clips,
         })
     }
 
+    /// Inline texture reference for a triangle in skin output order.
+    pub fn texture(&self, triangle: usize) -> Option<&str> {
+        self.textures
+            .get((*self.materials.get(triangle)?)?)?
+            .as_deref()
+    }
     pub fn clips(&self) -> &[DirectXClip] {
         &self.clips
     }
@@ -111,7 +128,8 @@ fn document(
         bytes.starts_with(b"xof ") && bytes.len() <= 64 << 20,
         "invalid X document"
     );
-    let tokens = lex(bytes)?;
+    let bytes = expand(bytes)?;
+    let tokens = lex(&bytes)?;
     let mut stream = Stream(&tokens);
     let mut sets = Vec::new();
     let mut rate = None;

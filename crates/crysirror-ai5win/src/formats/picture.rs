@@ -648,6 +648,21 @@ fn undo_differences(raw: &mut [u8], stride: usize, bytes: usize) {
 fn akb(data: &[u8]) -> Option<Picture> {
     let opaque = u32_at(data, 8)? & 0x4000_0000 != 0;
     let (x, y) = (u32_at(data, 16)? as usize, u32_at(data, 20)? as usize);
+    // A header-only AKB with an empty rectangle is a solid canvas.
+    // The background is BGRA, with implicit full alpha for RGB images.
+    if data.len() == 32 && data[16..].iter().all(|&v| v == 0) {
+        let (w, h) = sized(u16_at(data, 4)?.into(), u16_at(data, 6)?.into())?;
+        let bg = u32_at(data, 12)?;
+        let fill = if opaque { bg | 0xff00_0000 } else { bg };
+        return Some(Picture {
+            x: 0,
+            y: 0,
+            w,
+            h,
+            pixels: Pixels::Direct(vec![fill; w * h]),
+            alpha: !opaque,
+        });
+    }
     let (right, bottom) = (u16_at(data, 24)?, u16_at(data, 28)?);
     let (w, h) = sized(
         usize::from(right).checked_sub(x)?,

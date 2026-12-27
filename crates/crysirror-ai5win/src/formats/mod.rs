@@ -4,6 +4,7 @@ pub mod archive;
 mod boxes;
 pub mod film;
 pub mod lzss;
+pub(crate) mod nanpa;
 pub mod picture;
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Option<u16> {

@@ -262,6 +262,12 @@ impl Engine {
     }
     async fn run(&mut self) -> R {
         self.io.borrow_mut().title = Some(self.options.title.clone());
+        if self.game() == Game::WordsWorth {
+            return crate::ai6::run(self).await;
+        }
+        if self.options.program.as_deref() == Some("nanpa2.exe") {
+            return crate::nanpa::run(self).await;
+        }
         loop {
             self.restart = false;
             self.m.clear_low();

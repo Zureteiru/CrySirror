@@ -116,7 +116,18 @@ fn other_engines_are_left_alone() {
     six.extend(name);
     six.extend([1u32, 1, 276].iter().flat_map(|v| v.to_be_bytes()));
     six.push(0);
-    assert!(found(Disk::default().with("AI5WIN.INI", ini).with("MES.ARC", six)).is_none());
+    let disk = Disk::default().with("AI5WIN.INI", ini).with("MES.ARC", six);
+    assert!(!crysirror_ai5win::survey::is_ai6win(&disk));
+    let disk = disk.with(
+        "AI6WIN.INI",
+        b"[Script]\nFile=mes.arc\nStartup=START.MES\n".to_vec(),
+    );
+    assert!(crysirror_ai5win::survey::is_ai6win(&disk));
+    let disk: Rc<dyn Folder> = Rc::new(disk);
+    let mut report = String::new();
+    crysirror_ai5win::survey::files(disk.clone(), None, &mut report).unwrap();
+    assert!(report.contains("AI6WIN resources only"));
+    assert!(title::find(&disk, &Plain, None).is_none());
 }
 
 #[test]

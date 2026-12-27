@@ -13,7 +13,7 @@ use crate::ini::Ini;
 /// to letter case, and may have a folder in front.
 pub trait Folder {
     fn open(&self, name: &str) -> Option<Rc<dyn Source>>;
-    /// Names of the files right in the folder.
+    /// Names in the resource catalog, including DATA/ entries for loose AI5 games.
     fn names(&self) -> Vec<String>;
     /// A text of the game in the encoding that it has.
     fn decode(&self, text: &[u8]) -> String;
@@ -464,7 +464,7 @@ impl Files {
         let name = self.decode(name);
         self.last.borrow_mut().insert(kind, name);
     }
-    fn raw(&self, kind: Kind, name: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn raw(&self, kind: Kind, name: &[u8]) -> Option<Vec<u8>> {
         match self.entry(kind, name) {
             Some((a, e)) => a.read(e),
             None => Some(self.loose(&self.decode(name))?.to_vec()),
@@ -504,6 +504,17 @@ impl Files {
     }
     pub fn private(&self, name: &[u8]) -> Option<Vec<u8>> {
         self.raw(Kind::Private, name)
+    }
+    #[cfg(feature = "runtime")]
+    pub(crate) fn movie_reader(
+        &self,
+        name: &[u8],
+    ) -> Option<Arc<dyn crysirror_core::service::AssetReader>> {
+        if let Some((a, entry)) = self.entry(Kind::Movie, name) {
+            crysirror_resource::subrange(a.file.asset()?, entry.at.into(), entry.size.into()).ok()
+        } else {
+            self.source(&self.decode(name))?.asset()
+        }
     }
     pub fn movie(&self, name: &[u8]) -> Option<Vec<u8>> {
         self.raw(Kind::Movie, name)

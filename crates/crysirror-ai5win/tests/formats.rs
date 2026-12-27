@@ -172,3 +172,15 @@ fn broken_pictures_are_refused() {
         }
     }
 }
+
+#[test]
+fn akb_header_only_fills_the_canvas_and_checks_dimensions() {
+    let mut data = [0u8; 32];
+    data[..8].copy_from_slice(b"AKB \x02\x00\x01\x00");
+    data[12..16].copy_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(direct(&read("solid.akb", &data)), [0x04030201; 2]);
+    data[11] = 0x40;
+    assert_eq!(direct(&read("solid.akb", &data)), [0xff030201; 2]);
+    data[4] = 0;
+    assert!(decode(Kind::Akb, &data, false).is_err());
+}

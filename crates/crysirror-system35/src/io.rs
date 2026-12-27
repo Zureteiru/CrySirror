@@ -326,6 +326,14 @@ pub struct Io {
 
     // Script to host.
     pub frame: Option<Frame>,
+    /// A bounded program stream, consumed by the host on the next step.
+    #[cfg(feature = "runtime")]
+    pub movie: Option<Arc<dyn crysirror_core::service::AssetReader>>,
+    pub movie_playing: bool,
+    /// Inclusive frame interval. A new interval takes effect once timing is known.
+    pub movie_range: Option<[u32; 2]>,
+    pub movie_seek: bool,
+    pub movie_repeat: bool,
     pub title: Option<String>,
     pub sound: VecDeque<SoundCommand>,
     pub glyph_wants: Vec<(FontKey, char)>,

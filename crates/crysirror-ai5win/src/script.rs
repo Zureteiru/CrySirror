@@ -754,7 +754,10 @@ impl Engine {
             }
             SkipLong => {
                 self.wide()?;
-                self.missing(format!("statement {byte:02x}"));
+                // DK4 0x43d920 only advances four bytes past the line marker.
+                if byte != 0x1f || self.game() != Game::DragonKnight4 {
+                    self.missing(format!("statement {byte:02x}"));
+                }
             }
             SkipValue => {
                 self.value()?;
@@ -836,7 +839,15 @@ impl Engine {
     /// A call that is not known answers with zero, so that the game goes on.
     fn finish_call(&mut self, known: bool, what: String, p: &Params) {
         if !known {
-            self.missing(what);
+            let selector = usize::from(what.starts_with("Util "));
+            if self.game() == Game::DragonKnight4
+                && p.len() > selector
+                && p.text(selector).is_none()
+            {
+                self.missing(format!("{what}/{}", p.n(selector)));
+            } else {
+                self.missing(what);
+            }
             if self.p.code != Code::Aiwin {
                 self.answer_word(0);
             }
@@ -846,7 +857,7 @@ impl Engine {
         }
     }
 
-    async fn call_script(&mut self, name: &[u8]) -> R {
+    pub(crate) async fn call_script(&mut self, name: &[u8]) -> R {
         let kept = (self.sc.base, self.sc.ip, self.m.script());
         let own = matches!(self.game(), Game::Yuno | Game::YunoEnglish);
         let procedures = own.then(|| self.sc.procedures.clone());

@@ -38,6 +38,12 @@ fn main() -> Result<()> {
             config.title = rest.get(2).map(|t| (*t).into());
             let (game, encoding) = (config.game()?, config.text()?);
             let mut source = open(folder, encoding)?;
+            if game.is_none() && survey::is_ai6win(source.as_ref()) {
+                let mut out = String::new();
+                survey::files(source, None, &mut out)?;
+                print!("{out}");
+                return Ok(());
+            }
             let mut encoding = encoding;
             if rest.get(1).is_none()
                 && crysirror_ai5win::services::open(source.clone(), game)?

@@ -103,7 +103,7 @@ impl Surface {
             self.px[(y * self.w + x) as usize] = c;
         }
     }
-    fn each(&mut self, r: Rect, mut f: impl FnMut(&mut u32)) {
+    pub(crate) fn each(&mut self, r: Rect, mut f: impl FnMut(&mut u32)) {
         if let Some(r) = r.clip(self.w, self.h) {
             for row in r.rows(self.w) {
                 self.px[row].iter_mut().for_each(&mut f);
@@ -260,6 +260,39 @@ impl Gfx {
         s.w = s.w.min(from.0 - s.x).min(to.0 - x);
         s.h = s.h.min(from.1 - s.y).min(to.1 - y);
         (s.w > 0 && s.h > 0).then_some((s, x, y))
+    }
+
+    /// Replace an overlay with a clipped surface region. Preserve source
+    /// alpha for text, or replace it with a uniform opacity for opaque art.
+    pub(crate) fn place_overlay(
+        &mut self,
+        layer: usize,
+        from: usize,
+        rect: Rect,
+        (x, y): (i32, i32),
+        opacity: Option<u8>,
+    ) {
+        self.dirty = true;
+        let source = &self.surfaces[from];
+        let overlay = &mut self.overlays[layer];
+        overlay.shown = false;
+        let target = &mut overlay.surface;
+        let Some((r, x, y)) = Self::clip((source.w, source.h), (target.w, target.h), rect, x, y)
+        else {
+            return;
+        };
+        target.px.fill(0);
+        let dst = Rect { x, y, ..r };
+        for (a, b) in r.rows(source.w).zip(dst.rows(target.w)) {
+            let row = &mut target.px[b];
+            row.copy_from_slice(&source.px[a]);
+            if let Some(alpha) = opacity {
+                for c in row {
+                    *c = (*c & COLOR) | (u32::from(alpha) << 24);
+                }
+            }
+        }
+        overlay.shown = true;
     }
 
     /// Write each pixel of an area through `f(new, old)`.

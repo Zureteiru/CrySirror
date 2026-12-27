@@ -2296,9 +2296,12 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "crysirror-core",
+ "crysirror-puppet",
  "crysirror-resource",
  "crysirror-runtime",
+ "crysirror-scene",
  "crysirror-system35",
+ "encoding_rs",
  "serde",
 ]
 
@@ -4094,6 +4097,7 @@ dependencies = [
  "crysirror-vfx",
  "glam 0.27.0",
  "lz4_flex",
+ "miniz_oxide 0.8.9",
  "serde",
  "serde_json",
  "unicode-segmentation",

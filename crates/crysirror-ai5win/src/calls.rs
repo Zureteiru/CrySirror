@@ -208,3 +208,46 @@ impl Engine {
         self.load_data(p.s(first), p.n(first + 1));
     }
 }
+
+impl Engine {
+    pub(crate) fn scene_texture(
+        &self,
+        name: &[u8],
+    ) -> R<crysirror_puppet::cpu_snapshot::SnapshotTexture> {
+        let Some(pic) = self.read_picture(name) else {
+            return self.fault(format!("missing texture {}", self.files.decode(name)));
+        };
+        let Pixels::Direct(pixels) = pic.pixels else {
+            return self.fault("indexed 3D texture");
+        };
+        let rgba = pixels
+            .into_iter()
+            .flat_map(|p| {
+                let [a, r, g, b] = p.to_be_bytes();
+                [r, g, b, if pic.alpha { a } else { 255 }]
+            })
+            .collect::<Vec<_>>();
+        Ok(crysirror_puppet::cpu_snapshot::SnapshotTexture {
+            size: [pic.w as u32, pic.h as u32],
+            rgba: rgba.into(),
+        })
+    }
+    pub(crate) fn draw_scene(
+        &mut self,
+        scene: &crysirror_scene::primitive_scene::Scene,
+        size: [u32; 2],
+    ) -> R {
+        let image = scene
+            .render_repeating(size, &|| Ok(()))
+            .map_err(|err| crysirror_system35::Stop::Fault(err.to_string()))?;
+        let screen = self.gfx.surface(0);
+        if screen.w != size[0] as i32 || screen.h != size[1] as i32 {
+            return self.fault("3D target dimensions");
+        }
+        for (p, c) in screen.px.iter_mut().zip(image.rgba.chunks_exact(4)) {
+            *p = u32::from_be_bytes([255, c[0], c[1], c[2]]);
+        }
+        self.gfx.dirty = true;
+        Ok(())
+    }
+}

@@ -1,10 +1,16 @@
 # crysirror-ai5win
 
-Mode: **adopt** (ADR 0102). elf's Windows engines before AI6WIN: AI5WIN from *YU-NO* to *Kakyuusei 2*, and
-AIWIN of *Shuusaku*, *Kisaku* and *Kawarazaki-ke no Ichizoku*. One interpreter reads the scripts of all of
-them; what a title does alone is beside it. The host side is that of `crysirror-system35`.
+Mode: **adopt** (ADR 0102). This crate covers AI5WIN from *YU-NO - The Girl that Chants Love at the Edge of the World* to *Kakyuusei 2*, and
+AIWIN of *Shuusaku*, *Kisaku* and *Kawarazaki-ke no Ichizoku*. The earlier AI5 interpreter for
+*Doukyuusei 2* (Traditional Chinese edition) lives in `src/nanpa/`. The AI6WIN interpreter for *WORDS WORTH* (Windows 10 edition) lives in `src/ai6/`. All four share the host in `crysirror-system35`.
 
 ## Playing
+
+For [Doukyuusei 2](https://vndb.org/v2337) (Traditional Chinese Windows),
+pass the directory containing `nanpa2.exe` and `DATA/START.MES`. The
+`nanpa2` profile reads loose AI5 scripts, Big5 dialogue, compressed GP4
+and ANI resources, MAP and C5 fields, and numbered FLAG saves. Its VM calls the same surface,
+font, input and audio services as the other profiles.
 
 `crysirror play path/to/game` recognises a folder with a script archive `MES.ARC`, or one of its other
 names, that holds scripts of the engine (`crysirror-launch/src/detect/ai5win.rs`). The title comes from the
@@ -41,14 +47,14 @@ change of the picture. *Isaku* also has Space (window), S and L (saves) and Tab 
 Surfaces are kept in memory because scripts copy, compare and read back their pixels, and because a title
 with 256 colours changes its palette under a picture that stays.
 
-In YU-NO, `System 22` manages overlay slots and `Util 101` moves the area
-pointer. The [native call reference](../../docs/native-api/ai5win.md#yu-no-windows-area-pointer)
+In YU-NO - The Girl that Chants Love at the Edge of the World, `System 22` manages overlay slots and `Util 101` moves the area
+pointer. The [native call reference](../../docs/native-api/ai5win.md#windows-area-pointer)
 describes how the game selects a tile from surface 4 when publishing a frame.
 
 The interpreter uses the shared System 3.5 and indexed graphics crates. Its tests
 can run with `--no-default-features`. Framework snapshots are unsupported.
 
-In YU-NO, `Util 100` affects palette loads and fades. `Util 213` lets a host that
+In YU-NO - The Girl that Chants Love at the Edge of the World, `Util 100` affects palette loads and fades. `Util 213` lets a host that
 reports signed pointer coordinates pause the VM over the menu area. The special
 position `(-1, -1)` has no direction and does not trigger a pause.
 
@@ -57,14 +63,15 @@ position `(-1, -1)` has no direction and does not trigger a pause.
 | Feature | State | What is missing |
 |---|---|---|
 | Scripts of the seven kinds of code, saves, flags | done | |
-| Pictures, animations, changes of the picture | done | animations of the two *Ashita no Yukinojou* |
-| Text, backlog, menus | done | in *Kisaku*, *Hagesaku*, *Kawarazaki-ke* and the remakes, pages for choices, names, saves and the backlog are plain ones of ours |
+| Pictures, animations, changes of the picture | done | animations of *Ashita no Yukinojou* and *Masaru: Ashita no Yukinojou 2* |
+| Text, backlog, menus | done | in *Kisaku*, *Hagesaku*, *Kawarazaki-ke no Ichizoku* and the remakes, pages for choices, names, saves and the backlog are plain ones of ours |
 | Music, sounds, voices | done | |
-| Films | the short ones of *Shuusaku* | all others are skipped |
-| Maps and dungeons of *Isaku*, *Doukyuusei*, *Kakyuusei*, *Ai Shimai* | done | |
+| Films | short films in *Shuusaku* and VSD1 program streams in *WORDS WORTH* and *Dragon Knight 4* | other formats |
+| Maps and dungeons of *Isaku*, *Doukyuusei*, *Kakyuusei*, *Ai Shimai ~Futari no Kajitsu~* | done | |
 | *Shuusaku*: rooms, clock, menus | done | the timetable, the list of things, the gallery of scenes |
-| *Dragon Knight 4*: story | done | battles; no source describes them, so the game cannot be finished |
-| *Datsui Jan 2* and *3*: story | done | the game of tiles, the shop and the town |
+| *Dragon Knight 4* | title and difficulty selection, dialogue, 0x10005 towns, scripted walks, stage briefings and party selection | camera paths, character animation, some windows, tactical actions and battle saves |
+| *WORDS WORTH* (Windows 10) | AI6WIN startup, title, movies, dialogue, choices, MP floor events, read markers, FLAG import and CrySirror checkpoints | full original save compatibility, combat and further native calls |
+| *Elf All Stars Datsui Jan 2* and *Elf All Stars Datsui Jan 3*: story | done | the game of tiles, the shop and the town |
 
 A call that is not known is logged once and answers zero. A broken script stops the game with its name and
 place. A missing picture or sound is logged once and left out.
@@ -74,8 +81,8 @@ place. A missing picture or sound is logged once and left out.
 The following title-specific behavior still needs verification:
 
 - the colour tables of *Doukyuusei 2* are looked for in the original program; where they stand is a guess
-- the save call of *Datsui Jan 2* and part of its utility calls
-- titles that no source describes (*Words Worth*, *Tousaku*, the 24-bit *Koihime*) go with the title that is closest
+- the save call of *Elf All Stars Datsui Jan 2* and part of its utility calls
+- titles that no source describes (early Windows editions of *WORDS WORTH*, *Tousaku*, the 24-bit *Koihime*) go with the title that is closest
 
 ## Checking an owned copy
 
@@ -87,6 +94,12 @@ cargo run --release -p crysirror-ai5win --example ai5win_inspect -- extract path
 `report` names the title, lists the archives, decodes every picture, and runs the scripts four times with keys
 pressed by chance. It prints formats, names of failing files, the number of scripts reached and every call that
 was left out, but no text of the game. `extract` writes one entry as it is stored.
+
+For AI6WIN installations such as *WORDS WORTH* (Windows 10 edition), `report`
+checks script and data lengths, decodes AKB layers and reads media signatures.
+The inspection command omits interactive runs. Use `crysirror play` on the
+installation directory for the `words-worth` profile. The player streams
+VSD1 movies from the archive. Click or press Enter to skip playback.
 
 ## Sources
 

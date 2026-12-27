@@ -313,6 +313,7 @@ pub struct Vm<T> {
     aliases: [Option<String>; 2],
     last_buttons: u64,
     last_pointer: (i32, i32),
+    movie: Option<(String, bool)>,
     halted: bool,
     log: Vec<String>,
     error: Option<String>,
@@ -338,6 +339,7 @@ impl<T: Title> Vm<T> {
             aliases: [None, None],
             last_buttons: 0,
             last_pointer: (0, 0),
+            movie: None,
             halted: false,
             log: Vec::new(),
             error: None,
@@ -729,6 +731,64 @@ impl<T: Title> Vm<T> {
         json!({ "ui": ops })
     }
 
+    fn close_movie(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if let Some((_, visible)) = self.movie.take() {
+            let remove = host.media_request(
+                self.client,
+                crysirror_core::service::MediaRequest::Remove { id: 0 },
+            );
+            if visible {
+                self.submit(host, &json!({"layers":[{"op":"remove","id":2}]}))?;
+            }
+            remove?;
+        }
+        Ok(())
+    }
+
+    fn poll_movie(&mut self, host: &mut dyn HostServices, io: &SharedIo) -> Result<()> {
+        use crysirror_core::service::MediaPhase;
+        if let Some((path, shown)) = self.movie.as_mut() {
+            let info = host.media_info(self.client, 0)?;
+            if info.phase == MediaPhase::Failed {
+                bail!("movie decoder failed");
+            }
+            {
+                let mut io = io.borrow_mut();
+                if let Some([start, end]) = io.movie_range.filter(|_| info.frame_ms > 0) {
+                    let from = u64::from(start).saturating_mul(info.frame_ms);
+                    let until = (u64::from(end) + 1).saturating_mul(info.frame_ms);
+                    let finished = info.position_ms >= until || info.phase == MediaPhase::Ended;
+                    if io.movie_seek || (finished && io.movie_repeat) {
+                        io.movie_seek = false;
+                        if info.position_ms.abs_diff(from) >= info.frame_ms || finished {
+                            host.media_request(
+                                self.client,
+                                crysirror_core::service::MediaRequest::Seek {
+                                    id: 0,
+                                    position_ms: from,
+                                },
+                            )?;
+                            return Ok(());
+                        }
+                    } else if finished {
+                        io.movie_playing = false;
+                    }
+                }
+            }
+            match info.phase {
+                MediaPhase::Ended | MediaPhase::Stopped => io.borrow_mut().movie_playing = false,
+                _ if info.published_frames > 0 && !*shown => {
+                    let layer = json!({"id":2,"rect":[0,0,self.size[0],self.size[1]],"order":[1,0],
+                        "paint":{"kind":"image","asset":path}});
+                    *shown = true;
+                    self.submit(host, &json!({"layers":[{"op":"put","layer":layer}]}))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn publish(&mut self, host: &mut dyn HostServices, io: &SharedIo) -> Result<()> {
         let (frame, title, cursor, warp, log) = {
             let mut io = io.borrow_mut();
@@ -756,6 +816,23 @@ impl<T: Title> Vm<T> {
                 "paint": {"kind": "image", "asset": path.relative()},
             });
             self.submit(host, &json!({"layers":[{"op":"put","layer":layer}]}))?;
+        }
+        let movie = io.borrow_mut().movie.take();
+        if self.movie.is_some() && (!io.borrow().movie_playing || movie.is_some()) {
+            self.close_movie(host)?;
+        }
+        if let Some(reader) = movie.filter(|_| io.borrow().movie_playing) {
+            let path = host.media_reader(
+                self.client,
+                0,
+                reader,
+                crysirror_core::service::MediaSourceOptions {
+                    looping: io.borrow().movie_repeat && io.borrow().movie_range.is_none(),
+                    audio: true,
+                    gain: 1.0,
+                },
+            )?;
+            self.movie = Some((path.relative().to_owned(), false));
         }
         if let Some(title) = title {
             self.submit(host, &json!({"ui":[{"op":"set_title","text":title}]}))?;
@@ -804,7 +881,9 @@ impl<T: Title> Vm<T> {
         if let Some((handle, _)) = self.text_input.take() {
             result = result.and(host.release_text_input_session(self.client, handle));
         }
-        Ok(result?)
+        let movie = self.close_movie(host);
+        result?;
+        movie
     }
     fn advance(
         &mut self,
@@ -818,6 +897,7 @@ impl<T: Title> Vm<T> {
         self.text_field(host, &s.io)?;
         self.input(&s.io, input);
         self.hear(host, &s.io)?;
+        self.poll_movie(host, &s.io)?;
         let mut end = s.running.step();
         // Glyphs are made at once, so text needs no step of its own for them.
         while end.is_none() && !s.io.borrow().glyph_wants.is_empty() {

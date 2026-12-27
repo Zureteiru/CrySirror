@@ -18,6 +18,9 @@ use crate::title::{self, Found};
 struct Reader(Arc<dyn AssetReader>, u64);
 
 impl Source for Reader {
+    fn asset(&self) -> Option<Arc<dyn AssetReader>> {
+        Some(self.0.clone())
+    }
     fn len(&self) -> u64 {
         self.1
     }
@@ -41,7 +44,20 @@ impl Assets {
         encoding: Encoding,
     ) -> Result<Rc<dyn Folder>> {
         let root = root.trim_matches('/').to_owned();
-        let names = storage.list(Mount::Asset, &root)?;
+        let mut names = storage.list(Mount::Asset, &root)?;
+        // Include the loose AI5 catalog once, without enumerating speech folders.
+        if names.iter().any(|n| n.eq_ignore_ascii_case("nanpa2.exe"))
+            && let Some(data) = names.iter().find(|n| n.eq_ignore_ascii_case("DATA"))
+        {
+            let dir = if root.is_empty() {
+                data.clone()
+            } else {
+                format!("{root}/{data}")
+            };
+            let mut entries = storage.list(Mount::Asset, &dir)?;
+            entries.sort_by_cached_key(|s| s.to_ascii_uppercase());
+            names.extend(entries.iter().map(|s| format!("DATA/{s}")));
+        }
         Ok(Rc::new(Self {
             storage,
             root,

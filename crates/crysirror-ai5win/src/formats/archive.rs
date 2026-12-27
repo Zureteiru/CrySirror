@@ -13,6 +13,11 @@ use super::{u16_at, u32_at};
 
 /// Reads the archive file.
 pub trait Source {
+    /// Share a range-capable host reader with the media worker.
+    #[cfg(feature = "runtime")]
+    fn asset(&self) -> Option<std::sync::Arc<dyn crysirror_core::service::AssetReader>> {
+        None
+    }
     fn len(&self) -> u64;
     fn is_empty(&self) -> bool {
         self.len() == 0

@@ -1787,7 +1787,17 @@ pub fn system_font_for_locale(locale: Option<&str>) -> Option<PathBuf> {
     let simplified_chinese = locale.is_some_and(|value| {
         value.eq_ignore_ascii_case("zh-CN") || value.eq_ignore_ascii_case("zh-Hans")
     });
-    let preferred: &[&str] = if simplified_chinese && cfg!(target_os = "windows") {
+    let traditional_chinese = locale.is_some_and(|value| {
+        value.eq_ignore_ascii_case("zh-TW") || value.eq_ignore_ascii_case("zh-Hant")
+    });
+    let preferred: &[&str] = if traditional_chinese && cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\msjh.ttc",
+            r"C:\Windows\Fonts\mingliu.ttc",
+        ]
+    } else if traditional_chinese && cfg!(target_os = "macos") {
+        &["/System/Library/Fonts/Hiragino Sans GB.ttc"]
+    } else if simplified_chinese && cfg!(target_os = "windows") {
         &[
             "C:\\Windows\\Fonts\\NotoSansSC-VF.ttf",
             "C:\\Windows\\Fonts\\msyh.ttc",

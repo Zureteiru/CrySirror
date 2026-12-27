@@ -44,21 +44,44 @@ pub(super) fn opener(
 
 pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<Option<Plan>> {
     let Some(found) = services::identify(names, opener(dir, names)) else {
+        if find(names, "AI6WIN.INI").is_some()
+            && crysirror_ai5win::survey::is_ai6win(
+                services::listed(names, opener(dir, names)).as_ref(),
+            )
+        {
+            anyhow::bail!(
+                "Unrecognised AI6WIN edition. Use ai5win_inspect report to check its archives."
+            );
+        }
         return Ok(None);
     };
+    let ai6 = found.game == crysirror_ai5win::profile::Game::WordsWorth;
+    let nanpa = found.program.as_deref() == Some("nanpa2.exe");
     let evidence = [
-        found.ini_name.as_deref().unwrap_or("MES.ARC"),
+        found
+            .ini_name
+            .as_deref()
+            .unwrap_or(if nanpa { "nanpa2.exe" } else { "MES.ARC" }),
         "MES.ARC",
         "MES.DAT",
     ];
     let evidence = evidence.iter().find_map(|n| find(names, n));
     let mut config = json!({});
+    if nanpa {
+        config["title"] = json!("nanpa2");
+    }
     if found.chinese {
         config["encoding"] = json!("gbk");
     }
     let (width, height) = found.profile.view;
     Ok(Some(Plan {
-        engine: "elf AI5WIN",
+        engine: if ai6 {
+            "elf AI6WIN"
+        } else if nanpa {
+            "elf AI5 (NANPA2)"
+        } else {
+            "elf AI5WIN"
+        },
         project: project(name, [width as u32, height as u32], ENGINE_ID, config),
         evidence: evidence
             .map(|path| FileEvidence {
@@ -136,6 +159,28 @@ mod tests {
     #[test]
     fn player_identifies_and_runs_ai5win() -> Result<()> {
         boot_fixture(archive("START.MES"), ENGINE_ID)
+    }
+
+    #[test]
+    fn nanpa2_requires_a_matching_loose_layout() -> Result<()> {
+        let game = tempfile::tempdir()?;
+        let dir = SourcePath::local(game.path());
+        let data = game.path().join("Data");
+        std::fs::create_dir(&data)?;
+        std::fs::write(game.path().join("NANPA2.EXE"), b"MZ")?;
+        std::fs::write(data.join("elf.gp4"), [])?;
+        std::fs::write(data.join("Mouse.dat"), [])?;
+        let names = listing(&dir)?;
+        std::fs::write(data.join("Start.MES"), [0, 0, 0, 0])?;
+        assert!(detect(&dir, &names, "game")?.is_none());
+        std::fs::write(data.join("Start.MES"), [2, 0, 13, 64, 54, 3, 48, 3, 0])?;
+        let plan = detect(&dir, &names, "game")?.unwrap();
+        assert_eq!(plan.project["canvas"], json!([640, 400]));
+        assert_eq!(
+            plan.project["clients"][0]["config"],
+            json!({"title":"nanpa2"})
+        );
+        Ok(())
     }
 
     #[test]
