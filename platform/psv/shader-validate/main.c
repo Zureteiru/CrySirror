@@ -12,7 +12,7 @@
 #include <math.h>
 #define ROOT "ux0:data/crysirror_shader_validation"
 #define W 64
-#define MAX_PROGRAMS 256
+#include "catalog.h"
 unsigned int _newlib_heap_size_user = 128 * 1024 * 1024;
 typedef struct {
     char name[128];
@@ -74,6 +74,8 @@ static int load(void) {
     fclose(index);return 0;
 }
 static const char *paired(const char *name) {
+    for(unsigned i=0;canvas_pairs[i].fragment;i++)
+        if(!strcmp(canvas_pairs[i].fragment,name))return canvas_pairs[i].vertex;
     if(strstr(name,"shared_quad_"))return "shared_quad_vs_main_v";
     if(strstr(name,"shared_wipe_"))return "shared_wipe_vs_main_v";
     if(strstr(name,"shared_puppet_fs_unpremultiply"))return "shared_puppet_vs_full_v";

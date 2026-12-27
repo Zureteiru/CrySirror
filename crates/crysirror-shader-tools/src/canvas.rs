@@ -9,13 +9,24 @@ use std::{
     path::Path,
 };
 
-fn pair(out: &mut Sources, vs: &str, fs: &str, dynamic: bool) -> Result<()> {
+#[derive(Default)]
+struct CanvasSources {
+    stages: Sources,
+    // Keep a matching vertex stage for GXM patcher validation after deduplication.
+    vertex_for_fragment: BTreeMap<String, String>,
+}
+
+fn pair(out: &mut CanvasSources, vs: &str, fs: &str, dynamic: bool) -> Result<()> {
     let program = glsl_program::translate_console(vs, fs)?;
     let program = if dynamic {
         glsl_program::translate_console_variant(vs, fs)?.0
     } else {
         program
     };
+    let key = |s: &str| blake3::hash(s.as_bytes()).to_hex()[..32].to_owned();
+    out.vertex_for_fragment
+        .entry(key(&program.fragment_wgsl))
+        .or_insert_with(|| key(&program.vertex_wgsl));
     for (source, stage, tag) in [
         (program.vertex_wgsl, naga::ShaderStage::Vertex, "vertex"),
         (
@@ -30,13 +41,13 @@ fn pair(out: &mut Sources, vs: &str, fs: &str, dynamic: bool) -> Result<()> {
             anyhow::bail!("expected one Canvas {tag} entry")
         };
         ensure!(ep.stage == stage, "wrong Canvas stage for {tag}");
-        out.add(source, &format!("{tag} {}", ep.name))?;
+        out.stages.add(source, &format!("{tag} {}", ep.name))?;
     }
     Ok(())
 }
 
-fn sources(dirs: &[String]) -> Result<Sources> {
-    let mut out = Sources::default();
+fn sources(dirs: &[String]) -> Result<CanvasSources> {
+    let mut out = CanvasSources::default();
     for (name, vs, fs) in kzgpu::PROGRAMS {
         pair(&mut out, vs, fs, false).with_context(|| format!("kzgpu {name}"))?;
     }
@@ -85,7 +96,7 @@ pub fn capture(args: Vec<String>) -> Result<()> {
     let (dir, dirs) = args
         .split_first()
         .context("usage: canvas-glsl CAPTURE [GLSL_DIR ...]")?;
-    let mut stages = sources(dirs)?;
+    let mut stages = sources(dirs)?.stages;
     // Include transition variants that short captures may never exercise.
     stages.add(
         crysirror_shaders::wgsl::COMPOSITE.into(),
@@ -127,7 +138,8 @@ pub fn capture(args: Vec<String>) -> Result<()> {
 
 pub fn vita(out: &Path, dirs: &[String]) -> Result<Vec<serde_json::Value>> {
     let mut exports = Vec::new();
-    for (hash, (source, entries)) in sources(dirs)?.0 {
+    let canvas = sources(dirs)?;
+    for (hash, (source, entries)) in canvas.stages.0 {
         for line in entries.lines().collect::<BTreeSet<_>>() {
             let (tag, name) = line.split_once(' ').context("Canvas stage name")?;
             let stage = match tag {
@@ -135,13 +147,15 @@ pub fn vita(out: &Path, dirs: &[String]) -> Result<Vec<serde_json::Value>> {
                 "fragment" => naga::ShaderStage::Fragment,
                 _ => anyhow::bail!("unexpected Canvas stage {tag}"),
             };
-            exports.extend(super::psv::export(
-                out,
-                &format!("canvas_{hash}"),
-                &source,
-                name,
-                stage,
-            )?);
+            let mut programs =
+                super::psv::export(out, &format!("canvas_{hash}"), &source, name, stage)?;
+            if stage == naga::ShaderStage::Fragment {
+                let vertex = &canvas.vertex_for_fragment[&hash];
+                for program in &mut programs {
+                    program["validation_vertex_module"] = format!("canvas_{vertex}").into();
+                }
+            }
+            exports.extend(programs);
         }
     }
     Ok(exports)
@@ -177,6 +191,38 @@ mod tests {
         assert_eq!(manifest["native_compiled"], false);
         let entries = manifest["entries"].as_array().unwrap();
         assert!(entries.iter().all(|e| e.get("gxp").is_none()));
+        for e in entries.iter().filter(|e| {
+            e["module"].as_str().is_some_and(|m| {
+                m.starts_with("canvas_") && m != "canvas_composite" && e["stage"] == "fragment"
+            })
+        }) {
+            let vertex = e["validation_vertex_module"].as_str().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|v| v["module"] == vertex && v["stage"] == "vertex")
+            );
+        }
+        let wipe = blake3::hash(crysirror_shaders::wgsl::WIPE.as_bytes()).to_hex();
+        for kind in [1001, 1002] {
+            let matches = entries.iter().filter(|e| {
+                e["module"] == "wipe"
+                    && e["entry"] == "fs_main"
+                    && e["wipe_variant"] == kind
+                    && e["wgsl_blake3"] == wipe.as_str()
+            });
+            assert_eq!(matches.count(), 1);
+        }
+        let composite = blake3::hash(crysirror_shaders::wgsl::COMPOSITE.as_bytes()).to_hex();
+        for entry in ["vs_main", "fs_main"] {
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|e| e["entry"] == entry && e["wgsl_blake3"] == composite.as_str())
+                    .count(),
+                1
+            );
+        }
         assert_eq!(
             files.lines().count(),
             entries.iter().filter(|e| e.get("file").is_some()).count()
@@ -201,7 +247,7 @@ mod tests {
     #[test]
     fn canvas_has_exactly_one_entry_per_module() {
         let modules = super::sources(&[]).unwrap();
-        for (hash, (source, entries)) in modules.0 {
+        for (hash, (source, entries)) in modules.stages.0 {
             assert_eq!(hash, &blake3::hash(source.as_bytes()).to_hex()[..32]);
             assert_eq!(entries.lines().collect::<super::BTreeSet<_>>().len(), 1);
         }
@@ -244,7 +290,7 @@ pub fn vita_catalog(args: Vec<String>) -> Result<()> {
     entries.retain(|e| {
         !e["module"]
             .as_str()
-            .is_some_and(|m| m.starts_with("canvas_"))
+            .is_some_and(|m| m.starts_with("canvas_") || m == "wipe")
     });
     for entry in entries.iter_mut().filter(|e| e["status"] == "gxp_compiled") {
         let file = entry["file"]
@@ -265,6 +311,36 @@ pub fn vita_catalog(args: Vec<String>) -> Result<()> {
         entry["status"] = json!("native_source_uncompiled");
     }
     entries.extend(vita(out, dirs)?);
+    // Refresh the full wipe family together, including any newly added selectors.
+    let wipe = crysirror_shaders::wgsl::WIPE;
+    // canvas-glsl also captures the current transition module. A pinned
+    // catalogue may only have an older WGSL revision. Retain its programs
+    // and compile missing stages under the replaceable Canvas namespace.
+    let source = crysirror_shaders::wgsl::COMPOSITE;
+    let hash = blake3::hash(source.as_bytes()).to_hex();
+    for (entry, stage) in [
+        ("vs_main", naga::ShaderStage::Vertex),
+        ("fs_main", naga::ShaderStage::Fragment),
+    ] {
+        entries.extend(super::psv::export(out, "wipe", wipe, entry, stage)?);
+        if !entries
+            .iter()
+            .any(|e| e["entry"] == entry && e["wgsl_blake3"] == hash.as_str())
+        {
+            entries.extend(super::psv::export(
+                out,
+                "canvas_composite",
+                source,
+                entry,
+                stage,
+            )?);
+        }
+    }
+    let wipe_file = manifest["source_files"]
+        .as_array_mut()
+        .and_then(|files| files.iter_mut().find(|file| file["name"] == "wipe.wgsl"))
+        .context("missing wipe source metadata")?;
+    wipe_file["blake3"] = json!(blake3::hash(wipe.as_bytes()).to_hex().as_str());
     let root = manifest.as_object_mut().context("Vita catalogue")?;
     root.remove("compiler_module_sha256");
     root.remove("native_program_count");

@@ -711,6 +711,11 @@ fn cg_source(
     // Cg has float/half/fixed min/max overloads, which make integer-vector
     // calls ambiguous. Keep these operations in the original integer domain.
     let mut integer_helpers = String::new();
+    // The scroll transition projects its size and position onto an int2
+    // axis. SceShaccCg has only floating-point dot overloads.
+    if Regex::new(r"\bint\s+\w+\s*=\s*dot\(")?.is_match(&text) {
+        integer_helpers.push_str("int dot(int2 a,int2 b){return a.x*b.x+a.y*b.y;}\n");
+    }
     for suffix in ["", "2", "3", "4"] {
         let t = format!("int{suffix}");
         integer_helpers.push_str(&format!("{t} min({t} a,{t} b){{return a<b?a:b;}}\n{t} max({t} a,{t} b){{return a>b?a:b;}}\n{t} clamp({t} a,{t} lo,{t} hi){{return min(max(a,lo),hi);}}\n"));

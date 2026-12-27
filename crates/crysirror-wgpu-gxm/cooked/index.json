@@ -7829,6 +7829,2720 @@
         "textures": [],
         "uniforms": []
       }
+    ],
+    "0bd55cd8dc5a2a8498848125ba02f856": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "u_dir",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "u_radius",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "u_weights",
+                  "offset": 96,
+                  "vectors": 129
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_0bd55cd8dc5a2a8498848125ba02f856_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "18b3b35b0c1137d82470138040689fb9": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_18b3b35b0c1137d82470138040689fb9_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "281da9268193e0ff77eb2c3e18560427": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_threshold",
+                  "offset": 72,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_281da9268193e0ff77eb2c3e18560427_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "32bb7dab2e1513ef6bf57bdab23e3965": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "u_count",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "u_ops",
+                  "offset": 80,
+                  "vectors": 32
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "u_params",
+                  "offset": 592,
+                  "vectors": 32
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "u_seed",
+                  "offset": 1104,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "u_res",
+                  "offset": 1112,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_32bb7dab2e1513ef6bf57bdab23e3965_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "345bdfcaa68b02828f94bb53c1a9e3ad": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "crs_canvas_literal_0_",
+                  "offset": 0,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "crs_canvas_literal_1_",
+                  "offset": 16,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_345bdfcaa68b02828f94bb53c1a9e3ad_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "489a32d4a421a8da0f8da4904479f13f": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 72,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_489a32d4a421a8da0f8da4904479f13f_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "49e654af2b2fa3130e99388ce173a51b": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_phase",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 76,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_49e654af2b2fa3130e99388ce173a51b_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "4f93349ed7a0e938d2697df143240f80": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 72,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_4f93349ed7a0e938d2697df143240f80_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "56a6b991faf6e5a1479b570fe9c54a94": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_phase",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_vague",
+                  "offset": 76,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 80,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_56a6b991faf6e5a1479b570fe9c54a94_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_crs_t_s_tex1_",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_crs_t_s_tex2_",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ],
+          [
+            1,
+            1,
+            2,
+            1,
+            3
+          ],
+          [
+            2,
+            1,
+            4,
+            1,
+            5
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "5f711f22889dfd3757b6a4163aaf5d37": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_5f711f22889dfd3757b6a4163aaf5d37_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "696c262fd146d571a2a746f055c5f89a": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [],
+          "variants": [
+            {
+              "blocks": [],
+              "distortion": null,
+              "program": "shared_canvas_696c262fd146d571a2a746f055c5f89a_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_crs_t_s_tex1_",
+                  "slot": 1,
+                  "unit": 1
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ],
+          [
+            1,
+            1,
+            2,
+            1,
+            3
+          ]
+        ],
+        "uniforms": []
+      }
+    ],
+    "709d6a14381a9d2dd2da38ab1380bcbd": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_alphaMulAdd",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_threshold",
+                  "offset": 96,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_709d6a14381a9d2dd2da38ab1380bcbd_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "90ea905379c2f18f1fa13d3cf26d978b": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_filterColor",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modes",
+                  "offset": 96,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_screenColor",
+                  "offset": 112,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_90ea905379c2f18f1fa13d3cf26d978b_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "a9b7802b4e17bb067d89383e56e205b7": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_phase",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_vague",
+                  "offset": 76,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 80,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_a9b7802b4e17bb067d89383e56e205b7_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "aca0bf1e4bdaaa203e1b431fde1e47a0": [
+      {
+        "entry": "fs_main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a",
+                  "offset": 0,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "rect",
+                  "offset": 16,
+                  "vectors": 1
+                }
+              ],
+              "name": "params",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_composite_fs_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_before",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_after",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_rule",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            0,
+            0,
+            4294967295,
+            0
+          ],
+          [
+            1,
+            0,
+            1,
+            4294967295,
+            0
+          ],
+          [
+            2,
+            0,
+            3,
+            4294967295,
+            0
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            2,
+            0
+          ]
+        ]
+      },
+      {
+        "entry": "vs_main",
+        "gxm": {
+          "blocks": [],
+          "variants": [
+            {
+              "blocks": [],
+              "distortion": null,
+              "program": "shared_canvas_composite_vs_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": []
+      }
+    ],
+    "b1b0d520528114fbaba3e07b8424b4c3": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_threshold",
+                  "offset": 72,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_b1b0d520528114fbaba3e07b8424b4c3_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "bc53d623fe57aeb9110e3f3a4929efaf": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_phase",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 76,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_bc53d623fe57aeb9110e3f3a4929efaf_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_crs_t_s_tex1_",
+                  "slot": 1,
+                  "unit": 1
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ],
+          [
+            1,
+            1,
+            2,
+            1,
+            3
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "bd9167f369b69497d589b6d5e3b3a8e5": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_res",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_maskRect",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_maskUV",
+                  "offset": 96,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_useMask",
+                  "offset": 104,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 108,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_bd9167f369b69497d589b6d5e3b3a8e5_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "bdb5b14cf856512130c6479e5b2f73ec": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "crs_canvas_literal_0_",
+                  "offset": 0,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "crs_canvas_literal_1_",
+                  "offset": 16,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_bdb5b14cf856512130c6479e5b2f73ec_main_f",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "c1ddaca0b77253c7151d903461e742c1": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [],
+          "variants": [
+            {
+              "blocks": [],
+              "distortion": null,
+              "program": "shared_canvas_c1ddaca0b77253c7151d903461e742c1_main_f",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [],
+        "uniforms": []
+      }
+    ],
+    "c43f10759877424459ccc2b3aaf33871": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_alphaMulAdd",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_threshold",
+                  "offset": 96,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_c43f10759877424459ccc2b3aaf33871_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "d0887d28db7b0872decce771bee9b002": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "u_count",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "u_ops",
+                  "offset": 80,
+                  "vectors": 32
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "u_params",
+                  "offset": 592,
+                  "vectors": 32
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "u_seed",
+                  "offset": 1104,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "u_res",
+                  "offset": 1112,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_d0887d28db7b0872decce771bee9b002_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "d0df2f56b6c29ed9e5aacf5d7c15804b": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "u_dir",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "u_radius",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "u_weights",
+                  "offset": 96,
+                  "vectors": 129
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_d0df2f56b6c29ed9e5aacf5d7c15804b_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "d11bb8103d8407f72a5ea68ce43783ad": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_filterColor",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modes",
+                  "offset": 96,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_screenColor",
+                  "offset": 112,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_d11bb8103d8407f72a5ea68ce43783ad_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    ],
+    "d636ba1e5f4db101def2b4020ce648cc": [
+      {
+        "entry": "fs_main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "kind": "f32",
+                  "name": "kind_progress",
+                  "offset": 0
+                },
+                {
+                  "components": 4,
+                  "kind": "f32",
+                  "name": "option0",
+                  "offset": 16
+                },
+                {
+                  "components": 4,
+                  "kind": "f32",
+                  "name": "option1",
+                  "offset": 32
+                },
+                {
+                  "components": 4,
+                  "kind": "f32",
+                  "name": "option2",
+                  "offset": 48
+                },
+                {
+                  "components": 4,
+                  "kind": "f32",
+                  "name": "option3",
+                  "offset": 64
+                }
+              ],
+              "name": "wipe",
+              "slot": 0,
+              "storage": false
+            },
+            {
+              "members": [],
+              "name": "cg_loop_limits",
+              "slot": 1,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_kdefault_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": -1
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k0_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 1
+                }
+              ],
+              "wipe": 0
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k1_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 1
+                }
+              ],
+              "wipe": 1
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k2_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 1
+                }
+              ],
+              "wipe": 2
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k50_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 50
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k200_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 200
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k210_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 210
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k211_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 211
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k212_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 212
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k213_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 213
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k214_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 214
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k215_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 215
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k220_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 220
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k221_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 221
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k230_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 230
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k231_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 231
+            },
+            {
+              "blocks": [
+                0,
+                1
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k240_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 240
+            },
+            {
+              "blocks": [
+                0,
+                1
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k241_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 241
+            },
+            {
+              "blocks": [
+                0,
+                1
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k242_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 242
+            },
+            {
+              "blocks": [
+                0,
+                1
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k243_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 243
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k900_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                },
+                {
+                  "dimensions": "cg_size_mask_tex",
+                  "slot": 3,
+                  "unit": 3
+                }
+              ],
+              "wipe": 900
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k901_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                },
+                {
+                  "dimensions": "cg_size_mask_tex",
+                  "slot": 3,
+                  "unit": 3
+                }
+              ],
+              "wipe": 901
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k910_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 910
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k911_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 911
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k912_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 912
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k1001_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                },
+                {
+                  "dimensions": "cg_size_mask_tex",
+                  "slot": 3,
+                  "unit": 3
+                }
+              ],
+              "wipe": 1001
+            },
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_wipe_fs_main_k1002_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_under_tex",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_current_tex",
+                  "slot": 1,
+                  "unit": 1
+                },
+                {
+                  "dimensions": "cg_size_next_tex",
+                  "slot": 2,
+                  "unit": 2
+                }
+              ],
+              "wipe": 1002
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          [
+            1,
+            0,
+            2,
+            0,
+            3
+          ],
+          [
+            2,
+            0,
+            4,
+            0,
+            5
+          ],
+          [
+            3,
+            0,
+            6,
+            0,
+            7
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            8,
+            0
+          ],
+          [
+            3,
+            0,
+            1
+          ]
+        ]
+      },
+      {
+        "entry": "vs_main",
+        "gxm": {
+          "blocks": [],
+          "variants": [
+            {
+              "blocks": [],
+              "distortion": null,
+              "program": "shared_wipe_vs_main_v",
+              "sampling": null,
+              "textures": [],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "vertex",
+        "storage": [],
+        "textures": [],
+        "uniforms": []
+      }
+    ],
+    "eef4b9b24eb780d46a5a0866a2b020c4": [
+      {
+        "entry": "main",
+        "gxm": {
+          "blocks": [
+            {
+              "members": [
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_modelMat4_",
+                  "offset": 0,
+                  "vectors": 4
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_size",
+                  "offset": 64,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_res",
+                  "offset": 72,
+                  "vectors": 1
+                },
+                {
+                  "components": 4,
+                  "float": true,
+                  "name": "a_maskRect",
+                  "offset": 80,
+                  "vectors": 1
+                },
+                {
+                  "components": 2,
+                  "float": true,
+                  "name": "a_maskUV",
+                  "offset": 96,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_useMask",
+                  "offset": 104,
+                  "vectors": 1
+                },
+                {
+                  "components": 1,
+                  "float": true,
+                  "name": "a_opacity",
+                  "offset": 108,
+                  "vectors": 1
+                }
+              ],
+              "name": "global",
+              "slot": 0,
+              "storage": false
+            }
+          ],
+          "variants": [
+            {
+              "blocks": [
+                0
+              ],
+              "distortion": null,
+              "program": "shared_canvas_eef4b9b24eb780d46a5a0866a2b020c4_main_f",
+              "sampling": null,
+              "textures": [
+                {
+                  "dimensions": "cg_size_crs_t_s_tex0_",
+                  "slot": 0,
+                  "unit": 0
+                },
+                {
+                  "dimensions": "cg_size_crs_t_s_tex1_",
+                  "slot": 1,
+                  "unit": 1
+                }
+              ],
+              "wipe": null
+            }
+          ]
+        },
+        "images": [],
+        "stage": "fragment",
+        "storage": [],
+        "textures": [
+          [
+            0,
+            1,
+            0,
+            1,
+            1
+          ],
+          [
+            1,
+            1,
+            2,
+            1,
+            3
+          ]
+        ],
+        "uniforms": [
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
     ]
   }
 }

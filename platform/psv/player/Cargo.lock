@@ -2499,6 +2499,7 @@ dependencies = [
  "crysirror-core",
  "crysirror-runtime",
  "crysirror-scene",
+ "crysirror-tasks",
  "encoding_rs",
  "log",
  "serde",
