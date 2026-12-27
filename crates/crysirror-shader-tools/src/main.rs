@@ -9,6 +9,7 @@ mod programs;
 mod cook;
 mod cook_vita;
 mod psv;
+mod psv_effects;
 
 fn main()->Result<()> {
  if std::env::args().nth(1).as_deref()==Some("psv-canvas") {return canvas::vita_catalog(std::env::args().skip(2).collect());}
@@ -45,8 +46,15 @@ fn main()->Result<()> {
    let name=format!("{}-{}",unit.name,ep.name);
    if unit.hardware_rt {entries.push(json!({"name":name,"module":unit.name,"entry":ep.name,"stage":format!("{:?}",ep.stage),"status":"requires_hardware_ray_queries","reduced_profile":"ray_lite","equivalent_replacement":false}));continue;}
    if target=="psv" {
-    if psv::is_shared_2d(&unit.name) {
-     entries.extend(psv::export(&out,&unit.name,&unit.source,&ep.name,ep.stage)?);
+    if psv::is_shared(&unit.name,&ep.name) {
+     match psv::export(&out,&unit.name,&unit.source,&ep.name,ep.stage) {
+      Ok(items)=>entries.extend(items),
+      Err(err)=>errors.push(format!("{name}: {err:#}")),
+     }
+     continue;
+    }
+    if unit.name=="sun_shadow_mask" && crysirror_shaders::wgsl::PBR.contains(&format!("fn {}(",ep.name)) {
+     entries.push(json!({"name":name,"module":unit.name,"entry":ep.name,"stage":format!("{:?}",ep.stage),"status":"shared_alias","psv":"pbr"}));
      continue;
     }
     let (status,detail)=psv_route(&unit.name,&ep.name);
@@ -131,9 +139,7 @@ fn export_switch(out:&Path,name:&str,input:&naga::Module)->Result<Value> {
 fn psv_route(module:&str,entry:&str)->(&'static str,&'static str) {
  match (module,entry) {
   (_,"vs_main") if matches!(module,"ssao"|"taa"|"ssr"|"brdf"|"prefilter"|"tonemap"|"bloom"|"copy_hdr"|"exposure"|"probe")=>("tier_program","lite_fullscreen_v.cg"),
-  ("pbr","vs_main")=>("tier_program","lite_mesh_v.cg"),
-  ("pbr","vs_skinned")=>("tier_program","lite_skinned_v.cg"),
-  ("pbr","fs_main")=>("tier_program","lite_mesh_f.cg"),
+  ("nd_spatial_bloom","cs_nd_bloom_horizontal"|"cs_nd_bloom_vertical")=>("tier_cpu","GXM packed spatial bloom"),
   ("shadow","vs_main")=>("tier_program","lite_shadow_v.cg"),
   ("shadow","vs_skinned")=>("tier_program","lite_shadow_skinned_v.cg"),
   ("shadow","fs_main")=>("tier_program","lite_shadow_f.cg"),
@@ -163,9 +169,6 @@ fn psv_route(module:&str,entry:&str)->(&'static str,&'static str) {
   ("ray_lite",_)=>("tier_program","ray_lite_v.cg / ray_lite_f.cg (the same ABI v1 profile, hand-written native programs)"),
   ("rt_geometry"|"rt_denoise"|"rt_alpha_bake",_)=>("tier_substituted","hardware ray-tracing support pass; no RT path on this tier"),
   ("gi_project",_)=>("tier_cpu","crysirror_render_tier::derived::project_probe + sample_volume (no visibility moments)"),
-  ("vfx_render","vs_sprite")=>("tier_program","lite_vfx_sprite_v.cg (CPU-expanded corners)"),
-  ("vfx_render","vs_mesh")=>("tier_program","lite_vfx_mesh_v.cg (GXM instance streams)"),
-  ("vfx_render","vs_ribbon")=>("tier_program","lite_vfx_ribbon_v.cg"),
   ("vfx_render","fs_alpha")=>("tier_program","lite_vfx_alpha_f.cg (no soft-particle depth fade)"),
   ("vfx_render","fs_premultiplied")=>("tier_program","lite_vfx_premultiplied_f.cg (no soft-particle depth fade)"),
   ("vfx_render","fs_additive")=>("tier_program","lite_vfx_additive_f.cg (no soft-particle depth fade)"),
