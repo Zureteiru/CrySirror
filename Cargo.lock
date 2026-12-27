@@ -5370,7 +5370,7 @@ dependencies = [
 [[package]]
 name = "eluna_rs"
 version = "0.1.1"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "flate2",
  "lz4_flex",
@@ -6164,7 +6164,7 @@ dependencies = [
 [[package]]
 name = "game-network"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "anyhow",
  "percent-encoding",
@@ -6174,7 +6174,7 @@ dependencies = [
 [[package]]
 name = "game-network"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/softpal-rs#e243b212c230da0264e307d1cc98eb8a878e1cc6"
+source = "git+https://github.com/xmoezzz/softpal-rs#9abcfe426e548eb4805082537004672d134f421e"
 dependencies = [
  "anyhow",
  "percent-encoding",
@@ -7754,7 +7754,7 @@ dependencies = [
 [[package]]
 name = "kira"
 version = "0.12.1"
-source = "git+https://github.com/xmoezzz/softpal-rs#e243b212c230da0264e307d1cc98eb8a878e1cc6"
+source = "git+https://github.com/xmoezzz/softpal-rs#9abcfe426e548eb4805082537004672d134f421e"
 dependencies = [
  "atomic-arena",
  "glam 0.33.12",
@@ -8403,7 +8403,7 @@ dependencies = [
 [[package]]
 name = "na_mpeg2_decoder"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -8417,7 +8417,7 @@ dependencies = [
 [[package]]
 name = "na_mpeg2_decoder"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/softpal-rs#e243b212c230da0264e307d1cc98eb8a878e1cc6"
+source = "git+https://github.com/xmoezzz/softpal-rs#9abcfe426e548eb4805082537004672d134f421e"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -9892,7 +9892,7 @@ dependencies = [
 [[package]]
 name = "pal-asset"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/softpal-rs#e243b212c230da0264e307d1cc98eb8a878e1cc6"
+source = "git+https://github.com/xmoezzz/softpal-rs#9abcfe426e548eb4805082537004672d134f421e"
 dependencies = [
  "encoding_rs",
  "game-network 0.1.0 (git+https://github.com/xmoezzz/softpal-rs)",
@@ -9903,12 +9903,12 @@ dependencies = [
 [[package]]
 name = "pal-script"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/softpal-rs#e243b212c230da0264e307d1cc98eb8a878e1cc6"
+source = "git+https://github.com/xmoezzz/softpal-rs#9abcfe426e548eb4805082537004672d134f421e"
 
 [[package]]
 name = "pal-vm"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/softpal-rs#e243b212c230da0264e307d1cc98eb8a878e1cc6"
+source = "git+https://github.com/xmoezzz/softpal-rs#9abcfe426e548eb4805082537004672d134f421e"
 dependencies = [
  "ab_glyph",
  "android_logger 0.15.1",
@@ -12496,7 +12496,7 @@ dependencies = [
 [[package]]
 name = "siglus_assets"
 version = "0.1.1"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "anyhow",
  "encoding_rs",
@@ -12511,7 +12511,7 @@ dependencies = [
 [[package]]
 name = "siglus_key_recovery"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "siglus_assets",
 ]
@@ -12519,7 +12519,7 @@ dependencies = [
 [[package]]
 name = "siglus_omv_decoder"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "anyhow",
  "lewton",
@@ -12530,7 +12530,7 @@ dependencies = [
 [[package]]
 name = "siglus_scene_vm"
 version = "1.1.0"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "ab_glyph",
  "android_logger 0.14.1",
@@ -13639,7 +13639,7 @@ dependencies = [
 [[package]]
 name = "theora-rs"
 version = "0.1.0"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 
 [[package]]
 name = "thin-vec"
@@ -15917,7 +15917,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wmv-decoder"
 version = "0.2.0"
-source = "git+https://github.com/xmoezzz/siglus_rs#22f4a9db05734a9f4bc0c7d3fcc5ba2bffaca5cc"
+source = "git+https://github.com/xmoezzz/siglus_rs#db56ecd667a9db6ad6b7ae225552de617fa9802b"
 dependencies = [
  "byteorder",
  "log",
@@ -15927,7 +15927,7 @@ dependencies = [
 [[package]]
 name = "wmv-decoder"
 version = "0.2.0"
-source = "git+https://github.com/xmoezzz/softpal-rs#e243b212c230da0264e307d1cc98eb8a878e1cc6"
+source = "git+https://github.com/xmoezzz/softpal-rs#9abcfe426e548eb4805082537004672d134f421e"
 dependencies = [
  "byteorder",
  "log",
