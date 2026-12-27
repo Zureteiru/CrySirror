@@ -1,5 +1,5 @@
-use crate::native_xfile::error::{Error, Result};
-use crate::native_xfile::model::{PrimitiveValue, ReferenceTarget, XDataObject, XFile, XObjectElement};
+use super::error::{Error, Result};
+use super::model::{PrimitiveValue, ReferenceTarget, XDataObject, XFile, XObjectElement};
 
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
@@ -1330,9 +1330,9 @@ impl<'a> ScalarCursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_xfile::header::{FloatSize, FormatKind, XFileHeader};
-    use crate::native_xfile::model::{PrimitiveValue, XFile, XObjectElement};
-    use crate::native_xfile::parse_x;
+    use super::super::header::{FloatSize, FormatKind, XFileHeader};
+    use super::super::model::{PrimitiveValue, XFile, XObjectElement};
+    use super::super::parse_x;
 
     fn header() -> XFileHeader {
         XFileHeader {

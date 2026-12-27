@@ -468,6 +468,7 @@ pub enum SyscomFallbackDialogKind {
     ConfigMessage,
     ConfigAuto,
     ConfigFont,
+    ConfigJoypad,
     ConfigOther,
     Notice,
 }
@@ -685,8 +686,7 @@ pub struct SyscomRuntimeState {
     pub sel_save_ids: Vec<[u16; 7]>,
     pub end_save_exists: bool,
     pub last_menu_call: i32,
-    pub system_extra_int_value: i64,
-    pub system_extra_str_value: String,
+    pub last_selection_message: String,
     pub config_int: HashMap<i32, i64>,
     /// Host window requests; transient and separate from original config bytes.
     pub window_config_dirty: u8,
@@ -839,8 +839,7 @@ impl Default for SyscomRuntimeState {
             sel_save_ids: Vec::new(),
             end_save_exists: false,
             last_menu_call: 0,
-            system_extra_int_value: 0,
-            system_extra_str_value: String::new(),
+            last_selection_message: String::new(),
             config_int: HashMap::default(),
             window_config_dirty: 0,
             config_str: HashMap::default(),
@@ -3670,6 +3669,10 @@ impl ObjectButtonState {
         Some(self.group_no as usize)
     }
 
+    pub fn is_selected(&self) -> bool {
+        self.enabled && self.state == 3
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.enabled && self.state == 4
     }
@@ -4702,7 +4705,7 @@ pub struct ObjectRectParam {
     pub right: i64,
     pub bottom: i64,
     /// Packed C++ `C_argb` value: 0xAARRGGBB.
-    pub color_argb: i64,
+    pub color_argb: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -6256,7 +6259,7 @@ pub struct MwndMessagePageState {
     pub msgbtn: Option<(i64, i64, i64, i64)>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MwndSelectionChoice {
     pub text: String,
     pub kind: i64,
@@ -6280,6 +6283,20 @@ impl MwndSelectionChoice {
     }
 }
 
+
+impl Default for MwndSelectionChoice {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            kind: 1,
+            color: -1,
+            pos: (0, 0),
+            size: (0, 0),
+            glyphs: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MwndSelectionState {
     pub choices: Vec<MwndSelectionChoice>,
@@ -6288,7 +6305,9 @@ pub struct MwndSelectionState {
     pub cursor: usize,
     pub cancel_enable: bool,
     pub close_mwnd: bool,
-    /// Script index (zero-based), or -1 for cancellation.
+    /// Pointer capture is transient and is not part of the native save stream.
+    pub pressed_index: Option<usize>,
+    /// Original list index, TNM_GROUP_NOT_DECIDED or TNM_GROUP_CANCELED.
     pub result: i64,
 }
 
@@ -6445,6 +6464,7 @@ pub struct MwndState {
     pub auto_mode_end_moji_cnt: i64,
     pub target_msg_no: i64,
     pub koe_play_flag: bool,
+    pub koe_no_auto_mode_flag: bool,
     pub open_anime_start_time: i64,
     pub close_anime_start_time: i64,
 
@@ -8100,5 +8120,22 @@ mod wipe_stage_tick_tests {
                 .cur_time,
             10
         );
+    }
+}
+
+impl OriginalConfigRuntimeState {
+    // Each swap is its own inverse, so the same mapping applies in both
+    // directions (physical button to action and script index to raw button).
+    pub(crate) fn joypad_index(&self, raw: usize) -> usize {
+        match raw {
+            0 | 1 if self.joypad_swap_ab => raw ^ 1,
+            2 | 3 if self.joypad_swap_xy => raw ^ 1,
+            _ => raw,
+        }
+    }
+
+    pub(crate) fn copy_joypad_from(&mut self, source: &Self) {
+        self.joypad_swap_ab = source.joypad_swap_ab;
+        self.joypad_swap_xy = source.joypad_swap_xy;
     }
 }

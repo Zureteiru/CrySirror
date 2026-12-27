@@ -296,7 +296,7 @@ pub struct TemplateGuidMismatch {
 
 pub fn collect_template_guid_mismatches<'a, I>(templates: I) -> Vec<TemplateGuidMismatch>
 where
-    I: IntoIterator<Item = &'a crate::native_xfile::model::XTemplateDef>,
+    I: IntoIterator<Item = &'a super::model::XTemplateDef>,
 {
     let mut mismatches = Vec::new();
     for template in templates {
@@ -316,7 +316,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_xfile::{Guid, XTemplateDef};
+    use super::super::{Guid, XTemplateDef};
 
     #[test]
     fn official_catalog_is_complete_for_names() {

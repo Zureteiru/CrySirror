@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Complete Siglus runtime with CrySirror-owned host and output devices.
 mod native_assets;
-mod native_xfile;
 mod native_vm;
 mod host_scope;
 mod adapter;

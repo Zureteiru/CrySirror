@@ -2,6 +2,8 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `bgi`
 
+Desktop playback uses the upstream HostRuntime with CrySirror resource and save callbacks. The workspace runtime remains available on other platforms.
+
 ## Game status
 
 No named game has a verified playback result on this page. The catalog below lists releases to check.

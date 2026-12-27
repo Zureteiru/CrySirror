@@ -176,6 +176,8 @@ pub struct MwndMsgRuntime {
     pub glyph_offset: (i32, i32),
     pub waiting: bool,
     pub wait_started_at: Option<Duration>,
+    pub(super) wait_for_voice: bool,
+    pub(super) voice_ended_at: Option<Duration>,
     pub wait_message_len: usize,
     pub reveal_start: Option<Duration>,
     pub visible_chars: usize,
@@ -3179,6 +3181,8 @@ impl UiRuntime {
     pub fn begin_message_reveal_wait(&mut self) {
         self.mwnd.msg.waiting = true;
         self.mwnd.msg.wait_started_at = Some(self.clock);
+        self.mwnd.msg.wait_for_voice = false;
+        self.mwnd.msg.voice_ended_at = None;
         self.mwnd.msg.wait_message_len = self.message_reveal_len();
         self.mwnd.msg.clear_on_wait_end = MessageWaitClearAction::None;
         self.mwnd.key_icon.appear = false;
@@ -3201,6 +3205,8 @@ impl UiRuntime {
     fn begin_wait_message_with_icon_mode(&mut self, icon_mode: i64) {
         self.mwnd.msg.waiting = true;
         self.mwnd.msg.wait_started_at = Some(self.clock);
+        self.mwnd.msg.wait_for_voice = false;
+        self.mwnd.msg.voice_ended_at = None;
         self.mwnd.msg.wait_message_len = self.message_reveal_len();
         self.mwnd.key_icon.appear = true;
         if self.mwnd.key_icon.mode != icon_mode {
@@ -3322,6 +3328,17 @@ impl UiRuntime {
         self.mwnd.name.text.as_deref()
     }
 
+    pub(super) fn update_voice_wait(&mut self, playing: bool) {
+        let msg = &mut self.mwnd.msg;
+        if msg.waiting && msg.wait_for_voice {
+            if playing {
+                msg.voice_ended_at = None;
+            } else {
+                msg.voice_ended_at.get_or_insert(self.clock);
+            }
+        }
+    }
+
     pub fn auto_advance_due(
         &self,
         script: &ScriptRuntimeState,
@@ -3331,6 +3348,15 @@ impl UiRuntime {
             return false;
         }
         let auto_mode = script.auto_mode_flag || syscom.auto_mode.onoff;
+        if self.mwnd.msg.wait_for_voice {
+            let Some(end) = self.mwnd.msg.voice_ended_at else {
+                return false;
+            };
+            let elapsed = self.clock.saturating_sub(end).as_millis();
+            let minimum = super::forms::syscom::configured_auto_waits(syscom).1;
+            return (syscom.original_config.koe_mode == 2 && elapsed > 500)
+                || (auto_mode && elapsed > minimum.max(0) as u128);
+        }
         if !auto_mode {
             return false;
         }

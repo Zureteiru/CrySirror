@@ -1,4 +1,4 @@
-use crate::native_xfile::error::{Error, Result};
+use super::error::{Error, Result};
 use flate2::{Decompress, FlushDecompress, Status};
 
 pub const MSZIP_MAGIC: u16 = 0x4B43;

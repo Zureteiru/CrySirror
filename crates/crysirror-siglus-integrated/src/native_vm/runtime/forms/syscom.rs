@@ -375,10 +375,6 @@ fn config_filter_color_default(ctx: &CommandContext) -> (i64, i64, i64, i64) {
     }
 }
 
-fn local_extra_index(params: &[Value]) -> usize {
-    p_i64(params, 0).clamp(0, 3) as usize
-}
-
 fn local_extra_value_param(params: &[Value]) -> bool {
     let value_idx = if params.len() >= 2 { 1 } else { 0 };
     p_bool(params, value_idx)
@@ -389,60 +385,93 @@ fn local_extra_i64_param(params: &[Value]) -> i64 {
     p_i64(params, value_idx)
 }
 
+pub(crate) fn init_menu_flags(ctx: &mut CommandContext) {
+    let config = ctx.tables.gameexe.as_ref();
+    let st = &mut ctx.globals.syscom;
+    for (key, flag) in [
+        ("READ_SKIP", &mut st.read_skip),
+        ("UNREAD_SKIP", &mut st.unread_skip),
+        ("AUTO_SKIP", &mut st.auto_skip),
+        ("AUTO_MODE", &mut st.auto_mode),
+        ("HIDE_MWND", &mut st.hide_mwnd),
+        ("MSG_BACK", &mut st.msg_back),
+        ("RETURN_TO_SEL", &mut st.return_to_sel),
+        ("CONFIG", &mut st.config_feature),
+        ("MANUAL", &mut st.manual_feature),
+        ("VERSION", &mut st.version_feature),
+        ("RETURN_TO_MENU", &mut st.return_to_menu),
+        ("GAME_END", &mut st.end_game),
+        ("CANCEL", &mut st.cancel_feature),
+        ("SAVE", &mut st.save_feature),
+        ("LOAD", &mut st.load_feature),
+    ] {
+        let entry = config.and_then(|cfg| cfg.get_entry(&format!("SYSCOMMENU.{key}")));
+        let enabled = |i| {
+            entry
+                .and_then(|e| e.item(i))
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(1)
+                != 0
+        };
+        *flag = ToggleFeatureState {
+            exist: enabled(0),
+            enable: enabled(1),
+            onoff: false,
+        };
+    }
+    let extra = |name: &str, index: usize| {
+        // Nested MODE.n labels share the prefix but do not define the slot.
+        let entry = config.and_then(|cfg| cfg.entries.iter().rev().find(|e| {
+            matches!(e.key_parts.as_slice(), [menu, kind, n] if menu == "SYSCOMMENU" && kind == name && n.parse::<usize>().ok() == Some(index))
+        }));
+        let field = |i, fallback| {
+            entry
+                .and_then(|e| e.item(i))
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(fallback)
+        };
+        (field(0, 1) != 0, field(1, 1) != 0, field(2, 0))
+    };
+    for (index, slot) in st.local_extra_switches.iter_mut().enumerate() {
+        let (exist, enable, value) = extra("LOCAL_EXTRA_SWITCH", index);
+        *slot = ToggleFeatureState {
+            exist,
+            enable,
+            onoff: value != 0,
+        };
+    }
+    for (index, slot) in st.local_extra_modes.iter_mut().enumerate() {
+        let (exist, enable, value) = extra("LOCAL_EXTRA_MODE", index);
+        *slot = ValueFeatureState {
+            exist,
+            enable,
+            value,
+        };
+    }
+    st.local_extra_switch = st.local_extra_switches[0];
+    st.local_extra_mode = st.local_extra_modes[0];
+}
+
 fn get_local_extra(
     op: i32,
     params: &[Value],
     st: &crate::native_vm::runtime::globals::SyscomRuntimeState,
 ) -> Option<i64> {
-    let idx = local_extra_index(params);
+    let idx = p_i64(params, 0) as usize;
     let sw = st
         .local_extra_switches
         .get(idx)
         .copied()
-        .unwrap_or(st.local_extra_switch);
-    let mode = st
-        .local_extra_modes
-        .get(idx)
-        .copied()
-        .unwrap_or(st.local_extra_mode);
+        .unwrap_or_default();
+    let mode = st.local_extra_modes.get(idx).copied().unwrap_or_default();
     Some(match op {
-        GET_LOCAL_EXTRA_SWITCH_ONOFF_FLAG => {
-            if sw.onoff {
-                1
-            } else {
-                0
-            }
-        }
-        GET_LOCAL_EXTRA_SWITCH_ENABLE_FLAG => {
-            if sw.enable {
-                1
-            } else {
-                0
-            }
-        }
-        GET_LOCAL_EXTRA_SWITCH_EXIST_FLAG => {
-            if sw.exist {
-                1
-            } else {
-                0
-            }
-        }
+        GET_LOCAL_EXTRA_SWITCH_ONOFF_FLAG => i64::from(sw.onoff),
+        GET_LOCAL_EXTRA_SWITCH_ENABLE_FLAG => i64::from(sw.enable),
+        GET_LOCAL_EXTRA_SWITCH_EXIST_FLAG => i64::from(sw.exist),
         CHECK_LOCAL_EXTRA_SWITCH_ENABLE => sw.check_enabled(),
         GET_LOCAL_EXTRA_MODE_VALUE => mode.value,
-        GET_LOCAL_EXTRA_MODE_ENABLE_FLAG => {
-            if mode.enable {
-                1
-            } else {
-                0
-            }
-        }
-        GET_LOCAL_EXTRA_MODE_EXIST_FLAG => {
-            if mode.exist {
-                1
-            } else {
-                0
-            }
-        }
+        GET_LOCAL_EXTRA_MODE_ENABLE_FLAG => i64::from(mode.enable),
+        GET_LOCAL_EXTRA_MODE_EXIST_FLAG => i64::from(mode.exist),
         CHECK_LOCAL_EXTRA_MODE_ENABLE => mode.check_enabled(),
         _ => return None,
     })
@@ -453,16 +482,32 @@ fn set_local_extra(
     params: &[Value],
     st: &mut crate::native_vm::runtime::globals::SyscomRuntimeState,
 ) -> bool {
-    let idx = local_extra_index(params);
-    let value = local_extra_value_param(params);
+    let idx = p_i64(params, 0) as usize;
     match op {
-        SET_LOCAL_EXTRA_SWITCH_ONOFF_FLAG => st.local_extra_switches[idx].onoff = value,
-        SET_LOCAL_EXTRA_SWITCH_ENABLE_FLAG => st.local_extra_switches[idx].enable = value,
-        SET_LOCAL_EXTRA_SWITCH_EXIST_FLAG => st.local_extra_switches[idx].exist = value,
-        SET_LOCAL_EXTRA_MODE_ENABLE_FLAG => st.local_extra_modes[idx].enable = value,
-        SET_LOCAL_EXTRA_MODE_EXIST_FLAG => st.local_extra_modes[idx].exist = value,
-        SET_LOCAL_EXTRA_MODE_VALUE => {
-            st.local_extra_modes[idx].value = local_extra_i64_param(params)
+        SET_LOCAL_EXTRA_SWITCH_ONOFF_FLAG
+        | SET_LOCAL_EXTRA_SWITCH_ENABLE_FLAG
+        | SET_LOCAL_EXTRA_SWITCH_EXIST_FLAG => {
+            let Some(sw) = st.local_extra_switches.get_mut(idx) else {
+                return true;
+            };
+            let value = local_extra_value_param(params);
+            match op {
+                SET_LOCAL_EXTRA_SWITCH_ONOFF_FLAG => sw.onoff = value,
+                SET_LOCAL_EXTRA_SWITCH_ENABLE_FLAG => sw.enable = value,
+                _ => sw.exist = value,
+            }
+        }
+        SET_LOCAL_EXTRA_MODE_ENABLE_FLAG
+        | SET_LOCAL_EXTRA_MODE_EXIST_FLAG
+        | SET_LOCAL_EXTRA_MODE_VALUE => {
+            let Some(mode) = st.local_extra_modes.get_mut(idx) else {
+                return true;
+            };
+            match op {
+                SET_LOCAL_EXTRA_MODE_ENABLE_FLAG => mode.enable = local_extra_value_param(params),
+                SET_LOCAL_EXTRA_MODE_EXIST_FLAG => mode.exist = local_extra_value_param(params),
+                _ => mode.value = local_extra_i64_param(params),
+            }
         }
         _ => return false,
     }
@@ -495,7 +540,7 @@ fn get_toggle_get(op: i32, ctx: &CommandContext) -> Option<i64> {
                 0
             }
         }
-        CHECK_READ_SKIP_ENABLE => i64::from(ctx.syscom_availability().read_skip),
+        CHECK_READ_SKIP_ENABLE => i64::from(ctx.menu_conditions().read_skip),
         GET_AUTO_SKIP_ONOFF_FLAG => {
             if st.auto_skip.onoff {
                 1
@@ -561,7 +606,7 @@ fn get_toggle_get(op: i32, ctx: &CommandContext) -> Option<i64> {
                 0
             }
         }
-        CHECK_HIDE_MWND_ENABLE => st.hide_mwnd.check_enabled(),
+        CHECK_HIDE_MWND_ENABLE => st.hide_mwnd.check_enabled() * i64::from(ctx.menu_conditions().hide_mwnd),
         GET_MSG_BACK_ENABLE_FLAG => {
             if st.msg_back.enable {
                 1
@@ -576,7 +621,7 @@ fn get_toggle_get(op: i32, ctx: &CommandContext) -> Option<i64> {
                 0
             }
         }
-        CHECK_MSG_BACK_ENABLE => i64::from(ctx.syscom_availability().msg_back),
+        CHECK_MSG_BACK_ENABLE => i64::from(ctx.msg_back_is_enable()),
         CHECK_MSG_BACK_OPEN => {
             if st.msg_back_open {
                 1
@@ -598,7 +643,7 @@ fn get_toggle_get(op: i32, ctx: &CommandContext) -> Option<i64> {
                 0
             }
         }
-        CHECK_RETURN_TO_SEL_ENABLE => i64::from(ctx.syscom_availability().return_sel),
+        CHECK_RETURN_TO_SEL_ENABLE => st.return_to_sel.check_enabled() * i64::from(ctx.menu_conditions().return_to_sel),
         GET_RETURN_TO_MENU_ENABLE_FLAG => {
             if st.return_to_menu.enable {
                 1
@@ -643,7 +688,7 @@ fn get_toggle_get(op: i32, ctx: &CommandContext) -> Option<i64> {
                 0
             }
         }
-        CHECK_SAVE_ENABLE => i64::from(ctx.syscom_availability().save),
+        CHECK_SAVE_ENABLE => st.save_feature.check_enabled() * i64::from(ctx.menu_conditions().save),
         GET_LOAD_ENABLE_FLAG => {
             if st.load_feature.enable {
                 1
@@ -788,7 +833,7 @@ pub(crate) fn mwnd_animation_duration(ctx: &CommandContext, ms: i64) -> i64 {
         GET_NO_MWND_ANIME_ONOFF,
         i64::from(st.original_config.no_mwnd_anime_flag),
     ) != 0;
-    if script.mwnd_anime_off_flag || (disabled && !script.mwnd_anime_on_flag) {
+    if !script.mwnd_anime_on_flag && (script.mwnd_anime_off_flag || disabled) {
         0
     } else {
         ms.max(0)
@@ -2381,7 +2426,7 @@ fn write_msg_back(ctx: &CommandContext) -> Result<()> {
     original_save::publish_save(&path, out.as_bytes())
 }
 
-fn configured_save_count(ctx: &CommandContext, quick: bool) -> usize {
+pub(crate) fn configured_save_count(ctx: &CommandContext, quick: bool) -> usize {
     let keys: [&str; 2] = if quick {
         ["#QUICK_SAVE.CNT", "QUICK_SAVE.CNT"]
     } else {
@@ -2448,6 +2493,15 @@ fn save_slots_mut(ctx: &mut CommandContext, kind: SaveKind) -> &mut Vec<SaveSlot
         SaveKind::Normal => &mut ctx.globals.syscom.save_slots,
         SaveKind::Quick => &mut ctx.globals.syscom.quick_save_slots,
         SaveKind::End => &mut ctx.globals.syscom.end_save_slots,
+    }
+}
+
+pub(crate) fn prepare_quick_load_button(ctx: &mut CommandContext, slot: i64) {
+    if let Ok(index) = usize::try_from(slot)
+        && index < ctx.tables.quick_slot_count
+    {
+        // Prime the existing header cache once, never during a draw or hit test.
+        load_save_slot(ctx, SaveKind::Quick, index);
     }
 }
 
@@ -2556,7 +2610,7 @@ fn open_fallback_notice(
 fn open_system_menu_fallback(ctx: &mut CommandContext) {
     ctx.globals.syscom.fallback_origin = None;
     let mut buttons = Vec::new();
-    let availability = ctx.syscom_availability();
+    let availability = ctx.menu_conditions();
     if availability.save {
         buttons.push(fallback_button("セーブ / Save", 0));
     }
@@ -2567,7 +2621,7 @@ fn open_system_menu_fallback(ctx: &mut CommandContext) {
     if availability.msg_back {
         buttons.push(fallback_button("バックログ / Backlog", 3));
     }
-    if availability.return_sel {
+    if availability.return_to_sel {
         buttons.push(fallback_button("前の選択肢に戻る / Previous choice", 7));
     }
     if fallback_feature_available(&ctx.globals.syscom.hide_mwnd) {
@@ -2900,6 +2954,28 @@ fn open_config_font_fallback(ctx: &mut CommandContext) {
     );
 }
 
+fn open_joypad_fallback(ctx: &mut CommandContext) {
+    let config = &ctx.globals.syscom.original_config;
+    request_fallback_dialog(
+        ctx,
+        SyscomFallbackDialogKind::ConfigJoypad,
+        0,
+        None,
+        "Controller settings",
+        format!(
+            "Swap A/B: {}\nSwap X/Y: {}",
+            fallback_onoff(config.joypad_swap_ab),
+            fallback_onoff(config.joypad_swap_xy),
+        ),
+        vec![
+            fallback_button("Swap A/B", 0),
+            fallback_button("Swap X/Y", 1),
+            fallback_button("Reset", 2),
+            fallback_button("Close", FALLBACK_CLOSE),
+        ],
+    );
+}
+
 fn open_config_other_fallback(ctx: &mut CommandContext) {
     let wheel = cfg_get_int(&ctx.globals.syscom, GET_WHEEL_NEXT_MESSAGE_ONOFF, 1) != 0;
     let unread = cfg_get_int(&ctx.globals.syscom, GET_SKIP_UNREAD_MESSAGE_ONOFF, 0) != 0;
@@ -2958,6 +3034,7 @@ fn reopen_fallback_kind(
         SyscomFallbackDialogKind::ConfigMessage => open_config_message_fallback(ctx),
         SyscomFallbackDialogKind::ConfigAuto => open_config_auto_fallback(ctx),
         SyscomFallbackDialogKind::ConfigFont => open_config_font_fallback(ctx),
+        SyscomFallbackDialogKind::ConfigJoypad => open_joypad_fallback(ctx),
         SyscomFallbackDialogKind::ConfigOther => open_config_other_fallback(ctx),
         SyscomFallbackDialogKind::Notice => close_fallback_dialog(ctx, false),
     }
@@ -2977,6 +3054,11 @@ pub fn open_fallback_dialog(ctx: &mut CommandContext, kind: SyscomPendingProcKin
         }
         SyscomPendingProcKind::OpenLoad => {
             open_save_load_fallback(ctx, false, 0, None);
+        }
+        SyscomPendingProcKind::OpenConfigDialog
+            if ctx.globals.syscom.last_menu_call == OPEN_JOYPAD_CONFIG =>
+        {
+            open_joypad_fallback(ctx)
         }
         SyscomPendingProcKind::OpenConfig | SyscomPendingProcKind::OpenConfigDialog => {
             open_config_root_fallback(ctx, None)
@@ -3067,7 +3149,7 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
             }
             5 => queue_fallback_pending_proc(ctx, SyscomPendingProcKind::ReturnToMenu, true, 0),
             6 => queue_fallback_pending_proc(ctx, SyscomPendingProcKind::EndGame, true, 0),
-            7 if ctx.syscom_availability().return_sel => {
+            7 if ctx.menu_conditions().return_to_sel => {
                 queue_fallback_pending_proc(ctx, SyscomPendingProcKind::ReturnToSel, true, 0);
             }
             _ => close_fallback_dialog(ctx, false),
@@ -3291,6 +3373,29 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                 open_config_root_fallback(ctx, origin)
             }
         },
+        SyscomFallbackDialogKind::ConfigJoypad => {
+            let config = &mut ctx.globals.syscom.original_config;
+            match result {
+                0 => config.joypad_swap_ab = !config.joypad_swap_ab,
+                1 => config.joypad_swap_xy = !config.joypad_swap_xy,
+                2 => {
+                    let defaults = original_config_defaults(ctx);
+                    ctx.globals
+                        .syscom
+                        .original_config
+                        .copy_joypad_from(&defaults);
+                }
+                _ => {
+                    write_config_save(ctx);
+                    close_fallback_dialog(ctx, false);
+                    return;
+                }
+            }
+            open_joypad_fallback(ctx);
+            if let Some(modal) = ctx.globals.system.messagebox_modal.as_mut() {
+                modal.cursor = result as usize;
+            }
+        }
         SyscomFallbackDialogKind::ConfigOther => {
             let key = match result {
                 0 => Some(GET_WHEEL_NEXT_MESSAGE_ONOFF),
@@ -3438,6 +3543,19 @@ fn slot_str(slot: &SaveSlotState, op: i32) -> String {
         GET_SAVE_APPEND_NAME | GET_QUICK_SAVE_APPEND_NAME => slot.append_name.clone(),
         _ => String::new(),
     }
+}
+
+fn system_extra<'a>(ctx: &'a CommandContext, key: &str, index: i64) -> Option<&'a str> {
+    let config = ctx.tables.gameexe.as_ref()?;
+    let index = usize::try_from(index).ok()?;
+    let count = config
+        .get_item(&format!("{key}.CNT"), 0)?
+        .parse::<usize>()
+        .ok()?;
+    if index >= count {
+        return None;
+    }
+    config.get_indexed_item_unquoted(key, index, 0)
 }
 
 fn cfg_get_int(st: &crate::native_vm::runtime::globals::SyscomRuntimeState, key: i32, default: i64) -> i64 {
@@ -4306,33 +4424,8 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             }
         }
         INIT_SYSCOM_FLAG => {
-            let enabled = ToggleFeatureState {
-                onoff: false,
-                enable: true,
-                exist: true,
-            };
-            ctx.globals.syscom.read_skip = enabled;
-            ctx.globals.syscom.auto_skip = enabled;
-            ctx.globals.syscom.auto_mode = enabled;
-            ctx.globals.syscom.hide_mwnd = enabled;
-            ctx.globals.syscom.local_extra_switch = enabled;
-            ctx.globals.syscom.local_extra_mode = ValueFeatureState {
-                value: 0,
-                enable: true,
-                exist: true,
-            };
-            ctx.globals.syscom.local_extra_switches = [enabled; 4];
-            ctx.globals.syscom.local_extra_modes = [ValueFeatureState {
-                value: 0,
-                enable: true,
-                exist: true,
-            }; 4];
-            ctx.globals.syscom.msg_back = enabled;
-            ctx.globals.syscom.return_to_sel = enabled;
-            ctx.globals.syscom.return_to_menu = enabled;
-            ctx.globals.syscom.end_game = enabled;
-            ctx.globals.syscom.save_feature = enabled;
-            ctx.globals.syscom.load_feature = enabled;
+            init_menu_flags(ctx);
+
             ctx.globals.syscom.msg_back_open = false;
             ctx.runtime_update_read_skip_menu();
         }
@@ -4788,7 +4881,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | CALL_CONFIG_AUTO_MODE_MENU
         | CALL_CONFIG_FONT_MENU
         | CALL_CONFIG_SYSTEM_MENU
-        | CALL_CONFIG_MOVIE_MENU => {
+        | OPEN_JOYPAD_CONFIG => {
             // C++ cmd_syscom opens cfg_wnd_solo_* directly for these calls.
             // Re-entering CONFIG_SCENE would share the active EXCALL storage;
             // returning from the inner menu frees the outer menu's objects.
@@ -5755,12 +5848,16 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.globals.syscom.return_scene_once = Some((name, z_no));
         }
         GET_SYSTEM_EXTRA_INT_VALUE => {
-            let v = ctx.globals.syscom.system_extra_int_value;
+            let v = system_extra(ctx, "SYSTEM.EXTRA_INT_VALUE", p_i64(params, 0))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_default();
             ctx.push(Value::Int(v));
             return Ok(true);
         }
         GET_SYSTEM_EXTRA_STR_VALUE => {
-            let v = ctx.globals.syscom.system_extra_str_value.clone();
+            let v = system_extra(ctx, "SYSTEM.EXTRA_STR_VALUE", p_i64(params, 0))
+                .unwrap_or_default()
+                .to_owned();
             ctx.push(Value::Str(v));
             return Ok(true);
         }
@@ -5784,13 +5881,6 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 0
             }));
             return Ok(true);
-        }
-        OPEN_JOYPAD_CONFIG => {
-            // Recovered newer-engine behavior: this opens the engine's native
-            // joypad configuration window.  The cross-platform port does not
-            // implement that native window; unlike the old placeholder, this is
-            // not an input-resync opcode.
-            log::error!("SYSCOM.334 native Joypad configuration window is not implemented");
         }
         _ => {
             return Ok(false);
@@ -6166,6 +6256,97 @@ mod global_save_init_tests {
             );
             fs::remove_dir_all(project_dir).unwrap();
         }
+    }
+
+    #[test]
+    fn joypad_dialog_saves_swaps_and_maps_script_button_events() {
+        use crate::native_vm::runtime::{VmCallMeta, input::VmKey};
+
+        fn press(ctx: &mut CommandContext, key: VmKey) {
+            ctx.on_key_down(key);
+            ctx.on_key_up(key);
+            poll_fallback_dialog(ctx);
+        }
+
+        fn query(ctx: &mut CommandContext, button: i32, op: i32) -> bool {
+            ctx.vm_call = Some(VmCallMeta {
+                element: vec![
+                    ctx.ids.form_global_joypad as i32,
+                    0,
+                    ctx.ids.elm_array,
+                    button,
+                    op,
+                ],
+                ..Default::default()
+            });
+            assert!(crate::native_vm::runtime::forms::joypad::dispatch(ctx, &[]).unwrap());
+            ctx.pop().unwrap().as_i64().unwrap() != 0
+        }
+
+        let project_dir = test_project_dir();
+        fs::create_dir_all(&project_dir).unwrap();
+        let mut ctx = CommandContext::new(project_dir.clone());
+        load_global_save(&mut ctx).unwrap();
+        let mut expected = config_state_for_save(&ctx);
+        let form = ctx.ids.form_global_syscom;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![form as i32, OPEN_JOYPAD_CONFIG],
+            ..Default::default()
+        });
+        assert!(dispatch(&mut ctx, form, &[]).unwrap());
+        assert_eq!(ctx.pop().unwrap().as_i64(), Some(0));
+        let proc = ctx.globals.syscom.pending_proc.take().unwrap();
+        open_fallback_dialog(&mut ctx, proc.kind);
+        assert_eq!(
+            ctx.globals.syscom.fallback_dialog.as_ref().unwrap().kind,
+            SyscomFallbackDialogKind::ConfigJoypad
+        );
+        press(&mut ctx, VmKey::Enter);
+        expected.joypad_swap_ab = true;
+        assert_eq!(config_state_for_save(&ctx), expected);
+        press(&mut ctx, VmKey::ArrowDown);
+        press(&mut ctx, VmKey::Enter);
+        expected.joypad_swap_xy = true;
+        assert_eq!(config_state_for_save(&ctx), expected);
+        press(&mut ctx, VmKey::ArrowDown);
+        press(&mut ctx, VmKey::Enter);
+        assert!(!ctx.globals.syscom.original_config.joypad_swap_ab);
+        assert!(!ctx.globals.syscom.original_config.joypad_swap_xy);
+        press(&mut ctx, VmKey::ArrowUp);
+        press(&mut ctx, VmKey::Enter);
+        assert!(!ctx.globals.syscom.original_config.joypad_swap_ab);
+        assert!(ctx.globals.syscom.original_config.joypad_swap_xy);
+        press(&mut ctx, VmKey::ArrowUp);
+        press(&mut ctx, VmKey::Enter);
+        press(&mut ctx, VmKey::Escape);
+        assert!(ctx.globals.syscom.fallback_dialog.is_none());
+        assert!(ctx.globals.system.messagebox_modal.is_none());
+        assert!(ctx.pop().is_none());
+
+        let mut ctx = CommandContext::new(project_dir.clone());
+        load_global_save(&mut ctx).unwrap();
+        assert_eq!(config_state_for_save(&ctx), expected);
+        let down = ctx.ids.key_op_on_down;
+        let held = ctx.ids.key_op_is_down;
+        let up = ctx.ids.key_op_on_up;
+        for (raw, mapped) in [(0, 1), (1, 0), (2, 3), (3, 2), (4, 4)] {
+            ctx.on_joypad_button(raw, true);
+            ctx.sync_script_input_from_runtime();
+            assert!(query(&mut ctx, mapped, down));
+            if raw as i32 != mapped {
+                assert!(!query(&mut ctx, raw as i32, held));
+            }
+            ctx.input.next_frame();
+            ctx.sync_script_input_from_runtime();
+            assert!(query(&mut ctx, mapped, held));
+            assert!(!query(&mut ctx, mapped, down));
+            ctx.on_joypad_button(raw, false);
+            ctx.sync_script_input_from_runtime();
+            assert!(query(&mut ctx, mapped, up));
+            assert!(!query(&mut ctx, mapped, held));
+            ctx.input.next_frame();
+        }
+        fs::remove_dir_all(project_dir).unwrap();
     }
 
     #[test]

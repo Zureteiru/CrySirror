@@ -1,4 +1,4 @@
-use crate::native_xfile::error::{Error, Result};
+use super::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatSize {

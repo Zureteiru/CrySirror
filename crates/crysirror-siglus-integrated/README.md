@@ -1,11 +1,13 @@
 # Siglus
 
-Mode: `integrated`. The default player registers this crate as `siglus`.
-The maintained upstream VM, native resources, text, composition, effects,
-audio, proc flow and original saves live in its internal modules. Source
-revision/digests are recorded in [SOURCE.json](SOURCE.json).
-The current complete-runtime baseline is `04deac3433ded8b9847eb930cbdcf8249e2e39b5`;
-[UPSTREAM.md](UPSTREAM.md) lists the source mapping and retained host changes.
+Mode: `integrated`. CrySirror registers `siglus` and uses `siglus_scene_vm`
+with `embedded` on Windows, Linux and macOS.
+The desktop uses the upstream host for the standard Scene.pck and Gameexe.dat pair. Explicit localized pairs, nonstandard bootstrap paths and console sessions retain the workspace port.
+
+The embedded worker uses the supplied resource capability, font, local save directory, host texture and PCM sink. Page Up, Page Down, Insert, plus and minus use the upstream generic key representation. Its raw virtual-key table lacks these five entries.
+
+See the [desktop update procedure](../../docs/INTEGRATED_ENGINES.md) and
+[retained source provenance](UPSTREAM.md).
 
 ## Host boundary
 
@@ -38,8 +40,12 @@ unless auto mode or skip is active. Temporary SCRIPT settings stay out of
 Unrelated configuration edits preserve the native screen mode and separate
 horizontal and vertical scales.
 
-The desktop worker reads logical buttons and the same client's supplemental
-keyboard snapshot together. It queues changes in both while rendering.
+The worker queues input changes while rendering. A desktop host with a
+controller backend supplies physical keyboard and pointer input separately
+from the gamepads. Siglus combines simultaneous gamepad holds in one
+`JOYPAD` array and pairs releases with the bindings active on press.
+Hosts without device samples use the logical button frame. Script cursor
+moves update VM input and use the client's pointer service where available.
 The physical key code remains available to `KEY[vk]` even when
 `SCRIPT.SET_KEY_DISABLE` masks a shortcut. The masked press cannot trigger
 a system action if the script enables the key before release. The input

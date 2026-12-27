@@ -28,7 +28,7 @@ analysis data out of the repository.
 
 | Question | `adopt` | `integrated` |
 | --- | --- | --- |
-| Starting point | New implementation from reviewed native evidence, or maintainable original VM/parser source | Existing runtime maintained within workspace crates |
+| Starting point | New implementation from reviewed native evidence, or maintainable original VM/parser source | Existing runtime behind a workspace adapter |
 | VM policy | Original opcodes, values, syscalls, waits and saves | Original runtime semantics and session policy |
 | Rendering/text/UI/effects | Shared CrySirror capabilities with thin native mappings | Native composition may remain internal; declared frame output goes to the host |
 | Audio | Shared engine decoding/mixing/channel capabilities | Native audio may remain internal; declared PCM output goes to managed engine audio |
@@ -107,8 +107,9 @@ Preserve user originals and keep derived outputs private and ignored.
 
 ## Integrated runtime contracts
 
-Maintain native runtime modules within workspace crates, with a documented host
-seam. Remove standalone launcher/device ownership from the default integration
+Maintain the adapter in the workspace, with a documented host seam.
+The [four desktop integrations](INTEGRATED_ENGINES.md) use upstream embedded
+libraries pinned by Cargo.lock. Retain platform ports inside workspace crates. Remove standalone launcher/device ownership from the default integration
 path. Define these contracts at that seam:
 
 | Area | Required contract |

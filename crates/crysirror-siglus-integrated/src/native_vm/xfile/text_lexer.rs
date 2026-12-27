@@ -1,5 +1,5 @@
-use crate::native_xfile::error::{Error, Result};
-use crate::native_xfile::guid::Guid;
+use super::error::{Error, Result};
+use super::guid::Guid;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -180,8 +180,6 @@ pub fn lex_text(input: &[u8]) -> Result<Vec<Token>> {
                 i += 1;
                 while i < bytes.len() {
                     let c = bytes[i];
-                    // Exporter node names may start with a digit. Keep the
-                    // entire token together before classifying it as a number.
                     if c == b'#' || is_ident_continue(c as char) {
                         i += 1;
                     } else {
@@ -265,7 +263,9 @@ fn parse_x_float_literal(raw: &str) -> Result<f64> {
 
 fn looks_like_exporter_identifier(raw: &str) -> bool {
     raw.chars().any(|c| {
-        c == '_' || c == '$' || c == ':' || (c.is_ascii_alphabetic() && c != 'e' && c != 'E')
+        matches!(c, '_' | '$' | ':' | '@' | '~')
+            || !c.is_ascii()
+            || (c.is_ascii_alphabetic() && c != 'e' && c != 'E')
     })
 }
 
@@ -323,6 +323,14 @@ mod tests {
                 .iter()
                 .any(|t| matches!(t.kind, TokenKind::Identifier(ref s) if s == "Frame"))
         );
+    }
+
+    #[test]
+    fn signed_numbers_and_exponents_are_still_numeric() {
+        let tokens = lex_text(b"-42 1.25e-3 +2E+4").unwrap();
+        assert!(matches!(tokens[0].kind, TokenKind::Integer(-42)));
+        assert!(matches!(tokens[1].kind, TokenKind::Float(n) if n == 0.00125));
+        assert!(matches!(tokens[2].kind, TokenKind::Float(n) if n == 20000.0));
     }
 
     #[test]

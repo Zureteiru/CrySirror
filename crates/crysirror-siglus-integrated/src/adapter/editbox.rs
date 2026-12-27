@@ -12,8 +12,8 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn current(host: &SiglusHost) -> Option<Self> {
-        let (field, area) = host.editbox_target()?;
+    pub(super) fn current(host: &mut SiglusHost) -> Option<Self> {
+        let (field, area) = super::super::editbox(host)?;
         Some(Self { field, area })
     }
 }

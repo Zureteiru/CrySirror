@@ -1,4 +1,4 @@
-use crate::native_xfile::semantic::{Animation, Frame, Mesh, MeshMaterialList, Scene, SkinWeights};
+use super::semantic::{Animation, Frame, Mesh, MeshMaterialList, Scene, SkinWeights};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepairMessage {

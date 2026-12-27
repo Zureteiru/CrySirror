@@ -467,6 +467,7 @@ pub struct MovieManager {
     project_dir: PathBuf,
     current_append_dir: String,
     current: Option<MovieInfo>,
+    global_play_requested: bool,
     cache: HashMap<PathBuf, MovieAsset>,
     preview_cache: HashMap<PathBuf, Arc<RgbaImage>>,
     decode_tasks: HashMap<PathBuf, Receiver<Result<MovieAsset, String>>>,
@@ -645,6 +646,7 @@ impl MovieManager {
             project_dir,
             current_append_dir: String::new(),
             current: None,
+            global_play_requested: false,
             cache: HashMap::new(),
             preview_cache: HashMap::new(),
             decode_tasks: HashMap::new(),
@@ -665,6 +667,13 @@ impl MovieManager {
 
     pub fn current(&self) -> Option<&MovieInfo> {
         self.current.as_ref()
+    }
+
+    /// Test hook: simulate a movie that a previous OBJECT/global play left as
+    /// `current` without any active playback.
+    #[cfg(test)]
+    pub(crate) fn set_current_for_test(&mut self, info: MovieInfo) {
+        self.current = Some(info);
     }
 
     pub fn set_current_append_dir(&mut self, append_dir: impl Into<String>) {
@@ -690,7 +699,12 @@ impl MovieManager {
         }
     }
 
+    pub(crate) fn global_play_requested(&self) -> bool {
+        self.global_play_requested
+    }
+
     pub(crate) fn stop_global(&mut self) {
+        self.global_play_requested = false;
         self.current = None;
         self.mpeg2_streams.clear();
         self.mpeg2_audio_tasks.clear();
@@ -796,6 +810,7 @@ impl MovieManager {
             }
         };
 
+        self.global_play_requested = true;
         self.current = Some(info.clone());
         Ok(info)
     }

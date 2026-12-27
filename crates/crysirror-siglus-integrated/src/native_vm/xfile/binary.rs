@@ -1,7 +1,7 @@
-use crate::native_xfile::error::{Error, Result};
-use crate::native_xfile::guid::Guid;
-use crate::native_xfile::header::{FloatSize, XFileHeader};
-use crate::native_xfile::model::{
+use super::error::{Error, Result};
+use super::guid::Guid;
+use super::header::{FloatSize, XFileHeader};
+use super::model::{
     PrimitiveValue, ReferenceTarget, Separator, XDataObject, XFile, XObjectElement, XTemplateDef,
     XTemplateMember, XTemplateRestriction,
 };
@@ -712,8 +712,8 @@ fn same_variant(a: &BinaryTokenKind, b: &BinaryTokenKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_xfile::header::XFileHeader;
-    use crate::native_xfile::semantic::Scene;
+    use super::super::header::XFileHeader;
+    use super::super::semantic::Scene;
 
     fn push_u16(out: &mut Vec<u8>, v: u16) {
         out.extend_from_slice(&v.to_le_bytes());

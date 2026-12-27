@@ -482,6 +482,31 @@ impl SiglusHost {
             .unwrap_or(false)
     }
 
+    fn proc_top_needs_poll(top: Option<ProcType>, modal_open: bool, msg_back_open: bool) -> bool {
+        match top {
+            Some(
+                ProcType::GameEndWipe
+                | ProcType::TimeWait
+                | ProcType::StartWarning
+                | ProcType::Disp
+                | ProcType::ReturnToMenu
+                | ProcType::EndGame
+                | ProcType::GameTimerStart,
+            ) => true,
+            Some(ProcType::SyscomWarning | ProcType::LoadError) => !modal_open,
+            Some(ProcType::MsgBack) => !msg_back_open,
+            Some(ProcType::Script) | None => false,
+        }
+    }
+
+    fn proc_needs_poll(&self) -> bool {
+        Self::proc_top_needs_poll(
+            self.flow.top().map(|frame| frame.ty),
+            self.vm.ctx.globals.system.messagebox_modal.is_some(),
+            self.vm.ctx.globals.syscom.msg_back_open,
+        )
+    }
+
     /// Step one frame and present when needed. Returns true if the engine requested exit.
     pub fn step(&mut self, dt_ms: u32) -> Result<bool> {
         self.last_step = Some(Instant::now());
@@ -497,7 +522,7 @@ impl SiglusHost {
             self.vm.ctx.advance_script_clock(dt_ms);
         }
         if self.flow.load_wipe.is_none()
-            && (self.script_needs_pump || self.vm.ctx.wait.needs_runtime_poll())
+            && (self.script_needs_pump || self.vm.ctx.wait.needs_runtime_poll() || self.proc_needs_poll())
         {
             #[cfg(target_os = "vita")]
             let start = Instant::now();
@@ -562,6 +587,10 @@ impl SiglusHost {
         }
     }
 
+    pub(crate) fn take_cursor_position(&mut self) -> Option<(i32, i32)> {
+        self.vm.ctx.pending_cursor_position.take()
+    }
+
     pub(crate) fn host_message_copy(&self) -> Option<String> {
         if self.flow.load_wipe.is_some() || self.native_messagebox_pending() {
             return None;
@@ -577,14 +606,22 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
-    #[cfg(target_os = "horizon")]
-    pub(crate) fn controller_key_down(&mut self, key: VmKey) -> bool {
-        if self.flow.load_wipe.is_some() || self.native_messagebox_pending() {
-            return true;
+    pub(crate) fn controller_button(&mut self, button: usize, down: bool, pointer: bool) {
+        if down && (self.flow.load_wipe.is_some() || self.native_messagebox_pending()) {
+            return;
         }
-        let consumed = self.vm.ctx.on_compatibility_key_down(key);
+        self.vm.ctx.controller_button(button, down, pointer);
         self.script_needs_pump = true;
-        consumed
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn controller_pointer_down(&self) -> bool {
+        self.vm.ctx.controller_pointer_down()
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn cancel_controller_pointer(&mut self) {
+        self.vm.ctx.cancel_controller_pointer();
     }
 
     #[cfg(target_os = "horizon")]
@@ -1084,10 +1121,7 @@ impl SiglusHost {
                     self.suspend_wait_for_syscom_excall("CONFIG_SCENE");
                     Ok(true)
                 } else {
-                    syscom_form::open_fallback_dialog(
-                        &mut self.vm.ctx,
-                        SyscomPendingProcKind::OpenConfig,
-                    );
+                    syscom_form::open_fallback_dialog(&mut self.vm.ctx, proc.kind);
                     Ok(true)
                 }
             }
@@ -1616,6 +1650,7 @@ impl SiglusHost {
                             if let Some(wait) = self.flow.top_mut() {
                                 wait.deadline_frame = Some(cur.saturating_add(60));
                             }
+                            self.script_resume_after_redraw = true;
                         }
                         _ => {
                             self.flow.pop();
@@ -1741,6 +1776,7 @@ impl SiglusHost {
                         self.flow.pop();
                         continue;
                     }
+                    self.script_resume_after_redraw = true;
                     break;
                 }
             }
@@ -2018,4 +2054,59 @@ pub fn parse_bool_exit(result: Result<bool>, context: &str) -> i32 {
 
 pub fn default_frame_interval_ms(dt_ms: u32) -> u32 {
     if dt_ms == 0 { FRAME_INTERVAL_MS } else { dt_ms }
+}
+
+#[cfg(test)]
+mod proc_poll_tests {
+    use super::*;
+
+    #[test]
+    fn host_proc_stack_polls_game_end_wipe_and_time_wait_without_input() {
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::GameEndWipe),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::TimeWait),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::ReturnToMenu),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::EndGame),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::SyscomWarning),
+            true,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::SyscomWarning),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::MsgBack),
+            false,
+            true
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::MsgBack),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::Script),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(None, false, false));
+    }
 }

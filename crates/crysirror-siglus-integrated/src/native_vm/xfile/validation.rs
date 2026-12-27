@@ -1,4 +1,4 @@
-use crate::native_xfile::semantic::{
+use super::semantic::{
     Animation, CompressedAnimationSet, EffectInstance, Frame, Material, Mesh, PMInfo, PatchMesh,
     Scene,
 };

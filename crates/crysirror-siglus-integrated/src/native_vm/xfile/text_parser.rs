@@ -1,7 +1,7 @@
-use crate::native_xfile::error::{Error, Result};
-use crate::native_xfile::header::XFileHeader;
-use crate::native_xfile::model::*;
-use crate::native_xfile::text_lexer::{Token, TokenKind, lex_text};
+use super::error::{Error, Result};
+use super::header::XFileHeader;
+use super::model::*;
+use super::text_lexer::{Token, TokenKind, lex_text};
 
 pub fn parse_text_file(header: XFileHeader, body: &[u8]) -> Result<XFile> {
     let tokens = lex_text(body)?;

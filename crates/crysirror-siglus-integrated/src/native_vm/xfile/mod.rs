@@ -269,3 +269,8 @@ Frame Root {
         assert_eq!(scene.loose_meshes[0].faces[0], vec![0, 1, 2]);
     }
 }
+
+/// Parse a .x file and construct its semantic scene.
+pub fn scene_from_bytes(bytes: &[u8]) -> Result<Scene> {
+    Scene::from_xfile(&parse_x(bytes)?)
+}

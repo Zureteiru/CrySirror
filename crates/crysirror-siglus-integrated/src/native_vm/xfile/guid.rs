@@ -1,4 +1,4 @@
-use crate::native_xfile::error::{Error, Result};
+use super::error::{Error, Result};
 use std::fmt::{Display, Formatter};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

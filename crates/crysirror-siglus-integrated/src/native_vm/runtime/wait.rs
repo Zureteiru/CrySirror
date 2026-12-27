@@ -925,9 +925,8 @@ pub struct VmWait {
     /// configured sync_type. Ordinary key/message wait notifications must not
     /// pop this process.
     selbtn: bool,
-    // Only a selection decision or cancellation may supply the delayed return.
-    mwnd_selection: bool,
-    pub(super) pressed_mwnd_choice: Option<usize>,
+    pub(crate) mwnd_selection: Option<(u32, i64, usize)>,
+    pub(super) choice_key: Option<u8>,
     /// OBJBTNGROUP.SEL completes only when its button group decides or cancels.
     /// An unrelated click must not supply a default selection result.
     group_selection: Option<(u32, i64, usize)>,
@@ -992,10 +991,12 @@ impl VmWait {
     }
 
     pub fn needs_runtime_poll(&self) -> bool {
-        self.message_reveal
+        self.pending_value.is_some()
+            || self.message_reveal
             || self.message_key_wait
             || self.generic_key_wait
             || self.selbtn
+            || self.mwnd_selection.is_some()
             || self.timer.is_some()
             || self.until_frame.is_some()
             || self.audio.is_some()
@@ -1396,11 +1397,11 @@ impl VmWait {
         }
 
         if globals.focused_stage_mwnd.is_none() {
-            self.mwnd_selection = false;
-            self.pressed_mwnd_choice = None;
+            self.mwnd_selection = None;
+            self.choice_key = None;
         }
         self.selbtn
-            || self.mwnd_selection
+            || self.mwnd_selection.is_some()
             || self.group_selection.is_some()
             || self.waiting_for_key
             || self.message_reveal
@@ -1510,9 +1511,25 @@ impl VmWait {
         ));
     }
 
+    pub fn wait_mwnd_selection(&mut self, target: (u32, i64, usize)) {
+        self.mark_block_request();
+        self.choice_key = None;
+        self.mwnd_selection = Some(target);
+    }
+
+    pub(super) fn finish_mwnd_selection(&mut self, result: i64) {
+        self.mwnd_selection = None;
+        self.choice_key = None;
+        self.pending_value = Some(Value::Int(result));
+    }
+
     pub fn wait_selbtn(&mut self) {
         self.mark_block_request();
         self.selbtn = true;
+    }
+
+    pub(super) fn selbtn_waiting(&self) -> bool {
+        self.selbtn
     }
 
     pub fn set_selbtn_result(&mut self, result: i64) {
@@ -1528,25 +1545,13 @@ impl VmWait {
         self.waiting_for_key = true;
     }
 
-    pub(super) fn wait_mwnd_selection(&mut self) {
-        self.mark_block_request();
-        self.mwnd_selection = true;
-        self.pressed_mwnd_choice = None;
-    }
-
-    pub(super) fn finish_mwnd_selection(&mut self, result: i64) {
-        self.mwnd_selection = false;
-        self.pressed_mwnd_choice = None;
-        self.pending_value = Some(Value::Int(result));
-    }
-
     pub fn wait_group_selection(&mut self, form_id: u32, stage_idx: i64, group_idx: usize) {
         self.mark_block_request();
         self.group_selection = Some((form_id, stage_idx, group_idx));
     }
 
     pub(crate) fn button_selection_waiting(&self) -> bool {
-        self.selbtn || self.mwnd_selection || self.group_selection.is_some()
+        self.selbtn || self.mwnd_selection.is_some() || self.group_selection.is_some()
     }
 
     pub fn wait_input_key(&mut self, skip_disabled: bool) {
@@ -2079,8 +2084,8 @@ impl VmWait {
 
     pub fn clear(&mut self) {
         self.selbtn = false;
-        self.mwnd_selection = false;
-        self.pressed_mwnd_choice = None;
+        self.mwnd_selection = None;
+        self.choice_key = None;
         self.group_selection = None;
         self.timer = None;
         self.waiting_for_key = false;

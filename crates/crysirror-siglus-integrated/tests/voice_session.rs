@@ -629,6 +629,57 @@ fn native_message_choice_returns_the_selected_index() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "offscreen GPU and a local Chinese font"]
+fn controller_choice_uses_physical_sources_once() -> Result<()> {
+    use crysirror_core::service::{
+        ControllerButton, ControllerInputSample, InputFrame, InputSourcesFrame, buttons,
+    };
+    let font = std::env::var_os("CRYSIRROR_TEST_ZH_FONT").context("Chinese font fixture")?;
+    let root = voice_one_fixture()?;
+    let mut code = vec![1];
+    words(&mut code, &[51]);
+    code.extend([8, 2]);
+    words(&mut code, &[10, 88]);
+    message_choice(&mut code, 100);
+    // EXKOE_PLAY_WAIT only has audio for index 1.
+    code.push(0x30);
+    words(&mut code, &[0, 1, 10, 0, 0]);
+    let mut rt = localized_session(root.path(), code, "选择项目", Some(Path::new(&font)))?;
+    let start = Instant::now();
+    let mut frames = 0;
+    let mut active = 0;
+    while !rt.vm_sessions_halted() {
+        ensure!(start.elapsed() < Duration::from_secs(8), "controller choice timed out");
+        if rt.inspect()["sessions"][0]["native"]["native"]
+            .as_str().unwrap_or_default().contains("line=51 ")
+        {
+            frames += 1;
+        }
+        let mut pad = ControllerInputSample::default();
+        let mut merged = InputFrame::default();
+        match frames {
+            20..=24 => {
+                pad.buttons[ControllerButton::DpadDown as usize] = 1.;
+                // The generic UI binding must not also select the first choice.
+                merged.buttons_down = buttons::ENTER;
+            }
+            40..=44 => pad.buttons[ControllerButton::South as usize] = 1.,
+            _ => {}
+        }
+        rt.host.publish_input_sources(InputSourcesFrame {
+            controller_backend: true,
+            controllers: vec![pad],
+            ..Default::default()
+        })?;
+        rt.tick_control(8, merged)?;
+        active += rt.host.take_pcm_output().iter().filter(|p| p[0] != 0.).count();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    ensure!(frames >= 45 && active == 9600, "controller frames {frames}, active {active}");
+    Ok(())
+}
+
 fn voice_one_fixture() -> Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     let dir = root.path().join("game/koe/0000");
@@ -1835,6 +1886,24 @@ fn backlog_button_states_and_sound_follow_pointer_capture() -> Result<()> {
         &options,
         [800, 600],
     )?;
+    // The worker can still be compiling GPU pipelines at the first tick.
+    // Start the timed pointer sequence once the first redraws have arrived.
+    let start = Instant::now();
+    loop {
+        rt.tick_control(12, InputFrame::default())?;
+        ensure!(rt.host.take_pcm_output().iter().all(|p| p[0] == 0.), "unexpected startup sound");
+        let info = rt.inspect();
+        let frames = info["sessions"][0]["native"]["native"]
+            .as_str()
+            .and_then(|s| s.split_once("redraws="))
+            .and_then(|(_, n)| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        if frames >= 3 {
+            break;
+        }
+        ensure!(start.elapsed() < Duration::from_secs(5), "history did not redraw: {info}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     // Pointer stays inside the original bounds even as the visual moves past it.
     // The first release outside must cancel. The second closes the window.
     for (x, down, left, samples) in [

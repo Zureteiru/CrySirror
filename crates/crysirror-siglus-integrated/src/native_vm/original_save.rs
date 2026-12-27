@@ -758,6 +758,8 @@ impl NativeLocalLayout {
 
 #[derive(Clone)]
 pub struct OriginalStreamReader<'a> {
+    // Native 360-byte settings accompany GAN work and wider choice records.
+    pub(crate) extended_native: bool,
     rd: Reader<'a>,
     pub(crate) layout: NativeLocalLayout,
 }
@@ -766,6 +768,7 @@ impl<'a> OriginalStreamReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self {
             rd: Reader::new(data),
+            extended_native: false,
             layout: NativeLocalLayout::Current,
         }
     }
@@ -854,6 +857,13 @@ impl<'a> OriginalStreamReader<'a> {
                 };
                 return Ok(());
             }
+        }
+        // Keep existing formats first. The probe also validates all seven
+        // absolute flag-array boundaries before selecting this variant.
+        if self.check_local_layout(false, 360).is_ok() {
+            self.layout = NativeLocalLayout::Current;
+            self.extended_native = true;
+            return Ok(());
         }
         bail!(
             "unsupported or corrupt local save layout at byte {}",

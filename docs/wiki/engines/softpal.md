@@ -2,6 +2,8 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `softpal`
 
+Desktop detection and playback use the asset, script and VM crates from softpal-rs. Other platforms retain the workspace port.
+
 ## Game status
 
 No named game has a verified playback result on this page. The catalog below lists releases to check.

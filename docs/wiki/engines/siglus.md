@@ -2,6 +2,8 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `siglus`
 
+The desktop uses the upstream host for the standard Scene.pck and Gameexe.dat pair. Explicit localized pairs, nonstandard bootstrap paths and console sessions retain the workspace port.
+
 ## Localized Steam releases
 
 For *Summer Pockets*, select the extracted game directory or a member of a

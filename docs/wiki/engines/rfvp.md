@@ -2,6 +2,8 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `rfvp`
 
+The desktop selects the upstream host session before boot. An ANI file or an HCB declaration for movies, cursor control or audio state selects the workspace extension port.
+
 ## Game status
 
 | Game or project | Status and evidence | What the test reached |

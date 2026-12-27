@@ -110,6 +110,7 @@ impl crysirror_core::service::ClientStorage for Subdirectory {
     }
 }
 
+mod embedded;
 mod native_io;
 pub use native_io::{Directory, File};
 #[path="native_fs.rs"]

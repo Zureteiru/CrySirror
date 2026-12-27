@@ -6,6 +6,8 @@ mod composite;
 mod texture_cache;
 mod clip_sampling;
 mod frame_history;
+mod embedded;
+pub use embedded::EmbeddedTarget;
 pub mod geometry;
 mod glyph_run;
 mod hardware_rt;

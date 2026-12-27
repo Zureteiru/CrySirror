@@ -1,8 +1,8 @@
-use crate::native_xfile::guid::Guid;
+use super::guid::Guid;
 
 #[derive(Debug, Clone)]
 pub struct XFile {
-    pub header: crate::native_xfile::header::XFileHeader,
+    pub header: super::header::XFileHeader,
     pub templates: Vec<XTemplateDef>,
     pub objects: Vec<XDataObject>,
 }
