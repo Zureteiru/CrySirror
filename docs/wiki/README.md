@@ -59,7 +59,7 @@ adapter, not that every release, feature or platform has been tested.
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |
 | [Leaf](engines/leaf.md) | `leaf` |
 | [LiveMaker](engines/livemaker.md) | `livemaker` |
-| [LUCA System](engines/luca.md) | Harmonia Full HD Edition (title, story and epilogue) and Little Busters! English Edition (direct story playback) |
+| [LUCA System](engines/luca.md) | [Harmonia](https://vndb.org/v16510) (Full HD Edition, title, story and epilogue) and [Little Busters!](https://vndb.org/v5) (English Edition, direct story playback) |
 | [MAGES.](engines/mages.md) | `mages` |
 | [Majiro](engines/majiro.md) | `majiro` |
 | [Malie](engines/malie.md) | `malie` |
@@ -78,7 +78,7 @@ adapter, not that every release, feature or platform has been tested.
 | [SoftPAL](engines/softpal.md) | `softpal` |
 | [SugarPot](engines/sugarpot.md) | `sugarpot` |
 | [System-NNN](engines/system-nnn.md) | `system-nnn` |
-| [elf AI5WIN and AIWIN](engines/ai5win.md) | `ai5win` |
+| [elf AI5, AI5WIN, AIWIN and AI6WIN](engines/ai5win.md) | `ai5win` |
 | [AliceSoft System 1 to 3.0](engines/system3.md) | `system3` |
 | [AliceSoft System 3.5 to 3.9](engines/system35.md) | `system35` |
 | [AliceSoft System 4](engines/system4.md) | `system4` |
@@ -121,8 +121,9 @@ several engines. Releases without a usable engine label, games outside VNDB
 and unmapped private engines need independent evidence. See the
 [unspecified RPG Maker releases](games/rpg-maker.md) separately.
 
-Titles use English names where available. Other titles use romanization or a
-translated display name. The catalog does not describe the language of the tested installation.
+Use the English title from VNDB across the wiki, adapter guides and native references.
+When the entry has no English title, use its romanized title. Keep edition and
+language details outside the link. Preserve filenames and on-screen labels. The catalog does not describe the language of the tested installation.
 CrySirror results come from the linked project records. VNDB supplies the
 title and release associations, available under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/)
 and [DbCL 1.0](https://opendatacommons.org/licenses/dbcl/1-0/).

@@ -11,7 +11,7 @@
 | Koikatsu Sunshine | Rendered | Captured the player at 1,100 frames. Progress beyond that capture is unverified. |
 | Room Girl | Blocked | The recorded IL2CPP startup stopped during managed initialization before the title. |
 | Summer Vacation Scramble | Startup | The Windows x64 guest ran the first eight frames and drew the loading overlay in a muted, headless run. Title input and gameplay remain unverified. |
-| [Custom Order Maid 3D 2](https://vndb.org/v26900) | Separate adapter | Use the [dedicated adapter](com3d2.md) for the tested release. Generic Unity playback is unverified. |
+| [CUSTOM ORDER MAID 3D2](https://vndb.org/v26900) | Separate adapter | Use the [dedicated adapter](com3d2.md) for the tested release. Generic Unity playback is unverified. |
 
 ## Which file do I open?
 

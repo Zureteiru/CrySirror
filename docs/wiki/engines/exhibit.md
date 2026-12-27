@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | [Fami☆Spi!! ~Familiar Spirits!!~](https://vndb.org/v627) | [Story](../../../crates/crysirror-exhibit/README.md) | The v1 build reached dialogue 52 and wrote two autosaves. Playback stopped at the viewport command. |
 | [Endless Jade Sea -Midori no Umi-](https://vndb.org/v7238) | Blocked | The 2011 replay stopped before the title at settings action 250. Later parser checks did not replay this path. |
-| [Stray Sheep, Volumes 1 and 2](https://vndb.org/v61288) | Blocked | Each volume stopped in the prelude at action 288. Later static coverage does not confirm a title screen. |
+| [Stray Sheep](https://vndb.org/v61288) (Volumes 1 and 2) | Blocked | Each volume stopped in the prelude at action 288. Later static coverage does not confirm a title screen. |
 
 ## How can I identify the build?
 

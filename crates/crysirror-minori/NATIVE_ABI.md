@@ -113,9 +113,9 @@ The registration evidence and archive decode were recovered with static analysis
 
 | Installation | Draw dispatcher | Mode 2 | Modes 3–13 | Stage policy |
 | --- | --- | --- | --- | --- |
-| 天使の日曜日 (43 commands) | `4287EC` | `428046` | `428111` | Fixed 20 × 15 cells on an 800 × 600 canvas. Stage state 15 at `42BAA5` advances the normal draw at speeds above 255. |
-| 夏空のペルセウス (51) | `43D600` | `43C880` | `43C9C0` | Round both dimensions up to 40-pixel cells. State 14 at `45CB45` forces the final copy when the signed speed exceeds 255. |
-| ソレヨリノ前奏詩 (52) | `43DF70` | `43D1D0` | `43D310` | Same canvas grid. State 14 at `45C3AC` passes zero on the normal draw even above 255. |
+| Tenshi no Nichiyoubi “ef - a fairy tale of the two.” Pleasurable Box. (43 commands) | `4287EC` | `428046` | `428111` | Fixed 20 × 15 cells on an 800 × 600 canvas. Stage state 15 at `42BAA5` advances the normal draw at speeds above 255. |
+| Natsuzora no Perseus (51) | `43D600` | `43C880` | `43C9C0` | Round both dimensions up to 40-pixel cells. State 14 at `45CB45` forces the final copy when the signed speed exceeds 255. |
+| Soreyori no Prologue (52) | `43DF70` | `43D1D0` | `43D310` | Same canvas grid. State 14 at `45C3AC` passes zero on the normal draw even above 255. |
 
 The detector follows the dispatcher call into the tile worker. For canvas
 grids it also checks the two calls from the stage to the same dispatcher and
@@ -195,7 +195,7 @@ overlay, multiply and add. The opening film-grain character uses multiply.
 
 For mode one, `453E00` in the Genesis image binds 26-pixel text for two
 rectangles. Their horizontal extents are 65–221 and 169–1235, with a shared
-top at panel bitmap height minus 208. The corresponding すぴぱら method at
+top at panel bitmap height minus 208. The corresponding Supipara - Alice the magical conductor. method at
 `4448F0` uses 120–1160 for both and subtracts 232. Both set the second
 text metric to 12. The panel origin is canvas height minus bitmap height
 plus 64 in `4547C0` and `445150`, respectively. The detector recognizes

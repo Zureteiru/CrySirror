@@ -24,8 +24,7 @@ At least one release uses the listed engine. **Unverified** means this page has 
 - [Shinobi Ryuu](https://vndb.org/v2684)
 - [Suzukuri Dragon](https://vndb.org/v1086)
 - [Suzukuri Dungeon: Karin in the Mountain](https://vndb.org/v26238)
-- [Wafers &#126;Ohime-sama wa Kyou mo Kiken
-  deshita&#126;](https://vndb.org/v2686)
+- [Wafers &#126;Ohime-sama wa Kyou mo Kiken deshita&#126;](https://vndb.org/v2686)
 - [Wizard's Climber](https://vndb.org/v783)
 
 <!-- vndb:end -->

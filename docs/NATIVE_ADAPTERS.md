@@ -213,7 +213,7 @@ containers may use a different scenario language.
 
 ## N-System
 
-Supports the 2015 *その花びらにくちづけを にゅーじぇね！* build (HANANYU.EXE).
+Supports the 2015 *A Kiss For The Petals - The New Generation!* build (HANANYU.EXE).
 Features include MSD decryption with the build's title key, layers, the
 original transitions (fade, rule wipe, rotate, bound, door flip), message
 window with name plates and glyph images, choices, scroll actions, BGM, voice,

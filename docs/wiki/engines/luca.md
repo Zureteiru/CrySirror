@@ -36,7 +36,7 @@ It prints the first failure per opcode in each category and exits with
 an error if any were found. Variable values, branches and resource
 availability still require execution.
 
-## Little Busters! English Edition
+## [Little Busters!](https://vndb.org/v5) (English Edition)
 
 Pass the extracted game directory or `LITBUS_WIN32.exe` to `play`.
 The launcher validates `SEEN0513` in `files/SCRIPT.PAK` and opens the
@@ -104,7 +104,7 @@ stop. Use the arrows and Enter or click to choose an accessory. Empty
 slots keep their original positions and cannot be selected.
 See the [native records](../../native-api/luca.md) for selector coverage.
 
-## Harmonia Full HD Edition
+## [Harmonia](https://vndb.org/v16510) (Full HD Edition)
 
 The Windows release with Japanese, English and Simplified Chinese text
 has `HarmoniaFHD.exe` beside a `files` directory. Keep `SCRIPT.PAK`,

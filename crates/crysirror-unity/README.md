@@ -651,7 +651,7 @@ The Mono line and trail tests
 exercise explicit trail points, endpoint widths and colors, and shared CPU
 mesh baking on three original Linux standalone profiles.
 
-Owner-corpus evidence (甘夏ろけーしょん, Unity 6000.0.65f1):
+Owner-corpus evidence (Amanatsu Location, Unity 6000.0.65f1):
 `UNITY6_BUNDLES=<game> UNITY6_DATA=<game>/AmanatsuLocation_Data UNITY6_ASSEMBLIES=<cpp2il dummy dir> cargo test --release -p crysirror-unity --test unity6_bundles -- --ignored`.
 All 392 `lib/` bundles (358,891 objects) and the Addressables bundles decode
 byte-exactly; player files decode through the registry and generated trees

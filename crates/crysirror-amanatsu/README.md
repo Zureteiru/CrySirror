@@ -1,6 +1,6 @@
 # crysirror-amanatsu
 
-Onboarding mode: **adopt** (ADR 0102). 甘夏ろけーしょん (ILLGAMES
+Onboarding mode: **adopt** (ADR 0102). Amanatsu Location (ILLGAMES
 `AmanatsuLocation`, Unity 6000.0.65f1, IL2CPP). Game logic is ported from the
 original program (method bodies from `GameAssembly.dll` under IDA, type and
 method names from `global-metadata.dat` through Cpp2IL); all assets are read

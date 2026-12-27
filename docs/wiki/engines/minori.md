@@ -6,12 +6,12 @@
 
 | Game or project | Status and evidence | What the test reached |
 | --- | --- | --- |
-| [Wind: A Breath of Heart — Re:gratitude](https://vndb.org/v35) | Story | Entered A001. The initial run stopped on a panel effect. |
-| [ef: A Fairy Tale of the Two — The First Tale](https://vndb.org/v88) | Story | Passed the opening snow effect and reached transition 17 in scene 102_04. |
-| [ef: A Fairy Tale of the Two — The Latter Tale](https://vndb.org/v88) | Story | Played the opening movie and reached input in pre001. |
+| [Wind -a breath of heart-](https://vndb.org/v35) (Re:gratitude) | Story | Entered A001. The initial run stopped on a panel effect. |
+| [ef - a fairy tale of the two.](https://vndb.org/v88) (The First Tale) | Story | Passed the opening snow effect and reached transition 17 in scene 102_04. |
+| [ef - a fairy tale of the two.](https://vndb.org/v88) (The Latter Tale) | Story | Played the opening movie and reached input in pre001. |
 | [Eden* They Were Only Two, On The Planet](https://vndb.org/v1286) | Story | Advanced to scene C008 in the extended replay. |
 | [Tenshi no Nichiyoubi “ef - a fairy tale of the two.” Pleasurable Box.](https://vndb.org/v4189) | Story | New Game reached FD_01 after the settings check. |
-| [Supipara — Story 01](https://vndb.org/v6700) | Story | Reached input in A00_01. |
+| [Supipara - Alice the magical conductor.](https://vndb.org/v6700) (Story 01) | Story | Reached input in A00_01. |
 | [Natsuzora no Perseus](https://vndb.org/v10597) | Story | New Game reached K01 after the settings check. |
 | [Soreyori no Prologue](https://vndb.org/v15637) | Story | New Game reached K01 after the settings check. |
 | [Tsumi no Hikari Rendezvous](https://vndb.org/v17872) | Story | Reached K18 in the unpaced replay and waited for a movie. |

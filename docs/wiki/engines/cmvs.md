@@ -9,7 +9,7 @@
 | [Haruiro Ouse](https://vndb.org/v859) | Title | The integrated runtime displayed the animated menu in the 2008 build. |
 | [Amatsutsumi](https://vndb.org/v18852) | Title | The integrated 2016 profile displayed the animated menu. A separate earlier adapter run reached dialogue. |
 | [Kunado Chronicles](https://vndb.org/v32021) | Story | New Game reached the first dialogue and the in-game HUD. The same data directory survived a restart. |
-| [Hapymaher: Regret End](https://vndb.org/v10957) | Title | The integrated runtime displayed the HD menu and played audio. An earlier adapter run reached dialogue. |
+| [HAPYMAHER](https://vndb.org/v10957) (Regret End) | Title | The integrated runtime displayed the HD menu and played audio. An earlier adapter run reached dialogue. |
 | [Primitive Link](https://vndb.org/v658) | Blocked | The 2007 disc copy stopped at the startup dialog before the title. |
 | Unidentified 2004 CVNS release | Startup | The integrated path displayed the publisher logo. The earlier CVNS run reached choices and settings. |
 

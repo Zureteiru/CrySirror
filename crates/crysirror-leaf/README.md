@@ -214,8 +214,8 @@ instructions; the functions and the program around them differ.
 
 | Game | What this crate would need |
 |---|---|
-| *鎖* | an own table of functions: 213 of about 220 have names that *ToHeart2* has too, but only the first 46 have the same numbers; its rooms, chapters, items and staff roll; its own screens |
-| *アルルゥとあそぼっ!*, the bonus scenario of *Routes* and the launcher | the same: 206 of 211 names, 46 numbers; staff roll and wallpapers |
+| *Kusari* | an own table of functions: 213 of about 220 have names that *ToHeart2* has too, but only the first 46 have the same numbers; its rooms, chapters, items and staff roll; its own screens |
+| *Aruruu to Asobo!!*, the bonus scenario of *Routes* and the launcher | the same: 206 of 211 names, 46 numbers; staff roll and wallpapers |
 | *Tears to Tiara* | an own table: about 160 of 200 names, no number the same, and arguments that differ, such as layers for weather; its own screens, 1280 across. That would run the story. Some 40 functions load maps, move people on them and start battles; those are a game of their own in 3D and out of reach of this crate |
 
 ## Functions of `LSCR` scripts
