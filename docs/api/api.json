@@ -116,6 +116,16 @@
       ]
     },
     {
+      "adapter": "nexas",
+      "config": [
+        {
+          "doc": "Asset-relative root with separately mounted script, config and media PACs.",
+          "name": "root",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
       "adapter": "flash",
       "config": [
         {
@@ -32234,7 +32244,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "7270a90469ea3b02",
+  "fingerprint": "1175f1f05aff7e25",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

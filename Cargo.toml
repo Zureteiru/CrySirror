@@ -125,6 +125,7 @@ members = [
     "crates/crysirror-mages",
     "crates/crysirror-kid",
     "crates/crysirror-leaf",
+    "crates/crysirror-nexas",
     "crates/crysirror-squirrel",
     "crates/crysirror-rscript",
     "crates/crysirror-willplus",
@@ -172,6 +173,7 @@ crysirror-tyrano = { path = "crates/crysirror-tyrano" }
 crysirror-html = { path = "crates/crysirror-html" }
 crysirror-minori = { path = "crates/crysirror-minori" }
 crysirror-entisgls = { path = "crates/crysirror-entisgls" }
+crysirror-nexas = { path = "crates/crysirror-nexas" }
 crysirror-sugarpot = { path = "crates/crysirror-sugarpot" }
 crysirror-nsystem = { path = "crates/crysirror-nsystem" }
 crysirror-n2system = { path = "crates/crysirror-n2system" }

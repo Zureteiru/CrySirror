@@ -61,7 +61,7 @@ to find games, VNDB links and the furthest point verified in CrySirror.
 | [CatSystem2](docs/wiki/engines/catsystem2.md) | [KID](docs/wiki/engines/kid.md) | [RPG Maker MV / MZ](docs/wiki/engines/rmmv.md) | [WillPlus / AdvHD](docs/wiki/engines/willplus.md) |
 | [Circus](docs/wiki/engines/circus.md) | [KiriKiri / TJS / KAG](docs/wiki/engines/krkr.md) | [RPG Maker XP / VX / VX Ace](docs/wiki/engines/rgss.md) | [WOLF RPG Editor](docs/wiki/engines/wolf.md) |
 | [CMVS / CVNS](docs/wiki/engines/cmvs.md) | [Leaf](docs/wiki/engines/leaf.md) | [RScript](docs/wiki/engines/rscript.md) | [YU-RIS / ERIS](docs/wiki/engines/yuris.md) |
-| [Cocos2d](docs/wiki/engines/cocos2d.md) | [LiveMaker](docs/wiki/engines/livemaker.md) | [Siglus](docs/wiki/engines/siglus.md) |  |
+| [Cocos2d](docs/wiki/engines/cocos2d.md) | [LiveMaker](docs/wiki/engines/livemaker.md) | [Siglus](docs/wiki/engines/siglus.md) | [NeXAS](docs/wiki/engines/nexas.md) |
 | [CrySirror Script v1](docs/wiki/engines/crysirror-script-v1.md) | [LUCA System](docs/wiki/engines/luca.md) | [Silky MES](docs/wiki/engines/silky.md) |  |
 |  | [MAGES.](docs/wiki/engines/mages.md) |  |  |
 |  | [Majiro](docs/wiki/engines/majiro.md) |  |  |

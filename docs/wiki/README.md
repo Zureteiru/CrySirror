@@ -68,6 +68,7 @@ scenes in *Jinkou Shoujo 2*. Other legacy ILLUSION games are detected only.
 | [Malie](engines/malie.md) | `malie` |
 | [minori](engines/minori.md) | `minori` |
 | [N2System](engines/n2system.md) | `n2system` |
+| [NeXAS](engines/nexas.md) | `nexas` |
 | [NScripter](engines/nscripter.md) | `nscripter` |
 | [N-System](engines/nsystem.md) | `nsystem` |
 | [Pasture / Prison](engines/pasture.md) | `pasture` |

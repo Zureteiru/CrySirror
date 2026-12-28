@@ -1569,6 +1569,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("bgi", config("crates/crysirror-bgi-integrated/src/adapter.rs")),
             ("entisgds", config("crates/crysirror-entisgls/src/gds.rs")),
             ("entisgls", config("crates/crysirror-entisgls/src/adapter.rs")),
+            ("nexas", config("crates/crysirror-nexas/src/adapter.rs")),
             ("flash", config("crates/crysirror-flash/src/lib.rs")),
             ("cocos2d", config("crates/crysirror-cocos2d/src/adapter.rs")),
             ("tyrano", config("crates/crysirror-tyrano/src/adapter.rs")),

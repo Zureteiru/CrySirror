@@ -36,6 +36,7 @@ mod bgi;
 mod softpal;
 mod qlie;
 mod entisgls;
+mod nexas;
 mod sugarpot;
 mod nsystem;
 mod n2system;
@@ -331,6 +332,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = qlie::detect(dir,&names,&name,explicit_exe)? {return Ok(plan);}
     if let Some(plan) = minori::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = entisgls::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = nexas::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = malie::detect(dir,&names,&name)? {return Ok(plan);}
