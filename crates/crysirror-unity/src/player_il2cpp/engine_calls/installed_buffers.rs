@@ -859,7 +859,7 @@ fn original_guest_coroutine_finalizer_inside_exports() -> Res<()> {
     let state = clr(vm.new_object(&ty))?;
     let enumerator = clr(vm.root(state))?;
     clr(b.engine.schedule())?.coroutines.push(Coroutine {
-        id, owner: 42, enumerator, method: None, handle: Some(root), wait: Wait::Frame, done: false,
+        id, owner: 42, enumerator, method: None, handle: Some(root), wait: Wait::Frame(0), done: false,
     });
     let ptr = id + 1;
     let mut op = Operation::default();

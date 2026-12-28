@@ -347,7 +347,14 @@ fn submit(
                     60_000
                 },
             })
-            .map_err(|_| DENIED)?;
+            .map_err(|err| {
+                // Report only the origin. Paths, queries and credentials
+                // can contain private data. Keep the host grant mandatory.
+                if matches!(err, crysirror_core::Error::Unsupported("HTTP origin is not authorized")) {
+                    e.warn(format!("UnityWebRequest: HTTP origin {} is not authorized", url.origin().ascii_serialization()));
+                }
+                DENIED
+            })?;
             r.uploaded = count;
             Ok(Phase::Http(job))
         }

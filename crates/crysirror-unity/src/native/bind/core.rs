@@ -364,6 +364,7 @@ pub(super) fn set_behaviour_enabled(
     enabled: bool,
     retain_scene_field: bool,
 ) -> R<()> {
+    let mut changed_canvas = None;
     let is_script = {
         let mut w = e.world()?;
         let obj = w.obj_mut(cid)?;
@@ -373,6 +374,9 @@ pub(super) fn set_behaviour_enabled(
                 true
             }
             Kind::Component(c) => {
+                if obj.class == super::ui::CLASS_CANVAS && c.enabled != enabled {
+                    changed_canvas = Some(c.go);
+                }
                 c.enabled = enabled;
                 if retain_scene_field {
                     super::props::set_field(&mut c.fields, "m_Enabled", crate::managed::Value::Bool(enabled));
@@ -388,6 +392,9 @@ pub(super) fn set_behaviour_enabled(
     if is_script {
         lifecycle::refresh(e, vm, &[cid])?;
     } else {
+        if let Some(go) = changed_canvas {
+            super::ui::notify_canvas_hierarchy(e, vm, go)?;
+        }
         super::camera::sorting_2017::refresh(e, cid)?;
     }
     Ok(())

@@ -91,7 +91,7 @@ impl Store {
 enum Action {
     Frame(Arc<PreparedMethod>),
     /// A bodyless method bound by the host.
-    Host { callback: HostCallback, method: MethodHandle, returns: bool },
+    Host { callback: PreparedHost, method: MethodHandle, returns: bool },
     Nop,
     Const(Value),
     Get(FieldHandle, u32),
@@ -880,7 +880,7 @@ impl Runtime {
 
     /// Call a host binding with the caller's stack from `first` on.
     fn host_call(
-        &mut self, callback: &HostCallback, method: &MethodHandle, returns: bool, first: usize, next: u32,
+        &mut self, callback: &PreparedHost, method: &MethodHandle, returns: bool, first: usize, next: u32,
     ) -> VmResult<()> {
         let mut args = self.pooled_values();
         let caller = self.frames.last_mut().expect("calling frame");
@@ -892,7 +892,7 @@ impl Runtime {
         let mark = self.transient_roots.len();
         self.transient_roots.push(Value::MethodPtr(method.clone().into()));
         self.transient_roots.extend(args.iter().cloned());
-        let result = self.call_host_binding(callback, &args);
+        let result = callback.invoke(self, &mut args);
         self.transient_roots.truncate(mark);
         self.recycle_values(args);
         let caller = self.frames.last_mut().ok_or_else(|| invalid("missing managed caller"))?;

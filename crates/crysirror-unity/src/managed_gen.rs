@@ -588,7 +588,7 @@ impl<'a> Generator<'a> {
         if asm == guest::IMAGE {
             for (name, field) in &self.reflected[row as usize].fields {
                 let mark = out.len();
-                if !self.field(name, field, level, depth, out, refs, false)? {
+                if !self.field(name, field, level, depth, out, refs, self.reflected[row as usize].references.contains(name))? {
                     out.truncate(mark);
                 }
             }

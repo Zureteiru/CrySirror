@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Synchronous Camera.Render and command-buffer passes. Use shared clipping, depth and sampling
 //! for unlit meshes, built-in UI and the two recognized moon programs.
+pub(super) mod composite;
 mod ui_default;
 use crate::native::{
     Engine, R, anyhow_err,

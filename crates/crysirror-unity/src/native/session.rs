@@ -472,7 +472,7 @@ impl Session {
         let mut layers = layer_batch::Layers::default();
         for (i, (order, rect, color)) in frame.clears.iter().enumerate() {
             let id = 1 + i as u32;
-            layers.put(id, serde_json::json!({"op":"put","layer":{"id":id,"order":[-10000,2 * order],"rect":rect,"paint":{"kind":"solid","color":color}}}))?;
+            layers.put(id, serde_json::json!({"op":"put","layer":{"id":id,"order":[-10000,3 * order],"rect":rect,"paint":{"kind":"solid","color":color}}}))?;
         }
         let mut report = String::new();
         if super::render::draw_report().is_some() {
@@ -498,7 +498,7 @@ impl Session {
         if let Some(view) = synced? {
             const WORLD_VIEW: u32 = 0x7100_0000;
             layers.put(WORLD_VIEW, serde_json::json!({"op":"put","layer":{"id":WORLD_VIEW,
-                "order":[-10000,2 * view.order + 1],"rect":view.rect,"paint":{"kind":"world_view"}}}))?;
+                "order":[-10000,3 * view.order + 1],"rect":view.rect,"paint":{"kind":"world_view"}}}))?;
             if super::render::draw_report().is_some() {
                 report.push_str(&format!("WorldView camera={} static_mesh_renderers={} skinned_mesh_renderers={} sky_passes={}\n", view.camera, view.renderers-view.skins, view.skins, view.sky_passes));
                 report.push_str(&self.static_world.lighting_report);
@@ -536,7 +536,7 @@ impl Session {
             let Some(asset) = texture_path(e, host, client, plane.texture)? else { continue };
             let rect = bind::video::fit([x, frame.size.y - y - height, width, height], plane.size, plane.aspect);
             let id = 0x7200_0000 + i as u32;
-            let order = 2 * order as i32 + i32::from(plane.near);
+            let order = 3 * order as i32 + i32::from(plane.near);
             let alpha = (plane.alpha * 255.).round() as u8;
             layers.put(id, serde_json::json!({"op":"put","layer":{"id":id,"order":[-10000,order],"rect":rect,"paint":{"kind":"image","asset":asset,"tint":[255,255,255,alpha]}}}))?;
         }
@@ -557,7 +557,11 @@ impl Session {
                 }
                 parts.push(dp.part);
             }
-            layers.canvas(frame.size.to_array(), &parts)?;
+            let camera_order = group.camera.and_then(|id| cameras.iter().position(|&c| c == id));
+            if super::render::draw_report().is_some() && group.camera.is_some() {
+                report.push_str(&format!("Canvas camera={:?} order={camera_order:?} cameras={cameras:?}\n", group.camera));
+            }
+            layers.canvas(frame.size.to_array(), &parts, camera_order)?;
         }
         if let Some(path) = super::render::draw_report() {
             let _ = std::fs::write(path, &report);

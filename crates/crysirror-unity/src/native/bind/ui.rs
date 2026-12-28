@@ -7,6 +7,7 @@ mod canvas_group_native;
 pub(super) mod canvas_abi;
 mod canvas_renderer_native;
 mod canvas_sort_native;
+pub(super) use canvas_sort_native::notify_canvas_hierarchy;
 use super::{
     on,
     props::{self, P, table},
@@ -176,7 +177,13 @@ pub(crate) fn drive_root_canvases(e: &Engine, vm: &mut Runtime) -> R<()> {
             .iter()
             .copied()
             .filter(|&id| {
-                w.owner(id).is_ok_and(|g| canvases_above(&w, g).len() == 1)
+                // A disabled nested Canvas has only its parent in the enabled
+                // chain. Never resize it (or a prefab) as a screen root.
+                w.owner(id).is_ok_and(|g| {
+                    w.go(g).is_ok_and(|go| go.scene != crate::native::loader::ASSET_SCENE)
+                        && w.active_in_hierarchy(g)
+                        && canvases_above(&w, g).last() == Some(&id)
+                })
             })
             .collect()
     };

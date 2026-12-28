@@ -517,30 +517,36 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    for (names, arity) in [(&["Internal_BlitMaterial", "Internal_BlitMaterial5"][..], 5usize), (&["Internal_BlitMaterial6"], 6)] {
-        on(vm, e, G, names, arity, true, |e, vm, a| {
+    // 2017 passes an explicit UV scale and offset by reference, even
+    // for the ordinary Blit(Texture, RenderTexture, Material) overload.
+    for (names, arity) in [
+        (&["Internal_BlitMaterial", "Internal_BlitMaterial5"][..], 5usize),
+        (&["Internal_BlitMaterial6"][..], 6),
+        (&["INTERNAL_CALL_Internal_BlitMaterial"][..], 7),
+    ] {
+        on(vm, e, G, names, arity, true, move |e, vm, a| {
             let m = id_of(e, &a[2])?;
             let dst = id_of(e, &a[1])?;
-            if !weather::try_blit(e, vm, id_of(e, &a[0])?, m, dst, a[3].as_i32()?)? {
+            let src = id_of(e, &a[0])?;
+            let pass = a[3].as_i32()?;
+            let (scale, offset) = if arity == 7 {
+                (e.layouts.vec2(vm, &a[5])?, e.layouts.vec2(vm, &a[6])?)
+            } else {
+                (Vec2::ONE, Vec2::ZERO)
+            };
+            if scale != Vec2::ONE || offset != Vec2::ZERO
+                || (!weather::try_blit(e, vm, src, m, dst, pass)?
+                    && !offscreen::composite::try_blit(e, vm, src, m, dst, pass)?)
+            {
                 note_shader(e, m);
-                blit(e, id_of(e, &a[0])?, dst, Vec2::ONE, Vec2::ZERO)?;
+                blit(e, src, dst, scale, offset)?;
             }
             if bool_arg(&a[4])? {
-                e.gfx()?.active_render_texture = id_of(e, &a[1])?;
+                e.gfx()?.active_render_texture = dst;
             }
             Ok(None)
         });
     }
-    on(vm, e, G, &["INTERNAL_CALL_Internal_BlitMaterial"], 7, true, |e, vm, a| {
-        let m = id_of(e, &a[2])?;
-        note_shader(e, m);
-        let (s, o) = (e.layouts.vec2(vm, &a[5])?, e.layouts.vec2(vm, &a[6])?);
-        blit(e, id_of(e, &a[0])?, id_of(e, &a[1])?, s, o)?;
-        if bool_arg(&a[4])? {
-            e.gfx()?.active_render_texture = id_of(e, &a[1])?;
-        }
-        Ok(None)
-    });
     on(vm, e, G, &["Internal_BlitMultiTap"], 4, true, |e, _, a| {
         note_shader(e, id_of(e, &a[2])?);
         blit(e, id_of(e, &a[0])?, id_of(e, &a[1])?, Vec2::ONE, Vec2::ZERO)?;

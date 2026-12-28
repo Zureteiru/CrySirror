@@ -555,6 +555,7 @@ struct Settings {
     extents: Vec2,
     pivot: Vec2,
     legacy: bool,
+    measure_layout: bool,
 }
 
 struct Laid {
@@ -768,6 +769,17 @@ fn generate(e: &Engine, font: i32, text: &str, s: &Settings) -> R<Generated> {
         let p = Vec3::new(end_x, end_top, 0.0);
         for _ in 0..4 {
             out.verts.push((p, s.color, Vec2::ZERO));
+        }
+    }
+    // GetPreferredWidth/Height request updateBounds. Measuring just the
+    // ink loses both side bearings on every separately measured word, and
+    // returns zero for spaces. Geometry alignment explicitly wants ink.
+    if s.measure_layout && kept > 0 {
+        lo = Vec2::splat(f32::MAX);
+        hi = Vec2::splat(f32::MIN);
+        for (line, &(x, y, _)) in laid.lines.iter().zip(&line_x) {
+            lo = lo.min(Vec2::new(x, y - line.height));
+            hi = hi.max(Vec2::new(x + line.width, y));
         }
     }
     out.extents = if lo.x <= hi.x { [lo.x, lo.y, hi.x - lo.x, hi.y - lo.y] } else { [left, top - height, width, height] };
@@ -1001,7 +1013,7 @@ pub(super) fn text_mesh_layout(
         anchor,
         extents: Vec2::ZERO,
         pivot: Vec2::new(0.0, 1.0),
-        legacy: false,
+        legacy: false, measure_layout: false,
     };
     let base = Run {
         size: base_size.max(1.0) as u16,
@@ -1533,7 +1545,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             max: if mode == 2 {size} else {size.max(300)},
             vertical_overflow: mode == 1, horizontal_overflow: mode == 1,
             anchor: a[8].as_i32()?, extents: e.layouts.vec2(vm, &a[9])?,
-            pivot: e.layouts.vec2(vm, &a[10])?, legacy: true,
+            pivot: e.layouts.vec2(vm, &a[10])?, legacy: true, measure_layout: false,
         };
         let g = generate(e, font, &s, &settings)?;
         e.fonts()?.generators.insert(p, g);
@@ -1569,6 +1581,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             anchor: a[15].as_i32()?,
             extents: Vec2::new(f32_arg(&a[16])?, f32_arg(&a[17])?),
             pivot: Vec2::new(f32_arg(&a[18])?, f32_arg(&a[19])?),
+            measure_layout: a[14].as_i32()? != 0 && a[21].as_i32()? == 0,
             legacy: e.unity_version.starts_with("5.") || e.unity_version.starts_with("2017") || e.unity_version.starts_with("2018"),
         };
         let g = generate(e, font, &s, &settings)?;
@@ -1653,6 +1666,36 @@ pub(crate) mod test_hooks {
     }
 }
 
+#[test]
+fn preferred_width_preserves_side_bearings_and_spaces() -> anyhow::Result<()> {
+    let e = crate::native::session::empty_engine("2019.4.9f1", [1280, 720]);
+    let glyphs = [('文', 10.), ('、', 3.), (' ', 0.)].into_iter().map(|(ch, ink)| {
+        let key = GlyphKey { ch, size: 0, style: 0 };
+        let glyph = Glyph {
+            min: Vec2::new(1., 0.),
+            max: Vec2::new(1. + ink, 10.),
+            advance: 12.,
+            ..Glyph::default()
+        };
+        (key, glyph)
+    }).collect();
+    e.fonts()?.fonts.insert(42, FontState {
+        faces: Vec::new(), dynamic: false, size: 12., ascent: 10.,
+        line_spacing: 14., glyphs, atlas: None, material: None,
+    });
+    let mut settings = gui_settings(12, 0, false, false, 0, Vec2::ZERO);
+    let ink = generate(&e, 42, "、", &settings)?;
+    assert_eq!(ink.extents[2], 3.);
+    settings.measure_layout = true;
+    for c in ["文", "、", " "] {
+        assert_eq!(generate(&e, 42, c, &settings)?.extents[2], 12.);
+    }
+    let text = generate(&e, 42, "文、\n文", &settings)?;
+    assert_eq!(text.extents, [0., -28., 24., 28.]);
+    assert_eq!(generate(&e, 42, "、", &settings)?.verts, ink.verts);
+    Ok(())
+}
+
 fn gui_settings(size:i32, style:u8, rich:bool,wrap:bool,anchor:i32,extents:Vec2)->Settings{
     Settings {
         color: [255; 4],
@@ -1669,7 +1712,7 @@ fn gui_settings(size:i32, style:u8, rich:bool,wrap:bool,anchor:i32,extents:Vec2)
         anchor,
         extents,
         pivot: Vec2::new(0.0, 1.0),
-        legacy: false,
+        legacy: false, measure_layout: false,
     }
 }
 

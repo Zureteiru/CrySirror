@@ -7,7 +7,10 @@ use crate::native::{
     session::Setup,
     trees::{LAYOUTS_WITH_VALUE_TYPES, ScriptSample, since},
 };
-use crate::{SerializedFile, typetree::TypeTree};
+use crate::{
+    SerializedFile,
+    typetree::{MissingReference, RefType, TypeNode, TypeTree},
+};
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_guest_x64::{Machine, il2cpp::Il2Cpp};
@@ -22,6 +25,7 @@ pub(super) struct Class {
     pub flags: u32,
     pub repr: Option<Ty>,
     pub fields: Vec<(String, Ty)>,
+    pub references: std::collections::HashSet<String>,
 }
 
 struct Inspect<'a> {
@@ -156,12 +160,9 @@ impl Inspect<'_> {
                 if f.flags & 0xf0 != 0 {
                     continue;
                 }
-                ensure!(
-                    !self.has(f.ptr, self.serialize_ref)?,
-                    "IL2CPP SerializeReference registry unavailable for {}",
-                    f.name
-                );
-                if f.flags & 7 != 6 && !self.has(f.ptr, self.serialize)? {
+                if self.has(f.ptr, self.serialize_ref)? {
+                    class.references.insert(f.name.clone());
+                } else if f.flags & 7 != 6 && !self.has(f.ptr, self.serialize)? {
                     continue;
                 }
                 let ty = self
@@ -172,6 +173,68 @@ impl Inspect<'_> {
         }
         g.reflected[row as usize] = class;
         Ok(named(row))
+    }
+
+    fn reference(&mut self, g: &mut Generator<'_>, key: &MissingReference) -> Result<RefType> {
+        let c = self
+            .api
+            .class_in(self.m, &key.assembly, &key.namespace, &key.class)?
+            .with_context(|| key.to_string())?;
+        ensure!(
+            !self.api.class_is_assignable_from(self.m, self.object, c)?,
+            "UnityEngine.Object in managed reference"
+        );
+        let Ty::Named { row, .. } = self.class(g, c, 0)? else {
+            bail!("invalid managed reference class")
+        };
+        let class = &g.reflected[row as usize];
+        // Unlike scanning every type in Mono assemblies, a player registry
+        // explicitly names its concrete type. IL2CPP can omit Serializable
+        // here. Reject abstract/interface entries and require exact bytes.
+        ensure!(
+            class.flags & 0xa0 == 0,
+            "expected concrete class {}",
+            class.name
+        );
+        let mut nodes = vec![TypeNode {
+            type_name: class.name.clone(),
+            name: "Base".into(),
+            byte_size: -1,
+            level: 0,
+            is_array: false,
+            meta_flag: 0,
+        }];
+        g.members(IMAGE, row, &[], 1, 0, &mut nodes, &mut false)?;
+        Ok(RefType {
+            namespace: key.namespace.clone(),
+            assembly: key.assembly.clone(),
+            class: key.class.clone(),
+            tree: TypeTree { nodes }.into(),
+        })
+    }
+
+    // Each object (even two instances of the same component) can
+    // store different concrete types. Only publish a layout after consuming
+    // the complete object, including padding.
+    fn validate(
+        &mut self,
+        g: &mut Generator<'_>,
+        tree: &TypeTree,
+        bytes: &[u8],
+        refs: &mut Vec<RefType>,
+    ) -> Result<()> {
+        let before = refs.len();
+        while let Err(err) = tree.decode_with(bytes, refs) {
+            let Some(key) = err.downcast_ref::<MissingReference>() else {
+                return Err(err);
+            };
+            ensure!(
+                refs.len() - before < 128,
+                "too many distinct managed references in sample"
+            );
+            refs.push(self.reference(g, key)?);
+        }
+        Ok(())
     }
 
     fn generate(&mut self, g: &mut Generator<'_>, sample: &ScriptSample) -> Result<TypeTree> {
@@ -213,6 +276,7 @@ pub(crate) fn derive(
     };
     let mut files = HashMap::new();
     let mut accepted = Vec::new();
+    let mut references = Vec::new();
     let version = &setup.unity_version;
     let mut g = Generator::new(vec![], &setup.registry)?
         .unity_rules(vec![], since(version, 2020, 1))
@@ -223,6 +287,7 @@ pub(crate) fn derive(
                 .map(|(_, tree)| tree),
         );
     for sample in samples {
+        let checkpoint = references.len();
         let result = (|| -> Result<TypeTree> {
             let tree = inspect.generate(&mut g, sample)?;
             if !files.contains_key(&sample.file) {
@@ -238,13 +303,13 @@ pub(crate) fn derive(
                 .object(sample.path_id)
                 .context("script sample missing")?;
             let bytes = file.bytes(object)?;
-            // decode requires exact consumption, including padding.
-            tree.decode(&bytes)?;
+            inspect.validate(&mut g, &tree, &bytes, &mut references)?;
             Ok(tree)
         })();
         match result {
             Ok(tree) => accepted.push((sample.script, tree)),
             Err(e) => {
+                references.truncate(checkpoint);
                 let msg = format!(
                     "IL2CPP script {} {}:{}: {e:#}",
                     sample.class, sample.file, sample.path_id
@@ -254,6 +319,64 @@ pub(crate) fn derive(
             }
         }
     }
+    // Discovery samples just one object per script. Resolve polymorphic
+    // payloads from the other instances too, without reflecting every class
+    // in the player or guessing the size of an unknown payload.
+    let polymorphic: HashMap<_, _> = accepted
+        .iter()
+        .filter(|(_, t)| {
+            t.nodes
+                .iter()
+                .any(|n| n.type_name == "ManagedReferencesRegistry")
+        })
+        .map(|(script, t)| (*script, t))
+        .collect();
+    if !polymorphic.is_empty() {
+        for name in
+            crate::native::trees::player_file_names(setup.storage.as_ref(), &setup.data_dir)?
+        {
+            let extra;
+            let file = if let Some(file) = files.get(&name) {
+                file
+            } else {
+                let path = VfsPath::new(Mount::Asset, &format!("{}/{}", setup.data_dir, name))?;
+                let Ok(asset) = setup.storage.open_asset(&path) else {
+                    continue;
+                };
+                let Ok(f) = SerializedFile::open(asset) else {
+                    continue;
+                };
+                extra = f;
+                &extra
+            };
+            if !file.ref_types.is_empty() {
+                continue;
+            }
+            for object in &file.objects {
+                let Some(tree) = object
+                    .type_index
+                    .and_then(|i| file.types.get(i))
+                    .and_then(|t| t.script_id)
+                    .and_then(|k| polymorphic.get(&k))
+                else {
+                    continue;
+                };
+                let bytes = file.bytes(object)?;
+                let checkpoint = references.len();
+                if let Err(e) = inspect.validate(&mut g, tree, &bytes, &mut references) {
+                    references.truncate(checkpoint);
+                    setup.log.push(format!(
+                        "IL2CPP reference layout {name}:{}: {e:#}",
+                        object.path_id
+                    ));
+                }
+            }
+        }
+        setup.log.push(format!(
+            "IL2CPP resolved {} managed reference layouts",
+            references.len()
+        ));
+    }
     let msg = format!(
         "IL2CPP script layouts: {}/{} decoded complete player samples",
         accepted.len(),
@@ -261,6 +384,9 @@ pub(crate) fn derive(
     );
     eprintln!("unity: {msg}");
     setup.log.push(msg);
+    if !references.is_empty() {
+        setup.registry.set_reference_types(references);
+    }
     for (id, tree) in accepted {
         setup.registry.insert_script(id, tree);
     }
@@ -319,5 +445,72 @@ fn reflected_layout_requires_exact_bytes_and_preserves_field_order() -> Result<(
     assert!(tree.decode(&bytes[..bytes.len() - 1]).is_err());
     bytes.push(0);
     assert!(tree.decode(&bytes).is_err());
+    Ok(())
+}
+
+#[test]
+fn reflected_reference_list_looks_up_concrete_assembly_and_decodes_value() -> Result<()> {
+    let registry = crate::TreeRegistry::default();
+    let mut g = Generator::new(vec![], &registry)?.stable_references(false);
+    g.reflected.push(Class {
+        name: "Sample.Volume".into(),
+        fields: vec![("passes".into(), Ty::Array(Box::new(Ty::Unsupported)))],
+        references: ["passes".into()].into_iter().collect(),
+        ..Class::default()
+    });
+    g.by_name.insert("Sample.Volume".into(), (IMAGE, 0));
+    let tree = g.mono_behaviour("Sample.Volume")?;
+    let mut bytes = vec![0u8; 32];
+    for n in [1i32, 0, 1] {
+        bytes.extend(n.to_le_bytes());
+    }
+    for s in ["Custom", "Effects", "Runtime"] {
+        bytes.extend((s.len() as i32).to_le_bytes());
+        bytes.extend(s.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+    }
+    bytes.extend(37i32.to_le_bytes());
+    for s in ["Terminus", "UnityEngine.DMAT", "FAKE_ASM"] {
+        bytes.extend((s.len() as i32).to_le_bytes());
+        bytes.extend(s.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+    }
+    let err = tree.decode(&bytes).unwrap_err();
+    let key = err
+        .downcast_ref::<MissingReference>()
+        .context("concrete type lookup")?;
+    assert_eq!(
+        (
+            key.class.as_str(),
+            key.namespace.as_str(),
+            key.assembly.as_str()
+        ),
+        ("Custom", "Effects", "Runtime")
+    );
+    let node = |t: &str, n: &str, level| TypeNode {
+        type_name: t.into(),
+        name: n.into(),
+        byte_size: -1,
+        level,
+        is_array: false,
+        meta_flag: 0,
+    };
+    let refs = [RefType {
+        class: key.class.clone(),
+        namespace: key.namespace.clone(),
+        assembly: key.assembly.clone(),
+        tree: TypeTree {
+            nodes: vec![node("Custom", "Base", 0), node("int", "width", 1)],
+        }
+        .into(),
+    }];
+    let data = tree.decode_with(&bytes, &refs)?;
+    let Some([crate::managed::Value::Struct(entry)]) =
+        data.fields("references").and_then(|r| r.array("RefIds"))
+    else {
+        bail!("expected one entry")
+    };
+    assert_eq!(entry.fields("data").and_then(|d| d.int("width")), Some(37));
+    assert!(tree.decode_with(&bytes[..bytes.len() - 1], &refs).is_err());
     Ok(())
 }

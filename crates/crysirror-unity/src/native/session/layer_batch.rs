@@ -25,15 +25,18 @@ impl Layers {
 
     // Write f32 fields directly. Building a Value first promotes every position,
     // UV and tint to f64 and serializes digits the consumer cannot use.
-    pub(super) fn canvas(&mut self, size: [f32; 2], parts: &[Part]) -> Result<()> {
+    pub(super) fn canvas(&mut self, size: [f32; 2], parts: &[Part], camera: Option<usize>) -> Result<()> {
         let id = 1000 + self.canvases;
         #[derive(serde::Serialize)]
         struct Frame<'a> {
             size: [f32; 2],
             parts: &'a [Part],
         }
+        // The third slot of each camera follows its clear and world view.
+        // IDs preserve canvas sorting and batch order within the slot.
+        let order = camera.map_or([0, id as i32], |index| [-10000, 3 * index as i32 + 2]);
         let mut op =
-            format!(r#"{{"op":"put","layer":{{"id":{id},"order":[0,{id}],"rect":"#).into_bytes();
+            format!(r#"{{"op":"put","layer":{{"id":{id},"order":[{},{}],"rect":"#, order[0], order[1]).into_bytes();
         serde_json::to_writer(&mut op, &[0., 0., size[0], size[1]])?;
         op.extend_from_slice(br#","paint":{"kind":"projected_mesh","frame":"#);
         serde_json::to_writer(&mut op, &Frame { size, parts })?;
@@ -52,8 +55,8 @@ impl Layers {
         );
         if parts.len() > 1 {
             let (a, b) = parts.split_at(parts.len() / 2);
-            self.canvas(size, a)?;
-            return self.canvas(size, b);
+            self.canvas(size, a, camera)?;
+            return self.canvas(size, b, camera);
         }
         let part = &parts[0];
         ensure!(
@@ -62,7 +65,7 @@ impl Layers {
         );
         let (a, b) = part.indices.split_at(part.indices.len() / 6 * 3);
         for indices in [a, b] {
-            self.canvas(size, &[submesh(part, indices)?])?;
+            self.canvas(size, &[submesh(part, indices)?], camera)?;
         }
         Ok(())
     }
@@ -161,6 +164,20 @@ mod tests {
     };
 
     #[test]
+    fn camera_canvas_follows_its_view_but_precedes_the_next_camera() -> Result<()> {
+        let mut layers = Layers::default();
+        for cam in [Some(0), Some(1), None] {
+            layers.canvas([1280., 720.], &[], cam)?;
+        }
+        let orders = layers.puts.iter().map(|(_, bytes)| {
+            let op: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            op["layer"]["order"].clone()
+        }).collect::<Vec<_>>();
+        assert_eq!(orders, serde_json::json!([[-10000,2],[-10000,5],[0,1002]]).as_array().unwrap().as_slice());
+        Ok(())
+    }
+
+    #[test]
     fn exact_envelope_and_command_boundaries() -> Result<()> {
         let mut p = Packets::default();
         let mut op = br#"{"op":"remove","id":1}"#.to_vec();
@@ -214,7 +231,7 @@ mod tests {
         let parts = [mesh(6), mesh(54000), mesh(9)];
         let frame = |parts: &[Part]| -> Result<Layers> {
             let mut l = Layers::default();
-            l.canvas([1920., 1080.], parts)?;
+            l.canvas([1920., 1080.], parts, None)?;
             Ok(l)
         };
         let mut sent = HashMap::new();

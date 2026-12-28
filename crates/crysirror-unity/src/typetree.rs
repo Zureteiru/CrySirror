@@ -282,6 +282,23 @@ pub struct RefType {
     pub tree: std::sync::Arc<TypeTree>,
 }
 
+/// Structured lookup request for stripped players. The caller may be able
+/// to reflect this concrete type from the loaded managed image.
+#[derive(Debug)]
+pub(crate) struct MissingReference {
+    pub class: String,
+    pub namespace: String,
+    pub assembly: String,
+}
+
+impl std::fmt::Display for MissingReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SerializeReference type {}.{} ({}) has no type tree", self.namespace, self.class, self.assembly)
+    }
+}
+
+impl std::error::Error for MissingReference {}
+
 fn aligned_string(r: &mut Reader) -> Result<String> {
     let len = r.count(1)?;
     let s = String::from_utf8_lossy(r.take(len)?).into_owned();
@@ -309,7 +326,9 @@ fn registry(r: &mut Reader, refs: &[RefType]) -> Result<Value> {
             let t = refs
                 .iter()
                 .find(|t| t.class == class && t.namespace == namespace && t.assembly == assembly)
-                .with_context(|| format!("SerializeReference type {namespace}.{class} ({assembly}) has no type tree"))?;
+                .ok_or_else(|| MissingReference {
+                    class: class.clone(), namespace: namespace.clone(), assembly: assembly.clone()
+                })?;
             let mut fields = Vec::new();
             for k in t.tree.children(0) {
                 fields.push((t.tree.nodes[k].name.clone(), t.tree.value(r, k, refs, false)?));

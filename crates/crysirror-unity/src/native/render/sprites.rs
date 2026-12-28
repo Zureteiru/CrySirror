@@ -584,6 +584,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
         }
         if !parts.is_empty() {
             groups.push(Group {
+                camera: None,
                 key: (-1, cam_idx as i32, 0, cam_idx),
                 parts,
             });

@@ -381,9 +381,61 @@ pub(crate) struct PreparedCall {
 pub(crate) enum PreparedAction {
     Scalar(HostCallback),
     Closed(ClosedMethodCallback),
-    Host(HostCallback),
+    Host(PreparedHost),
     External(ExternalMethod),
 }
+/// CIL stack floats can have either precision. The native ABI, unlike the
+/// evaluation stack, has a fixed width for each by-value floating argument.
+/// Cache just those slots, including the receiver offset, when linking a call.
+#[derive(Clone)]
+pub(crate) struct PreparedHost {
+    callback: HostCallback,
+    floats: Box<[FloatArgument]>,
+}
+
+#[derive(Clone, Copy)]
+enum FloatArgument {
+    Single(usize),
+    Double(usize),
+}
+
+impl PreparedHost {
+    fn new(callback: HostCallback, signature: &MethodSig) -> Self {
+        let floats = signature.params.iter().enumerate().filter_map(|(index, mut ty)| {
+            let slot = index + usize::from(signature.has_this);
+            while let TypeSig::Modified { ty: inner, .. } = ty {
+                ty = inner;
+            }
+            match ty {
+                TypeSig::R4 => Some(FloatArgument::Single(slot)),
+                TypeSig::R8 => Some(FloatArgument::Double(slot)),
+                _ => None,
+            }
+        }).collect();
+        Self { callback, floats }
+    }
+
+    fn invoke(&self, vm: &mut Runtime, args: &mut [Value]) -> Result<Option<Value>> {
+        // Both dispatch paths already checked arity. Leave byrefs, boxed
+        // values and invalid non-floating operands for the binding to handle.
+        for &slot in self.floats.iter() {
+            match slot {
+                FloatArgument::Single(i) => {
+                    if let Value::F64(n) = args[i] {
+                        args[i] = Value::F32(n as f32);
+                    }
+                }
+                FloatArgument::Double(i) => {
+                    if let Value::F32(n) = args[i] {
+                        args[i] = Value::F64(f64::from(n));
+                    }
+                }
+            }
+        }
+        vm.call_host_binding(&self.callback, args)
+    }
+}
+
 pub(crate) type ExternalKeyId = (usize, TypeHandle, String, MethodSig, Vec<TypeHandle>);
 #[derive(Clone, Debug)]
 pub(crate) enum TypeInit {
@@ -1490,7 +1542,7 @@ impl Runtime {
             } else {
                 self.ensure_method_initialized(&prepared.owner, &prepared.definition)
             }
-            .and_then(|()| self.run_prepared_call(&prepared, &method, &args));
+            .and_then(|()| self.run_prepared_call(&prepared, &method, &mut args));
             self.transient_roots.truncate(mark);
             self.recycle_values(args);
             return result;
@@ -1575,13 +1627,13 @@ impl Runtime {
             if method.assembly == scalar_il::ASSEMBLY {
                 if let Some(action) = self.scalar_il.intrinsics.get(&method.token).cloned() {
                     let call = prepare(self, PreparedAction::Scalar(action));
-                    return self.run_prepared_call(&call, &method, &args);
+                    return self.run_prepared_call(&call, &method, &mut args);
                 }
             }
             if !method.method_args.is_empty() {
                 if let Some(callback) = self.closed_method_bindings.get(&(method.assembly, method.token)).cloned() {
                     let call = prepare(self, PreparedAction::Closed(callback));
-                    return self.run_prepared_call(&call, &method, &args);
+                    return self.run_prepared_call(&call, &method, &mut args);
                 }
             }
             let key = self.external_key(&ext)?;
@@ -1597,8 +1649,9 @@ impl Runtime {
                 }
             };
             if let Some(callback) = binding {
-                let call = prepare(self, PreparedAction::Host(callback));
-                return self.run_prepared_call(&call, &method, &args);
+                let host = PreparedHost::new(callback, &definition.signature);
+                let call = prepare(self, PreparedAction::Host(host));
+                return self.run_prepared_call(&call, &method, &mut args);
             }
             if definition.signature.sentinel.is_some()
                 || (definition.signature.calling_convention != 5 && !optional_types.is_empty()) {
@@ -1610,10 +1663,10 @@ impl Runtime {
             if definition.body.is_none() {
                 if let Some(callback) = self.external_method_fallback.clone() {
                     let call = prepare(self, PreparedAction::Closed(callback));
-                    return self.run_prepared_call(&call, &method, &args);
+                    return self.run_prepared_call(&call, &method, &mut args);
                 }
                 let call = prepare(self, PreparedAction::External(ext));
-                return self.run_prepared_call(&call, &method, &args);
+                return self.run_prepared_call(&call, &method, &mut args);
             }
             let key = (method.assembly, method.token);
             let DecodedBody { body, boundaries, fast, site_tokens } = if let Some(decoded) = self.bodies.get(&key) {
@@ -1724,10 +1777,11 @@ impl Runtime {
         &mut self,
         call: &PreparedCall,
         method: &MethodHandle,
-        args: &[Value],
+        args: &mut [Value],
     ) -> VmResult<ManagedStart> {
         let result = match &call.action {
-            PreparedAction::Scalar(callback) | PreparedAction::Host(callback) => {
+            PreparedAction::Host(host) => host.invoke(self, args).map_err(Trap::from),
+            PreparedAction::Scalar(callback) => {
                 self.call_host_binding(callback, args).map_err(Trap::from)
             }
             PreparedAction::Closed(callback) => self

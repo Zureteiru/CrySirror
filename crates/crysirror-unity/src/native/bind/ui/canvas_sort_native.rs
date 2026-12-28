@@ -122,6 +122,13 @@ fn set_override(e: &Engine, vm: &mut Runtime, id: i32, value: bool) -> R<()> {
     props::update_fields(e, id, |fields| {
         props::set_field(fields, OVERRIDE, FieldValue::Bool(value))
     })?;
+    notify_canvas_hierarchy(e, vm, go)
+}
+
+// uGUI Graphics cache their nearest enabled Canvas. The managed callback
+// moves them between GraphicRegistry sets, including the first registration
+// when OnEnable ran under a disabled canvas.
+pub(in crate::native::bind) fn notify_canvas_hierarchy(e: &Engine, vm: &mut Runtime, go: i32) -> R<()> {
     let tree = e.world()?.hierarchy(go);
     for node in tree {
         for script in lifecycle::scripts_of(e, &[node])? {

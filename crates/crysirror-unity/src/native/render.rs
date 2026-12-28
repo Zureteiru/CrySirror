@@ -73,6 +73,8 @@ fn gl_parts(e: &Engine, screen: Vec2) -> R<Vec<DrawPart>> {
 }
 
 pub(crate) struct Group {
+    /// Screen-space camera canvases finish their camera before the next clear.
+    pub camera: Option<i32>,
     pub key: (i32, i32, i32, usize),
     pub parts: Vec<DrawPart>,
 }
@@ -296,7 +298,7 @@ impl Walk<'_> {
                 // canvas is still drawn in the render pass of its root.
                 let mut key = self.sort_key(c)?;
                 key.0 = self.groups[group].key.0;
-                self.groups.push(Group { key, parts: Vec::new() });
+                self.groups.push(Group { camera: self.groups[group].camera, key, parts: Vec::new() });
                 let g = self.groups.len() - 1;
                 self.walk(g, child, alpha, clip)?;
             } else {
@@ -393,7 +395,7 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<Frame> {
             .filter_map(|id| {
                 let o = w.objects.get(&id)?;
                 let Kind::Component(c) = &o.kind else { return None };
-                if !c.enabled || !w.active_in_hierarchy(c.go) {
+                if !c.enabled || w.go(c.go).ok()?.scene == super::loader::ASSET_SCENE || !w.active_in_hierarchy(c.go) {
                     return None;
                 }
                 (root_canvas_go(&w, c.go) == Some(c.go)).then_some((id, c.go))
@@ -407,7 +409,12 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<Frame> {
             continue;
         }
         let key = walk.sort_key(canvas)?;
-        walk.groups.push(Group { key, parts: Vec::new() });
+        let camera = if key.0 == 0 {
+            props::object_id(walk.e, walk.vm, canvas, "m_Camera")?
+        } else {
+            None
+        };
+        walk.groups.push(Group { camera, key, parts: Vec::new() });
         let g = walk.groups.len() - 1;
         walk.walk(g, go, 1.0, None)?;
     }
@@ -419,15 +426,15 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<Frame> {
     // The last IMGUI Repaint draws above every canvas.
     let gui = super::bind::imgui::presented(e, screen)?;
     if !gui.is_empty() {
-        groups.push(Group { key: (2, 0, 0, usize::MAX), parts: gui });
+        groups.push(Group { camera: None, key: (2, 0, 0, usize::MAX), parts: gui });
     }
     let mut immediate = gl_parts(e, screen)?;
     immediate.extend(super::bind::uir::parts(e, screen)?);
     if !immediate.is_empty() {
-        groups.push(Group { key: (0, i32::MIN, i32::MIN, usize::MAX), parts: immediate });
+        groups.push(Group { camera: None, key: (0, i32::MIN, i32::MIN, usize::MAX), parts: immediate });
     }
     let splash = super::bind::splash::draw(e, vm, screen)?;
-    if !splash.is_empty() { groups.push(Group { key: (3,0,0,usize::MAX), parts:splash }); }
+    if !splash.is_empty() { groups.push(Group { camera: None, key: (3,0,0,usize::MAX), parts:splash }); }
     // Immediate submissions last one frame.
     {
         // The mesh draw queue is consumed by the static world afterwards.
@@ -478,13 +485,29 @@ fn original_nested_canvas_preserves_root_pass_and_own_sorting_order() -> anyhow:
         })?;
         let mut walk = Walk { e: &e, vm: &mut vm, screen: Vec2::new(320., 180.), groups: vec![], seq: 0 };
         let key = walk.sort_key(canvas)?;
-        walk.groups.push(Group { key, parts: Vec::new() });
+        walk.groups.push(Group { camera: Some(42), key, parts: Vec::new() });
         walk.walk(0, root, 1., None)?;
         assert_eq!(walk.groups.len(), 2);
+        assert_eq!(walk.groups[1].camera, Some(42));
         let nested_key = walk.groups[1].key;
         assert_eq!(nested_key.0, key.0);
         assert_eq!(nested_key.2, order as i32);
         assert_eq!(key < nested_key, order > 0);
     }
+    let (parent, tr) = {
+        let mut w = e.world()?;
+        let scene = w.new_scene("UI", "UI.unity", 0);
+        w.set_scene_recursive(root, scene)?;
+        let parent = w.transform_of(root)?;
+        let tr = w.transform_of(child)?;
+        let Kind::Component(c) = &mut w.obj_mut(nested)?.kind else { unreachable!() };
+        c.enabled = false;
+        w.set_local_position(tr, Vec3::new(3., 4., 0.))?;
+        (parent, tr)
+    };
+    bind::ui::drive_root_canvases(&e, &mut vm)?;
+    let w = e.world()?;
+    assert_eq!(w.local_position(parent)?, Vec3::new(160., 90., 0.));
+    assert_eq!(w.local_position(tr)?, Vec3::new(3., 4., 0.));
     Ok(())
 }

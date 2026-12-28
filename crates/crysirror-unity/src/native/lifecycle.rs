@@ -10,7 +10,9 @@ use crysirror_dotnet::clr::{
 };
 
 pub(crate) enum Wait {
-    Frame,
+    // Frame that yielded. StartCoroutine runs immediately, even when called
+    // from Update, before this frame's coroutine queue has been collected.
+    Frame(i32),
     Seconds { until: f64, scaled: bool },
     EndOfFrame,
     Fixed,
@@ -467,13 +469,14 @@ pub(crate) fn start_named_coroutine(engine: &Engine, vm: &mut Runtime, owner: i3
         id
     };
     let rooted = vm.root(e)?;
+    let frame = engine.clock()?.frame;
     engine.schedule()?.coroutines.push(Coroutine {
         id,
         owner,
         enumerator: rooted,
         method,
         handle: None,
-        wait: Wait::Frame,
+        wait: Wait::Frame(frame),
         done: false,
     });
     resume(engine, vm, id)?;
@@ -481,7 +484,7 @@ pub(crate) fn start_named_coroutine(engine: &Engine, vm: &mut Runtime, owner: i3
 }
 
 fn wait_for(engine: &Engine, vm: &mut Runtime, owner: i32, v: Option<Value>) -> R<Wait> {
-    let Some(Value::Object(o)) = v else { return Ok(Wait::Frame) };
+    let Some(Value::Object(o)) = v else { return Ok(Wait::Frame(engine.clock()?.frame)) };
     let ty = vm.runtime_type(&Value::Object(o))?;
     let name = vm.type_name(&ty)?;
     let clock = engine.clock()?;
@@ -502,7 +505,7 @@ fn wait_for(engine: &Engine, vm: &mut Runtime, owner: i32, v: Option<Value>) -> 
             .iter()
             .find(|c| c.handle.as_ref().is_some_and(|h| h.object() == o))
             .map(|c| c.id);
-        return Ok(child.map_or(Wait::Frame, Wait::Child));
+        return Ok(child.map_or(Wait::Frame(clock.frame), Wait::Child));
     }
     if !ty.is_builtin() && engine.derives(vm, &ty, "UnityEngine.CustomYieldInstruction")? {
         return Ok(Wait::Custom(vm.root(o)?));
@@ -514,9 +517,9 @@ fn wait_for(engine: &Engine, vm: &mut Runtime, owner: i32, v: Option<Value>) -> 
     if !ty.is_builtin() && find_method(vm, &ty, &["MoveNext"])?.is_some() {
         let child = start_coroutine(engine, vm, owner, o)?;
         let done = engine.schedule()?.coroutines.iter().find(|c| c.id == child).is_none_or(|c| c.done);
-        return Ok(if done { Wait::Frame } else { Wait::Child(child) });
+        return Ok(if done { Wait::Frame(clock.frame) } else { Wait::Child(child) });
     }
-    Ok(Wait::Frame)
+    Ok(Wait::Frame(clock.frame))
 }
 
 fn resume(engine: &Engine, vm: &mut Runtime, id: u64) -> R<()> {
@@ -584,7 +587,7 @@ pub(crate) fn run_coroutines(engine: &Engine, vm: &mut Runtime, phase: Coroutine
                 continue;
             }
             match &c.wait {
-                Wait::Frame => phase == CoroutinePhase::Update,
+                Wait::Frame(yielded) => phase == CoroutinePhase::Update && *yielded != clock.frame,
                 Wait::EndOfFrame => phase == CoroutinePhase::End,
                 Wait::Fixed => phase == CoroutinePhase::Fixed,
                 Wait::Seconds { until, scaled } => {
@@ -984,7 +987,7 @@ pub(crate) fn coroutine_report(engine: &Engine, vm: &mut Runtime) -> R<()> {
         .filter(|c| !c.done)
         .map(|c| {
             let wait = match &c.wait {
-                Wait::Frame => "frame".to_owned(),
+                Wait::Frame(_) => "frame".to_owned(),
                 Wait::Seconds { until, scaled } => format!("seconds until {until:.2} scaled={scaled}"),
                 Wait::EndOfFrame => "end of frame".into(),
                 Wait::Fixed => "fixed".into(),

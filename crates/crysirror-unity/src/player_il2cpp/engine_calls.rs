@@ -1762,9 +1762,32 @@ impl GuestBridge {
         // A serialized PPtr can introduce a script before its first message.
         // Allocate the wrapper with a reentrant VM before taking the CPU for
         // the field copy. A failed .cctor would poison every later access.
-        for (_, _, val) in &fields_snapshot {
-            if matches!(val, Value::Object(_)) && clr(self.engine.world())?.try_id(val).is_some() {
+        for (_, ty, val) in &fields_snapshot {
+            let Value::Object(obj) = val else { continue };
+            if clr(self.engine.world())?.try_id(val).is_some() {
                 self.receiver_to_guest(vm, val)?;
+                continue;
+            }
+            // Collection elements can introduce PPtrs too. In particular,
+            // volume component type initializers call Shader.PropertyToID.
+            // Calling object_new with Machine borrowed during list publication
+            // cannot dispatch that call back into the engine.
+            let values = if ty.is_builtin() && ty.generic_args.len() == 1
+                && vm.type_name(ty).is_ok_and(|n| n.starts_with("System.Collections.Generic.List`1"))
+                && !clr(vm.value_type_handle(&ty.generic_args[0]))?
+            {
+                clr(vm.list_values(*obj))?
+            } else if let Some(elem) = vm.array_element_type(ty)
+                && !clr(vm.value_type_handle(&elem))?
+            {
+                clr(vm.array_values(val))?
+            } else {
+                continue;
+            };
+            for element in &values {
+                if matches!(element, Value::Object(_)) && clr(self.engine.world())?.try_id(element).is_some() {
+                    self.receiver_to_guest(vm, element)?;
+                }
             }
         }
         let m = &mut *self.machine.borrow_mut();

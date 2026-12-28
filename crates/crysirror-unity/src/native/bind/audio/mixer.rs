@@ -105,6 +105,11 @@ pub(super) struct State {
     exposed: HashMap<u32, usize>,
     overrides: HashMap<usize, f32>,
     snapshots: HashMap<[u32; 4], Snapshot>,
+    // Win64 2021.3.33f1 HasValidSnapshots reads a mixer flag (+0x64),
+    // independent of the current transition. Derive it while resolving the
+    // starting object against the constant table, before blends can clear
+    // single_target.
+    has_valid_snapshots: bool,
     single_target: Option<[u32; 4]>,
     groups: Vec<Group>,
     ids: Vec<[u32; 4]>,
@@ -186,6 +191,7 @@ impl State {
                 .ok_or_else(|| host("missing mixer start snapshot"))?
                 .values
                 .clone();
+            s.has_valid_snapshots = !s.to.is_empty();
         }
         let names = words(c, "exposedParameterNames")?;
         let indices = words(c, "exposedParameterIndices")?;
@@ -496,6 +502,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, MIX, &["GetAbsoluteAudibilityFromGroup"], 1, false, audibility);
     on(vm, e, MIX, &["FindMatchingGroups"], 1, false, lookup_groups);
+    on(vm, e, MIX, &["HasValidSnapshots"], 0, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        ensure(e, vm, id)?;
+        Ok(boolean(e.audio()?.mixers[&id].has_valid_snapshots))
+    });
     on(vm, e, MIX, &["FindSnapshot"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let name = text(vm, &a[1])?;
@@ -780,6 +791,7 @@ mod tests {
                 props::set_field(f, "m_Snapshots", Field::Array(vec![ptr(b), ptr(a)]));
             })?;
             check(&mut vm, db, pitch)?;
+            assert!(e.audio()?.mixers[&mix].has_valid_snapshots);
             e.audio()?.mixers.remove(&mix);
         }
         for slots in [vec![], vec![ptr(0), ptr(b)]] {
@@ -787,7 +799,9 @@ mod tests {
                 props::set_field(f, "m_StartSnapshot", ptr(0));
                 props::set_field(f, "m_Snapshots", Field::Array(slots));
             })?;
-            assert!(State::load(&e, &mut vm, mix)?.single_target.is_none());
+            let state = State::load(&e, &mut vm, mix)?;
+            assert!(state.single_target.is_none());
+            assert!(!state.has_valid_snapshots);
         }
         props::update_fields(&e, mix, |f| {
             props::set_field(f, "m_StartSnapshot", ptr(a));

@@ -210,6 +210,15 @@ fn original_canvas_group_fade_endpoints() -> anyhow::Result<()> {
     }
     let get = vm.find_method(ui, OWNER, "get_alpha", 0)?;
     let set = vm.find_method(ui, OWNER, "set_alpha", 1)?;
+    // A managed fade can leave a double on the evaluation stack before
+    // calling the Single setter. Exercise first use and the cached binding.
+    for raw in [0.1_f64, 0.875, -0.25, 1.5] {
+        vm.invoke(set.clone(), &[c.clone(), Value::F64(raw)])?;
+        assert_eq!(
+            vm.invoke(get.clone(), std::slice::from_ref(&c))?,
+            Some(Value::F32((raw as f32).clamp(0., 1.)))
+        );
+    }
     vm.invoke(set.clone(), &[c.clone(), Value::F32(0.0)])?;
     for (raw, expected) in [
         (f32::NEG_INFINITY, 0.0),

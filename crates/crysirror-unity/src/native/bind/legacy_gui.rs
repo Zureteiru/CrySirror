@@ -442,6 +442,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
         }
         if !draws.is_empty() {
             groups.push(Group {
+                camera: None,
                 key: (0, i32::MAX, 0, order),
                 parts: draw::parts(&draws, screen, "GUILayer"),
             })
