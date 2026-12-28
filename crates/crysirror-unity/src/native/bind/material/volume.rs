@@ -28,6 +28,12 @@ pub(crate) struct Volume {
     array: bool,
 }
 impl Volume {
+    pub(crate) fn rendered_cube(side: i32, mips: i32, pixels: Vec<[u8; 4]>, auto: bool) -> R<Self> {
+        let mut volume = Self::with_kind([side, side, 6], 4, mips, true)?;
+        volume.write(0, pixels)?;
+        volume.apply(auto, true)?;
+        Ok(volume)
+    }
     fn new(dims: [i32; 3], format: i32, mip_count: i32) -> R<Self> {
         Self::with_kind(dims, format, mip_count, false)
     }
@@ -238,6 +244,15 @@ impl Volume {
 fn create(e: &Engine, vm: &mut Runtime, a: &[Value], format: i32, count: i32) -> R<()> {
     let dims = [a[1].as_i32()?, a[2].as_i32()?, a[3].as_i32()?];
     let v = Volume::new(dims, format, count)?;
+    if let Some(key) = a.get(7) && key.as_native_int()? != 0 {
+        let source = pages::source_for(e, key.as_native_int()?)?;
+        let gfx = e.gfx()?;
+        let storage = gfx.volumes.get(&source).ok_or_else(|| host("external texture is not a volume"))?;
+        if storage.array || storage.dims != v.dims || storage.format != v.format
+            || storage.published.len() != v.published.len() {
+            return Err(host("incompatible external volume"));
+        }
+    }
     let mut f = Fields::default();
     for (name, n) in [
         ("m_Width", dims[0]),
@@ -251,6 +266,9 @@ fn create(e: &Engine, vm: &mut Runtime, a: &[Value], format: i32, count: i32) ->
     props::set_field(&mut f, "m_IsReadable", Field::Bool(true));
     let id = new_asset(e, vm, a[0].as_object()?, CLASS, "", f)?;
     e.gfx()?.volumes.insert(id, v);
+    if let Some(key) = a.get(7) {
+        pages::attach(e, vm, id, key)?;
+    }
     Ok(())
 }
 /// Borrow the managed array and decode the four public channels directly.
@@ -325,14 +343,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(boolean(true))
         },
     );
-    on(
-        vm,
-        e,
-        OWNER,
-        &["Internal_CreateImpl"],
-        7,
-        true,
-        |e, vm, a| {
+    for arity in [7, 8] {
+        on(vm, e, OWNER, &["Internal_CreateImpl"], arity, true, |e, vm, a| {
             let flags = a[6].as_i32()?;
             create(
                 e,
@@ -342,11 +354,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 if flags & 1 != 0 { a[4].as_i32()? } else { 1 },
             )?;
             Ok(boolean(true))
-        },
-    );
+        });
+    }
     for (name, field) in [("get_depth", "m_Depth"), ("get_format", "m_TextureFormat")] {
         on(vm, e, OWNER, &[name], 0, false, move |e, _, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             let n = asset_fields(e, id)?
                 .0
                 .int(field)
@@ -362,7 +374,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         0,
         false,
         |e, _, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             Ok(boolean(is_readable(e, id)?))
         },
     );
@@ -371,7 +383,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         ("GetPixels32", "SetPixels32", true),
     ] {
         on(vm, e, OWNER, &[set], 2, false, move |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             require_readable(e, id)?;
             pages::sync(e, vm, id)?;
             let mip = a[2].as_i32()?;
@@ -385,7 +397,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
         on(vm, e, OWNER, &[get], 1, false, move |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             require_readable(e, id)?;
             pages::sync(e, vm, id)?;
             let data = e
@@ -405,7 +417,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         2,
         false,
         |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             require_readable(e, id)?;
             pages::sync(e, vm, id)?;
             let release = bool_arg(&a[2])?;
@@ -414,6 +426,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 .get_mut(&id)
                 .ok_or_else(|| host("unavailable serialized Texture3D pixels"))?
                 .apply(bool_arg(&a[1])?, release)?;
+            e.gfx()?.pages.unmap(vm, id)?;
             if release {
                 props::update_fields(e, id, |f| {
                     props::set_field(f, "m_IsReadable", Field::Bool(false))
@@ -464,18 +477,18 @@ pub(super) fn install_array(vm: &mut Runtime, e: &Shared) {
     on(vm, e, ARRAY, &["get_allSlices"], 0, true, |_, _, _| Ok(Some(Value::I32(-1))));
     for (name, field) in [("get_depth", "m_Depth"), ("get_format", "m_TextureFormat")] {
         on(vm, e, ARRAY, &[name], 0, false, move |e, _, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             let n = asset_fields(e, id)?.0.int(field).or_else(|| (field == "m_TextureFormat").then(|| asset_fields(e, id).ok()?.0.int("m_Format")).flatten()).ok_or_else(|| host(format!("missing Texture2DArray {field}")))?;
             Ok(Some(Value::I32(n as i32)))
         });
     }
     on(vm, e, ARRAY, &["IsReadable", "get_isReadable"], 0, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
+        let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
         Ok(boolean(is_readable(e, id)?))
     });
     for (get, set, packed) in [("GetPixels", "SetPixels", false), ("GetPixels32", "SetPixels32", true)] {
         on(vm, e, ARRAY, &[set], 3, false, move |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             require_readable(e, id)?;
             pages::sync(e, vm, id)?;
             let colors = pixel_array(e, vm, &a[1], packed)?;
@@ -484,7 +497,7 @@ pub(super) fn install_array(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
         on(vm, e, ARRAY, &[get], 2, false, move |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             require_readable(e, id)?;
             pages::sync(e, vm, id)?;
             let data = e.gfx()?.volumes.get(&id).ok_or_else(|| host("unavailable serialized Texture2DArray pixels"))?.read_slice(a[2].as_i32()?, a[1].as_i32()?)?;
@@ -492,7 +505,7 @@ pub(super) fn install_array(vm: &mut Runtime, e: &Shared) {
         });
     }
     on(vm, e, ARRAY, &["Apply", "ApplyImpl"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
+        let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
         require_readable(e, id)?;
         pages::sync(e, vm, id)?;
         let release = bool_arg(&a[2])?;
@@ -606,11 +619,11 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
     });
     for owner in [CUBE, CUBE_ARRAY] {
         on(vm, e, owner, &["IsReadable", "get_isReadable"], 0, false, |e, _, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             Ok(boolean(is_readable(e, id)?))
         });
         on(vm, e, owner, &["Apply", "ApplyImpl"], 2, false, |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             require_readable(e, id)?;
             pages::sync(e, vm, id)?;
             let release = bool_arg(&a[2])?;
@@ -625,13 +638,13 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
         });
     }
     on(vm, e, CUBE, &["get_mipmapCount"], 0, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
+        let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
         let n = e.gfx()?.volumes.get(&id).map(|v| v.published.len() as i64);
         Ok(Some(Value::I32(n.unwrap_or_else(|| asset_fields(e, id).ok().and_then(|f| f.0.int("m_MipCount")).unwrap_or(1)) as i32)))
     });
     for (name, field) in [("get_cubemapCount", "m_CubemapCount"), ("get_format", "m_TextureFormat")] {
         on(vm, e, CUBE_ARRAY, &[name], 0, false, move |e, _, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
             Ok(Some(Value::I32(asset_fields(e, id)?.0.int(field).unwrap_or(0) as i32)))
         });
     }
@@ -643,7 +656,7 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
         Ok(element * 6 + f)
     };
     let volume = |e: &Engine, vm: &mut Runtime, this: &Value| -> R<i32> {
-        let id = e.world()?.id(this)?;
+        let id = pages::resolve(e, e.world()?.id(this)?)?;
         require_readable(e, id)?;
         pages::sync(e, vm, id)?;
         if !e.gfx()?.volumes.contains_key(&id) {
@@ -718,7 +731,7 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
     // `data` is a managed array, or (pointer forms, NativeArray sources) an
     // address with `count` elements of `element_size` bytes.
     let set_data_from = |e: &Engine, vm: &mut Runtime, this: &Value, data: &Value, count: Option<i32>, mip: i32, slice_index: i32, element_size: i32, start: i32| -> R<Option<Value>> {
-        let id = e.world()?.id(this)?;
+        let id = pages::resolve(e, e.world()?.id(this)?)?;
         require_readable(e, id)?;
         pages::sync(e, vm, id)?;
         let bytes = match count {
@@ -764,27 +777,27 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
         set_data(e, vm, &a[0], &a[1], a[2].as_i32()?, s, a[5].as_i32()?, a[7].as_i32()?)
     });
     // Texture3D single voxels (mip 0) and trilinear reads.
-    let voxel = |e: &Engine, id: i32, x: i32, y: i32, z: i32| -> R<usize> {
+    let voxel = |e: &Engine, id: i32, mip: i32, x: i32, y: i32, z: i32| -> R<usize> {
         let g = e.gfx()?;
         let v = g.volumes.get(&id).ok_or_else(|| host("Texture3D has no CPU pixel copy"))?;
-        let d = v.dims.map(|n| n as i32);
+        let d = v.level(mip)?.1.map(|n| n as i32);
         let (x, y, z) = (x.clamp(0, d[0] - 1), y.clamp(0, d[1] - 1), z.clamp(0, d[2] - 1));
         Ok(((z * d[1] + y) * d[0] + x) as usize)
     };
     on(vm, e, OWNER, &["GetPixelImpl_Injected"], 5, false, move |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
+        let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
         require_readable(e, id)?;
         pages::sync(e, vm, id)?;
-        let at = voxel(e, id, a[2].as_i32()?, a[3].as_i32()?, a[4].as_i32()?)?;
-        let p = e.gfx()?.volumes.get(&id).ok_or_else(|| host("Texture3D"))?.read(a[1].as_i32()?.max(0))?[at];
+        let at = voxel(e, id, a[1].as_i32()?, a[2].as_i32()?, a[3].as_i32()?, a[4].as_i32()?)?;
+        let p = e.gfx()?.volumes.get(&id).ok_or_else(|| host("Texture3D"))?.read(a[1].as_i32()?)?[at];
         e.layouts.put_color(vm, &a[5], p.map(|c| f32::from(c) / 255.0))?;
         Ok(None)
     });
     on(vm, e, OWNER, &["SetPixelImpl_Injected"], 5, false, move |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
+        let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
         require_readable(e, id)?;
         pages::sync(e, vm, id)?;
-        let at = voxel(e, id, a[2].as_i32()?, a[3].as_i32()?, a[4].as_i32()?)?;
+        let at = voxel(e, id, a[1].as_i32()?, a[2].as_i32()?, a[3].as_i32()?, a[4].as_i32()?)?;
         let c = e.layouts.color(vm, &a[5])?.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let mip = a[1].as_i32()?.max(0);
         let mut g = e.gfx()?;
@@ -797,7 +810,7 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, OWNER, &["GetPixelBilinearImpl_Injected"], 5, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
+        let id = pages::resolve(e, e.world()?.id(&a[0])?)?;
         require_readable(e, id)?;
         pages::sync(e, vm, id)?;
         let uvw = [crate::native::math::f32_arg(&a[2])?, crate::native::math::f32_arg(&a[3])?, crate::native::math::f32_arg(&a[4])?];

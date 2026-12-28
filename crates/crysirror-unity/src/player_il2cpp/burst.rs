@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! IL2CPP has a separate address space. Neither the CLR's domain-storage
 //! handles nor a host function pointer may be returned to a guest caller.
-use super::engine_calls::GuestBridge;
+use super::engine_calls::{CustomHandler, GuestBridge};
 use crysirror_guest_x64::{Machine, Out, Res, Stop, il2cpp::Outcome};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -59,25 +59,30 @@ impl Requests {
     }
 }
 
-pub(super) fn install(bridge: &GuestBridge) -> Res<()> {
-    if !bridge.metadata.name_to_class.contains_key(SERVICE) {
-        return Ok(());
-    }
-    let memory = Rc::new(RefCell::new(Statics::default()));
-    for (sig, halves) in [
-        (
-            "GetOrCreateSharedMemory(UnityEngine.Hash128&,System.UInt32,System.UInt32)",
-            false,
-        ),
-        (
-            "GetOrCreateSharedMemory(System.Int64,System.Int64,System.UInt32,System.UInt32)",
-            true,
-        ),
-    ] {
-        let memory = memory.clone();
-        bridge.register_custom(
-            &format!("{SERVICE}::{sig}"),
-            Rc::new(move |b| {
+// Keep both spellings (short and fully qualified) on one guest domain.
+// A CLR native allocation cannot be used by the x64 caller, even if the
+// declared return type looks like an ordinary pointer.
+#[derive(Default)]
+pub(super) struct State {
+    memory: RefCell<Statics>,
+    requests: RefCell<Requests>,
+}
+
+const MEMORY: &str = "GetOrCreateSharedMemory(UnityEngine.Hash128&,System.UInt32,System.UInt32)";
+const HALVES: &str =
+    "GetOrCreateSharedMemory(System.Int64,System.Int64,System.UInt32,System.UInt32)";
+const COMPILE: &str = "CompileAsyncDelegateMethod(System.Object,System.String)";
+const LOOKUP: &str = "GetAsyncCompiledAsyncDelegateMethod(System.Int32)";
+const LOG: &str = "Log(System.Void*,Unity.Burst.LowLevel.BurstCompilerService/BurstLogType,System.Byte*,System.Byte*,System.Int32)";
+
+pub(super) fn handler(sig: &str, result: &str) -> Option<CustomHandler> {
+    let (SERVICE, method) = sig.split_once("::")? else {
+        return None;
+    };
+    match (method, result) {
+        (MEMORY | HALVES, "System.Void*" | "System.IntPtr") => {
+            let halves = method == HALVES;
+            Some(Rc::new(move |b| {
                 let mut m = b.machine.borrow_mut();
                 let first = m.arg(0)?;
                 let (key, i) = if halves {
@@ -90,41 +95,103 @@ pub(super) fn install(bridge: &GuestBridge) -> Res<()> {
                 };
                 let size = m.arg(i)? as u32;
                 let align = m.arg(i + 1)? as u32;
-                Ok(Out::Ret(memory.borrow_mut().get(&mut m, key, size, align)?))
-            }),
-        )?;
+                Ok(Out::Ret(
+                    b.burst.memory.borrow_mut().get(&mut m, key, size, align)?,
+                ))
+            }))
+        }
+        (COMPILE, "System.Int32") => Some(Rc::new(compile)),
+        (LOOKUP, "System.Void*" | "System.IntPtr") => Some(Rc::new(|b| {
+            let id = b.machine.borrow_mut().arg(0)? as u32;
+            Ok(Out::Ret(b.burst.requests.borrow().lookup(id)))
+        })),
+        (LOG, "System.Void") => Some(Rc::new(log)),
+        _ => None,
     }
-    let requests = Rc::new(RefCell::new(Requests::default()));
-    let queue = requests.clone();
-    bridge.register_custom(&format!("{SERVICE}::CompileAsyncDelegateMethod(System.Object,System.String)"), Rc::new(move |b| {
-        let (object,getter) = {
-            let mut m = b.machine.borrow_mut();
-            let object = m.arg(0)?;
-            let options = m.arg(1)?;
-            if options != 0 { b.guest.string(&mut m,options)?; }
-            let getter = if object == 0 { None } else {
-                let class = b.guest.class_of(&mut m,object)?;
-                b.guest.method_in_hierarchy(&mut m,class,"get_Method",0)?
-            };
-            (object,getter)
+}
+
+fn compile(b: &GuestBridge) -> Res<Out> {
+    let (object, getter) = {
+        let mut m = b.machine.borrow_mut();
+        let object = m.arg(0)?;
+        let options = m.arg(1)?;
+        if options != 0 {
+            b.guest.string(&mut m, options)?;
+        }
+        let getter = if object != 0
+            && let Some(delegate) = b.guest.class(&mut m, "System", "Delegate")?
+            && let class = b.guest.class_of(&mut m, object)?
+            && b.guest.class_is_assignable_from(&mut m, delegate, class)?
+        {
+            b.guest
+                .method_in_hierarchy(&mut m, class, "get_Method", 0)?
+        } else {
+            None
         };
-        let id = queue.borrow_mut().submit()?;
-        match getter {
-            None => b.engine.warn("Burst compilation requires a delegate"),
-            Some(get) => match b.invoke_guest_reentrant(get,object,&[])? {
-                Outcome::Returned(0) | Outcome::Threw { .. } => b.engine.warn("Burst cannot resolve the delegate target"),
-                Outcome::Returned(_) => b.engine.warn("Burst compiler unavailable in the IL2CPP guest. No compiled entry published."),
+        (object, getter)
+    };
+    let id = b.burst.requests.borrow_mut().submit()?;
+    match getter {
+        None => b.engine.warn("Burst compilation requires a delegate"),
+        Some(get) => match b.invoke_guest_reentrant(get, object, &[])? {
+            Outcome::Returned(0) | Outcome::Threw { .. } => {
+                b.engine.warn("Burst cannot resolve the delegate target")
+            }
+            Outcome::Returned(_) => b.engine.warn(
+                "Burst compiler unavailable in the IL2CPP guest. No compiled entry published.",
+            ),
+        },
+    }
+    Ok(Out::Ret(id as u64))
+}
+
+// Same UTF-8 length bound as the CLR service, but both pointers are guest
+// virtual addresses. Never pass them to Runtime::read_native.
+fn log(b: &GuestBridge) -> Res<Out> {
+    fn text(m: &mut Machine, i: usize) -> Res<String> {
+        let ptr = m.arg(i)?;
+        let mut bytes = Vec::new();
+        if ptr != 0 {
+            for n in 0..4096 {
+                let at = ptr
+                    .checked_add(n)
+                    .ok_or_else(|| Stop::Error("invalid Burst log pointer".into()))?;
+                let byte = m.read(at, 1)?[0];
+                if byte == 0 {
+                    break;
+                }
+                bytes.push(byte);
             }
         }
-        Ok(Out::Ret(id as u64))
-    }))?;
-    bridge.register_custom(
-        &format!("{SERVICE}::GetAsyncCompiledAsyncDelegateMethod(System.Int32)"),
-        Rc::new(move |b| {
-            let id = b.machine.borrow_mut().arg(0)? as u32;
-            Ok(Out::Ret(requests.borrow().lookup(id)))
-        }),
-    )?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+    let mut m = b.machine.borrow_mut();
+    let message = text(&mut m, 2)?;
+    let file = text(&mut m, 3)?;
+    let line = m.arg(4)? as i32;
+    b.engine.warn(format!("{message} ({file}:{line})"));
+    Ok(Out::Ret(0))
+}
+
+pub(super) fn install(bridge: &GuestBridge) -> Res<()> {
+    if !bridge.metadata.name_to_class.contains_key(SERVICE) {
+        return Ok(());
+    }
+    // Retain late lookup for stripped players whose resolver strings were
+    // not available to the static scan. Do not replace a resolved handler.
+    for (method, result) in [
+        (MEMORY, "System.Void*"),
+        (HALVES, "System.Void*"),
+        (COMPILE, "System.Int32"),
+        (LOOKUP, "System.Void*"),
+    ] {
+        let sig = format!("{SERVICE}::{method}");
+        if !bridge.has_direct_handler(&sig)
+            && let Some(callback) = handler(&sig, result)
+        {
+            bridge.register_custom(&sig, callback)?;
+        }
+    }
     Ok(())
 }
 

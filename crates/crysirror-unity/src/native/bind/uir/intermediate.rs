@@ -153,7 +153,7 @@ pub(crate) fn collect(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Batch>>
     let mask = static_world::mask_value(&fields, "m_CullingMask");
     let v = camera::view(e, id)?;
     let clip = camera::culling(&fields, &v);
-    let scene = fields.int("m_SceneCullingMask").unwrap_or(-1) as u64;
+    let scene = camera::scene_mask(e, &fields);
     nodes.retain(|n| n.visible(mask, scene, clip));
     // A panel is split by material, with consecutive priorities for
     // commands at the same depth. Keep insertion order for ties.

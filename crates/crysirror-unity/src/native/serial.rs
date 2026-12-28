@@ -72,7 +72,7 @@ impl Drop for References {
 impl References {
     /// Create every instance of the object's `references` registry, then
     /// fill them: references may be shared and form cycles.
-    fn restore(engine: &Engine, vm: &mut Runtime, fields: &managed::Fields, cx: Context, depth: usize) -> R<Option<Self>> {
+    fn restore(engine: &Engine, vm: &mut Runtime, owner: ObjectRef, fields: &managed::Fields, cx: Context, depth: usize) -> R<Option<Self>> {
         let Some(entries) = fields.fields("references").and_then(|r| r.array("RefIds")) else { return Ok(None) };
         let mut table = HashMap::new();
         let mut filled = Vec::new();
@@ -90,6 +90,14 @@ impl References {
             table.insert(rid, object);
             if let Some(data) = entry.fields("data") {
                 filled.push((object, ty, data));
+            }
+        }
+        // Publish the same identities used by the inline field converter
+        // before callbacks can query their serialization host.
+        if super::bind::managed_references::enabled(vm) {
+            let mut w = engine.world()?;
+            if let Some(&id) = w.by_wrapper.get(&owner) {
+                w.managed_references.insert(id, table.iter().filter(|(rid, _)| **rid >= 0).map(|(&rid, &o)| (rid, o)).collect());
             }
         }
         REFERENCES.with_borrow_mut(|stack| stack.push(table));
@@ -116,7 +124,7 @@ pub(crate) fn restore(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let _references = References::restore(engine, vm, fields, cx, depth)?;
+    let _references = References::restore(engine, vm, obj, fields, cx, depth)?;
     // A missing conversion must not erase a value supplied by the guest
     // constructor. Record only writes that actually took place.
     #[cfg(feature = "il2cpp-guest")]

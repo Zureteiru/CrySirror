@@ -428,7 +428,17 @@ impl Runtime {
             6 if self.corlib_il == Some(a) && {
                 let m = self.assembly(a)?.method(token)?;
                 let owner = self.assembly(a)?.type_name(0x0200_0000 | (m.owner & 0x00ff_ffff))?;
-                !self.corlib_il_allowed(&owner)
+                // Unity Mono ships an identity body for messages embedded
+                // directly in mscorlib (ldarg.0; ret). Keep that exact IL,
+                // without exposing any host environment operation.
+                let literal_message = owner == "System.Environment"
+                    && m.name == "GetResourceString"
+                    && !m.signature.has_this && m.signature.generic_arity == 0
+                    && m.signature.params == [TypeSig::String]
+                    && m.signature.return_type == TypeSig::String
+                    && m.body.as_ref().is_some_and(|body| body.code == [0x02, 0x2a]
+                        && body.exception_clauses.is_empty());
+                !literal_message && !self.corlib_il_allowed(&owner)
             } =>
             {
                 // A core-library member outside the selected IL types is the
@@ -1027,6 +1037,15 @@ impl Runtime {
                     && self.assembly(a)?.generic_params.iter().any(|p| p.owner == owner_token)
                 {
                     owner.generic_args = (ta.to_vec()).into();
+                }
+                // Only the selected corlib's own instance FieldDefs may
+                // project MonoString fields. Guest MemberRefs never gain
+                // an address to a Rust object or to a fabricated header.
+                if owner == TypeHandle::builtin(14) && f.flags & 0x10 == 0
+                    && matches!((f.name.as_str(), &f.ty),
+                        ("m_firstChar", TypeSig::Char) | ("m_stringLength", TypeSig::I4))
+                {
+                    return Ok(FieldHandle::new(a, token, owner));
                 }
                 let m = MemberRef { token, parent: 0x0200_0000 | (f.owner & 0x00ff_ffff), name: f.name.clone(), signature: MemberRefSig::Field(f.ty.clone()) };
                 self.resolve_member_field(a, m, owner, ta, ma)

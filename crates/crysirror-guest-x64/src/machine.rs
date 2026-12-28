@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! An x86-64 guest: registers, memory, cooperative threads and the run loop.
+//! An x86-64 guest: registers, memory, parallel guest threads and the run loop.
+mod vcpus;
 mod pages;
 mod hot_loops;
+mod lift_cache;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cache;
 use icicle_vm::cpu::mem::{Mapping, perm};
@@ -63,6 +65,7 @@ pub enum Wait {
 /// imports can run without keeping the `Machine` borrowed across reentrant
 /// host -> guest -> host calls.
 pub struct CallFrame {
+    _lease: std::rc::Rc<()>,
     regs: Box<Regs>,
     me: usize,
     floor: u64,
@@ -120,6 +123,7 @@ pub enum Object {
     Std(u32),
 }
 pub struct Thread {
+    page_hints: Vec<u64>,
     pub(crate) created: u64,
     pub(crate) exited: u64,
     pub(crate) cpu_time: CpuTime,
@@ -146,6 +150,8 @@ impl CpuTime {
 }
 
 pub struct Machine {
+    team: vcpus::Team,
+    frames: std::rc::Rc<()>,
     pub(crate) created: u64,
     pub(crate) cpu_time: CpuTime,
     // Calls nest across imported functions. Each active frame owns its
@@ -204,7 +210,9 @@ impl Drop for Machine {
         if std::env::var_os("CRYSIRROR_GUEST_MEMORY_REPORT").is_none() {
             return;
         }
-        eprintln!("guest loop joins: {} entries, {} dispatch hits", self.hot_loops.entries(), self.vm.jit.jit_hit);
+        eprintln!("guest vCPU: {} configured, {} threads, {:?}", self.cpu_count(), self.threads.len(), self.team.stats);
+        let (workers, pending, published, stale) = self.vm.jit.join_stats();
+        eprintln!("guest loop joins: {} submitted entries, {} dispatch hits, {workers} workers, {pending} pending, {published} published groups, {stale} stale", self.hot_loops.entries(), self.vm.jit.jit_hit);
         let code = &self.vm.code;
         let jit = &self.vm.jit;
         // Count distinct address buckets, not bytes resident or total code size.
@@ -263,7 +271,7 @@ impl Machine {
         Self::new(files,jit)
     }
 
-    pub fn new(files: Box<dyn Files>, jit: bool) -> Res<Self> {
+    fn build_cpu(jit: bool) -> Res<Vm> {
         let mut config = Config::from_target_triple("x86_64-none");
         config.enable_jit = jit;
         if jit {
@@ -274,17 +282,21 @@ impl Machine {
         }
         // Exception unwinding and nested host calls leave frames without returning.
         config.enable_shadow_stack = false;
-        // Icicle owns one code cache per VM. Guest threads are cooperative:
-        // compile only after the previous native call has returned to the VM.
-        // Never opt another JIT consumer or concurrent compiler into this.
+        // Each CPU owns a private VM and code cache. Only its own host
+        // thread publishes native code, between calls into that cache.
         #[cfg(target_os = "macos")]
-        let mut vm = if jit && std::env::var_os("CRYSIRROR_GUEST_SEPARATE_PAGES").is_none() {
+        let vm = if jit && std::env::var_os("CRYSIRROR_GUEST_SEPARATE_PAGES").is_none() {
             cranelift_jit::build_exclusive_module(|| crate::spec::build(&config))?
         } else {
             crate::spec::build(&config)?
         };
         #[cfg(not(target_os = "macos"))]
-        let mut vm = crate::spec::build(&config)?;
+        let vm = crate::spec::build(&config)?;
+        Ok(vm)
+    }
+
+    pub fn new(files: Box<dyn Files>, jit: bool) -> Res<Self> {
+        let mut vm = Self::build_cpu(jit)?;
         // Icicle 638508b defaults to rebuilding the entire set of newly
         // translated blocks synchronously on the first call past 60 seconds.
         // The builder does not forward Config::enable_recompilation. Keep
@@ -293,9 +305,13 @@ impl Machine {
         vm.enable_recompilation = jit
             && std::env::var_os("CRYSIRROR_GUEST_RECHAIN").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
-        vm.jit.sample_dispatches(jit && !vm.enable_recompilation
+        let sample_loops = jit && !vm.enable_recompilation
             && std::env::var_os("CRYSIRROR_GUEST_HOT_LOOPS").as_deref()
-                != Some(std::ffi::OsStr::new("0")));
+                != Some(std::ffi::OsStr::new("0"));
+        vm.jit.sample_dispatches(sample_loops);
+        if jit {
+            lift_cache::install(&mut vm);
+        }
         vm.cpu.mem.set_capacity(2 << 20);
         let r = |n: &str| {
             vm.cpu.arch.sleigh.get_varnode(n).ok_or_else(|| {
@@ -341,7 +357,9 @@ impl Machine {
             free: HashMap::new(),
             retired: Default::default(),
             compacted_blocks: 0,
-            hot_loops: Default::default(),
+            team: vcpus::Team::new(jit),
+            frames: std::rc::Rc::new(()),
+            hot_loops: hot_loops::HotLoops::new(sample_loops),
             bump: 0,
             bump_end: 0,
             next_region: 0x2_0000_0000,
@@ -624,6 +642,17 @@ impl Machine {
             .update_perm(at, len, perm::READ | perm::EXEC | perm::INIT | perm::MAP)
             .or_else(|e| bad(format!("executable range {at:#x}: {e}")))
     }
+    /// Probe the guest architecture before choosing a backend. PE32+ alone
+    /// also matches ARM64. Section bounds and imports are checked at load.
+    pub fn supports_image(file: &[u8]) -> bool {
+        let Some(offset) = file.get(0x3c..0x40) else { return false };
+        let pe = u32::from_le_bytes(offset.try_into().unwrap()) as usize;
+        let Some(header) = file.get(pe..).and_then(|p| p.get(..26)) else { return false };
+        file.starts_with(b"MZ")
+            && header.starts_with(b"PE\0\0\x64\x86")
+            && header[24..] == 0x20bu16.to_le_bytes()
+    }
+
     /// Maps a DLL at its preferred base and runs its entry point.
     pub fn load(&mut self, file: &[u8], module: &str) -> Res<u64> {
         let slice = |o: usize, n: usize| {
@@ -638,8 +667,8 @@ impl Machine {
         let u64at = |o: usize| Ok::<_, Stop>(u64::from_le_bytes(slice(o, 8)?.try_into().unwrap()));
         let pe = u32at(0x3c)?;
         let opt = pe + 24;
-        if slice(pe, 4)? != b"PE\0\0" || u16at(opt)? != 0x20b {
-            return bad(format!("{module} is not a 64-bit PE image"));
+        if !Self::supports_image(file) {
+            return bad(format!("{module} is not a Windows x64 PE image"));
         }
         let base = u64at(opt + 24)?;
         let size = (u32at(opt + 56)? as u64 + 0xfff) & !0xfff;
@@ -769,6 +798,7 @@ impl Machine {
         self.vm.cpu.regs = saved;
         self.vm.cpu.write_pc(pc);
         self.threads.push(Thread {
+            page_hints: Vec::new(),
             created: crate::win32::filetime(),
             exited: 0,
             cpu_time: CpuTime::default(),
@@ -832,6 +862,7 @@ impl Machine {
         self.set(4, sp);
         self.vm.cpu.write_pc(f);
         Ok(CallFrame {
+            _lease: self.frames.clone(),
             regs,
             me,
             floor: sp,
@@ -855,10 +886,7 @@ impl Machine {
         }
         loop {
             let started = std::time::Instant::now();
-            let exit = self.vm.run();
-            if self.vm.jit.dispatch_samples().len() >= 512 {
-                self.hot_loops.update(&mut self.vm);
-            }
+            let (exit, rotate, waited) = self.run_cpus()?;
             // Icicle builds variable-length instruction vectors before its
             // optimizer shrinks them. The VM and JIT refer to instructions by
             // block ID and index. Trim unused space only at guest safe points,
@@ -873,9 +901,13 @@ impl Machine {
                 }
                 self.compacted_blocks = blocks.len();
             }
-            let elapsed = started.elapsed().as_nanos();
+            let elapsed = started.elapsed().as_nanos().saturating_sub(waited);
             self.cpu_time.user += elapsed;
             self.threads[self.current].cpu_time.user += elapsed;
+            if rotate {
+                self.pick()?;
+                continue;
+            }
             let pc = self.vm.cpu.read_pc();
             if !matches!(
                 exit,
@@ -1012,6 +1044,35 @@ impl Machine {
             }
         }
     }
+    fn wait_result(
+        &mut self,
+        id: usize,
+        wait: Wait,
+        deadline: Option<std::time::Instant>,
+    ) -> Res<Option<u64>> {
+        let value = match crate::win32::ready(self, id, &wait)? {
+            Some(value) => value,
+            None if deadline.is_some_and(|until| until <= std::time::Instant::now()) => {
+                match wait {
+                    Wait::Condition { cs, .. } => {
+                        if self.locks.contains_key(&cs) {
+                            return Ok(None);
+                        }
+                        self.locks.insert(cs, (id, 1));
+                        0
+                    }
+                    Wait::Semaphore(_) => 0,
+                    Wait::Address { .. } => {
+                        self.threads[id].error = 1460;
+                        0
+                    }
+                    _ => 0x102,
+                }
+            }
+            None => return Ok(None),
+        };
+        Ok(Some(value))
+    }
     /// Continues with the next thread able to run.
     fn pick(&mut self) -> Res<()> {
         loop {
@@ -1023,31 +1084,11 @@ impl Machine {
                     continue;
                 }
                 if let Some((w, until)) = self.threads[id].waiting.clone() {
-                    let r = match crate::win32::ready(self, id, &w)? {
-                        Some(v) => v,
-                        None => match until {
-                            Some(t) if t <= std::time::Instant::now() => {
-                                if let Wait::Condition { cs, .. } = w {
-                                    if self.locks.contains_key(&cs) {
-                                        continue;
-                                    }
-                                    self.locks.insert(cs, (id, 1));
-                                    0
-                                } else if matches!(w, Wait::Semaphore(_)) {
-                                    0
-                                } else if matches!(w, Wait::Address { .. }) {
-                                    self.threads[id].error = 1460;
-                                    0
-                                } else {
-                                    0x102
-                                }
-                            }
-                            Some(t) => {
-                                wake = Some(wake.map_or(t, |x| x.min(t)));
-                                continue;
-                            }
-                            None => continue,
-                        },
+                    let Some(r) = self.wait_result(id, w, until)? else {
+                        if let Some(t) = until.filter(|t| *t > std::time::Instant::now()) {
+                            wake = Some(wake.map_or(t, |x| x.min(t)));
+                        }
+                        continue;
                     };
                     self.threads[id].waiting = None;
                     self.switch(id);

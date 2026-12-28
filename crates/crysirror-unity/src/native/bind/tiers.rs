@@ -94,7 +94,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // EC RVA 0x653F70 -> 0x322F00 reads the bit from the active compiler's
     // tier block. Bind the private entry; the retail CIL public wrapper
     // supplies the tier and define unchanged.
-    let method = if e.unity_version == "2017.4.24f1" {
+    let method = if e.unity_version == "2017.4.24f1" || e.unity_version.starts_with("2018.1.") {
         "HasShaderDefineImpl"
     } else {
         "HasShaderDefine"

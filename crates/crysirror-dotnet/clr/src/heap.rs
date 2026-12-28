@@ -96,8 +96,8 @@ struct Slot {
     remembered: bool,
     /// Minor-collection mark; false outside a minor collection.
     marked: bool,
-    /// Payload charge at allocation (saturating), for promotion accounting.
-    bytes: u32,
+    /// Payload charge at allocation, for promotion and live-byte accounting.
+    bytes: u64,
 }
 
 /// Generational state: objects allocated since the last collection, and old
@@ -337,7 +337,7 @@ impl Heap {
             .young
             .try_reserve(1)
             .map_err(|error| Error::ResourceLimit(error.to_string()))?;
-        let bytes = u32::try_from(allocation_charge).unwrap_or(u32::MAX);
+        let bytes = allocation_charge;
 
         let heap_id = self.object_id();
         let object = if let Some(index) = self.free.pop() {
@@ -578,7 +578,7 @@ impl Heap {
             if slot.marked {
                 slot.marked = false;
                 slot.old = true;
-                promoted += u64::from(slot.bytes);
+                promoted += slot.bytes;
             } else if slot.data.is_some() && !slot.old {
                 garbage.extend(slot.data.take());
                 if let Some(next) = slot.generation.checked_add(1) {
@@ -881,7 +881,7 @@ impl Heap {
                 }
             } else if slot.data.is_some() {
                 slot.old = true;
-                old_bytes += u64::from(slot.bytes);
+                old_bytes += slot.bytes;
             }
             slot.remembered = false;
             slot.marked = false;

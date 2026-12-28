@@ -19,7 +19,7 @@ use std::{
 const RECORD_MAX: usize = 1 << 20;
 const PACK_MAX: u64 = 256 << 20;
 const ENTRY_MAX: usize = 512 * 1024;
-const HEADER: usize = 4 + 32 + 32; // payload size, tag, Cranelift SHA-256
+const HEADER: usize = 4 + 32 + 4; // packed length, tag, key count
 
 fn root() -> Option<PathBuf> {
     let path = match std::env::var_os("CRYSIRROR_GUEST_CACHE") {
@@ -32,7 +32,7 @@ fn root() -> Option<PathBuf> {
             let base = std::env::var_os("XDG_CACHE_HOME")
                 .map(PathBuf::from)
                 .or_else(|| Some(std::env::home_dir()?.join(".cache")))?;
-            base.join("CrySirror/guest-x64-v3")
+            base.join("CrySirror/guest-x64-v4")
         }
     };
     path.is_absolute().then_some(path)
@@ -79,16 +79,171 @@ fn secret(root: &Path) -> io::Result<[u8; 32]> {
     Ok(bytes)
 }
 
+// v4 packs contain independently authenticated groups. Read the small key
+// tables at open, then verify an entire group before decoding any stencils.
+// Layout: packed length, HMAC(count || keys || packed), count, keys,
+// LZ4(size-prefixed sequence of [length, stencil] pairs).
+const BATCH_BYTES: usize = 64 << 10;
+const BATCH_COUNT: usize = 128;
+const PACKED_MAX: usize = 4 + lz4_flex::block::get_maximum_output_size(RECORD_MAX + 4);
+const RECENT: usize = 8;
+type Key = [u8; 32];
+
+#[derive(Default)]
+struct Batch {
+    keys: Vec<Key>,
+    raw: Vec<u8>,
+}
+
+impl Batch {
+    fn push(&mut self, key: Key, value: &[u8]) {
+        self.keys.push(key);
+        self.raw
+            .extend_from_slice(&(value.len() as u32).to_le_bytes());
+        self.raw.extend_from_slice(value);
+    }
+
+    fn append(&self, f: &mut impl Write, mac: &hmac::Key, size: &mut u64) -> io::Result<bool> {
+        let packed = lz4_flex::block::compress_prepend_size(&self.raw);
+        let keys = self.keys.as_flattened();
+        let end = *size + (HEADER + keys.len() + packed.len()) as u64;
+        if end > PACK_MAX {
+            return Ok(false);
+        }
+        let count = (self.keys.len() as u32).to_le_bytes();
+        let mut ctx = hmac::Context::with_key(mac);
+        ctx.update(&count);
+        ctx.update(keys);
+        ctx.update(&packed);
+        f.write_all(&(packed.len() as u32).to_le_bytes())?;
+        f.write_all(ctx.sign().as_ref())?;
+        f.write_all(&count)?;
+        f.write_all(keys)?;
+        f.write_all(&packed)?;
+        *size = end;
+        Ok(true)
+    }
+}
+
+// Only the disk worker owns the append cursor. Guest callbacks and code
+// publication stay on the VM thread. Bound queued data even on slow disks.
+struct Writer {
+    tx: std::sync::mpsc::SyncSender<Batch>,
+    task: std::thread::JoinHandle<io::Result<(usize, u64)>>,
+}
+
+impl Writer {
+    fn start(file: &File, mac: hmac::Key, mut size: u64) -> io::Result<Self> {
+        let file = file.try_clone()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(4);
+        let task = std::thread::Builder::new()
+            .name("guest-code-cache".into())
+            .spawn(move || {
+                let mut out = BufWriter::with_capacity(128 << 10, file);
+                let mut written = 0;
+                for batch in rx {
+                    if !batch.append(&mut out, &mac, &mut size)? {
+                        break;
+                    }
+                    written += batch.keys.len();
+                }
+                out.flush()?;
+                Ok((written, size))
+            })?;
+        Ok(Self { tx, task })
+    }
+
+    fn finish(self) -> Option<(usize, u64)> {
+        drop(self.tx);
+        self.task.join().ok()?.ok()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Location {
+    pos: u64,
+    packed: u32,
+    count: u16,
+    slot: u16,
+}
+
+struct Decoded {
+    pos: u64,
+    table: Vec<u8>,
+    offsets: Vec<std::ops::Range<usize>>,
+    raw: Vec<u8>,
+}
+
+impl Decoded {
+    fn read(file: &File, mac: &hmac::Key, loc: Location) -> Option<Self> {
+        let count = usize::from(loc.count);
+        let split = HEADER + count * 32;
+        let mut block = vec![0; split + loc.packed as usize];
+        file.read_exact_at(&mut block, loc.pos).ok()?;
+        if block[..4] != loc.packed.to_le_bytes()
+            || block[36..40] != (count as u32).to_le_bytes()
+            || hmac::verify(mac, &block[36..], &block[4..36]).is_err()
+        {
+            return None;
+        }
+        let (length, input) = lz4_flex::block::uncompressed_size(&block[split..]).ok()?;
+        let max = if count == 1 {
+            RECORD_MAX + 4
+        } else {
+            BATCH_BYTES
+        };
+        if !(5..=max).contains(&length) {
+            return None;
+        }
+        let mut raw = vec![0u8; length];
+        if lz4_flex::block::decompress_into(input, &mut raw).ok()? != length {
+            return None;
+        }
+        let mut offsets = Vec::with_capacity(count);
+        let mut i = 0;
+        for _ in 0..count {
+            let len = u32::from_le_bytes(raw.get(i..i + 4)?.try_into().ok()?) as usize;
+            i += 4;
+            if !(1..=RECORD_MAX).contains(&len) || i + len > length {
+                return None;
+            }
+            offsets.push(i..i + len);
+            i += len;
+        }
+        if i != length {
+            return None;
+        }
+        Some(Self {
+            pos: loc.pos,
+            table: block[HEADER..split].to_vec(),
+            offsets,
+            raw,
+        })
+    }
+
+    fn stencil(&self, key: &[u8], loc: Location) -> Option<Vec<u8>> {
+        let slot = usize::from(loc.slot);
+        if self.table.get(slot * 32..slot * 32 + 32)? != key {
+            return None;
+        }
+        Some(self.raw[self.offsets.get(slot)?.clone()].to_vec())
+    }
+}
+
 pub(super) struct Store {
-    file: BufWriter<File>,
-    index: HashMap<[u8; 32], (u64, usize)>,
+    file: File,
+    index: HashMap<Key, Location>,
     mac: hmac::Key,
     size: u64,
     hits: AtomicUsize,
     misses: AtomicUsize,
     rejected: AtomicUsize,
-    written: usize,
+    reads: AtomicUsize,
+    recent: std::sync::Mutex<std::collections::VecDeque<Decoded>>,
+    submitted: usize,
     writable: bool,
+    batch: Batch,
+    writer: Option<Writer>,
 }
 
 impl Store {
@@ -98,12 +253,15 @@ impl Store {
         let digest = digest::digest(&digest::SHA256, image);
         let name: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let master = hmac::Key::new(hmac::HMAC_SHA256, &secret(root)?);
-        let key = hmac::sign(&master, digest.as_ref());
+        let mut context = hmac::Context::with_key(&master);
+        context.update(b"CrySirror/guest-x64-v4\0");
+        context.update(digest.as_ref());
+        let key = context.sign();
         let mac = hmac::Key::new(hmac::HMAC_SHA256, key.as_ref());
         let file = options()
             .append(true)
             .create(true)
-            .open(root.join(format!("{name}.pack")))?;
+            .open(root.join(format!("{name}.v4.pack")))?;
         file.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         let meta = file.metadata()?;
         private(&meta)?;
@@ -113,94 +271,137 @@ impl Store {
         }
         let mut index = HashMap::new();
         let mut pos = 0;
+        let mut entries = 0;
         let mut header = [0u8; HEADER];
-        while pos + HEADER as u64 <= size && index.len() < ENTRY_MAX {
+        let mut keys = [[0; 32]; BATCH_COUNT];
+        while pos + HEADER as u64 <= size {
             file.read_exact_at(&mut header, pos)?;
-            let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-            if !(1..=RECORD_MAX).contains(&len) || pos + (HEADER + len) as u64 > size {
+            let packed = u32::from_le_bytes(header[..4].try_into().unwrap());
+            let count = u32::from_le_bytes(header[36..].try_into().unwrap()) as usize;
+            if !(5..=PACKED_MAX).contains(&(packed as usize))
+                || !(1..=BATCH_COUNT).contains(&count)
+                || entries + count > ENTRY_MAX
+            {
                 break;
             }
-            let key: [u8; 32] = header[36..].try_into().unwrap();
-            index.insert(key, (pos + 4, len));
-            pos += (HEADER + len) as u64;
+            let next = pos + (HEADER + count * 32) as u64 + u64::from(packed);
+            if next > size {
+                break;
+            }
+            let table = &mut keys[..count];
+            file.read_exact_at(table.as_flattened_mut(), pos + HEADER as u64)?;
+            for (i, &key) in table.iter().enumerate() {
+                index.insert(
+                    key,
+                    Location {
+                        pos,
+                        packed,
+                        count: count as u16,
+                        slot: i as u16,
+                    },
+                );
+            }
+            entries += count;
+            pos = next;
         }
-        // Keep an interrupted write from invalidating earlier records.
-        // Do not truncate an existing file or append past a broken record.
+        // Never truncate a pack or append past an incomplete tail.
         Ok(Self {
-            file: BufWriter::with_capacity(128 << 10, file),
+            file,
             index,
             mac,
             size,
             hits: 0.into(),
             misses: 0.into(),
             rejected: 0.into(),
-            written: 0,
-            writable: pos == size,
+            reads: 0.into(),
+            recent: Default::default(),
+            submitted: entries,
+            writable: pos == size && size < PACK_MAX,
+            batch: Batch::default(),
+            writer: None,
         })
+    }
+
+    fn enqueue(&mut self) {
+        if self.batch.keys.is_empty() || !self.writable {
+            return;
+        }
+        if self.writer.is_none() {
+            self.writer = Writer::start(&self.file, self.mac.clone(), self.size).ok();
+        }
+        let batch = std::mem::take(&mut self.batch);
+        self.writable = self
+            .writer
+            .as_ref()
+            .is_some_and(|w| w.tx.send(batch).is_ok());
+    }
+
+    fn read_stencil(&self, key: &[u8], loc: Location) -> Option<Vec<u8>> {
+        let mut recent = self.recent.lock().ok()?;
+        if let Some(block) = recent.iter().find(|b| b.pos == loc.pos) {
+            return block.stencil(key, loc);
+        }
+        self.reads.fetch_add(1, Relaxed);
+        let block = Decoded::read(&self.file, &self.mac, loc)?;
+        let result = block.stencil(key, loc)?;
+        if recent.len() >= RECENT {
+            recent.pop_back();
+        }
+        recent.push_front(block);
+        Some(result)
     }
 }
 
 impl CacheKvStore for Store {
     fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>> {
-        let Some(&(pos, len)) = self.index.get(key) else {
+        let Some(&loc) = self.index.get(key) else {
             self.misses.fetch_add(1, Relaxed);
             return None;
         };
-        let mut data = vec![0; 64 + len];
-        if self.file.get_ref().read_exact_at(&mut data, pos).is_err()
-            || &data[32..64] != key
-            || hmac::verify(&self.mac, &data[32..], &data[..32]).is_err()
-        {
+        let Some(data) = self.read_stencil(key, loc) else {
             self.rejected.fetch_add(1, Relaxed);
             return None;
-        }
+        };
         self.hits.fetch_add(1, Relaxed);
-        data.copy_within(64.., 0);
-        data.truncate(len);
         Some(Cow::Owned(data))
     }
 
     fn insert(&mut self, key: &[u8], val: Vec<u8>) {
-        let n = (HEADER + val.len()) as u64;
-        if !self.writable
-            || key.len() != 32
-            || !(1..=RECORD_MAX).contains(&val.len())
-            || self.size + n > PACK_MAX
-            || self.index.len() + self.written >= ENTRY_MAX
-        {
+        let Ok(key) = Key::try_from(key) else {
+            return;
+        };
+        if !self.writable || !(1..=RECORD_MAX).contains(&val.len()) || self.submitted >= ENTRY_MAX {
             return;
         }
-        let mut ctx = hmac::Context::with_key(&self.mac);
-        ctx.update(key);
-        ctx.update(&val);
-        let tag = ctx.sign();
-        for part in [
-            &(val.len() as u32).to_le_bytes()[..],
-            tag.as_ref(),
-            key,
-            &val,
-        ] {
-            if self.file.write_all(part).is_err() {
-                self.writable = false;
-                return;
-            }
+        if self.batch.raw.len() + 4 + val.len() > BATCH_BYTES
+            || self.batch.keys.len() >= BATCH_COUNT
+        {
+            self.enqueue();
         }
-        self.size += n;
-        self.written += 1;
+        if self.writable {
+            self.batch.push(key, &val);
+            self.submitted += 1;
+        }
     }
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let flushed = self.file.flush().is_ok();
+        self.enqueue();
+        // Keep the file locked until all queued appends are flushed.
+        let finish = self
+            .writer
+            .take()
+            .map_or(Some((0, self.size)), Writer::finish);
         if std::env::var_os("CRYSIRROR_GUEST_CACHE_REPORT").is_some() {
+            let (written, size) = finish.unwrap_or((0, self.size));
             eprintln!(
-                "guest stencils: hits={} misses={} rejected={} written={} bytes={} flushed={flushed}",
+                "guest stencils: hits={} misses={} rejected={} written={written} bytes={size} flushed={} group_reads={}",
                 self.hits.load(Relaxed),
                 self.misses.load(Relaxed),
                 self.rejected.load(Relaxed),
-                self.written,
-                self.size
+                finish.is_some(),
+                self.reads.load(Relaxed),
             );
         }
     }
@@ -228,6 +429,82 @@ mod tests {
             .map(|e| e.unwrap().path())
             .find(|p| p.extension().is_some_and(|e| e == "pack"))
             .unwrap()
+    }
+
+    #[test]
+    fn grouped_writes_flush_the_tail_and_random_reads_keep_slot_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store");
+        let open = || Store::open(&root, b"example").unwrap();
+        let key = |i: u32| {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            key
+        };
+        let n = (BATCH_COUNT * (RECENT + 5) + 3) as u32;
+        let data = |i: u32| vec![(i % 251) as u8; 210 + i as usize % 43];
+        {
+            let mut cache = open();
+            for i in 0..n {
+                cache.insert(&key(i), data(i));
+            }
+            cache.insert(&key(n), vec![19; RECORD_MAX]);
+            cache.insert(&key(n + 1), vec![7; RECORD_MAX + 1]);
+            cache.insert(&key(n + 2), Vec::new());
+            assert!(cache.writer.is_some());
+        }
+        let cache = open();
+        assert!(fs::metadata(pack(&root)).unwrap().len() < n as u64 * 210);
+        for i in (0..n).rev() {
+            assert_eq!(cache.get(&key(i)).unwrap().as_ref(), data(i));
+        }
+        assert_eq!(
+            cache.reads.load(Relaxed),
+            (n as usize).div_ceil(BATCH_COUNT)
+        );
+        assert_eq!(cache.get(&key(n)).unwrap().as_ref(), vec![19; RECORD_MAX]);
+        assert!(cache.get(&key(n + 1)).is_none());
+        assert!(cache.get(&key(n + 2)).is_none());
+        assert_eq!(cache.get(&key(n - 1)).unwrap().as_ref(), data(n - 1));
+        assert_eq!(cache.recent.lock().unwrap().len(), RECENT);
+    }
+
+    #[test]
+    fn replaced_table_or_tampered_payload_cannot_publish_any_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store");
+        let open = || Store::open(&root, b"test").unwrap();
+        {
+            let mut cache = open();
+            cache.insert(&[1; 32], vec![22; 600]);
+            cache.insert(&[2; 32], vec![33; 700]);
+        }
+        let path = pack(&root);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[HEADER..HEADER + 32].fill(2);
+        bytes[HEADER + 32..HEADER + 64].fill(1);
+        fs::write(&path, &bytes).unwrap();
+        let cache = open();
+        assert!(cache.get(&[1; 32]).is_none() && cache.get(&[2; 32]).is_none());
+        assert_eq!(cache.rejected.load(Relaxed), 2);
+        drop(cache);
+        bytes[HEADER..HEADER + 32].fill(1);
+        bytes[HEADER + 32..HEADER + 64].fill(2);
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(path, bytes).unwrap();
+        assert!(open().get(&[1; 32]).is_none());
+    }
+
+    #[test]
+    fn budget_stops_before_writing_a_partial_group() {
+        let mut batch = Batch::default();
+        batch.push(KEY, &[3; 1024]);
+        let mac = hmac::Key::new(hmac::HMAC_SHA256, &[5; 32]);
+        let mut bytes = Vec::new();
+        let mut size = PACK_MAX - HEADER as u64;
+        assert!(!batch.append(&mut bytes, &mac, &mut size).unwrap());
+        assert!(bytes.is_empty());
+        assert_eq!(size, PACK_MAX - HEADER as u64);
     }
 
     #[test]
@@ -263,7 +540,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap()
-            .write_all_at(&[0], HEADER as u64)
+            .write_all_at(&[0], (HEADER + 32) as u64)
             .unwrap();
         let mut cache = open();
         assert!(cache.get(&KEY).is_none());
@@ -279,7 +556,7 @@ mod tests {
         let mut cache = open();
         assert_eq!(cache.get(&KEY).as_deref(), Some(&[8; 7][..]));
         cache.insert(&[8; 32], vec![1; 4]);
-        assert_eq!(cache.written, 0);
+        assert!(cache.batch.keys.is_empty() && !cache.writable);
     }
 
     #[test]
@@ -326,6 +603,107 @@ mod tests {
         }
     }
 
+    fn publish_completed_joins(m: &mut Machine) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while m.vm.jit.join_stats().1 != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background compiler stalled"
+            );
+            m.vm.jit.publish_joins().unwrap();
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn invalidate_during_codegen_never_restores_an_old_entry() {
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        let at = 0x1_8000_0000;
+        m.map(at, 0x1000).unwrap();
+        // Two standalone functions returning 1 and 2.
+        m.write(at, &[0x31, 0xc0, 0xff, 0xc0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3])
+            .unwrap();
+        m.executable(at, 0x1000).unwrap();
+        m.start().unwrap();
+        assert_eq!(m.call(at, &[]).unwrap(), 1);
+        assert_eq!(m.call(at + 5, &[]).unwrap(), 2);
+        let blocks = &m.vm.code.blocks;
+        let ids: Vec<_> = [at, at + 5]
+            .iter()
+            .map(|&addr| blocks.iter().position(|b| b.entry == Some(addr)).unwrap())
+            .collect();
+        let old = m.vm.jit.entry_points[&at] as usize;
+        assert!(m.vm.jit.queue_join(blocks, &ids, 2).unwrap());
+        assert_eq!(m.vm.jit.join_stats(), (2, 1, 0, 0));
+        assert_eq!(m.vm.jit.entry_points[&at] as usize, old);
+        m.vm.jit.invalidate(ids[1]);
+        publish_completed_joins(&mut m);
+        assert_eq!(m.vm.jit.join_stats(), (2, 0, 0, 1));
+        assert!(!m.vm.jit.entry_points.contains_key(&(at + 5)));
+        assert_eq!(m.vm.jit.entry_points[&at] as usize, old);
+        assert_eq!(m.call(at + 5, &[]).unwrap(), 2);
+    }
+
+    #[test]
+    fn background_code_uses_the_new_machines_memory_and_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("private");
+        for value in [17, 88] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let cache = Count(Store::open(&root, b"background").unwrap(), hits.clone());
+            let mut m = cranelift_jit::build_cached_module(Box::new(cache), || {
+                Machine::new(Box::new(Empty), true)
+            })
+            .unwrap();
+            let at = 0x1_8000_0000;
+            m.map(at, 0x1000).unwrap();
+            // First function reads [rcx], second writes edx there and returns it.
+            m.write(at, &[0x8b, 1, 0xc3, 0x89, 0x11, 0x89, 0xd0, 0xc3])
+                .unwrap();
+            m.executable(at, 0x1000).unwrap();
+            m.start().unwrap();
+            let cell = m.alloc(16).unwrap();
+            assert_eq!(m.call(at + 3, &[cell, value]).unwrap(), value);
+            assert_eq!(m.call(at, &[cell]).unwrap(), value);
+            let blocks = &m.vm.code.blocks;
+            let ids: Vec<_> = [at, at + 3]
+                .iter()
+                .map(|&addr| blocks.iter().position(|b| b.entry == Some(addr)).unwrap())
+                .collect();
+            let before = hits.load(Relaxed);
+            assert!(m.vm.jit.queue_join(blocks, &ids, 2).unwrap());
+            publish_completed_joins(&mut m);
+            assert_eq!(m.vm.jit.join_stats(), (2, 0, 1, 0));
+            assert_eq!(hits.load(Relaxed) - before, usize::from(value == 88));
+            assert_eq!(m.call(at, &[cell]).unwrap(), value);
+            assert_eq!(m.call(at + 3, &[cell, value + 1]).unwrap(), value + 1);
+            assert_eq!(m.r32(cell).unwrap() as u64, value + 1);
+            assert_eq!(m.call(at, &[cell]).unwrap(), value + 1);
+        }
+    }
+
+    #[test]
+    fn long_call_respects_an_external_instruction_limit() {
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        let at = 0x1_8000_0000;
+        m.map(at, 0x1000).unwrap();
+        // xor eax,eax / inc eax / jmp back to inc
+        m.write(at, &[0x31, 0xc0, 0xff, 0xc0, 0xeb, 0xfc]).unwrap();
+        m.executable(at, 0x1000).unwrap();
+        m.start().unwrap();
+        let frame = m.begin_call(at, &[]).unwrap();
+        let limit = (4 << 20) + 37;
+        m.vm.icount_limit = limit;
+        assert!(matches!(
+            m.hot_loops.run(&mut m.vm),
+            icicle_vm::VmExit::InstructionLimit
+        ));
+        assert_eq!(m.vm.cpu.icount(), limit);
+        assert_eq!(m.vm.icount_limit, limit);
+        assert_eq!(m.reg(0), (limit - 1) / 2);
+        m.end_call(frame);
+    }
+
     #[test]
     fn sampled_loop_joins_only_the_cycle_and_invalidates_all_its_entries() {
         let mut m = Machine::new(Box::new(Empty), true).unwrap();
@@ -333,20 +711,30 @@ mod tests {
         let at = 0x1_8000_0000;
         m.map(at, 0x1000).unwrap();
         // xor eax,eax; jmp A; A: add eax,ecx; jmp B; B: dec ecx; jne A; ret
-        m.write(at, &[
-            0x31, 0xc0, 0xeb, 1, 0x90, 0x01, 0xc8, 0xeb, 1, 0x90, 0xff, 0xc9, 0x75, 0xf7, 0xc3,
-        ]).unwrap();
+        m.write(
+            at,
+            &[
+                0x31, 0xc0, 0xeb, 1, 0x90, 0x01, 0xc8, 0xeb, 1, 0x90, 0xff, 0xc9, 0x75, 0xf7, 0xc3,
+            ],
+        )
+        .unwrap();
         m.executable(at, 0x1000).unwrap();
         m.start().unwrap();
         let n = 900_000u64;
         assert_eq!(m.call(at, &[n]).unwrap(), n * (n + 1) / 2 & 0xffff_ffff);
         assert_eq!(m.hot_loops.entries(), 2);
+        publish_completed_joins(&mut m);
         let before = m.vm.jit.jit_hit;
         assert_eq!(m.call(at, &[10_000]).unwrap(), 50_005_000);
         assert!(m.vm.jit.jit_hit - before < 10);
         // The alternate entry starts with dec ecx, skipping the first addition.
         assert_eq!(m.call(at + 10, &[3]).unwrap(), 3);
-        let id = m.vm.code.blocks.iter().position(|b| b.entry == Some(at + 10)).unwrap();
+        let id =
+            m.vm.code
+                .blocks
+                .iter()
+                .position(|b| b.entry == Some(at + 10))
+                .unwrap();
         m.vm.jit.invalidate(id);
         assert!(!m.vm.jit.entry_points.contains_key(&(at + 5)));
         assert!(!m.vm.jit.entry_points.contains_key(&(at + 10)));

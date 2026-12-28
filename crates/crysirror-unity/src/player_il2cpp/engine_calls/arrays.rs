@@ -83,3 +83,51 @@ impl GuestBridge {
     }
 }
 
+
+impl GuestBridge {
+    /// GetAllCamerasImpl, GetMeshes, SpriteAtlas and non-allocating physics
+    /// queries fill a caller-owned array in place. Publish only replaced
+    /// references, preserving a partially filled tail and input-only arrays.
+    pub(super) fn publish_engine_elements(
+        &self,
+        m: &mut Machine,
+        vm: &mut Runtime,
+        dst: u64,
+        array: &Value,
+        before: &[Value],
+    ) -> Res<()> {
+        let values = clr(vm.array_values(array))?;
+        if values == before {
+            return Ok(());
+        }
+        let (data, count, stride) = self.guest.array(m, dst)?;
+        if stride != 8 || count != values.len() as u64 || values.len() != before.len() {
+            return Err(Stop::Error("changed engine array layout".into()));
+        }
+        // A caller can supply a derived array for a base parameter. Validate
+        // all assignments against the actual guest class before publishing.
+        let class = self.guest.class_of(m, dst)?;
+        let element = self.guest.class_element_class(m, class)?;
+        let mut writes = Vec::new();
+        for (i, (old, value)) in before.iter().zip(&values).enumerate() {
+            if old == value {
+                continue;
+            }
+            let ptr = if value.is_null() {
+                0
+            } else {
+                let ty = clr(vm.runtime_type(value))?;
+                let actual = self.class_for(m, vm, &ty)?;
+                if element != actual && !self.guest.class_is_assignable_from(m, element, actual)? {
+                    return Err(Stop::Error("incompatible output array element type".into()));
+                }
+                self.engine_value_to_guest(m, vm, value)?
+            };
+            writes.push((data + i as u64 * stride, ptr));
+        }
+        for (slot, ptr) in writes {
+            self.guest.set_reference(m, dst, slot, ptr)?;
+        }
+        Ok(())
+    }
+}

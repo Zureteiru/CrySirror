@@ -113,8 +113,14 @@ pub struct SubProgram {
     pub samplers: Vec<(u32, u32)>,
     /// Structured buffers: (name, register `t#`).
     pub resources: Vec<(String, u32)>,
-    /// Blob entry of parameters not read yet, and those its stage shares.
-    pub stored: Option<(u32, std::sync::Arc<Parameters>)>,
+    /// Variant parameters that require linking before the program can draw.
+    pub stored: Option<StoredParameters>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredParameters {
+    Blob(u32, std::sync::Arc<Parameters>),
+    Inline(std::sync::Arc<Parameters>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -457,10 +463,15 @@ impl SubProgram {
     /// The program with its parameters, which newer players store beside the
     /// bytecode.
     pub fn resolved(&self, blob: &ProgramBlob) -> Result<Self> {
-        let Some((index, common)) = &self.stored else { return Ok(self.clone()) };
-        let mut table = Parameters::parse(blob.entry(*index)?).context("shader parameters")?;
-        table.merge(common);
-        self.clone().with(table)
+        match &self.stored {
+            None => Ok(self.clone()),
+            Some(StoredParameters::Inline(table)) => self.clone().with((**table).clone()),
+            Some(StoredParameters::Blob(index, common)) => {
+                let mut table = Parameters::parse(blob.entry(*index)?).context("shader parameters")?;
+                table.merge(common);
+                self.clone().with(table)
+            }
+        }
     }
 }
 
@@ -482,7 +493,7 @@ fn variant_keywords(f: &Fields, names: &BTreeMap<i64, String>, table: &[Value]) 
         .collect()
 }
 
-fn sub_program(f: &Fields, names: &BTreeMap<i64, String>, table: &[Value]) -> Result<SubProgram> {
+fn sub_program(f: &Fields, names: &BTreeMap<i64, String>, table: &[Value], common: &Parameters) -> Result<SubProgram> {
     let program = SubProgram {
         blob_index: int(f, "m_BlobIndex") as u32,
         keywords: variant_keywords(f, names, table)?,
@@ -495,32 +506,37 @@ fn sub_program(f: &Fields, names: &BTreeMap<i64, String>, table: &[Value]) -> Re
         resources: Vec::new(),
         stored: None,
     };
-    program.with(Parameters::read(f.fields("m_Parameters").unwrap_or(f), names)?)
+    // A variant may declare the members of a buffer whose register lives
+    // in the shared stage parameters. Resolve only the complete table.
+    let mut parameters = Parameters::read(f.fields("m_Parameters").unwrap_or(f), names)?;
+    parameters.merge(common);
+    // ShaderLab properties and tags belong to the shader, not a particular
+    // platform, pass or keyword combination. Preserve incomplete inline
+    // tables until the renderer selects the variant. A selected program
+    // still has to resolve every register, just like a blob-backed one.
+    if parameters.buffers.iter().any(|(name, _, _)| !parameters.slots.contains_key(name)) {
+        return Ok(SubProgram {
+            stored: Some(StoredParameters::Inline(std::sync::Arc::new(parameters))),
+            ..program
+        });
+    }
+    program.with(parameters)
 }
 
 /// Variants of a stage. Late 2021.3 and newer players list them by hardware
 /// tier, the last list serving every tier, with parameters in the blob.
 fn stage_programs(stage: &Fields, names: &BTreeMap<i64, String>, table: &[Value]) -> Result<Vec<SubProgram>> {
-    let common = || -> Result<Parameters> {
-        stage.fields("m_CommonParameters").map_or(Ok(Parameters::default()), |f| Parameters::read(f, names))
-    };
-    let mut out = structs(stage, "m_SubPrograms").map(|s| {
-        let mut program = sub_program(s, names, table)?;
-        let common = common()?;
-        if common != Parameters::default() {
-            let own = Parameters::read(s.fields("m_Parameters").unwrap_or(s), names)?;
-            let mut all = own;
-            all.merge(&common);
-            program = program.with(all)?;
-        }
-        Ok(program)
-    }).collect::<Result<Vec<_>>>()?;
+    let common = stage.fields("m_CommonParameters")
+        .map_or(Ok(Parameters::default()), |f| Parameters::read(f, names))?;
+    let mut out = structs(stage, "m_SubPrograms")
+        .map(|s| sub_program(s, names, table, &common))
+        .collect::<Result<Vec<_>>>()?;
     let tiers = stage.array("m_PlayerSubPrograms").unwrap_or(&[]);
     let parameters = stage.array("m_ParameterBlobIndices").unwrap_or(&[]);
     if tiers.is_empty() {
         return Ok(out);
     }
-    let common = std::sync::Arc::new(common()?);
+    let common = std::sync::Arc::new(common);
     for (tier, (programs, parameters)) in tiers.iter().zip(parameters).enumerate() {
         let (Value::Array(programs), Value::Array(parameters)) = (programs, parameters) else { bail!("player program lists") };
         ensure!(programs.len() == parameters.len(), "player program parameters");
@@ -536,7 +552,7 @@ fn stage_programs(stage: &Fields, names: &BTreeMap<i64, String>, table: &[Value]
                 textures: Vec::new(),
                 samplers: Vec::new(),
                 resources: Vec::new(),
-                stored: Some((*index as u32, common.clone())),
+                stored: Some(StoredParameters::Blob(*index as u32, common.clone())),
             });
         }
     }
@@ -825,6 +841,58 @@ mod tests {
     }
 
     #[test]
+    fn variant_buffer_uses_shared_stage_register_after_merging() -> Result<()> {
+        let names = BTreeMap::from([(1, "PerDraw".into()), (2, "Color".into())]);
+        let array = |v| Value::Array(vec![Value::Struct(Fields(v))]);
+        let cb = array(vec![
+            ("m_NameIndex".into(), Value::Int(1)),
+            ("m_Size".into(), Value::Int(64)),
+            ("m_VectorParams".into(), array(vec![
+                ("m_NameIndex".into(), Value::Int(2)),
+                ("m_Index".into(), Value::Int(16)),
+            ])),
+        ]);
+        let mut stage = Fields(vec![("m_SubPrograms".into(), array(vec![
+            ("m_Parameters".into(), Value::Struct(Fields(vec![("m_ConstantBuffers".into(), cb)]))),
+        ]))]);
+        let pass = array(vec![
+            ("m_NameIndices".into(), Value::Array(names.iter().map(|(i, n): (&i64, &String)| {
+                Value::Struct(Fields(vec![
+                    ("first".into(), Value::String(n.clone())),
+                    ("second".into(), Value::Int(*i)),
+                ]))
+            }).collect())),
+            ("progVertex".into(), Value::Struct(stage.clone())),
+        ]);
+        let form = Fields(vec![
+            ("m_SubShaders".into(), array(vec![("m_Passes".into(), pass)])),
+            ("m_Props".into(), array(vec![
+                ("m_Name".into(), Value::String("_Tint".into())),
+                ("m_DefValue[0]".into(), Value::Float(0.75)),
+            ])),
+        ]);
+        let shader = ShaderInfo::decode(&Fields(vec![("m_ParsedForm".into(), Value::Struct(form))]))?;
+        assert_eq!(shader.properties[0].name, "_Tint");
+        assert_eq!(shader.properties[0].default[0], 0.75);
+        let incomplete = &shader.sub_shaders[0].passes[0].vertex[0];
+        let err = incomplete.resolved(&ProgramBlob::default()).unwrap_err();
+        assert!(err.to_string().contains("constant buffer PerDraw binding"));
+        let binding = array(vec![
+            ("m_NameIndex".into(), Value::Int(1)),
+            ("m_Index".into(), Value::Int(0x0401_0006)),
+        ]);
+        stage.0.push(("m_CommonParameters".into(), Value::Struct(Fields(vec![
+            ("m_ConstantBufferBindings".into(), binding),
+        ]))));
+        let programs = stage_programs(&stage, &names, &[])?;
+        let b = &programs[0].buffers[0];
+        assert_eq!((b.name.as_str(), b.slot, b.size), ("PerDraw", 6, 64));
+        assert_eq!(b.params.len(), 1);
+        assert_eq!((b.params[0].name.as_str(), b.params[0].offset), ("Color", 16));
+        Ok(())
+    }
+
+    #[test]
     fn local_and_global_indices_select_the_same_variant_as_flat_indices() -> Result<()> {
         let names = BTreeMap::from([(1,"SUN".into()),(2,"CLOUDS".into())]);
         let flat = Fields(vec![("m_KeywordIndices".into(),Value::Array(vec![Value::Int(1),Value::Int(2)]))]);
@@ -834,7 +902,7 @@ mod tests {
         ]);
         let candidates = [variant(1,&["SUN"]),variant(2,&["SUN","CLOUDS"])];
         for f in [flat,split] {
-            let keys=sub_program(&f,&names,&[])?.keywords;
+            let keys=sub_program(&f,&names,&[], &Parameters::default())?.keywords;
             assert_eq!(select(&candidates,&keys).unwrap().blob_index,2);
         }
         Ok(())

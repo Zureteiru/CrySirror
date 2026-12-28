@@ -874,7 +874,11 @@ fn library(
 }
 fn run() -> Result<()> {
     let args = Args::parse();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+    // Cranelift's info log formats the full IR for every JIT function,
+    // including cache hits. Preserve diagnostics and explicit RUST_LOG overrides.
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,cranelift_jit::backend=warn"),
+    )
         .target(env_logger::Target::Stderr)
         .init();
     let command = args

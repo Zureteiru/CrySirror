@@ -3,6 +3,8 @@
 //! scripting names. Managed wrappers use `UnityEngine.<name>` except where a
 //! class lives in another namespace.
 
+pub(crate) const RAY_TRACING_SHADER: i32 = 825902497;
+
 /// Native class name of a class id, as Unity's `ClassIDReference` names it.
 pub(crate) fn name(id: i32) -> Option<&'static str> {
     Some(match id {
@@ -163,7 +165,7 @@ pub(crate) fn name(id: i32) -> Option<&'static str> {
         171741748 => "ArticulationBody",
         483693784 => "TilemapRenderer",
         687078895 => "SpriteAtlas",
-        825902497 => "RayTracingShader",
+        RAY_TRACING_SHADER => "RayTracingShader",
         850595691 => "LightingSettings",
         893571522 => "CustomCollider2D",
         895512359 => "AimConstraint",
@@ -175,6 +177,7 @@ pub(crate) fn name(id: i32) -> Option<&'static str> {
         1818360610 => "ScaleConstraint",
         1839735485 => "Tilemap",
         1931382933 => "UIRenderer",
+        1931382934 => "PanelRenderer",
         1953259897 => "TerrainLayer",
         213 => "Sprite",
         214 => "CachedSpriteAtlas",
@@ -253,7 +256,7 @@ pub(crate) fn name(id: i32) -> Option<&'static str> {
 
 /// Classes numbered by hash rather than in sequence.
 pub(crate) const HASHED: &[i32] = &[
-    19719996, 73398921, 156049354, 171741748, 483693784, 687078895, 825902497, 850595691, 893571522, 895512359, 1183024399, 1542919678, 1773428102, 1818360608, 1818360609, 1818360610, 1839735485, 1931382933, 1953259897, 1971053207, 2058629509, 2083052967, 2083778819,
+    19719996, 73398921, 156049354, 171741748, 483693784, 687078895, 825902497, 850595691, 893571522, 895512359, 1183024399, 1542919678, 1773428102, 1818360608, 1818360609, 1818360610, 1839735485, 1931382933, 1931382934, 1953259897, 1971053207, 2058629509, 2083052967, 2083778819,
 ];
 
 /// Managed scripting type name of a native class. Editor-side controller
@@ -278,7 +281,7 @@ pub(crate) fn managed(id: i32) -> Option<String> {
         }
         "VFXRenderer" => ("UnityEngine.VFX", name),
         "RayTracingShader" => ("UnityEngine.Experimental.Rendering", name),
-        "UIRenderer" => ("UnityEngine.UIElements", name),
+        "UIRenderer" | "PanelRenderer" => ("UnityEngine.UIElements", name),
         "CachedSpriteAtlas" => ("UnityEngine.U2D", "SpriteAtlas"),
         other => ("UnityEngine", other),
     };
@@ -295,7 +298,7 @@ pub(crate) fn is_component(id: i32) -> bool {
             | 215 | 218 | 220 | 222..=225 | 227 | 229..=235 | 246..=257 | 259 | 320 | 328
             | 330 | 331 | 1971053207 | 2083052967
             | 19719996 | 73398921 | 156049354 | 171741748 | 483693784 | 893571522 | 895512359 | 1183024399
-            | 1542919678 | 1773428102 | 1818360608..=1818360610 | 1839735485 | 1931382933
+            | 1542919678 | 1773428102 | 1818360608..=1818360610 | 1839735485 | 1931382933 | 1931382934
     )
 }
 
@@ -320,6 +323,7 @@ pub(crate) fn early_component(version: &str, id: i32) -> Option<&'static str> {
     }
     if version.starts_with("2019.1.") || version.starts_with("2019.2.") {
         return match id {
+            73398921 => Some("UnityEngine.Experimental.VFX.VFXRenderer"),
             2058629509 => Some("UnityEngine.Experimental.VFX.VisualEffectAsset"),
             2083052967 => Some("UnityEngine.Experimental.VFX.VisualEffect"),
             _ => None,

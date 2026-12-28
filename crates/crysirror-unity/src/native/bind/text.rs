@@ -774,6 +774,16 @@ fn generate(e: &Engine, font: i32, text: &str, s: &Settings) -> R<Generated> {
     Ok(out)
 }
 
+#[cfg(all(test, feature = "il2cpp-guest"))]
+pub(crate) fn generator_live(e: &Engine, ptr: isize) -> R<bool> {
+    Ok(e.fonts()?.generators.contains_key(&ptr))
+}
+
+pub(crate) fn release_generator(e: &Engine, ptr: isize) -> R<()> {
+    e.fonts()?.generators.remove(&ptr);
+    Ok(())
+}
+
 fn gen_ptr(vm: &mut Runtime, this: &Value) -> R<isize> {
     match vm.get_field(this.as_object()?, "m_Ptr")? {
         Value::NativeInt(p) => Ok(p),
@@ -1495,14 +1505,12 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, TG, &["Internal_Destroy"], 1, true, |e, _, a| {
-        if let Value::NativeInt(p) = a[0] {
-            e.fonts()?.generators.remove(&p);
-        }
+        release_generator(e, a[0].as_native_int()?)?;
         Ok(None)
     });
     on(vm, e, TG, &["Dispose_cpp", "Dispose"], 0, false, |e, vm, a| {
         if let Ok(p) = gen_ptr(vm, &a[0]) {
-            e.fonts()?.generators.remove(&p);
+            release_generator(e, p)?;
             vm.set_field(a[0].as_object()?, "m_Ptr", Value::NativeInt(0))?;
         }
         Ok(None)

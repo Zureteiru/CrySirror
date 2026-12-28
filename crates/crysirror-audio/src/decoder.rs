@@ -79,6 +79,10 @@ pub trait AudioSource: Send {
     fn has_replay_gain(&self) -> bool {
         false
     }
+    /// Language tag of the selected audio track, if present in the container.
+    fn language(&self) -> Option<&str> {
+        None
+    }
     /// Encoded channel layout before the stereo projection, when known.
     fn channel_count(&self) -> Option<u16> {
         None
@@ -437,6 +441,8 @@ impl Stream {
             .codec_params
             .channels
             .map(|c| c.count())
+            // Matroska/WebM can supply only a channel layout (e.g. Vorbis).
+            .or_else(|| track.codec_params.channel_layout.map(|layout| layout.into_channels().count()))
             .or_else(|| {
                 (track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC)
                     .then(|| track.codec_params.extra_data.as_deref().and_then(asc_channels))
@@ -458,7 +464,13 @@ impl Stream {
             .make(&track.codec_params, &DecoderOptions::default())
             .context("audio codec")?;
         let codec = track.codec_params.codec;
-        let (id, frames) = (track.id, track.codec_params.n_frames);
+        let id = track.id;
+        let frames = track.codec_params.n_frames.and_then(|ticks| {
+            match track.codec_params.time_base {
+                Some(base) => pcm_frames(ticks, base, rate),
+                None => Some(ticks),
+            }
+        });
         let startup_delay = if [
             symphonia::core::codecs::CODEC_TYPE_VORBIS,
             symphonia::core::codecs::CODEC_TYPE_OPUS,
@@ -594,9 +606,33 @@ impl Stream {
         self.packet.len()
     }
 }
+// Container durations use stream ticks, whereas AudioSource seeks in PCM
+// frames. Use integer arithmetic to preserve long durations at sample precision.
+fn pcm_frames(ticks: u64, base: symphonia::core::units::TimeBase, rate: u32) -> Option<u64> {
+    if base.denom == 0 || base.numer == 0 {
+        return None;
+    }
+    let units = u128::from(ticks) * u128::from(base.numer) * u128::from(rate);
+    u64::try_from((units + u128::from(base.denom / 2)) / u128::from(base.denom)).ok()
+}
+
+#[test]
+fn audio_ticks_to_pcm_frames() {
+    use symphonia::core::units::TimeBase;
+    assert_eq!(pcm_frames(1021, TimeBase::new(1, 1000), 48000), Some(49008));
+    assert_eq!(pcm_frames(u64::MAX, TimeBase::new(1, 44100), 44100), Some(u64::MAX));
+    assert_eq!(pcm_frames(u64::MAX, TimeBase::new(1, 1), 48000), None);
+    assert_eq!(pcm_frames(25, TimeBase::new(1, 1000), 44100), Some(1103));
+}
+
 impl AudioSource for Stream {
     fn configure_output(&mut self, policy: AudioDecodePolicy) {
         self.output = self.gains.output(self.codec, policy);
+    }
+    fn language(&self) -> Option<&str> {
+        self.format.as_ref()?.tracks().iter()
+            .find(|track| track.id == self.track)?
+            .language.as_deref()
     }
     fn has_replay_gain(&self) -> bool {
         self.has_replay_gain

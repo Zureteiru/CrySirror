@@ -6,7 +6,9 @@ mod clip;
 mod readback;
 mod modern_clip;
 mod modern_transport;
+mod control_context;
 mod mixer;
+mod settings;
 pub(crate) mod provider;
 pub(crate) mod loading;
 pub(crate) mod output;
@@ -34,6 +36,7 @@ pub(crate) const CLASS_AUDIO_CLIP: i32 = 83;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Voice {
+    container: Option<random_container::Modulation>,
     pub clip: Option<i32>,
     route: Option<(i32, usize)>,
     /// DSP time corresponding to the stored source cursor.
@@ -61,6 +64,13 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
+    fn gain(&self) -> f32 {
+        self.container.map_or(1., |m| m.gain)
+    }
+    fn rate(&self, source: f32) -> f32 {
+        self.container.map_or(source, |m| (source * m.pitch).clamp(0., 3.))
+    }
+
     fn clear_legacy3_transport(&mut self) {
         self.legacy3_start_frame = None;
         self.legacy3_pcm_frame = None;
@@ -77,6 +87,9 @@ impl Voice {
 
 #[derive(Default)]
 pub(crate) struct Audio {
+    config: settings::Config,
+    contexts: control_context::Contexts,
+    pub(crate) listener_velocity: HashMap<i32, i32>,
     providers: provider::Providers,
     capture: Option<output::capture::Capture>,
     pub voices: HashMap<i32, Voice>,
@@ -93,8 +106,9 @@ pub(crate) struct Audio {
     sample_workers: Option<crysirror_tasks::TaskPool>,
     /// AudioClip sample providers by provider id.
     clip_feeders: HashMap<i32, clip_provider::Feeder>,
-    /// Providers playing through an AudioSource: provider id → source.
-    pub(crate) provider_sources: HashMap<i32, i32>,
+    /// Host-routed providers. Some selects an AudioSource, None routes
+    /// directly to the output. Software-only providers have no entry.
+    pub(crate) provider_sources: HashMap<i32, Option<i32>>,
 }
 
 impl Engine {
@@ -118,6 +132,11 @@ impl Audio {
     }
     pub(crate) fn new() -> Self {
         Self { listener_volume: 1., ..Self::default() }
+    }
+
+    pub(crate) fn load_settings(&mut self, files: &crate::native::assets::Files, index: usize) -> anyhow::Result<()> {
+        self.config = settings::Config::load(files, index)?;
+        Ok(())
     }
 }
 
@@ -193,7 +212,7 @@ fn cursor(e: &Engine, id: i32, v: &Voice) -> R<f64> {
     } else {
         0.
     };
-    let pos = v.cursor + elapsed * props::get_num(e, id, "m_Pitch", 1.)?;
+    let pos = v.cursor + elapsed * f64::from(v.rate(props::get_num(e, id, "m_Pitch", 1.)? as f32));
     if let Some(clip) = v.clip {
         let len = f64::from(clip_length(e, clip)?);
         if len > 0. {
@@ -244,7 +263,7 @@ fn observed_playback_position(e: &Engine, id: i32, frames: bool) -> R<Value> {
     playback_position(e, id, frames)
 }
 
-fn set_pitch(e: &Engine, id: i32, pitch: f32, prefer_observed: bool) -> R<()> {
+fn rebase_cursor(e: &Engine, id: i32, prefer_observed: bool) -> R<()> {
     let state = e.audio()?.voices.get(&id).cloned();
     if let Some(voice) = state {
         let now = now(e)?;
@@ -260,6 +279,11 @@ fn set_pitch(e: &Engine, id: i32, pitch: f32, prefer_observed: bool) -> R<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn set_pitch(e: &Engine, id: i32, pitch: f32, prefer_observed: bool) -> R<()> {
+    rebase_cursor(e, id, prefer_observed)?;
     props::update_fields(e, id, |f| {
         props::set_field(f, "m_Pitch", managed::Value::Float(f64::from(pitch)))
     })
@@ -284,6 +308,7 @@ pub(crate) fn play(e: &Engine, vm: &mut Runtime, id: i32, delay: f64) -> R<()> {
     if legacy3::transport_available(vm, e) {
         return legacy3::play(e, vm, id, delay);
     }
+    let container = if e.since(2023, 2) { random_container::prepare(e, vm, id)? } else { None };
     let clip = props::object_id(e, vm, id, "m_audioClip")?;
     let route = mixer::route(e, vm, id)?;
     let t = now(e)? + delay;
@@ -291,6 +316,7 @@ pub(crate) fn play(e: &Engine, vm: &mut Runtime, id: i32, delay: f64) -> R<()> {
     let v = a.voices.entry(id).or_default();
     v.revision = v.revision.wrapping_add(1);
     v.route = route;
+    v.container = container;
     if v.playing || v.clip != clip {
         v.cursor = 0.;
     }
@@ -824,18 +850,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         true,
         |e, vm, _| e.string(vm, ""),
     );
-    on(vm, e, SET, &["get_outputSampleRate"], 0, true, |_, _, _| {
-        Ok(Some(Value::I32(48000)))
-    });
-    on(
-        vm,
-        e,
-        SET,
-        &["get_driverCapabilities", "get_speakerMode", "get_driverCaps"],
-        0,
-        true,
-        |_, _, _| Ok(Some(Value::I32(2))),
-    );
+    settings::install(vm, e);
     on(vm, e, SET, &["get_dspTime"], 0, true, |e, _, _| {
         Ok(Some(Value::F64(e.clock()?.realtime)))
     });
@@ -861,7 +876,7 @@ fn tap(e: &Engine, vm: &mut Runtime, ids: &[i32], samples: &Value, channel: i32,
         let v = e.audio()?.voices.get(&id).cloned().unwrap_or_default();
         let Some(clip) = v.clip else { continue };
         let t = cursor(e, id, &v)?;
-        let volume = props::get_num(e, id, "m_Volume", 1.)? as f32 * mixer::levels(e, &v)?.0;
+        let volume = props::get_num(e, id, "m_Volume", 1.)? as f32 * v.gain() * mixer::levels(e, &v)?.0;
         let (_, data) = match output::tap_window(e, clip, t, frames) {
             Ok(w) => w,
             Err(err) => {

@@ -6,6 +6,7 @@ use crate::native::bind::extras::put_fields;
 
 mod hull;
 mod span;
+pub(in crate::native::bind::physics2d) use span::{compose, partition_paths};
 const N: usize = 8;
 pub(super) const FIELDS: [&str; N] = [
     "m_Vertex0",

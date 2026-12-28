@@ -5,6 +5,7 @@ mod config;
 mod historical_components;
 mod historical_tags;
 mod hierarchy;
+mod instance_pointer;
 mod modern_add_component;
 mod modern_behaviour;
 mod modern_clone;
@@ -13,6 +14,7 @@ mod modern_component_refs;
 pub(in crate::native) mod modern_destruction607;
 pub(super) mod modern_gameobject_activation;
 mod modern_mono_transform;
+mod rect_fit;
 mod modern_names;
 mod modern_object_destroy;
 pub(in crate::native) mod modern_object_immediate;
@@ -45,6 +47,7 @@ fn class_by_managed(name: &str) -> Option<i32> {
                 m.entry(n).or_insert(id);
             }
         }
+        m.entry("UnityEngine.U2D.SpriteShapeRenderer".to_owned()).or_insert(super::sprite_shape::CLASS);
         m
     })
     .get(name)
@@ -215,10 +218,10 @@ fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHan
         world::CLASS_MONO_BEHAVIOUR
     } else if classes::early_component(&e.unity_version, 320) == Some(name.as_str()) {
         320
-    } else if name == "UnityEngine.Experimental.VFX.VisualEffect"
-        && classes::early_component(&e.unity_version, 2083052967) == Some(name.as_str())
-    {
+    } else if classes::early_component(&e.unity_version, 2083052967) == Some(name.as_str()) {
         2083052967
+    } else if classes::early_component(&e.unity_version, 73398921) == Some(name.as_str()) {
+        73398921
     } else if e.unity_version.starts_with("1.") && name == "UnityEngine.LodMeshFilter" {
         // 1.6.1 0xc0232 registers MeshFilter with class 0x21 and
         // redirects the old LodMesh property and pointer type.
@@ -670,6 +673,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     });
     on(vm, e, O, &["GetOffsetOfInstanceIDInCPlusPlusObject"], 0, true, |_, _, _| Ok(Some(Value::I32(8))));
     on(vm, e, O, &["EnsureRunningOnMainThread"], 0, false, |_, _, _| Ok(None));
+    instance_pointer::install(vm, e);
     on(vm, e, O, &["DoesObjectWithInstanceIDExist"], 1, true, |e, vm, a| {
         let id = super::entity_ids::decode(vm, &a[0])?;
         Ok(boolean(e.world()?.generation_from_instance_id(id).is_some()))
@@ -1335,9 +1339,12 @@ fn start_routine(e: &Engine, vm: &mut Runtime, a: &[Value], method: Option<Strin
         let handle = vm.new_object(&ty)?;
         let rooted = vm.root(handle)?;
         let id = lifecycle::start_named_coroutine(e, vm, owner, routine, method)?;
-        if e.unity_version.starts_with("1.") {
+        let field = if e.unity_version.starts_with("1.") { "ptr" } else { "m_Ptr" };
+        if vm.instance_fields(&ty)?.iter().any(|f| {
+            vm.assembly(f.assembly).and_then(|a| a.field(f.token)).is_ok_and(|d| d.name == field)
+        }) {
             let token = isize::try_from(id).ok().and_then(|v| v.checked_add(1)).ok_or_else(|| host("coroutine token overflow"))?;
-            vm.set_field(handle, "ptr", Value::NativeInt(token))?;
+            vm.set_field(handle, field, Value::NativeInt(token))?;
         }
         let mut s = e.schedule()?;
         if let Some(c) = s.coroutines.iter_mut().find(|c| c.id == id) {
@@ -1480,8 +1487,8 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
     ] {
         let run = move |e: &Engine, vm: &mut Runtime, a: &[Value]| -> R<Option<Value>> {
             let tr = id(e, &a[0])?;
-            let m = e.world()?.world_matrix(tr)?;
-            e.layouts.put_mat4(vm, &a[1], if inverse { m.inverse() } else { m })?;
+            let m = if inverse { e.world()?.world_to_local(tr)? } else { e.world()?.world_matrix(tr)? };
+            e.layouts.put_mat4(vm, &a[1], m)?;
             Ok(None)
         };
         modern_mono_transform::bind(vm, e, names[1], &["UnityEngine.Matrix4x4"], run);
@@ -1491,9 +1498,9 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
     type Xf = fn(&world::World, i32, Vec3) -> R<Vec3>;
     let xforms: [(&[&str], &[&str], Xf); 6] = [
         (&["INTERNAL_CALL_TransformPoint"], &["TransformPoint_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.transform_point3(v))),
-        (&["INTERNAL_CALL_InverseTransformPoint"], &["InverseTransformPoint_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.inverse().transform_point3(v))),
+        (&["INTERNAL_CALL_InverseTransformPoint"], &["InverseTransformPoint_Injected"], |w, tr, v| Ok(w.world_to_local(tr)?.transform_point3(v))),
         (&["INTERNAL_CALL_TransformVector"], &["TransformVector_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.transform_vector3(v))),
-        (&["INTERNAL_CALL_InverseTransformVector"], &["InverseTransformVector_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.inverse().transform_vector3(v))),
+        (&["INTERNAL_CALL_InverseTransformVector"], &["InverseTransformVector_Injected"], |w, tr, v| Ok(w.world_to_local(tr)?.transform_vector3(v))),
         (&["INTERNAL_CALL_TransformDirection"], &["TransformDirection_Injected"], |w, tr, v| Ok(w.world_rotation(tr)? * v)),
         (&["INTERNAL_CALL_InverseTransformDirection"], &["InverseTransformDirection_Injected"], |w, tr, v| Ok(w.world_rotation(tr)?.inverse() * v)),
     ];
@@ -1712,6 +1719,7 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
         Ok(Some(Value::I32(w.tr(w.id(&a[0])?)?.children.iter().filter(|id| !w.hidden_bones.contains_key(id)).count() as i32)))
     });
 
+    rect_fit::install(vm, e);
     const RT: &str = "UnityEngine.RectTransform";
     type Get = fn(&RectData) -> Vec2;
     type Set = fn(&mut RectData, Vec2);
@@ -1749,6 +1757,12 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             let mut w = e.world()?;
             let tr = w.id(&a[0])?;
             if w.tr(tr)?.rect.as_ref().is_none_or(|rect| get(rect) == v) { return Ok(None); }
+            // Match Transform::set_local_position. Invalid tween samples must
+            // not poison the parent reference or notify descendants of a resize.
+            if !v.is_finite() {
+                log::warn!("Unity RectTransform {tr}: rejected non-finite {} {v:?}", setter[1]);
+                return Ok(None);
+            }
             // Anchored position alone moves the rect in its parent's space.
             let old_rect = notify.then(|| w.rect(tr));
             if let Some(rect) = &mut w.tr_mut(tr)?.rect { set(rect, v); }

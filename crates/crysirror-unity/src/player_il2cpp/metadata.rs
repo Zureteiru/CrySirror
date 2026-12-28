@@ -60,6 +60,25 @@ impl MetadataMap {
         if let Some(&class) = self.type_to_class.get(ty) {
             return Ok(Some(class));
         }
+        // A native API can construct a closed type before the player ever
+        // passes it to us (for example GetPlayableType). It has no image row.
+        if !ty.generic_args.is_empty() && !ty.is_builtin() {
+            let mut definition = ty.clone();
+            definition.generic_args = Default::default();
+            if let Some(&open) = self.type_to_class.get(&definition) {
+                let mut args = Vec::with_capacity(ty.generic_args.len());
+                for arg in ty.generic_args.iter() {
+                    let Some(class) = self.class_for_type(vm, guest, m, arg)? else {
+                        return Ok(None);
+                    };
+                    args.push(class);
+                }
+                let class = close_generic(guest, m, open, &args)?;
+                self.inflated.borrow_mut().insert(class, ty.clone());
+                self.inflated_classes.borrow_mut().insert(ty.clone(), class);
+                return Ok(Some(class));
+            }
+        }
         let Ok(name) = vm.type_name(ty) else {
             return Ok(None);
         };
@@ -116,7 +135,11 @@ impl MetadataMap {
         });
         let mut ty = match found {
             Some(ty) => ty,
-            None if image.is_some_and(is_bcl_image) && depth > 0 => vm.builtin(&normalized),
+            // The CLR supplies System.Action<T> itself. A callback can also be
+            // the outermost reference, with the closed argument supplied by
+            // the guest. Keep resolving the arguments below for that case.
+            None if image.is_some_and(is_bcl_image)
+                && (depth > 0 || normalized == "System.Action`1") => vm.builtin(&normalized),
             None => return Ok(None),
         };
         if normalized.contains('`')
@@ -137,6 +160,39 @@ impl MetadataMap {
         }
         Ok(Some(ty))
     }
+}
+
+// Let the guest enforce arity, constraints and AOT availability. Never pass
+// a CLR mirror or the open definition as a constructed System.Type.
+pub(super) fn close_generic(g: &Il2Cpp, m: &mut Machine, open: u64, args: &[u64]) -> Res<u64> {
+    use crysirror_guest_x64::{bad, il2cpp::Outcome};
+    let obj = g.type_object(m, open)?;
+    let runtime_type = g.class_of(m, obj)?;
+    let Some(make) = g.method_in_hierarchy(m, runtime_type, "MakeGenericType", 1)? else {
+        return bad("guest runtime lacks Type.MakeGenericType");
+    };
+    let Some(element) = g.class(m, "System", "Type")? else {
+        return bad("guest runtime lacks System.Type");
+    };
+    let array = g.new_array(m, element, args.len() as u64)?;
+    let root = g.retain(m, array)?;
+    let result = (|| {
+        let (base, len, stride) = g.array(m, array)?;
+        if len != args.len() as u64 || stride != 8 {
+            return bad("invalid MakeGenericType argument buffer");
+        }
+        for (i, &arg) in args.iter().enumerate() {
+            let value = g.type_object(m, arg)?;
+            g.set_reference(m, array, base + stride * i as u64, value)?;
+        }
+        match g.invoke(m, make, obj, &[array])? {
+            Outcome::Returned(value) => g.class_from_system_type(m, value)?
+                .ok_or_else(|| Stop::Error("MakeGenericType returned no class".into())),
+            Outcome::Threw { class, message } => bad(format!("MakeGenericType: {class}: {message}")),
+        }
+    })();
+    g.release(m, root)?;
+    result
 }
 
 /// Finds `Namespace.Outer/Nested` or `Namespace.Outer+Nested` in the guest runtime.
@@ -442,30 +498,17 @@ fn il2cpp_type_to_sig(
         0x19 => TypeSig::U,
         0x1c => TypeSig::Object,
         0x0f => {
-            // PTR
-            let class = guest.type_class_or_element_class(m, ty_ptr)?;
-            let elem = if class != 0 {
-                let elem_ty = guest.class_type(m, class)?;
-                if elem_ty != ty_ptr && elem_ty != 0 {
-                    il2cpp_type_to_sig(
-                        elem_ty,
-                        depth + 1,
-                        current_image,
-                        local_tokens,
-                        all_classes,
-                        raw_classes,
-                        image_names,
-                        refs,
-                        guest,
-                        m,
-                    )?
-                } else {
-                    TypeSig::Void
-                }
-            } else {
-                TypeSig::Void
-            };
-            TypeSig::Ptr(Box::new(elem))
+            // IL2CPP_TYPE_PTR stores another Il2CppType* in data.type.
+            // The older class-or-element export only unwraps arrays; passing
+            // PTR there interprets the pointee as a TypeDefinition handle.
+            let pointee = m.r64(ty_ptr)?;
+            if pointee == 0 || pointee == ty_ptr || depth >= 8 {
+                return crysirror_guest_x64::bad(format!("invalid IL2CPP pointer signature at {ty_ptr:#x}"));
+            }
+            TypeSig::Ptr(Box::new(il2cpp_type_to_sig(
+                pointee, depth + 1, current_image, local_tokens, all_classes,
+                raw_classes, image_names, refs, guest, m,
+            )?))
         }
         0x1d => {
             // SZARRAY
@@ -783,6 +826,7 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
             let explicit_layout = rc.flags & 0x18 == 0x10;
             let mut field_tokens = Vec::new();
             let mut saw_enum_value = false;
+            let mut declared_params = None;
             for f in &rc.fields {
                 let field_token = 0x0400_0001 + refs.assembly.fields.len() as u32;
                 let sig = il2cpp_type_to_sig(
@@ -811,7 +855,23 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
                 {
                     let arg=il2cpp_type_to_sig(array,1,image_idx,&local_tokens,&all_classes,
                         &raw_classes,&image_names,&mut refs,guest,m)?;
-                    if matches!(arg,TypeSig::Var(_)|TypeSig::MVar(_)|TypeSig::Object) {
+                    // On an open owner the element can be any of its type
+                    // parameters. Match canonical guest type identity so that
+                    // List<TKey> and List<TValue> remain distinct on subclasses.
+                    let arg = if matches!(arg, TypeSig::Var(_)) {
+                        if declared_params.is_none() {
+                            declared_params = Some(guest.reflected_arguments(m, rc.ptr)?);
+                        }
+                        let params = declared_params.as_deref().unwrap_or_default();
+                        let position = params.iter().position(|&ty| ty == array)
+                            .ok_or_else(|| Stop::Error(format!(
+                                "unresolved list parameter in {}.{}", rc.name, f.name
+                            )))?;
+                        TypeSig::Var(position as u32)
+                    } else {
+                        arg
+                    };
+                    if matches!(arg,TypeSig::MVar(_)|TypeSig::Object) {
                         sig
                     } else {
                         TypeSig::GenericInst { is_value_type:false,

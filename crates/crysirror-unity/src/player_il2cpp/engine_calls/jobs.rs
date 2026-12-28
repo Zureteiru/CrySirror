@@ -166,7 +166,11 @@ fn schedule(b: &GuestBridge, parallel: bool) -> Res<Out> {
         if m.r64(params)? != 0 {
             return Err(error("unresolved job dependency"));
         }
-        if m.r32(params + 16)? > 2 {
+        let mode = m.r32(params + 16)?;
+        if b.trace_calls && parallel {
+            eprintln!("unity parallel job: mode={mode} length={length} batch={batch}");
+        }
+        if mode > 2 {
             return Err(error("unknown schedule mode"));
         }
         let key = m.r64(params + 24)?;

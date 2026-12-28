@@ -83,6 +83,17 @@ pub(crate) fn persistent_bytes(e: &crate::native::Engine, vm: &mut Runtime, byte
     Ok(address)
 }
 
+/// Transfer a complete persistent allocation to a native consumer. Reject
+/// slices, temporary memory and addresses owned by other CLR services.
+pub(super) fn take_persistent(e:&Engine, vm:&Runtime, address:usize, len:usize) -> R<()> {
+    let mut allocations=lock(&e.collection_memory, "Unity allocations")?;
+    if allocations.labels.get(&address)!=Some(&PERSISTENT) || vm.domain_storage_length(address).is_none_or(|n|n<len) {
+        return Err(host("expected a live persistent Unity allocation"));
+    }
+    allocations.forget(address);
+    Ok(())
+}
+
 /// Releases a block from `persistent_bytes`; null is allowed.
 pub(crate) fn release_bytes(e: &crate::native::Engine, vm: &mut Runtime, address: usize) -> crate::native::R<()> {
     if address != 0 && lock(&e.collection_memory, "Unity allocations")?.labels.remove(&address).is_some() {

@@ -373,7 +373,57 @@ impl Config {
         )
     }
 }
+// Linux 0x1517d1a–0x1517d3a: visual changes leave warm-start impulses
+// and sleeping state alone. The scale range is inclusive at both ends.
+fn drawing(vm: &mut Runtime, e: &Shared, api: Api) {
+    for scale in [false, true] {
+        let suffix = if scale { "DrawScale" } else { "WorldDrawing" };
+        for write in [false, true] {
+            let op = if write { "Set" } else { "Get" };
+            api.bind(
+                vm,
+                e,
+                &format!("PhysicsJoint_{op}{suffix}_Injected"),
+                if write { 2 } else { 1 },
+                move |e, vm, a| {
+                    let id = body_id(vm, &a[0])?;
+                    let mut g = store(e)?;
+                    let Some(j) = g.dynamics.joints.objects.get_mut(&id) else {
+                        e.warn("Drawing property on invalid PhysicsJoint");
+                        return Ok(if write {
+                            None
+                        } else if scale {
+                            Some(Value::F32(0.))
+                        } else {
+                            boolean(false)
+                        });
+                    };
+                    if !write {
+                        return Ok(if scale {
+                            Some(Value::F32(j.config.draw_scale))
+                        } else {
+                            boolean(j.config.world_drawing)
+                        });
+                    }
+                    if scale {
+                        let v = f32_arg(&a[1])?;
+                        if (0.0001..=10.).contains(&v) {
+                            j.config.draw_scale = v;
+                        }
+                    } else {
+                        j.config.world_drawing = bool_arg(&a[1])?;
+                    }
+                    Ok(None)
+                },
+            );
+        }
+    }
+}
+
 pub(super) fn properties(vm: &mut Runtime, e: &Shared, api: Api, kind: Option<Kind>) {
+    if kind.is_none() {
+        drawing(vm, e, api);
+    }
     let prefix = kind
         .map(Kind::prefix)
         .unwrap_or_else(|| "PhysicsJoint".into());

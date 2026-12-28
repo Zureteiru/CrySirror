@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact modern Linux Mono Canvas sorting ownership and local override.
+//! Canvas sorting ownership and overrides for instance and static bindings.
 //! The same serialized fields drive the existing CPU canvas group order.
 use super::{CLASS_CANVAS, component, parent_go, props};
 use crate::{
@@ -153,6 +153,37 @@ fn set_order(e: &Engine, id: i32, value: i32) -> R<()> {
     Ok(())
 }
 
+// uGUI compares sortingOrder before Graphic.depth across raycasters. A
+// nested canvas without overrideSorting shares the nearest sorting canvas;
+// its serialized local order must not put its controls behind the backdrop.
+pub(super) fn install_instance(vm: &mut Runtime, e: &Shared) {
+    for (name, op) in ROWS {
+        let method = name.trim_end_matches("_Injected");
+        let count = usize::from(matches!(op, Op::SetOrder | Op::SetOverride));
+        super::on(vm, e, OWNER, &[method], count, false, move |e, vm, args| {
+            let id = e.world()?.id(&args[0])?;
+            dispatch(e, vm, id, op, &args[1..])
+        });
+    }
+}
+
+fn dispatch(e: &Engine, vm: &mut Runtime, id: i32, op: Op, args: &[Value]) -> R<Option<Value>> {
+    match (op, args) {
+        (Op::IsRoot, []) => Ok(boolean(parent(&*e.world()?, id)?.is_none())),
+        (Op::Override, []) => Ok(boolean(sort_state(&*e.world()?, id)?.0)),
+        (Op::Order, []) => Ok(Some(Value::I32(effective_order(e, id)?))),
+        (Op::SetOverride, [value]) => {
+            set_override(e, vm, id, bool_arg(value)?)?;
+            Ok(None)
+        }
+        (Op::SetOrder, [Value::I32(value)]) => {
+            set_order(e, id, *value)?;
+            Ok(None)
+        }
+        _ => Err(host("unexpected Canvas sorting call argument or arity")),
+    }
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
     let Some(file) = e.bundles().ok().and_then(|b| b.resource_file) else {
         return false;
@@ -175,20 +206,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
             };
             let value = component_receiver(&e, vm, &owner, CLASS_CANVAS, raw)?;
             let id = e.world()?.id(&value)?;
-            match (op, args) {
-                (Op::IsRoot, []) => Ok(boolean(parent(&*e.world()?, id)?.is_none())),
-                (Op::Override, []) => Ok(boolean(sort_state(&*e.world()?, id)?.0)),
-                (Op::Order, []) => Ok(Some(Value::I32(effective_order(&e, id)?))),
-                (Op::SetOverride, [value]) => {
-                    set_override(&e, vm, id, bool_arg(value)?)?;
-                    Ok(None)
-                }
-                (Op::SetOrder, [Value::I32(value)]) => {
-                    set_order(&e, id, *value)?;
-                    Ok(None)
-                }
-                _ => Err(host("unexpected Canvas sorting call argument or arity")),
-            }
+            dispatch(&e, vm, id, op, args)
         });
     }
     true

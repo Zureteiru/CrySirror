@@ -7,6 +7,13 @@ use crate::managed::Value as Field;
 use crate::native::{bind::{on, props}, math::{boolean, deref, f32_arg, put}, world::{ARTICULATION, Kind, World}};
 use crysirror_dotnet::clr::Value;
 
+mod acceleration;
+mod inverse;
+mod modern;
+pub(super) use acceleration::{StepState, publish_step, velocities};
+#[cfg(test)]
+mod lts_tests;
+
 pub(super) const BODY: &str = "UnityEngine.ArticulationBody";
 
 /// Links of the articulation `id` belongs to, parents first.
@@ -153,6 +160,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // Both act on a body of the shared simulation, by component.
     for (name, arity) in [
         ("AddForce_Injected", 2), ("AddRelativeForce_Injected", 2), ("AddTorque_Injected", 2), ("AddRelativeTorque_Injected", 2),
+        ("GetAccumulatedForce_Injected", 2), ("GetAccumulatedTorque_Injected", 2),
         ("AddForceAtPosition_Injected", 3), ("Sleep", 0), ("WakeUp", 0), ("IsSleeping", 0),
         ("GetPointVelocity_Injected", 2), ("GetRelativePointVelocity_Injected", 2), ("ResetCenterOfMass", 0), ("ResetInertiaTensor", 0),
         ("get_velocity_Injected", 1), ("set_velocity_Injected", 1), ("get_angularVelocity_Injected", 1), ("set_angularVelocity_Injected", 1),
@@ -207,6 +215,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     reduced(vm, e);
     drives(vm, e);
     dynamics_queries(vm, e);
+    acceleration::install(vm, e);
+    inverse::install(vm, e);
+    modern::install(vm,e);
 }
 
 /// Reduced-space accessors of one link, and lists over the articulation.
@@ -360,7 +371,9 @@ pub(super) fn kinematic(w: &World, id: i32) -> R<bool> {
 }
 
 struct LinkKinematics {
-    _id: i32,
+    id: i32,
+    anchor: Vec3,
+    inertia: glam::Mat3,
     parent: Option<usize>,
     pos: Vec3,
     rot: glam::Quat,
@@ -401,7 +414,9 @@ fn tree_kinematics(e: &Engine, id: i32) -> R<(bool, Vec<LinkKinematics>)> {
             (m.max(1e-4), ax)
         };
         out.push(LinkKinematics {
-            _id: lid,
+            id: lid,
+            anchor: pos,
+            inertia: glam::Mat3::ZERO,
             parent,
             pos,
             rot,
@@ -462,7 +477,7 @@ fn compute_jacobian(immovable_root: bool, nodes: &[LinkKinematics]) -> (usize, u
         let mut col = root_dofs;
         for (j_idx, joint_node) in nodes.iter().enumerate() {
             let active = is_ancestor(nodes, j_idx, link_idx);
-            let r = p - joint_node.pos;
+            let r = p - joint_node.anchor;
             for &axis in &joint_node.axes {
                 if active {
                     if axis < 3 {
@@ -498,26 +513,47 @@ fn physics_gravity(e: &Engine) -> Vec3 {
 }
 
 fn dynamics_queries(vm: &mut Runtime, e: &Shared) {
-    on(vm, e, BODY, &["GetDenseJacobian", "GetDenseJacobian_Injected"], 1, false, |e, vm, a| {
+    // 2020/21 allocate a missing matrixData natively (f488db/d360eb).
+    // 2022.3 does this in its public wrapper, so keep that IL. All three
+    // return rows * cols (f488ce/d360de/d1e61b), not the row count.
+    let lts = matches!(e.unity_version.as_str(), "2020.3.49f1" | "2021.3.45f2" | "2022.3.62f3");
+    let internal = vm.assemblies().any(|(asm, _)| vm.find_method(asm, BODY, "GetDenseJacobian_Internal", 1).is_ok());
+    let solver = lts || modern::verified(vm,e);
+    let names: &[&str] = if internal { &["GetDenseJacobian_Internal"] } else { &["GetDenseJacobian", "GetDenseJacobian_Injected"] };
+    on(vm, e, BODY, names, 1, false, move |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let (immovable_root, nodes) = tree_kinematics(e, id)?;
+        let (immovable_root, nodes) = if solver {
+            inverse::solver_tree(e, vm, id)?
+        } else {
+            tree_kinematics(e, id)?
+        };
         let (rows, cols, data) = compute_jacobian(immovable_root, &nodes);
         let jacobian = deref(vm, &a[1])?;
-        if let Ok(list_val) = crate::native::bind::extras::get_field(vm, &jacobian, "matrixData")
-            && let Ok(list_obj) = list_val.as_object()
-        {
-            let values = data.into_iter().map(Value::F32).collect();
-            vm.list_assign(list_obj, values)?;
+        if !lts || !data.is_empty() {
+            let list_val = crate::native::bind::extras::get_field(vm, &jacobian, "matrixData")?;
+            let list = if lts && !internal && list_val == Value::Null {
+                let mut ty = vm.builtin("System.Collections.Generic.List`1");
+                ty.generic_args = vec![vm.builtin("System.Single")].into();
+                let obj = vm.new_object(&ty)?;
+                crate::native::bind::extras::put_fields(vm, &a[1], &[("matrixData", Value::Object(obj))])?;
+                Some(obj)
+            } else {
+                list_val.as_object().ok()
+            };
+            if let Some(obj) = list {
+                vm.list_assign(obj, data.into_iter().map(Value::F32).collect())?;
+            }
         }
-        let _ = crate::native::bind::extras::put_fields(
+        crate::native::bind::extras::put_fields(
             vm,
             &a[1],
             &[
                 ("rowsCount", Value::I32(rows as i32)),
                 ("colsCount", Value::I32(cols as i32)),
             ],
-        );
-        Ok(Some(Value::I32(rows as i32)))
+        )?;
+        let count = if lts || internal { rows * cols } else { rows };
+        Ok(Some(Value::I32(count as i32)))
     });
     on(vm, e, BODY, &["GetJointGravityForces"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
@@ -543,48 +579,11 @@ fn dynamics_queries(vm: &mut Runtime, e: &Shared) {
         vm.list_assign(a[1].as_object()?, forces.into_iter().map(Value::F32).collect())?;
         Ok(Some(Value::I32(count as i32)))
     });
-    on(vm, e, BODY, &["GetDriveForces"], 1, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let all = { let w = e.world()?; links(&w, id)? };
-        let mut out = Vec::new();
-        for link in all {
-            let axes = freedoms(e, link)?;
-            if axes.is_empty() {
-                continue;
-            }
-            let pos = read(e, vm, link, false)?;
-            let vel = read(e, vm, link, true)?;
-            for (idx, &axis) in axes.iter().enumerate() {
-                let (kp, kd, target, target_vel, limit) = props::with_fields(e, link, |f, _| {
-                    let d = joints::drive_of(f, axis);
-                    let target = joints::part(f, d, "target", 0.0);
-                    let target_vel = joints::part(f, d, "targetVelocity", 0.0);
-                    (
-                        joints::part(f, d, "stiffness", 0.0),
-                        joints::part(f, d, "damping", 0.0),
-                        if axis < 3 { target } else { target.to_radians() },
-                        if axis < 3 { target_vel } else { target_vel.to_radians() },
-                        joints::part(f, d, "forceLimit", f32::MAX),
-                    )
-                })?;
-                let q = pos.get(idx).copied().unwrap_or(0.0);
-                let dq = vel.get(idx).copied().unwrap_or(0.0);
-                let raw = kp * (target - q) + kd * (target_vel - dq);
-                let clamped = if limit.is_finite() && limit >= 0.0 {
-                    raw.clamp(-limit, limit)
-                } else {
-                    raw
-                };
-                out.push(Value::F32(clamped));
-            }
-        }
-        let count = out.len();
-        vm.list_assign(a[1].as_object()?, out)?;
-        Ok(Some(Value::I32(count as i32)))
-    });
+    if e.unity_version != "2022.3.62f3" && !modern::verified(vm,e) {
+        estimated_drive_forces(vm, e);
+    }
     for name in [
         "GetJointCoriolisCentrifugalForces",
-        "GetJointAccelerations",
         "GetJointForcesForVolume",
     ] {
         on(vm, e, BODY, &[name], 1, false, |e, vm, a| {
@@ -626,5 +625,47 @@ fn dynamics_queries(vm: &mut Runtime, e: &Shared) {
             })?;
         }
         Ok(None)
+    });
+}
+
+fn estimated_drive_forces(vm: &mut Runtime, e: &Shared) {
+    on(vm, e, BODY, &["GetDriveForces"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let all = { let w = e.world()?; links(&w, id)? };
+        let mut out = Vec::new();
+        for link in all {
+            let axes = freedoms(e, link)?;
+            if axes.is_empty() {
+                continue;
+            }
+            let pos = read(e, vm, link, false)?;
+            let vel = read(e, vm, link, true)?;
+            for (idx, &axis) in axes.iter().enumerate() {
+                let (kp, kd, target, target_vel, limit) = props::with_fields(e, link, |f, _| {
+                    let d = joints::drive_of(f, axis);
+                    let target = joints::part(f, d, "target", 0.0);
+                    let target_vel = joints::part(f, d, "targetVelocity", 0.0);
+                    (
+                        joints::part(f, d, "stiffness", 0.0),
+                        joints::part(f, d, "damping", 0.0),
+                        if axis < 3 { target } else { target.to_radians() },
+                        if axis < 3 { target_vel } else { target_vel.to_radians() },
+                        joints::part(f, d, "forceLimit", f32::MAX),
+                    )
+                })?;
+                let q = pos.get(idx).copied().unwrap_or(0.0);
+                let dq = vel.get(idx).copied().unwrap_or(0.0);
+                let raw = kp * (target - q) + kd * (target_vel - dq);
+                let clamped = if limit.is_finite() && limit >= 0.0 {
+                    raw.clamp(-limit, limit)
+                } else {
+                    raw
+                };
+                out.push(Value::F32(clamped));
+            }
+        }
+        let count = out.len();
+        vm.list_assign(a[1].as_object()?, out)?;
+        Ok(Some(Value::I32(count as i32)))
     });
 }

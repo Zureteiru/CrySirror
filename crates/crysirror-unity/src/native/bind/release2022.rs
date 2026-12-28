@@ -182,16 +182,19 @@ fn device(vm: &mut Runtime, e: &Shared) {
         let number = number.parse().unwrap_or(0);
         on(vm, e, APP, &[name], 0, true, move |_, _, _| Ok(Some(Value::I32(number))));
     }
-    // No HDR display: the luminance queries stay unbound.
-    const HDR: &str = "UnityEngine.HDROutputSettings";
-    on(vm, e, HDR, &["GetActive", "GetAvailable", "GetHDRModeChangeRequested", "GetAutomaticHDRTonemapping"], 1, true, |_, _, _| Ok(boolean(false)));
-    on(vm, e, HDR, &["RequestHDRModeChangeInternal"], 2, true, |e, _, a| {
-        if bool_arg(&a[1])? {
-            e.warn("HDR output was requested; this display has none");
-        }
-        Ok(None)
-    });
-    on(vm, e, HDR, &["SetAutomaticHDRTonemapping", "SetPaperWhiteNits"], 2, true, |_, _, _| Ok(None));
+    if e.since(2023, 1) {
+        super::device_settings::hdr::install_sdr(vm, e);
+    } else {
+        const HDR: &str = "UnityEngine.HDROutputSettings";
+        on(vm, e, HDR, &["GetActive", "GetAvailable", "GetHDRModeChangeRequested", "GetAutomaticHDRTonemapping"], 1, true, |_, _, _| Ok(boolean(false)));
+        on(vm, e, HDR, &["RequestHDRModeChangeInternal"], 2, true, |e, _, a| {
+            if bool_arg(&a[1])? {
+                e.warn("HDR output was requested; this display has none");
+            }
+            Ok(None)
+        });
+        on(vm, e, HDR, &["SetAutomaticHDRTonemapping", "SetPaperWhiteNits"], 2, true, |_, _, _| Ok(None));
+    }
 
     // No pen is attached.
     const INPUT: &str = "UnityEngine.Input";

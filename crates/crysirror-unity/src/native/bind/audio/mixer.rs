@@ -750,12 +750,21 @@ mod tests {
         };
         let transition = vm.find_method(module, SNAP, "TransitionTo", 1)?;
         let multi = vm.find_method(module, MIX, "TransitionToSnapshots", 3)?;
-        let gain = vm.find_method(module, MIX, "GetAbsoluteAudibilityFromGroup", 1)?;
+        // 2020.3 and 2021.3 expose snapshot transitions without a managed
+        // audibility getter. Observe their effect through the live mixer.
+        let gain = if e.since(2022, 3) {
+            Some(vm.find_method(module, MIX, "GetAbsoluteAudibilityFromGroup", 1)?)
+        } else {
+            assert!(vm.find_method(module, MIX, "GetAbsoluteAudibilityFromGroup", 1).is_err());
+            None
+        };
         let check = |vm: &mut Runtime, db: f32, pitch: f32| -> anyhow::Result<()> {
-            let Some(Value::F32(actual)) = vm.invoke(gain.clone(), &[owner.clone(), g.clone()])?
-            else {
-                panic!("gain")
+            let args = [owner.clone(), g.clone()];
+            let measured = match &gain {
+                Some(method) => vm.invoke(method.clone(), &args)?,
+                None => audibility(&e, vm, &args)?,
             };
+            let Some(Value::F32(actual)) = measured else { panic!("gain") };
             assert!(
                 (actual - 10f32.powf(db / 20.)).abs() < 1e-6,
                 "{version} expected {db} dB, got {actual}"

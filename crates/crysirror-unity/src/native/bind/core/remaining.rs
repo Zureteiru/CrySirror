@@ -21,7 +21,6 @@ struct State {
     stack_trace: HashMap<i32, i32>,
     orientations: HashMap<i32, bool>,
     brightness: Option<f32>,
-    max_particle_delta: Option<f32>,
     rotation_orders: HashMap<i32, i32>,
     hierarchy_capacity: HashMap<i32, i32>,
 }
@@ -453,9 +452,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 
     // ---- Time ----
     const TI: &str = "UnityEngine.Time";
-    on(vm, e, TI, &["get_maximumParticleDeltaTime"], 0, true, |_, _, _| Ok(Some(Value::F32(state()?.max_particle_delta.unwrap_or(0.03)))));
-    on(vm, e, TI, &["set_maximumParticleDeltaTime"], 1, true, |_, _, a| {
-        state()?.max_particle_delta = Some(f32_arg(&a[0])?);
+    on(vm, e, TI, &["get_maximumParticleDeltaTime"], 0, true, |e, _, _| Ok(Some(Value::F32(e.clock()?.particle_delta()))));
+    on(vm, e, TI, &["set_maximumParticleDeltaTime"], 1, true, |e, _, a| {
+        e.clock.lock().map_err(|_| crate::native::host("clock"))?.set_particle_delta(f32_arg(&a[0])?)?;
         Ok(None)
     });
 

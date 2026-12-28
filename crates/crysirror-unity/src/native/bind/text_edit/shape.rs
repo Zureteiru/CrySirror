@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Advanced Text Generator, plain text with one published FontAsset.
+//! Advanced Text Generator, one selected FontAsset per shaped run.
 //! The submitted buffer is a snapshot. SetText, composition and native array
 //! disposal must not change the glyphs used by selection until the next shape.
 use super::*;
@@ -17,6 +17,7 @@ mod rich;
 #[derive(Default)]
 pub(super) struct Display {
     navigation: std::sync::OnceLock<navigation::Stops>,
+    selection: asset::Selection,
     pub(super) text: Vec<u16>,
     glyphs: Vec<Utf16Glyph>,
     line_count: i32,
@@ -248,9 +249,18 @@ fn shape(
             "unsupported TextCore preprocessing flags {flags}"
         )));
     }
-    let face = asset::shaping_face(
+    let style = get_field(vm, settings, "fontStyle")?.as_i32()?;
+    let weight = get_field(vm, settings, "fontWeight")
+        .ok()
+        .map(|v| v.as_i32())
+        .transpose()?
+        .unwrap_or(400);
+    let (selection, face) = asset::select(
         engine,
         get_field(vm, settings, "fontAsset")?.as_native_int()?,
+        &text,
+        style,
+        weight,
     )?;
     // TextGenerator.ToFixedPoint scales pixels by 64.
     let size = get_field(vm, settings, "fontSize")?.as_i32()? as f32 / 64.;
@@ -270,6 +280,7 @@ fn shape(
         Display {
             text,
             glyphs,
+            selection,
             links,
             records,
             breaks,
@@ -581,7 +592,7 @@ pub(in crate::native::bind) fn verify_shape(
     put_fields(
         vm,
         &settings,
-        &[("fontAsset", face), ("fontSize", Value::I32(28 * 64))],
+        &[("fontAsset", face.clone()), ("fontSize", Value::I32(28 * 64))],
     )?;
     let reuse = std::cell::Cell::new(false);
     let send =
@@ -661,6 +672,24 @@ pub(in crate::native::bind) fn verify_shape(
             Ok(e.layouts.vec2(vm, &out)?)
         };
     let lines = vm.find_method(asm, INFO, "GetLineCount", 1).is_ok();
+    let owner = "UnityEngine.TextCore.Text.FontAsset";
+    if let Ok(spacing) = vm.find_method(asm, owner, "UpdateNormalSpacingOffset", 2) {
+        // Two glyphs leave one tracking gap, measured by the original
+        // TextLib wrapper in pixels, after the 26.6 fixed-point conversion.
+        let plain = measure(vm, "xx", -1, false)?;
+        vm.invoke(spacing.clone(), &[face.clone(), Value::I32(100)])?;
+        let spaced = measure(vm, "xx", -1, false)?;
+        assert_eq!(spaced.x - plain.x, 28. / 64.);
+        vm.invoke(spacing, &[face.clone(), Value::I32(0)])?;
+        assert_eq!(measure(vm, "xx", -1, false)?, plain);
+        let tabs = vm.find_method(asm, owner, "UpdateTabMultiple", 2)?;
+        let wide = measure(vm, "\tx", -1, false)?;
+        vm.invoke(tabs.clone(), &[face.clone(), Value::I32(1)])?;
+        let narrow = measure(vm, "\tx", -1, false)?;
+        assert!(wide.x > narrow.x);
+        vm.invoke(tabs, &[face.clone(), Value::I32(4)])?;
+        assert_eq!(measure(vm, "\tx", -1, false)?, wide);
+    }
     let one = measure(vm, "x", -1, false)?;
     assert!(one.x > 0. && one.y > 0.);
     let fit = "GetNumCharactersThatFitWithinWidth";

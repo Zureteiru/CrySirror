@@ -11,7 +11,12 @@ use glam::{Vec2, Vec3, Vec4};
 use std::collections::HashMap;
 
 mod attachments;
+mod clipper;
+mod skinning;
+#[cfg(all(test, feature = "il2cpp-guest"))]
+pub(crate) use skinning::test_sprite;
 mod renderer_blend;
+mod shader_value;
 pub(super) mod blend;
 mod raw19;
 mod modern_color;
@@ -191,6 +196,7 @@ struct Deform {
     buffers: Channels,
     published: Option<Vec<u8>>,
     borrowed_2019: Option<NativeBufferBorrow>,
+    matrices: Vec<glam::Mat4>,
     bounds: Option<(Vec3, Vec3)>,
 }
 #[derive(Default)]
@@ -350,6 +356,10 @@ fn cooked(vm: &mut Runtime, f: &crate::managed::Fields) -> R<Option<Channels>> {
     }
     Ok(Some(channels))
 }
+fn experimental_positions(version: &str) -> bool {
+    version.starts_with("2019.1.") || version.starts_with("2019.2.")
+}
+
 fn initial(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
     if e.gfx()?.sprites.data.contains_key(&id) {
         return Ok(());
@@ -375,6 +385,8 @@ fn initial(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
             e.gfx()?.sprites.data.insert(id, channels);
             return Ok(());
         }
+    }
+    if u2d_2019(&e.unity_version) || experimental_positions(&e.unity_version) {
         if let Some(mut channels) = props::with_fields(e, id, |f, _| self::cooked(vm, f))?? {
             channels.authored = false;
             e.gfx()?.sprites.data.insert(id, channels);
@@ -553,7 +565,7 @@ pub(crate) fn geometry(e: &Engine, vm: &mut Runtime, id: i32, rid: i32) -> R<Opt
         return Ok(None);
     };
     let deform = g.sprites.deform.get(&rid).filter(|d| d.sprite == id);
-    if pose.is_none() && !c.authored && !deform.is_some_and(|d| d.published.is_some() || d.borrowed_2019.is_some()) {
+    if pose.is_none() && !c.authored && !deform.is_some_and(|d| d.published.is_some() || d.borrowed_2019.is_some() || !d.matrices.is_empty()) {
         // Inspecting the original buffers must not replace atlas packing,
         // draw-mode geometry or pivots with the editable fallback quad.
         return Ok(None);
@@ -588,6 +600,12 @@ pub(crate) fn geometry(e: &Engine, vm: &mut Runtime, id: i32, rid: i32) -> R<Opt
         && !deform.is_some_and(|d| d.published.is_some() || d.borrowed_2019.is_some())
     {
         pose.apply(&mut vertices)?;
+    }
+    if let Some(d) = deform
+        && !d.matrices.is_empty() && d.published.is_none() && d.borrowed_2019.is_none()
+        && let Some(raw) = &c.raw19
+    {
+        raw.skin(vm, &d.matrices, &mut vertices)?;
     }
     let triangles = idx
         .chunks_exact(6)
@@ -632,18 +650,27 @@ fn install_renderer_2019(vm: &mut Runtime, e: &Shared) {
             return Ok(());
         }
         let sid = renderer_sprite(e, vm, rid)?;
+        let experimental = experimental_positions(&e.unity_version);
         let (length, vertices) = {
             let g = e.gfx()?;
             let channels = &g.sprites.data[&sid];
-            let raw = channels.raw19.as_ref().ok_or_else(|| host("unsupported Sprite deformation layout"))?;
-            let Some(length) = raw.deformable_positions_size()? else {
-                return Ok(());
+            let vertices = channels.vertices();
+            let length = if experimental {
+                if channels.raw19.as_ref().is_some_and(|raw| !raw.position_only()) {
+                    return Ok(());
+                }
+                vertices.checked_mul(12).ok_or_else(|| host("Sprite vertex size overflow"))?
+            } else {
+                let raw = channels.raw19.as_ref().ok_or_else(|| host("unsupported Sprite deformation layout"))?;
+                let Some(len) = raw.deformable_positions_size()? else {
+                    return Ok(());
+                };
+                len
             };
-            (length, channels.vertices())
+            (length, vertices)
         };
-        // Original public NativeArray overloads forward bytes or Vector3
-        // count, respectively. Verify this before retaining the pointer.
-        if n != length && n != vertices {
+        // Only the 2019.3+ API has a byte overload alongside Vector3.
+        if n != vertices && (experimental || n != length) {
             return Err(host("Sprite deformable stream length does not match"));
         }
         let borrow = if address == 0 || length == 0 {
@@ -665,13 +692,19 @@ fn install_renderer_2019(vm: &mut Runtime, e: &Shared) {
         d.bounds = Some(bounds);
         Ok(())
     }
-    on(vm, e, RENDER_2019, &["SetDeformableBuffer"], 3, true, |e, vm, a| {
+    let experimental = experimental_positions(&e.unity_version);
+    let owner = if experimental { RENDER } else { RENDER_2019 };
+    on(vm, e, owner, &["SetDeformableBuffer"], 3, true, |e, vm, a| {
         let rid = renderer(e, &a[0])?;
         let n = usize::try_from(a[2].as_i32()?).map_err(|_| host("negative deformation count"))?;
         let address = usize::try_from(a[1].as_native_int()?).map_err(|_| host("negative Sprite deformation buffer"))?;
         deform(e, vm, rid, address, n)?;
         Ok(None)
     });
+    if experimental {
+        // AABB and deactivation already use the Experimental owner below.
+        return;
+    }
     // These two original operations change independent state. Setting an
     // override does not require a Sprite, and deactivation clears both.
     on(vm, e, RENDER_2019, &["SetLocalAABB_Injected"], 2, true, |e, vm, a| {
@@ -714,7 +747,16 @@ fn install_renderer_2019(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, RENDER_2019, &["DeactivateDeformableBuffer"], 1, true, |e, vm, a| {
         let rid = renderer(e, &a[0])?;
-        e.gfx()?.sprites.clear_renderer(vm, rid)?;
+        let mut g = e.gfx()?;
+        // 2023.2 Linux 0xa8d2c0 resets the CPU pointer and AABB, not
+        // the separately owned palette at +0x240.
+        if let Some(d) = g.sprites.deform.get_mut(&rid) && !d.matrices.is_empty() {
+            d.bounds = None;
+            d.borrowed_2019 = None;
+            d.published = None;
+        } else {
+            g.sprites.clear_renderer(vm, rid)?;
+        }
         Ok(None)
     });
 }
@@ -757,14 +799,19 @@ fn install_group_2019(vm: &mut Runtime, e: &Shared) {
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     attachments::install(vm, e);
+    clipper::install(vm, e);
+    skinning::install(vm, e);
     modern_sort_point::install(vm, e);
     modern_color::install(vm, e);
     modern_flip::install(vm, e);
+    shader_value::install(vm, e);
     if u2d_2019(&e.unity_version) {
         install_group_2019(vm, e);
     }
     let profile_2019 = u2d_2019(&e.unity_version);
-    if profile_2019 { install_renderer_2019(vm, e); }
+    if profile_2019 || experimental_positions(&e.unity_version) {
+        install_renderer_2019(vm, e);
+    }
     let data_owner = if profile_2019 { DATA_2019 } else { DATA };
     let snap_owner = if profile_2019 { "UnityEngine.U2D.PixelPerfectRendering" } else { SNAP };
     let bone_owner = if profile_2019 { "UnityEngine.U2D.SpriteBone" } else { BONE };
@@ -1467,5 +1514,77 @@ fn installed_kks_2019_sprite_renderer_borrows_deformable_stream() -> anyhow::Res
     vm.invoke_static(core, RENDER_2019, "DeactivateDeformableBuffer", &[renderer])?;
     assert!(geometry(&e, &mut vm, sid, rid)?.is_none());
     assert!(e.gfx()?.sprites.bounds(rid).is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows 2019.1/2 CoreModule and SpritePositions2019 harness"]
+fn experimental_2019_renderer_positions() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use std::{fs, path::PathBuf};
+
+    let dir = PathBuf::from(std::env::var("UNITY_MODULES_2019")?);
+    let version = std::env::var("UNITY_TEST_VERSION")?;
+    assert!(experimental_positions(&version));
+    let mut vm = Runtime::with_game_config(Default::default());
+    let corlib = dir.join("mscorlib.dll");
+    if corlib.exists() {
+        vm.load_assembly(&fs::read(corlib)?)?;
+    }
+    let core = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let harness = vm.load_assembly(&fs::read(std::env::var("UNITY_SPRITE_DEFORM_PROBE")?)?)?;
+    let e = session::empty_engine_for_target(&version, [64, 64], Some(5));
+    bind::install(&mut vm, &e);
+    // This module-only harness has no globalgamemanagers or shader archive.
+    // Supply the default material asset before adding the real component.
+    let mat_ty = e.managed_type(&vm, "UnityEngine.Material")?;
+    let mat = vm.new_object(&mat_ty)?;
+    material::new_asset(&e, &mut vm, mat, material::CLASS_MATERIAL, "Sprites-Default", Default::default())?;
+    let scene = e.world()?.new_scene("Positions", "Positions.unity", 0);
+    e.world()?.active_scene = scene;
+    let sprite_ty = e.managed_type(&vm, "UnityEngine.Sprite")?;
+    let sprite = vm.new_object(&sprite_ty)?;
+    let sid = material::new_asset(&e, &mut vm, sprite, 213, "", Default::default())?;
+    let renderer_ty = e.managed_type(&vm, "UnityEngine.SpriteRenderer")?;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Quad", false)?;
+    let rid = bind::core::add_component(&e, &mut vm, go, &renderer_ty)
+        .map_err(|err| anyhow::anyhow!("create SpriteRenderer: {err}"))?;
+    let renderer = e.world()?.wrapper(rid)?;
+    let setter = vm.find_method(core, "UnityEngine.SpriteRenderer", "set_sprite", 1)?;
+    let class = vm.find_type(core, RENDER)?;
+    let bind_positions = |vm: &mut Runtime, address: usize, n: i32| -> anyhow::Result<()> {
+        let view = vm.invoke_static(harness, "SpritePositions2019", "View", &[
+            Value::NativeInt(address as isize), Value::I32(n),
+        ])?.unwrap();
+        let Value::Struct(slot) = &view else { anyhow::bail!("expected NativeArray<Vector3>") };
+        let method = vm.find_method_by_signature(&class, "SetDeformableBuffer", &[
+            renderer_ty.clone(), slot.ty.clone(),
+        ])?;
+        vm.invoke(method, &[renderer.clone(), view])?;
+        Ok(())
+    };
+    let p = vm.allocate_domain_storage(48, 16)?;
+    vm.write_native(p, &[0; 48])?;
+    let err = bind_positions(&mut vm, p, 4).expect_err("missing sprite");
+    assert!(format!("{err:?}").contains("InvalidOperationException"), "{err:?}");
+    vm.invoke(setter, &[renderer.clone(), Value::Object(sprite)])?;
+    assert_eq!(vm.invoke_static(core, DATA, "GetVertexCount", &[Value::Object(sprite)])?,
+        Some(Value::I32(4)));
+    let err = bind_positions(&mut vm, p, 3).expect_err("wrong count");
+    assert!(format!("{err:?}").contains("InvalidOperationException"), "{err:?}");
+    bind_positions(&mut vm, p, 4)?;
+    let first = geometry(&e, &mut vm, sid, rid)?.unwrap();
+    assert_eq!(first.vertices.len(), 4);
+    assert_eq!(first.triangles.len(), 2);
+    assert_eq!(first.vertices[1].0, Vec3::ZERO);
+    vm.write_native(p + 20, &1.25f32.to_le_bytes())?;
+    let moved = geometry(&e, &mut vm, sid, rid)?.unwrap();
+    assert_eq!(moved.vertices[1].0, Vec3::new(0., 0., 1.25));
+    assert_eq!(moved.vertices[1].1, first.vertices[1].1);
+    assert_eq!(moved.triangles, first.triangles);
+    vm.release_domain_storage(p)?;
+    assert!(geometry(&e, &mut vm, sid, rid).is_err());
+    vm.invoke_static(core, RENDER, "DeactivateDeformableBuffer", &[renderer])?;
+    assert!(geometry(&e, &mut vm, sid, rid)?.is_none());
     Ok(())
 }

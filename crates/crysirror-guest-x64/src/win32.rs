@@ -275,21 +275,33 @@ pub fn call(m: &mut Machine, name: &str) -> Res<Out> {
         "OutputDebugStringA" | "OutputDebugStringW" => ret!(0),
         "SetThreadDescription" => ret!(0),
         "GetProcessAffinityMask" => {
+            let mask = m.primary_group_mask();
             if b != 0 {
-                m.w64(b, 1)?;
+                m.w64(b, mask)?;
             }
             if c != 0 {
-                m.w64(c, 1)?;
+                m.w64(c, mask)?;
             }
             ret!(1)
         }
+        // The scheduler delivers imports on the owner (group 0, CPU 0).
         "GetCurrentProcessorNumber" => ret!(0),
-        "GetActiveProcessorCount" | "GetMaximumProcessorCount" => ret!(1),
+        "GetActiveProcessorGroupCount" | "GetMaximumProcessorGroupCount" => {
+            ret!(u64::from(m.cpu_count().div_ceil(64)))
+        }
+        "GetActiveProcessorCount" | "GetMaximumProcessorCount" => {
+            let group = a as u16;
+            let cpus = m.cpu_count();
+            if group == u16::MAX { return ret!(cpus); }
+            let rest = cpus.saturating_sub(u32::from(group) * 64);
+            if rest == 0 { return err(m, 87, 0); }
+            ret!(u64::from(rest.min(64)))
+        }
         "GetLogicalProcessorInformation" | "GetLogicalProcessorInformationEx" => err(m, 122, 0),
         "GetSystemTimes" => {
-            // One virtual processor. Windows includes the idle thread in
+            // Windows includes idle time across all processors in
             // kernel time. The host's unrelated work is outside this clock.
-            let wall = m.boot_time.elapsed().as_nanos();
+            let wall = m.boot_time.elapsed().as_nanos() * u128::from(m.cpu_count());
             let idle = wall.saturating_sub(m.cpu_time.busy());
             for (p, ns) in [(a, idle), (b, idle + m.cpu_time.kernel), (c, m.cpu_time.user)] {
                 if p != 0 { m.w64(p, (ns / 100) as u64)?; }
@@ -449,8 +461,8 @@ pub fn call(m: &mut Machine, name: &str) -> Res<Out> {
             m.w32(a + 4, 4096)?;
             m.w64(a + 8, 0x10000)?;
             m.w64(a + 16, 0x7ffe_ffff_ffff)?;
-            m.w64(a + 24, 1)?;
-            m.w32(a + 32, 1)?;
+            m.w64(a + 24, m.primary_group_mask())?;
+            m.w32(a + 32, m.cpu_count().min(64))?;
             m.w32(a + 36, 8664)?;
             m.w32(a + 40, 0x10000)?;
             ret!(0)

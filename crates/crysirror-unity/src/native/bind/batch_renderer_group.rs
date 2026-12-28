@@ -22,6 +22,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod direct;
+mod legacy;
+mod registration;
 
 const BRG: &str = "UnityEngine.Rendering.BatchRendererGroup";
 const MATRICES: &str = "unity_ObjectToWorld";
@@ -51,7 +53,16 @@ impl BatchBounds {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DrawOptions {
+    scene_mask: u64,
+    rendering_layers: u32,
+    invert: bool,
+}
+
 pub(crate) struct Batch {
+    options: DrawOptions,
+    legacy: legacy::State,
     bounds: BatchBounds,
     mesh: i32,
     submesh: i32,
@@ -76,11 +87,10 @@ struct Group {
     is_v2: bool,
     context: isize,
     batches: Vec<Batch>,
-    next_mesh_id: u32,
-    next_material_id: u32,
+    visible_indices_y: bool,
     next_batch_id: u32,
-    meshes: BTreeMap<u32, i32>,
-    materials: BTreeMap<u32, i32>,
+    meshes: registration::Registry,
+    materials: registration::Registry,
     v2_batches: BTreeMap<u32, V2Batch>,
     global_bounds: Option<BatchBounds>,
     picking_material: Option<i32>,
@@ -96,11 +106,10 @@ impl Group {
             is_v2,
             context: 0,
             batches: Vec::new(),
-            next_mesh_id: 1,
-            next_material_id: 1,
+            visible_indices_y: false,
             next_batch_id: 1,
-            meshes: BTreeMap::new(),
-            materials: BTreeMap::new(),
+            meshes: Default::default(),
+            materials: Default::default(),
             v2_batches: BTreeMap::new(),
             global_bounds: None,
             picking_material: None,
@@ -135,6 +144,7 @@ pub(crate) struct Instance {
     pub layer: i32,
     pub receive: bool,
     pub values: MaterialData,
+    pub invert: bool,
 }
 
 fn handle(vm: &mut Runtime, this: &Value) -> R<isize> {
@@ -238,7 +248,15 @@ fn decode_u32_id(vm: &mut Runtime, v: &Value) -> R<u32> {
     }
 }
 
+// Game and scene-view masks combined. The managed getter distinguishes
+// an unset mask from an explicit zero using m_isSceneCullingMaskSet.
+pub(super) const DEFAULT_SCENE_MASK: u64 = (1 << 63) | (3 << 61);
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    if e.since(2023, 2) {
+        on(vm, e, "UnityEngine.Rendering.BatchFilterSettings", &["DefaultCullingMask"], 0, true,
+            |_, _, _| Ok(Some(Value::I64(DEFAULT_SCENE_MASK as i64))));
+    }
     if !e.since(2019, 1) {
         return;
     }
@@ -284,83 +302,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, BRG, &["OcclusionTestAABB", "OcclusionTestAABB_Injected"], 2, true, |_, _, _| {
         Ok(Some(Value::I32(1)))
     });
-    // BRG v2 resource registration: Mesh / Material <-> BatchMeshID / BatchMaterialID.
-    on(vm, e, BRG, &["RegisterMesh", "RegisterMesh_Injected"], 1, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let mesh_id = e.world()?.id(&a[1])?;
-        let mut g = e.gfx()?;
-        let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
-        let bid = group.next_mesh_id;
-        group.next_mesh_id = group.next_mesh_id.wrapping_add(1).max(1);
-        group.meshes.insert(bid, mesh_id);
-        drop(g);
-        encode_u32_id(e, vm, "UnityEngine.Rendering.BatchMeshID", bid).map(Some)
-    });
-    on(vm, e, BRG, &["RegisterMesh_Injected"], 2, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let mesh_id = e.world()?.id(&a[1])?;
-        let mut g = e.gfx()?;
-        let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
-        let bid = group.next_mesh_id;
-        group.next_mesh_id = group.next_mesh_id.wrapping_add(1).max(1);
-        group.meshes.insert(bid, mesh_id);
-        drop(g);
-        let v = encode_u32_id(e, vm, "UnityEngine.Rendering.BatchMeshID", bid)?;
-        crate::native::math::put(vm, &a[2], v)?;
-        Ok(None)
-    });
-    on(vm, e, BRG, &["UnregisterMesh", "UnregisterMesh_Injected"], 1, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let bid = decode_u32_id(vm, &a[1])?;
-        if let Some(group) = e.gfx()?.brg.live.get_mut(&h) {
-            group.meshes.remove(&bid);
-        }
-        Ok(None)
-    });
-    on(vm, e, BRG, &["GetRegisteredMesh", "GetRegisteredMesh_Injected"], 1, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let bid = decode_u32_id(vm, &a[1])?;
-        let id = e.gfx()?.brg.live.get(&h).and_then(|g| g.meshes.get(&bid).copied());
-        Ok(Some(e.world()?.wrapper_opt(id)))
-    });
-    on(vm, e, BRG, &["RegisterMaterial", "RegisterMaterial_Injected"], 1, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let mat_id = e.world()?.id(&a[1])?;
-        let mut g = e.gfx()?;
-        let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
-        let bid = group.next_material_id;
-        group.next_material_id = group.next_material_id.wrapping_add(1).max(1);
-        group.materials.insert(bid, mat_id);
-        drop(g);
-        encode_u32_id(e, vm, "UnityEngine.Rendering.BatchMaterialID", bid).map(Some)
-    });
-    on(vm, e, BRG, &["RegisterMaterial_Injected"], 2, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let mat_id = e.world()?.id(&a[1])?;
-        let mut g = e.gfx()?;
-        let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
-        let bid = group.next_material_id;
-        group.next_material_id = group.next_material_id.wrapping_add(1).max(1);
-        group.materials.insert(bid, mat_id);
-        drop(g);
-        let v = encode_u32_id(e, vm, "UnityEngine.Rendering.BatchMaterialID", bid)?;
-        crate::native::math::put(vm, &a[2], v)?;
-        Ok(None)
-    });
-    on(vm, e, BRG, &["UnregisterMaterial", "UnregisterMaterial_Injected"], 1, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let bid = decode_u32_id(vm, &a[1])?;
-        if let Some(group) = e.gfx()?.brg.live.get_mut(&h) {
-            group.materials.remove(&bid);
-        }
-        Ok(None)
-    });
-    on(vm, e, BRG, &["GetRegisteredMaterial", "GetRegisteredMaterial_Injected"], 1, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let bid = decode_u32_id(vm, &a[1])?;
-        let id = e.gfx()?.brg.live.get(&h).and_then(|g| g.materials.get(&bid).copied());
-        Ok(Some(e.world()?.wrapper_opt(id)))
-    });
+    legacy::install(vm,e);
+    registration::install(vm,e);
     // Batch registration of meshes/materials by instance-id arrays (6000.x).
     for (name, is_mesh) in [("RegisterMeshes", true), ("RegisterMaterials", false)] {
         on(vm, e, BRG, &[name], 2, false, move |e, vm, a| {
@@ -372,17 +315,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
             for chunk in src_bytes.chunks_exact(stride.max(4)) {
                 let raw = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let resolved = e.world()?.generation_from_instance_id(raw).unwrap_or(raw);
-                let bid = if is_mesh {
-                    let b = group.next_mesh_id;
-                    group.next_mesh_id = group.next_mesh_id.wrapping_add(1).max(1);
-                    group.meshes.insert(b, resolved);
-                    b
-                } else {
-                    let b = group.next_material_id;
-                    group.next_material_id = group.next_material_id.wrapping_add(1).max(1);
-                    group.materials.insert(b, resolved);
-                    b
+                let bid = match e.world()?.generation_from_instance_id(raw) {
+                    Some(id) if is_mesh => group.meshes.retain(id)?,
+                    Some(id) => group.materials.retain(id)?,
+                    None => 0,
                 };
                 out_bytes.extend_from_slice(&bid.to_le_bytes());
             }
@@ -394,71 +330,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
     // BRG v2 draw-command batches.
-    on(vm, e, BRG, &["AddDrawCommandBatch", "AddDrawCommandBatch_Injected"], 5, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let ptr = a[1].as_native_int()? as usize;
-        let metadata = direct::metadata(vm, ptr, a[2].as_i32()?)?;
-        let buffer_handle = decode_u32_id(vm, &a[3])?;
-        let buffer_offset = a[4].as_i32()? as u32;
-        let window_size = a[5].as_i32()? as u32;
-        let mut g = e.gfx()?;
-        let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
-        let bid = group.next_batch_id;
-        group.next_batch_id = group.next_batch_id.wrapping_add(1).max(1);
-        group.v2_batches.insert(
-            bid,
-            V2Batch {
-                buffer_handle,
-                buffer_offset,
-                window_size,
-                metadata,
-            },
-        );
-        drop(g);
-        encode_u32_id(e, vm, "UnityEngine.Rendering.BatchID", bid).map(Some)
-    });
-    on(vm, e, BRG, &["AddDrawCommandBatch_Injected"], 6, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let ptr = a[1].as_native_int()? as usize;
-        let metadata = direct::metadata(vm, ptr, a[2].as_i32()?)?;
-        let buffer_handle = decode_u32_id(vm, &a[3])?;
-        let buffer_offset = a[4].as_i32()? as u32;
-        let window_size = a[5].as_i32()? as u32;
-        let mut g = e.gfx()?;
-        let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
-        let bid = group.next_batch_id;
-        group.next_batch_id = group.next_batch_id.wrapping_add(1).max(1);
-        group.v2_batches.insert(
-            bid,
-            V2Batch {
-                buffer_handle,
-                buffer_offset,
-                window_size,
-                metadata,
-            },
-        );
-        drop(g);
-        let v = encode_u32_id(e, vm, "UnityEngine.Rendering.BatchID", bid)?;
-        crate::native::math::put(vm, &a[6], v)?;
-        Ok(None)
-    });
-    on(vm, e, BRG, &["SetDrawCommandBatchBuffer", "SetDrawCommandBatchBuffer_Injected"], 2, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let bid = decode_u32_id(vm, &a[1])?;
-        let buffer_handle = decode_u32_id(vm, &a[2])?;
-        if let Some(batch) = e.gfx()?.brg.live.get_mut(&h).and_then(|g| g.v2_batches.get_mut(&bid)) {
-            batch.buffer_handle = buffer_handle;
-        }
-        Ok(None)
-    });
-    on(vm, e, BRG, &["RemoveDrawCommandBatch", "RemoveDrawCommandBatch_Injected"], 1, false, |e, vm, a| {
-        let h = handle(vm, &a[0])?;
-        let bid = decode_u32_id(vm, &a[1])?;
-        if let Some(group) = e.gfx()?.brg.live.get_mut(&h) {
-            group.v2_batches.remove(&bid);
-        }
-        Ok(None)
-    });
+    direct::install(vm, e);
     on(vm, e, BRG, &["SetGlobalBounds", "SetGlobalBounds_Injected"], 1, false, |e, vm, a| {
         let h = handle(vm, &a[0])?;
         let bounds = BatchBounds::read(e, vm, &a[1])?;
@@ -526,11 +398,25 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         }
         Ok(None)
     });
-    on(vm, e, BRG, &["AddBatch_Injected"], 12, false, |e, vm, a| {
+    on(vm, e, BRG, &["EnableVisibleIndicesYArray"], 1, false, |e, vm, a| {
+        let h = handle(vm, &a[0])?;
+        let mut g = e.gfx()?;
+        let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
+        group.visible_indices_y = a[1].as_i32()? != 0;
+        Ok(None)
+    });
+    for arity in [12, 13] {
+    on(vm, e, BRG, &["AddBatch_Injected"], arity, false, |e, vm, a| {
         let h = handle(vm, &a[0])?;
         let id = |v: &Value| -> R<Option<i32>> { Ok(e.world()?.try_id(v)) };
         let count = usize::try_from(a[9].as_i32()?).map_err(|_| host("negative batch instance count"))?;
         let mut batch = Batch {
+            legacy: Default::default(),
+            options: DrawOptions {
+                scene_mask: a[12].as_i64()? as u64,
+                rendering_layers: a.get(13).map(Value::as_i32).transpose()?.unwrap_or(1) as u32,
+                invert: a[7].as_i32()? != 0,
+            },
             bounds: BatchBounds::read(e, vm, &a[8])?,
             mesh: id(&a[1])?.ok_or_else(|| host("BatchRendererGroup batch without a mesh"))?,
             submesh: a[2].as_i32()?,
@@ -548,6 +434,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         group.batches.push(batch);
         Ok(Some(Value::I32(group.batches.len() as i32 - 1)))
     });
+    }
     on(vm, e, BRG, &["GetNumBatches"], 0, false, |e, vm, a| {
         let h = handle(vm, &a[0])?;
         Ok(Some(Value::I32(e.gfx()?.brg.live.get(&h).map_or(0, |g| g.batches.len() as i32))))
@@ -598,7 +485,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let mut g = e.gfx()?;
             let group = g.brg.live.get_mut(&h).ok_or_else(|| host("destroyed BatchRendererGroup"))?;
             let b = &mut group.batches[index as usize];
-            Batch { bounds: b.bounds, mesh: b.mesh, submesh: b.submesh, material: b.material, layer: b.layer, casting: b.casting, receive: b.receive, count, seed, arrays: BTreeMap::new() }
+            Batch { legacy: b.legacy.clone(), options: b.options, bounds: b.bounds, mesh: b.mesh, submesh: b.submesh, material: b.material, layer: b.layer, casting: b.casting, receive: b.receive, count, seed, arrays: BTreeMap::new() }
         };
         matrices(e, vm, &mut b, keep)?;
         let mut g = e.gfx()?;
@@ -613,9 +500,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         (&["GetBatchScalarArray"][..], 4, Some(true)),
         (&["GetBatchVectorArray"][..], 16, Some(true)),
         (&["GetBatchMatrixArray"][..], 64, Some(true)),
-        (&["GetBatchScalarArray_Int"][..], 4, Some(false)),
-        (&["GetBatchVectorArray_Int"][..], 16, Some(false)),
-        (&["GetBatchMatrixArray_Int"][..], 64, Some(false)),
+        (&["GetBatchScalarArray_Int", "GetBatchScalarArray_Internal"][..], 4, Some(false)),
+        (&["GetBatchVectorArray_Int", "GetBatchVectorArray_Internal"][..], 16, Some(false)),
+        (&["GetBatchMatrixArray_Int", "GetBatchMatrixArray_Internal"][..], 64, Some(false)),
     ] {
         let arity = if by_name.is_some() { 3 } else { 2 };
         on(vm, e, BRG, names, arity, false, move |e, vm, a| {
@@ -638,7 +525,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let mut b = {
                 let g = e.gfx()?;
                 let src = &g.brg.live[&h].batches[i];
-                Batch { bounds: src.bounds, mesh: src.mesh, submesh: src.submesh, material: src.material, layer: src.layer, casting: src.casting, receive: src.receive, count: src.count, seed: src.seed.clone(), arrays }
+                Batch { legacy: src.legacy.clone(), options: src.options, bounds: src.bounds, mesh: src.mesh, submesh: src.submesh, material: src.material, layer: src.layer, casting: src.casting, receive: src.receive, count: src.count, seed: src.seed.clone(), arrays }
             };
             let result = array(e, vm, &mut b, id, element);
             if let Some(slot) = e.gfx()?.brg.live.get_mut(&h).and_then(|g| g.batches.get_mut(i)) {
@@ -686,8 +573,8 @@ pub(crate) fn visible(e: &Engine, vm: &mut Runtime, camera: i32) -> R<Vec<Instan
         out.extend(direct::collect(e, vm, camera, h, object.object(), context, &view, &plane_bytes)?);
     }
     for (h, object) in groups {
-        let counts: Vec<usize> = match e.gfx()?.brg.live.get(&h) {
-            Some(g) => g.batches.iter().map(|b| b.count).collect(),
+        let (counts, enable_y): (Vec<usize>, bool) = match e.gfx()?.brg.live.get(&h) {
+            Some(g) => (g.batches.iter().map(|b| b.count).collect(), g.visible_indices_y),
             None => continue,
         };
         let total: usize = counts.iter().sum();
@@ -703,9 +590,12 @@ pub(crate) fn visible(e: &Engine, vm: &mut Runtime, camera: i32) -> R<Vec<Instan
         }
         let vis_ptr = alloc(vm, visibility.len())?;
         vm.write_native(vis_ptr, &visibility)?;
-        let idx_ptr = alloc(vm, total * 4)?;
+        // The second stream shares the first stream's count and lifetime.
+        let bytes = total.checked_mul(4).ok_or_else(|| host("BRG index extent"))?;
+        let idx_ptr = alloc(vm, if enable_y { bytes.checked_mul(2).ok_or_else(|| host("BRG Y extent"))? } else { bytes })?;
+        let indices_y = if enable_y && total > 0 { idx_ptr + bytes } else { 0 };
         let result = (|| -> R<Vec<Instance>> {
-            let output_fields = [
+            let mut output_fields = vec![
                 ("cullingPlanes", Value::NativeInt(planes_ptr as isize)),
                 ("batchVisibility", Value::NativeInt(vis_ptr as isize)),
                 ("visibleIndices", Value::NativeInt(idx_ptr as isize)),
@@ -713,10 +603,18 @@ pub(crate) fn visible(e: &Engine, vm: &mut Runtime, camera: i32) -> R<Vec<Instan
                 ("batchVisibilityCount", Value::I32(counts.len() as i32)),
                 ("visibleIndicesCount", Value::I32(total as i32)),
             ];
+            let (f, _) = super::props::component_fields(e, camera)?;
+            let scene_mask = super::camera::scene_mask(e, &f);
+            if e.since(2020, 1) {
+                output_fields.extend([
+                    ("visibleIndicesY", Value::NativeInt(indices_y as isize)),
+                    ("nearPlane", Value::F32(f.float("near clip plane").unwrap_or(0.3) as f32)),
+                    ("cullingMatrix", e.layouts.new_mat4(vm, vp)?),
+                ]);
+            }
             let output = named(e, vm, "UnityEngine.Rendering.BatchRendererCullingOutput", &output_fields)?;
             let inv = view.world_to_camera.inverse();
             let ortho = view.projection.w_axis.w == 1.;
-            let (f, _) = super::props::component_fields(e, camera)?;
             let position = e.layouts.new_vec3(vm, inv.w_axis.truncate())?;
             let lod_fields = [
                 ("m_IsOrthographic", Value::I32(ortho as i32)),
@@ -745,21 +643,24 @@ pub(crate) fn visible(e: &Engine, vm: &mut Runtime, camera: i32) -> R<Vec<Instan
             let mut instances = Vec::new();
             for (bi, _) in counts.iter().enumerate() {
                 let (offset, visible) = (word(&vis, bi * 12), word(&vis, bi * 12 + 8));
-                let (mesh, submesh, material, layer, receive, arrays) = {
+                let (mesh, submesh, material, layer, receive, options, arrays, node) = {
                     let g = e.gfx()?;
                     let Some(b) = g.brg.live.get(&h).and_then(|g| g.batches.get(bi)) else { break };
                     // Do not compact the callback arrays. Their offsets refer
                     // to the original batch indices, including culled groups.
-                    if !b.bounds.intersects(&planes) { continue; }
+                    if b.options.scene_mask & scene_mask == 0 || !b.bounds.intersects(&planes) { continue; }
                     let Some(material) = b.material else { continue };
                     let arrays: Vec<(String, usize, usize, usize)> =
                         b.arrays.iter().map(|(&id, a)| (g.property_name(id), a.ptr, a.count, a.element)).collect();
-                    (b.mesh, b.submesh, material, b.layer, b.receive, arrays)
+                    let mut node = crate::native::gfx::BatchNode::default();
+                    node.metadata = b.legacy.apply(&mut node.flags);
+                    let node = (node.flags != 0 || node.metadata.is_some()).then(|| Arc::new(node));
+                    (b.mesh, b.submesh, material, b.layer, b.receive, b.options, arrays, node)
                 };
                 for k in 0..visible.max(0) as usize {
                     let at = (offset as usize + k) * 4;
                     let Some(i) = indices.get(at..at + 4).map(|_| word(&indices, at)).and_then(|i| usize::try_from(i).ok()) else { continue };
-                    let mut values = MaterialData::default();
+                    let mut values = MaterialData { batch_node: node.clone(), ..Default::default() };
                     let mut matrix = Mat4::IDENTITY;
                     for (name, ptr, count, element) in &arrays {
                         if i >= *count {
@@ -781,7 +682,8 @@ pub(crate) fn visible(e: &Engine, vm: &mut Runtime, camera: i32) -> R<Vec<Instan
                         }
                     }
                     if matrix.is_finite() && matrix.transform_vector3(Vec3::ONE) != Vec3::ZERO {
-                        instances.push(Instance { mesh, submesh, material, matrix, layer, receive, values });
+                        values.colors.insert("unity_RenderingLayer".into(), Vec4::new(f32::from_bits(options.rendering_layers), 0., 0., 0.));
+                        instances.push(Instance { mesh, submesh, material, matrix, layer, receive, invert: options.invert, values });
                     }
                 }
             }
@@ -816,12 +718,40 @@ fn managed_2019_batch_bounds_change_visibility() -> anyhow::Result<()> {
         named(&e, vm, "UnityEngine.Bounds", &[("m_Center", center), ("m_Extents", half)])
     };
     let outer = bounds(&mut vm, 2.)?;
-    let add = vm.find_method(core, BRG, "AddBatch", 12)?;
+    let lts = e.since(2020, 1);
+    let add = vm.find_method(core, BRG, "AddBatch", if lts {13} else {12})?;
     let obj = Value::Object(group);
     let zero = Value::I32(0);
-    assert_eq!(vm.invoke(add, &[obj.clone(), Value::Object(mesh), zero.clone(), Value::Null,
-        zero.clone(), zero.clone(), zero.clone(), zero.clone(), outer, Value::I32(2),
-        Value::Null, Value::Null, Value::I64(-1)])?, Some(zero.clone()));
+    let mut args = vec![obj.clone(), Value::Object(mesh), zero.clone(), Value::Null,
+        zero.clone(), zero.clone(), zero.clone(), Value::I32(1), outer, Value::I32(2),
+        Value::Null, Value::Null, Value::I64(-1)];
+    if lts { args.push(Value::I32(0x1234)); }
+    assert_eq!(vm.invoke(add, &args)?, Some(zero.clone()));
+    if lts {
+        let options = e.gfx()?.brg.live[&h].batches[0].options;
+        assert!(options.invert);
+        assert_eq!(options.rendering_layers, 0x1234);
+        assert_eq!(options.scene_mask, u64::MAX);
+        let y = vm.find_method(core, BRG, "EnableVisibleIndicesYArray", 1)?;
+        for value in [true, false] {
+            vm.invoke(y.clone(), &[obj.clone(), Value::I32(value.into())])?;
+            assert_eq!(e.gfx()?.brg.live[&h].visible_indices_y, value);
+        }
+        let int = vm.builtin("System.Int32");
+        let counts = vm.new_array(int, vec![Value::I32(-1)])?;
+        let count = Value::ByRef(ManagedByRef::ArrayElement { array: counts, index: 0 });
+        for (kind, width) in [("Scalar", 4), ("Vector", 16), ("Matrix", 64)] {
+            let get = vm.find_method(core, BRG, &format!("GetBatch{kind}Array_Internal"), 3)?;
+            let key = e.gfx()?.property_id(&format!("_{kind}"));
+            let args = [obj.clone(), zero.clone(), Value::I32(key), count.clone()];
+            let start = vm.invoke(get.clone(), &args)?.unwrap().as_native_int()? as usize;
+            assert_eq!(vm.array_values(&Value::Object(counts))?, vec![Value::I32(2)]);
+            vm.write_native(start + width, &vec![7; width])?;
+            let again = vm.invoke(get, &args)?.unwrap().as_native_int()? as usize;
+            assert_eq!(vm.read_native(again + width, width)?, vec![7; width]);
+            assert_eq!(vm.read_native(again, width)?, vec![0; width]);
+        }
+    }
     let planes = super::culling::frustum_planes(Mat4::IDENTITY);
     let visible = || e.gfx().unwrap().brg.live[&h].batches[0].bounds.intersects(&planes);
     assert!(!visible());

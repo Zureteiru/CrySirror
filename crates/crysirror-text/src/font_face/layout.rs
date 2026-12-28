@@ -2,6 +2,10 @@
 //! OpenType layout data of a face as plain records, for text systems which
 //! shape with their own tables instead of a shaping engine.
 use super::FontFace;
+mod ligature;
+mod context;
+pub use context::ContextRule;
+pub use ligature::LigatureAttachment;
 use rustybuzz::ttf_parser::{
     self, GlyphId, Tag,
     gpos::PositioningSubtable,
@@ -113,6 +117,32 @@ impl FontFace {
             LayoutKind::Substitution => face.tables().gsub,
             LayoutKind::Positioning => face.tables().gpos,
         }
+    }
+
+    /// GPOS single positioning (lookup type 1), in design units. The order
+    /// is subtable first, then caller order including repeated glyphs. Each
+    /// tuple holds placement X/Y and advance X/Y, before hinting.
+    pub fn single_adjustments(&self, index: u16, glyphs: &[u16]) -> Option<Vec<(u16, [i16; 4])>> {
+        use ttf_parser::gpos::SingleAdjustment;
+        let lookup = self.table(LayoutKind::Positioning)?.lookups.get(index)?;
+        let mut out = Vec::new();
+        if lookup.subtables.len() == 0 {
+            return None;
+        }
+        for i in 0..lookup.subtables.len() {
+            let PositioningSubtable::Single(sub) = lookup.subtables.get::<PositioningSubtable>(i)? else {
+                return None;
+            };
+            for &id in glyphs {
+                let Some(slot) = sub.coverage().get(GlyphId(id)) else { continue };
+                let v = match &sub {
+                    SingleAdjustment::Format1 { value, .. } => *value,
+                    SingleAdjustment::Format2 { values, .. } => values.get(slot)?,
+                };
+                out.push((id, [v.x_placement, v.y_placement, v.x_advance, v.y_advance]));
+            }
+        }
+        Some(out)
     }
 
     pub fn layout(&self, kind: LayoutKind) -> Layout {

@@ -8,6 +8,8 @@ use super::{material, on, physics::{member, named}, shader_variants::keywords201
 use crate::native::{Engine, R, Shared, host, math::{bool_arg, boolean, deref, put}, text};
 use crysirror_dotnet::clr::{Runtime, Value};
 
+mod ray;
+
 const GLOBAL: &str = "UnityEngine.Rendering.GlobalKeyword";
 const LOCAL: &str = "UnityEngine.Rendering.LocalKeyword";
 const SPACE: &str = "UnityEngine.Rendering.LocalKeywordSpace";
@@ -67,6 +69,9 @@ fn index_value(index: Option<usize>) -> Option<Value> {
 /// ComputeShader has the keywords scripts enabled on it.
 fn space(e: &Engine, id: i32) -> R<Vec<String>> {
     let class = e.world()?.obj(id)?.class;
+    if class == crate::native::classes::RAY_TRACING_SHADER {
+        return super::props::with_fields(e, id, |fields, _| ray::declared(fields));
+    }
     if class == material::CLASS_SHADER {
         return Ok(material::shader_info(e, id)?.keywords.clone());
     }
@@ -144,6 +149,11 @@ fn has_local_keywords(vm: &Runtime, e: &Engine) -> bool {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    // Linux 2021.3.45f2 (835360) and 2022.3.62f3 (7bbcc0) also
+    // diagnose attempts to use the editor-only keyword set at runtime.
+    if e.since(2023, 1) || (e.build_target == Some(24) && e.since(2021, 2)) {
+        player_keyword_set(vm, e);
+    }
     split(vm, e);
     compute(vm, e);
     if !keywords2019::active(e) {
@@ -151,10 +161,48 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     }
 }
 
+// The player has no editor preprocessing scope. Linux 6000.7.0f1
+// 0x2d9fe40..0x2da0270 reports the same error for all eight operations.
+// GetEnabledKeywords still allocates a typed empty array. The handles
+// belong to the build pipeline and must never change runtime keywords.
+fn player_keyword_set(vm: &mut Runtime, e: &Shared) {
+    const SET: &str = "UnityEngine.Rendering.ShaderKeywordSet";
+    const MESSAGE: &str = "ShaderKeywordSet cannot be used outside of IPreprocessShaders or IPreprocessComputeShaders.";
+    for (name, arity) in [
+        ("IsGlobalKeywordEnabled_Injected", 2),
+        ("IsKeywordEnabled_Injected", 3),
+        ("IsKeywordNameEnabled_Injected", 2),
+        ("EnableGlobalKeyword_Injected", 2),
+        ("EnableKeywordName_Injected", 2),
+        ("DisableGlobalKeyword_Injected", 2),
+        ("DisableKeywordName_Injected", 2),
+        ("GetEnabledKeywords_Injected", 1),
+    ] {
+        // Bind the native entry itself. The player rejects the operation
+        // before dereferencing either the handle or the marshalled name.
+        // Keep Unity's own wrapper and its argument conversions intact.
+        super::register(vm, e, SET, name, arity, true, std::sync::Arc::new(move |e, vm, _| {
+            e.warn(format!("Debug.Error: {MESSAGE}"));
+            super::runtime::log_callbacks::notify(e, vm, MESSAGE, "", 0)?;
+            if name == "GetEnabledKeywords_Injected" {
+                let keyword = e.managed_type(vm, EITHER)?;
+                Ok(Some(Value::Object(vm.new_array(keyword, vec![])?)))
+            } else if name.starts_with("Is") {
+                Ok(boolean(false))
+            } else {
+                Ok(None)
+            }
+        }));
+    }
+}
+
 /// 2021.2 and later.
 fn split(vm: &mut Runtime, e: &Shared) {
     if !has_local_keywords(vm, e) {
         return;
+    }
+    if e.since(6000, 3) {
+        ray::install(vm, e);
     }
     for ty in [GLOBAL, EITHER] {
         on(vm, e, ty, &["GetGlobalKeywordCount"], 0, true, |e, _, _| Ok(Some(Value::I32(e.gfx()?.keyword_names.len() as i32))));
@@ -217,8 +265,13 @@ fn split(vm: &mut Runtime, e: &Shared) {
     on(vm, e, LOCAL, &["GetKeywordType_Injected"], 2, true, |e, vm, a| Ok(Some(Value::I32(entry(e, vm, a)?.map_or(0, |n| kind(&n))))));
     // `m_KeywordFlags` is not part of the decoded shader form; a player
     // build keeps multi_compile and shader_feature variants alike.
-    on(vm, e, LOCAL, &["IsDynamic_Injected"], 1, true, |_, _, _| Ok(boolean(false)));
+    on(vm, e, LOCAL, &["IsDynamic_Injected"], 1, true, |e, vm, a| {
+        Ok(boolean(ray::flag(e, vm, &a[0], "dynamicKeywords")?.unwrap_or(false)))
+    });
     on(vm, e, LOCAL, &["IsOverridable_Injected"], 1, true, |e, vm, a| {
+        if let Some(flag) = ray::flag(e, vm, &a[0], "globalKeywords")? {
+            return Ok(boolean(flag));
+        }
         let v = deref(vm, &a[0])?;
         let name = member(vm, &v, "m_Name")?;
         let name = text(vm, &name)?;

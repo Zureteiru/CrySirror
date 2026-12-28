@@ -6,6 +6,8 @@ use super::{Engine, R, Shared, host, new_ptr, on, ptr};
 use crysirror_dotnet::clr::{Runtime, Value};
 use glam::Vec2;
 
+pub(super) mod queue;
+
 #[derive(Default, Clone)]
 pub(super) struct EventData {
     raw_type: i32,
@@ -45,6 +47,15 @@ fn access<T>(e: &Engine, p: isize, f: impl FnOnce(&mut EventData) -> T) -> R<T> 
         .events
         .get_mut(&p)
         .ok_or_else(|| host("released IMGUI Event"))?))
+}
+
+pub(crate) fn destroy_event(e: &Engine, ptr: isize) -> R<()> {
+    let mut bags = e.bags()?;
+    bags.events.remove(&ptr);
+    if bags.current_event == ptr {
+        bags.current_event = 0;
+    }
+    Ok(())
 }
 
 fn allocate(e: &Engine, value: EventData) -> R<isize> {
@@ -130,7 +141,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, EVENT, &["Internal_Destroy"], 1, true, |e, _, a| {
-        e.bags()?.events.remove(&native_ptr(&a[0])?);
+        destroy_event(e, native_ptr(&a[0])?)?;
         Ok(None)
     });
     on(vm, e, EVENT, &["Internal_Copy"], 1, true, |e, _, a| {

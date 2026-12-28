@@ -696,6 +696,96 @@ fn original_geometry_api() -> Result<()> {
         Ok(dst)
     };
     let mem = vm.allocate_domain_storage(3 * 144 + 4, 8)?;
+    {
+        // CreatePolygons returns a tracked array of convex cells, not a hull
+        // around the entire L. Transform (+90°, then +3,+4) precedes scaling.
+        let buffer_ty = e.managed_type(&vm, &format!("{ty}+PhysicsBuffer"))?;
+        let initial = vm.default_value(&buffer_ty)?;
+        let buffer = byref(&mut vm, initial)?;
+        assert_eq!(vm.unmanaged_size(&polygon_ty)?, Some(144));
+        let scale = e.layouts.new_vec2(&mut vm, Vec2::new(2., 1.))?;
+        let scale = byref(&mut vm, scale)?;
+        let mut contour = [
+            Vec2::ZERO,
+            Vec2::new(3., 0.),
+            Vec2::new(3., 1.),
+            Vec2::ONE,
+            Vec2::new(1., 3.),
+            Vec2::new(0., 3.),
+        ];
+        let pts = span(&mut vm, mem, contour.len() as i32)?;
+        for delaunay in [0, 1] {
+            contour.reverse();
+            let data: Vec<u8> = contour
+                .iter()
+                .flat_map(|p| p.to_array())
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            vm.write_native(mem, &data)?;
+            call!(
+                "PolygonGeometry_CreatePolygons_Injected",
+                pts,
+                tr,
+                scale,
+                F32(0.125),
+                Value::I32(delaunay),
+                Value::I32(3),
+                buffer
+            );
+            let addr = member(&vm, &buffer, "m_Buffer")?.as_native_int()? as usize;
+            let count = member(&vm, &buffer, "m_Size")?.as_i32()? as usize;
+            assert_eq!(member(&vm, &buffer, "m_Allocator")?.as_i32()?, 3);
+            assert!((2..=4).contains(&count), "convex cell count {count}");
+            let cells = vm.read_native(addr, count * 144)?;
+            let mut area = 0.;
+            let mut covered = false;
+            for row in cells.chunks_exact(144) {
+                let value = vm.native_value_from_image(&polygon_ty, row)?;
+                let cell = polygon::Polygon::read(&e, &mut vm, &value)?;
+                assert!((3..=8).contains(&cell.count));
+                assert_eq!(cell.radius, 0.125);
+                assert!(cell.project(Vec2::new(2., 6.)).1 > 0.);
+                covered |= cell.project(Vec2::new(5., 6.)).1 == 0.;
+                for (i, (a, b)) in cell.edges().enumerate() {
+                    area += a.perp_dot(b) * 0.5;
+                    assert!((cell.n[i].length_squared() - 1.).abs() < 1e-5);
+                    assert!((b - a).dot(cell.n[i]).abs() < 1e-5);
+                }
+            }
+            assert!(
+                covered && (area - 10.).abs() < 1e-5,
+                "coverage {covered}, area {area}"
+            );
+            assert_eq!(vm.read_native(mem, data.len())?, data);
+            bind::collections::release_temp_job(&e, &mut vm, addr)?;
+            assert!(vm.check_guest_range(addr, 1).is_err());
+        }
+        let zero = e.layouts.new_vec2(&mut vm, Vec2::ZERO)?;
+        let zero = byref(&mut vm, zero)?;
+        for (n, factor, radius, alloc) in [
+            (2, &scale, 0., 3),
+            (6, &scale, -1., 3),
+            (6, &scale, f32::NAN, 3),
+            (6, &scale, 0., 1),
+            (6, &zero, 0., 3),
+        ] {
+            let input = span(&mut vm, mem, n)?;
+            let factor = (*factor).clone();
+            call!(
+                "PolygonGeometry_CreatePolygons_Injected",
+                input,
+                tr,
+                factor,
+                F32(radius),
+                Value::I32(0),
+                Value::I32(alloc),
+                buffer
+            );
+            assert_eq!(member(&vm, &buffer, "m_Buffer")?.as_native_int()?, 0);
+            assert_eq!(member(&vm, &buffer, "m_Size")?.as_i32()?, 0);
+            assert_eq!(member(&vm, &buffer, "m_Allocator")?.as_i32()?, 1);
+        }
+    }
     let mut bytes = vec![];
     for v in [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ZERO, Vec2::splat(0.2)] {
         bytes.extend(v.x.to_le_bytes());

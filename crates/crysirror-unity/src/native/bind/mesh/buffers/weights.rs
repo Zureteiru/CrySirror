@@ -77,7 +77,7 @@ fn apply_packed(data: &mut MeshData, words: Vec<u32>) -> R<()> {
     Ok(())
 }
 
-fn dimension(e: &Engine, id: i32, data: &MeshData) -> R<i32> {
+pub(super) fn dimension(e: &Engine, id: i32, data: &MeshData) -> R<i32> {
     if data
         .skin
         .as_ref()
@@ -149,7 +149,7 @@ fn image(skin: &MeshSkin, layout: i32) -> R<Vec<u8>> {
     Ok(out)
 }
 
-fn acquire(e: &Engine, vm: &mut Runtime, id: i32, requested: i32) -> R<isize> {
+pub(super) fn acquire(e: &Engine, vm: &mut Runtime, id: i32, requested: i32) -> R<isize> {
     let data = mesh(e, id)?;
     let stride = match requested {
         1 | 255 => 4,

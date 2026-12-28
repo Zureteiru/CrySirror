@@ -744,9 +744,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
                         }
                     }
                     "Enabled" => {
+                        let was_enabled = b.enabled;
                         b.enabled = bool_arg(v)?;
                         if b.enabled {
-                            b.wake()
+                            b.wake();
+                            if !was_enabled {
+                                g.dynamics.invalidate_body(key);
+                            }
                         } else {
                             b.clear();
                             g.dynamics.invalidate_body(key);

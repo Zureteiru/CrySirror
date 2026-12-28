@@ -84,7 +84,7 @@ fn copy_style(e: &Engine, vm: &mut Runtime, source: isize) -> R<isize> {
     Ok(target)
 }
 
-fn destroy(e: &Engine, style: isize) -> R<()> {
+pub(crate) fn destroy(e: &Engine, style: isize) -> R<()> {
     let mut bags = e.bags()?;
     let mut removed = vec![style];
     bags.states.retain(|(owner, _), state| {

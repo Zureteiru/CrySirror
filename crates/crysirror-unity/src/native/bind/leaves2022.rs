@@ -333,7 +333,6 @@ fn drawing(vm: &mut Runtime, e: &Shared) {
         let delta = e.clock()?.unscaled_delta;
         Ok(Some(Value::F32(if delta > 0.0 { (1.0 / delta) as f32 } else { 0.0 })))
     });
-    constant(vm, e, "UnityEngine.SpriteMaskUtility", "HasSpriteMaskInLayerRange_Injected", 1, true, boolean(true));
     constant(vm, e, "UnityEngine.ReflectionProbe", "UpdateCachedState", 0, true, None);
     constant(vm, e, "UnityEngine.FrameTimingManager", "IsFeatureEnabled", 0, true, boolean(false));
     setting(vm, e, "UnityEngine.Rendering.LoadStoreActionDebugModeSettings", "LoadStoreDebugModeEnabled", Value::I32(0));
@@ -556,7 +555,6 @@ fn diagnostics(vm: &mut Runtime, e: &Shared) {
         ("UnityEngine.TestTools.Coverage", "set_enabled", 1, None),
         ("UnityEngine.Application", "SimulateMemoryUsage", 1, None),
         ("UnityEngine.Debug", "ExtractStackTraceNoAlloc", 3, zero.clone()),
-        ("UnityEngine.AudioSettings", "set_unityAudioDisabled", 1, None),
         ("UnityEngine.UIElements.UIElementsRuntimeUtilityNative", "VisualElementCreation", 0, None),
         ("UnityEngine.ResourcesAPIInternal+EntitiesAssetGC", "EnableEntitiesAssetGCCallback", 0, None),
         ("UnityEngine.SubsystemsImplementation.SubsystemDescriptorStore", "ReportSingleSubsystemAnalytics", 1, None),

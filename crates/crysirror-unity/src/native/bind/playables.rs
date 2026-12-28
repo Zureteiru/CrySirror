@@ -3,7 +3,7 @@
 //! (m_Handle, m_Version) pairs into graph and playable tables owned here.
 //! Playables keep their inputs, weights, timing, play state and script
 //! instance; `Evaluate` and playing graphs advance local time by speed.
-//! PlayableBehaviour callbacks and output processing are not run here
+//! Script creation is synchronous. Frame and output processing are separate
 //! (the PlayableDirector timeline path evaluates its own compiled graph).
 use super::on;
 use crate::native::bind::extras::{get_field, put_fields};
@@ -18,6 +18,7 @@ mod experimental;
 mod legacy;
 pub(crate) use legacy::LegacyDirector;
 mod edges;
+pub(in crate::native::bind) mod audio_clip;
 mod kinds;
 mod outputs;
 
@@ -36,6 +37,8 @@ struct Graph {
 
 #[derive(Clone)]
 struct Playable {
+    data_payload: bool,
+    audio: Option<audio_clip::Transport>,
     graph: isize,
     script: Option<Arc<RootedObject>>,
     inputs: Vec<(isize, f32)>,
@@ -107,6 +110,7 @@ fn playable<T>(vm: &Runtime, v: &Value, f: impl FnOnce(&mut Playable) -> T) -> R
 }
 
 fn advance(t: &mut Tables, graph: isize, delta: f64) {
+    outputs::data::prepare(t, graph);
     let ids = t.graphs.get(&graph).map(|g| g.playables.clone()).unwrap_or_default();
     for id in ids {
         if let Some(p) = t.playables.get_mut(&id)
@@ -147,7 +151,7 @@ fn add_node(t: &mut Tables, g: isize) -> R<isize> {
     t.next += 1;
     let h = t.next;
     t.playables.insert(h, Playable {
-        graph: g, script: None, inputs: Vec::new(), outputs: Vec::new(), time: 0.0, previous: 0.0,
+        data_payload: false, audio: None, graph: g, script: None, inputs: Vec::new(), outputs: Vec::new(), time: 0.0, previous: 0.0,
         duration: f64::INFINITY, speed: 1.0, delay: 0.0, lead: 0.0, done: false, playing: true,
         wrap: 0, traversal: 0, propagate: false, kind: None, props: HashMap::new(),
     });
@@ -244,15 +248,71 @@ pub(crate) fn playing_graphs() -> R<Vec<isize>> {
     Ok(g)
 }
 
+/// DirectorManager forwards its seven player-loop stages separately.
+/// Manual graphs receive them through explicit PlayableGraph.Evaluate.
+pub(crate) fn system_stage(e: &Engine, vm: &mut Runtime, stage: u8) -> R<()> {
+    if !e.since(2023, 2) { return Ok(()); }
+    if stage > 6 { return Err(host("invalid PlayableSystemStage")); }
+    let graphs = playing_graphs()?;
+    outputs::data::systems::dispatch(e, vm, &graphs, stage..stage + 1)
+}
+
 /// Playing graphs in game-time mode advance with the frame.
 pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
     let delta = f64::from(e.clock()?.delta);
     if e.unity_version.starts_with("5.") {legacy::frame(e, vm, delta)?;}
     let mut t = tables()?;
     let graphs: Vec<isize> = t.graphs.iter().filter(|(_, g)| g.playing && g.update_mode == 1).map(|(&h, _)| h).collect();
-    for g in graphs {
+    for &g in &graphs {
         advance(&mut t, g, delta);
     }
+    drop(t);
+    // This entry is the DirectorUpdateAnimationBegin tick.
+    system_stage(e, vm, 3)
+}
+
+// SetScriptInstance is the first point at which the managed behaviour and
+// the live handle are both available. OnPlayableCreate can immediately add
+// inputs to the same graph, so never enter managed code under the table lock.
+fn notify_create(e: &Engine, vm: &mut Runtime, script: Value, handle: &Value) -> R<()> {
+    let layout = e.layouts.get(vm, "UnityEngine.Playables.Playable")?;
+    let mut ty = vm.runtime_type(&script)?;
+    let mut target = None;
+    for _ in 0..64 {
+        if ty.is_builtin() { break; }
+        let asm = vm.assembly(ty.assembly)?;
+        let def = asm.type_def(ty.token)?;
+        let parent = def.extends;
+        let mut candidates = Vec::new();
+        for &token in &def.methods {
+            let method = asm.method(token)?;
+            if method.signature.has_this && method.signature.generic_arity == 0
+                && matches!(method.name.as_str(), "OnPlayableCreate" | "UnityEngine.Playables.IPlayableBehaviour.OnPlayableCreate")
+                && let [arg] = method.signature.params.as_slice()
+            {
+                candidates.push((token, arg.clone()));
+            }
+        }
+        for (token, param) in candidates {
+            if vm.signature_type(ty.assembly, &param, &ty.generic_args, &[])? == layout.ty {
+                let mut method = crysirror_dotnet::clr::MethodHandle::new(ty.assembly, token);
+                method.type_args = ty.generic_args.clone().into();
+                target = Some(method);
+                break;
+            }
+        }
+        if target.is_some() { break; }
+        let Some(parent) = parent else { break };
+        ty = vm.resolve_type(ty.assembly, parent, &ty.generic_args, &[])?;
+    }
+    let Some(target) = target else { return Ok(()) };
+    let Value::ByRef(slot) = handle else { return Err(host("expected PlayableHandle reference")) };
+    let Value::Struct(mut playable) = vm.default_value(&layout.ty)? else {
+        return Err(host("invalid Playable layout"));
+    };
+    let [field] = layout.fields.as_slice() else { return Err(host("expected Playable handle field")) };
+    playable.fields.insert(field.clone(), vm.read_byref(slot)?);
+    vm.invoke(target, &[script, Value::Struct(playable)])?;
     Ok(())
 }
 
@@ -289,7 +349,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let mut t = tables()?;
             let ids = t.graphs.get_mut(&h).map(|g| { g.playing = playing; g.playables.clone() }).unwrap_or_default();
             for id in ids {
-                if let Some(p) = t.playables.get_mut(&id) { p.playing = playing; }
+                if let Some(p) = t.playables.get_mut(&id) {
+                    p.playing = playing;
+                    if !playing && let Some(a) = &mut p.audio { a.seek(p.time); }
+                }
             }
             Ok(None)
         });
@@ -298,7 +361,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let h = handle(vm, &a[0])?;
         let delta = f32_arg(&a[1])?;
         advance(&mut *tables()?, h, f64::from(delta));
+        outputs::data::systems::dispatch(e, vm, &[h], 0..4)?;
         super::animation::stream::evaluate(e, vm, Some(h), delta)?;
+        outputs::data::systems::dispatch(e, vm, &[h], 4..7)?;
         Ok(None)
     });
     on(vm, e, GRAPH, &["GetTimeUpdateMode_Injected"], 1, true, |_, vm, a| Ok(Some(Value::I32(tables()?.graphs.get(&handle(vm, &a[0])?).map_or(1, |g| g.update_mode)))));
@@ -403,6 +468,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, HANDLE, &["SetInputCount_Injected"], 2, true, |_, vm, a| { tables()?.resize_ports(handle(vm, &a[0])?, a[1].as_i32()?, true)?; Ok(None) });
     on(vm, e, HANDLE, &["GetOutputCount_Injected"], 1, true, |_, vm, a| Ok(Some(Value::I32(playable(vm, &a[0], |p| p.outputs.len() as i32)?))));
     on(vm, e, HANDLE, &["SetOutputCount_Injected"], 2, true, |_, vm, a| { tables()?.resize_ports(handle(vm, &a[0])?, a[1].as_i32()?, false)?; Ok(None) });
+    edges::install(vm, e);
     on(vm, e, HANDLE, &["GetInputHandle_Injected"], 3, true, |_, vm, a| {
         let i = a[1].as_i32()?.max(0) as usize;
         let h = playable(vm, &a[0], |p| p.inputs.get(i).map_or(0, |x| x.0))?;
@@ -438,7 +504,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, HANDLE, &[name], 2, true, move |_, vm, a| {
             let v = match a[1] { Value::F64(v) => v, Value::F32(v) => f64::from(v), _ => return Err(host("expected double")) };
             playable(vm, &a[0], |p| match which {
-                0 => { p.previous = v; p.time = v; p.done = false; }
+                0 => { p.previous = v; p.time = v; p.done = false; if let Some(a) = &mut p.audio { a.seek(v); } }
                 2 => p.duration = v,
                 3 => p.speed = v,
                 _ => p.delay = v,
@@ -463,24 +529,26 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, HANDLE, &["GetScriptInstance_Injected"], 1, true, |_, vm, a| {
         Ok(Some(playable(vm, &a[0], |p| p.script.clone())?.map_or(Value::Null, |r| Value::Object(r.object()))))
     });
-    on(vm, e, HANDLE, &["SetScriptInstance_Injected"], 2, true, |_, vm, a| {
+    on(vm, e, HANDLE, &["SetScriptInstance_Injected"], 2, true, |e, vm, a| {
         let root = match &a[1] { Value::Object(o) => Some(Arc::new(vm.root(*o)?)), _ => None };
-        playable(vm, &a[0], |p| p.script = root)?;
+        let changed = playable(vm, &a[0], |p| {
+            let changed = p.script.as_ref().map(|r| r.object()) != root.as_ref().map(|r| r.object());
+            p.script = root;
+            changed && !p.data_payload
+        })?;
+        if changed && !a[1].is_null() {
+            notify_create(e, vm, a[1].clone(), &a[0])?;
+        }
         Ok(None)
     });
-    // ScriptPlayable<T> for a script instance of type T; otherwise Playable.
+    // ScriptPlayable<T> checks that the handle's payload type is assignable to T.
     on(vm, e, HANDLE, &["GetPlayableType_Injected"], 1, true, |e, vm, a| {
         let (script, kind) = playable(vm, &a[0], |p| (p.script.clone(), p.kind))?;
         if let Some(kind) = kind {
             return kinds::kind_type(e, vm, kind).map(Some);
         }
         let ty = match script {
-            Some(r) => {
-                let inner = vm.runtime_type(&Value::Object(r.object()))?;
-                let mut t = e.managed_type(vm, "UnityEngine.Playables.ScriptPlayable`1")?;
-                t.generic_args = (vec![inner]).into();
-                t
-            }
+            Some(r) => vm.runtime_type(&Value::Object(r.object()))?,
             None => e.managed_type(vm, "UnityEngine.Playables.Playable")?,
         };
         Ok(Some(Value::Object(vm.type_object(&ty)?)))

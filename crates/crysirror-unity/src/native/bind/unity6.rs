@@ -2,10 +2,9 @@
 //! Small Unity 6 additions with no earlier counterpart: component state,
 //! diagnostics of a retail player, name formatting and format queries.
 use super::*;
-use super::props::{P, get_num, table};
+use super::props::{P, table};
 use crate::native::{host, math::{boolean, f32_arg}};
 
-const INSTANCE: bool = false;
 const STATIC: bool = true;
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
@@ -47,15 +46,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, "UnityEngine.PhysicsScene", &["ReleasePhysicsSceneSimulationBuffers_Internal"], 1, STATIC, |_, _, _| Ok(None));
     const CONTEXT: &str = "UnityEngine.Rendering.ScriptableRenderContext";
     on(vm, e, CONTEXT, &["PushDisableApiRenderers", "PopDisableApiRenderers"], 0, STATIC, |_, _, _| Ok(None));
-    // Layer in the high half, order in the low half, both biased to stay
-    // ordered as unsigned.
-    on(vm, e, "UnityEngine.Rendering.SortingGroup", &["get_sortingKey"], 0, INSTANCE, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
-        let layer = get_num(e, id, "m_SortingLayer", 0.)? as i32;
-        let order = get_num(e, id, "m_SortingOrder", 0.)? as i32;
-        let half = |v: i32| (v.clamp(-0x8000, 0x7fff) + 0x8000) as u32;
-        Ok(Some(Value::I32((half(layer) << 16 | half(order)) as i32)))
-    });
 }
 
 /// A release player has no validation layers, startup log or switches.

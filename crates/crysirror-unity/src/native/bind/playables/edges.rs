@@ -191,3 +191,83 @@ fn parallel_ports_and_graph_lifetimes() {
     t.drop_graph(12);
     assert!(t.playables.is_empty());
 }
+
+pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    // Linux 2023.2.22f1 PlayableHandleBindings, d295d0 and d29620.
+    // Input edges carry the source port. The reverse query searches the
+    // destination's inputs by source identity, even with parallel edges.
+    for (name, from_input) in [
+        ("GetOutputPortFromInputIndex", true),
+        ("GetInputPortFromOutputIndex", false),
+    ] {
+        on(vm, e, HANDLE, &[name], 1, false, move |_, vm, a| {
+            let h = handle(vm, &a[0])?;
+            let t = tables()?;
+            let node = t.playables.get(&h).ok_or_else(|| kinds::invalid(h))?;
+            let index = usize::try_from(a[1].as_i32()?).ok();
+            let port = index.and_then(|index| {
+                if from_input {
+                    t.ports.get(&(h, index)).copied()
+                } else {
+                    let target = t.playables.get(node.outputs.get(index)?)?;
+                    target.inputs.iter().position(|&(src, _)| src == h)
+                }
+            });
+            Ok(Some(Value::I32(port.map_or(-1, |i| i as i32))))
+        });
+    }
+}
+
+#[test]
+#[ignore = "2023.2.22f1 Linux Mono CoreModule"]
+fn original_playable_opposite_ports() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use crysirror_dotnet::clr::value::ManagedByRef;
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let core = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine_for_target(&std::env::var("UNITY_FRAMEWORK_VERSION")?, [64, 64], Some(24));
+    bind::install(&mut vm, &e);
+    let graph_ty = vm.find_type(core, GRAPH)?;
+    let graph = vm.invoke_static(core, GRAPH, "Create", &[])?.unwrap();
+    let boxed = vm.box_value(graph, &graph_ty)?.as_object()?;
+    let _graph = vm.root(boxed)?;
+    let graph = Value::ByRef(ManagedByRef::Boxed(boxed));
+    let make = vm.find_method(core, GRAPH, "CreatePlayableHandle", 0)?;
+    let ty = vm.find_type(core, HANDLE)?;
+    let mut node = || -> anyhow::Result<_> {
+        let h = vm.invoke(make.clone(), std::slice::from_ref(&graph))?.unwrap();
+        let boxed = vm.box_value(h, &ty)?.as_object()?;
+        Ok((vm.root(boxed)?, Value::ByRef(ManagedByRef::Boxed(boxed))))
+    };
+    let (_src, src) = node()?;
+    let (_dst, dst) = node()?;
+    let to_out = vm.find_method(core, HANDLE, "GetOutputPortFromInputIndex", 1)?;
+    let to_in = vm.find_method(core, HANDLE, "GetInputPortFromOutputIndex", 1)?;
+    let check = |vm: &mut Runtime, out, input, expected_in, expected_out| -> anyhow::Result<()> {
+        assert_eq!(vm.invoke(to_out.clone(), &[dst.clone(), Value::I32(input)])?, Some(Value::I32(expected_out)));
+        assert_eq!(vm.invoke(to_in.clone(), &[src.clone(), Value::I32(out)])?, Some(Value::I32(expected_in)));
+        Ok(())
+    };
+    let connect = vm.find_method(core, GRAPH, "ConnectInternal", 4)?;
+    let disconnect = vm.find_method(core, GRAPH, "DisconnectInternal", 2)?;
+    let (Value::ByRef(s), Value::ByRef(d)) = (&src, &dst) else { unreachable!() };
+    let src_handle = vm.read_byref(s)?;
+    let dst_handle = vm.read_byref(d)?;
+    for (out, input) in [(2, 3), (4, 1)] {
+        let args = [graph.clone(), src_handle.clone(), Value::I32(out), dst_handle.clone(), Value::I32(input)];
+        assert_eq!(vm.invoke(connect.clone(), &args)?, Some(Value::I32(1)));
+        check(&mut vm, out, input, input, out)?;
+    }
+    check(&mut vm, 2, 3, 1, 2)?;
+    for i in [-1, 0, i32::MAX] {
+        check(&mut vm, i, i, -1, -1)?;
+    }
+    vm.invoke(disconnect, &[graph.clone(), dst_handle, Value::I32(1)])?;
+    check(&mut vm, 2, 3, 3, 2)?;
+    check(&mut vm, 4, 1, -1, -1)?;
+    let destroy = vm.find_method(core, GRAPH, "Destroy", 0)?;
+    vm.invoke(destroy, &[graph])?;
+    assert!(vm.invoke(to_in, &[src, Value::I32(2)]).is_err());
+    Ok(())
+}

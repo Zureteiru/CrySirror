@@ -3,8 +3,7 @@
 //! texture-sheet sprites, single-particle emission, trigger/collision
 //! queries, renderer meshes and vertex streams, and mesh baking.
 //!
-//! Particles are not simulated against colliders or trigger volumes here,
-//! so trigger and collision queries report no particles or events. Baked
+//! Collision events use the scene solver. Trigger volumes remain unsupported. Baked
 //! meshes use live quads or the retained samples for per-particle trails.
 use super::{PS, from_unity, live, on, owner, playback, props, published_frame};
 use crate::managed::{self, Fields};
@@ -149,17 +148,17 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             list.push(p);
         }
         let restarts = playback(e, id)?.restarts;
+        let time = super::elapsed(e,id)?;
         let mut s = e.particles()?;
+        s.explicit_time.insert(id,time);
         s.explicit_revision += 1;
         let revision = s.explicit_revision;
         s.explicit.insert(id, (restarts, revision, list));
         Ok(None)
     });
 
-    // ---- Triggers and collisions: none without particle collision ----
+    // ---- Trigger volumes ----
     on(vm, e, EXTENSIONS, &["GetSafeTriggerParticlesSize"], 2, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, EXTENSIONS, &["GetSafeCollisionEventSize"], 1, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, EXTENSIONS, &["GetCollisionEventsDeprecated"], 3, true, |_, _, _| Ok(Some(Value::I32(0))));
     on(vm, e, EXTENSIONS, &["GetTriggerParticles"], 3, true, |_, vm, a| {
         if let Value::Object(list) = &a[2] {
             vm.list_assign(*list, Vec::new())?;

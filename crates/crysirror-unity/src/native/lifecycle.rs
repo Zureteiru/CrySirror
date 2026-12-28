@@ -317,7 +317,10 @@ pub(crate) fn run_starts(engine: &Engine, vm: &mut Runtime) -> R<()> {
                     let enumerator = if legacy {
                         legacy_start::enumerator(engine, vm, result)?
                     } else {
-                        Some(result)
+                        // A boxed async result can carry a source and token
+                        // without being an IEnumerator. Only step iterators.
+                        let ty = vm.runtime_type(&Value::Object(result))?;
+                        find_method(vm, &ty, &["MoveNext"])?.map(|_| result)
                     };
                     if let Some(iter) = enumerator {
                         start_coroutine(engine, vm, id, iter)?;
@@ -611,6 +614,18 @@ pub(crate) fn run_coroutines(engine: &Engine, vm: &mut Runtime, phase: Coroutine
     super::bind::tasks::phase(engine, vm, phase)
 }
 
+// The managed Coroutine owns its handle, not the lifetime of the
+// scheduled enumerator. A finalizer can run inside another IL2CPP export.
+pub(crate) fn release_coroutine_handle(engine: &Engine, token: isize) -> R<()> {
+    if token > 0 {
+        let id = token as u64 - 1;
+        if let Some(c) = engine.schedule()?.coroutines.iter_mut().find(|c| c.id == id) {
+            c.handle = None;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn stop_coroutines(engine: &Engine, owner: i32, which: Option<ObjectRef>) -> R<()> {
     let mut s = engine.schedule()?;
     for c in s.coroutines.iter_mut().filter(|c| c.owner == owner) {
@@ -828,6 +843,7 @@ fn release_hierarchy(engine: &Engine, vm: &mut Runtime, id: i32, explicit: bool)
                 super::bind::sprite_shape::CLASS => {engine.gfx()?.shapes.remove(&t);}
                 super::bind::tilemap::CLASS_TILEMAP => engine.gfx()?.tilemaps.forget(t),
                 198 | 330 => super::bind::particles::forget(engine, t)?,
+                81 => { engine.audio()?.listener_velocity.remove(&t); }
                 240 | 241 => { engine.audio()?.forget_mixer(t); }
                 super::bind::audio::CLASS_AUDIO_CLIP => { engine.audio()?.forget_clip(t); }
                 super::bind::audio::CLASS_AUDIO_SOURCE => {
@@ -903,6 +919,7 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
         super::bind::imgui::on_gui(engine, vm)?;
         run_coroutines(engine, vm, CoroutinePhase::End)?;
         run_destroys(engine, vm)?;
+        super::bind::object_dispatcher::frame(engine)?;
         coroutine_report(engine, vm)?;
         return Ok(());
     }
@@ -912,16 +929,19 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
         super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::BeforeFixedScripts)?;
         super::bind::runtime::native_events::phase(engine, vm, 2)?;
         broadcast(engine, vm, "FixedUpdate")?;
+        super::bind::playables::system_stage(engine, vm, 0)?;
         super::bind::animation::fixed_frame(engine, vm)?;
         super::bind::physics::body::fixed(engine, vm)?;
         super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::Fixed)?;
         super::bind::physics2d::fixed(engine, vm)?;
+        super::bind::playables::system_stage(engine, vm, 1)?;
         run_coroutines(engine, vm, CoroutinePhase::Fixed)?;
         super::bind::runtime::native_events::legacy_end_phase(engine, vm, 8)
     })?;
     super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::Update)?;
     super::bind::runtime::native_events::phase(engine, vm, 1)?;
     broadcast(engine, vm, "Update")?;
+    super::bind::playables::system_stage(engine, vm, 2)?;
     run_invokes(engine, vm)?;
     run_coroutines(engine, vm, CoroutinePhase::Update)?;
     run_starts(engine, vm)?;
@@ -934,14 +954,18 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
     super::bind::culling::frame(engine, vm)?;
     super::bind::animation::frame(engine, vm)?;
     super::bind::animation::stream::frame(engine, vm)?;
+    super::bind::playables::system_stage(engine, vm, 4)?;
     broadcast(engine, vm, "LateUpdate")?;
     super::bind::runtime::native_events::legacy_end_phase(engine, vm, 16)?;
+    super::bind::playables::system_stage(engine, vm, 5)?;
+    super::bind::particles::collision::frame(engine, vm)?;
     super::bind::cloth::frame(engine, vm)?;
     super::bind::runtime::native_events::phase(engine, vm, 4)?;
     will_render_canvases(engine, vm)?;
     super::bind::imgui::on_gui(engine, vm)?;
     run_coroutines(engine, vm, CoroutinePhase::End)?;
     run_destroys(engine, vm)?;
+    super::bind::object_dispatcher::frame(engine)?;
     coroutine_report(engine, vm)?;
     Ok(())
 }

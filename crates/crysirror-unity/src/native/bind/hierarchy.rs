@@ -53,10 +53,12 @@ impl Key {
 
 #[derive(Default)]
 struct Node {
+    kind: i32,
     name: String,
     // GetNameRaw borrows UTF-8 storage until this name changes or is removed.
     raw_name: Option<usize>,
     child_storage: Option<(i32, usize)>,
+    child_capacity: usize,
     self_version: i32,
     parent: Key,
     children: Vec<Key>,
@@ -65,7 +67,10 @@ struct Node {
     values: Vec<properties::Cell>,
 }
 struct Tree {
+    handlers: Vec<handlers::Handler>,
     commands: commands::Queue,
+    lists: HashMap<usize, commands::Queue>,
+    pending: usize,
     owner: isize,
     version: i32,
     nodes: Vec<(i32, Option<Node>)>,
@@ -77,7 +82,10 @@ impl Tree {
     fn new(owner: isize) -> Self {
         Self {
             owner,
+            handlers: Vec::new(),
             commands: commands::Queue::new(),
+            lists: HashMap::new(),
+            pending: 0,
             version: 0,
             nodes: vec![(1, Some(Node::default()))],
             free: vec![],
@@ -104,7 +112,7 @@ impl Tree {
             .expect("live hierarchy edge")
     }
     fn count(&self) -> usize {
-        self.nodes.len() - self.free.len() - self.commands.pending - 1
+        self.nodes.len() - self.free.len() - self.pending - 1
     }
     fn changed(&mut self) {
         self.version = self.version.wrapping_add(1);
@@ -126,7 +134,7 @@ impl Tree {
             id: (i + 1) as i32,
             generation: self.nodes[i].0,
         };
-        self.commands.pending += 1;
+        self.pending += 1;
         Ok(key)
     }
     fn insert(&mut self, key: Key, parent: Key) -> R<()> {
@@ -139,9 +147,9 @@ impl Tree {
             parent,
             ..Default::default()
         });
-        self.commands.pending -= 1;
+        self.pending -= 1;
         if parent != Key::default() {
-            self.edit(parent).children.push(key);
+            self.edit(parent).append_child(key);
             self.edit(parent).children_dirty = true;
         }
         self.changed();
@@ -254,7 +262,7 @@ impl Tree {
         if self.require(key)?.parent != parent {
             self.unlink(key)?;
             if parent != Key::default() {
-                self.edit(parent).children.push(key);
+                self.edit(parent).append_child(key);
                 self.edit(parent).children_dirty = true;
             }
             self.edit(key).parent = parent;
@@ -293,9 +301,11 @@ mod bulk;
 mod children;
 mod commands;
 mod flattened;
+mod handlers;
 mod properties;
 mod raw_names;
 mod reparent;
+mod types;
 pub(super) fn install(
     vm: &mut Runtime,
     e: &Shared,
@@ -319,14 +329,25 @@ pub(super) fn install(
     if vm.unmanaged_size(&node).ok() != Some(Some(8)) {
         return;
     }
+    // Linux 2023.2.22f1 has a separate managed owner handshake instead
+    // of the Unity 6 constructor with borrowed root and version pointers.
+    let split_owner = e.unity_version == "2023.2.22f1"
+        && vm.assembly(asm).is_ok_and(|m| {
+            m.module_version_id
+                == [
+                    0x1d, 0xb4, 0x5a, 0x4b, 0x66, 0x5a, 0x45, 0x44, 0x87, 0x5e, 0xf7, 0x1a, 0xff,
+                    0xd8, 0xa2, 0x8b,
+                ]
+        });
     let trees = Arc::new(Mutex::new(HashMap::<usize, Tree>::new()));
     use TypeSig::{Bool, ByRef, I, I4, ValueType, Void};
-    commands::install(vm, &node, &trees, arrays);
+    types::install(vm, &node, &trees, split_owner, arrays);
+    commands::install(vm, &node, &trees, arrays, split_owner);
     bulk::install(vm, &ty, &node, &trees, arrays);
     reparent::install(vm, &ty, &node, &trees);
     raw_names::install(vm, &ty, &node, &trees);
-    flattened::install(vm, &ty, &node, &trees);
-    let control = children::flag_offset(vm, asm);
+    flattened::install(vm, &ty, &node, &trees, split_owner);
+    let control = children::flag_offset(vm, asm, split_owner);
     let n = ByRef(Box::new(ValueType(node.token)));
     if let Some(allocator) = allocator {
         properties::install(vm, &ty, &node, &trees, allocator);
@@ -340,8 +361,12 @@ pub(super) fn install(
             let Some(sig) = def.signature.params.get(2).cloned() else {
                 continue;
             };
+            // 2023.2 and 6000.0–6000.2 return a Boolean; newer
+            // modules declare void. This ABI change is independent of ownership.
+            let returns_success = name == "SetName_Injected" && def.signature.return_type == Bool;
+            let ret = if returns_success { Bool } else { Void };
             if def.owner != ty.token
-                || !mono6::matches_call(def, &[I, n.clone(), sig.clone()], &Void)
+                || !mono6::matches_call(def, &[I, n.clone(), sig.clone()], &ret)
                 || vm.has_any_binding(OWNER, name, 3, true)
             {
                 continue;
@@ -388,6 +413,13 @@ pub(super) fn install(
                                 }
                                 tree.edit(key).name = text;
                             }
+                            if returns_success {
+                                // 0x11a9f65 calls the setter even for an unchanged
+                                // name. 0x11a9faa advances the 31-bit version.
+                                tree.version = tree.version.wrapping_add(1) & i32::MAX;
+                                vm.write_native(id + 8, &tree.version.to_le_bytes())?;
+                                return Ok(Some(Value::I32(1)));
+                            }
                         }
                         "GetName_Injected" => alloc.write_string(vm, &a[2], &current.name)?,
                         _ => alloc.write_string(vm, &a[2], &tree.path(key)?)?,
@@ -399,6 +431,15 @@ pub(super) fn install(
     }
     let p = ByRef(Box::new(I));
     for (name, params, result) in [
+        ("Internal_Create", vec![], I),
+        ("Internal_Destroy", vec![I], Void),
+        (
+            "Internal_BindScriptingObject_Injected",
+            vec![I, TypeSig::Class(ty.token)],
+            Void,
+        ),
+        ("get_Root_Injected", vec![I, n.clone()], Void),
+        ("GetVersion_Injected", vec![I], I4),
         ("Create", vec![I, p.clone(), p.clone()], I),
         ("Destroy", vec![I], Void),
         ("get_Count_Injected", vec![I], I4),
@@ -452,6 +493,12 @@ pub(super) fn install(
         ("RemoveChildren_Injected", vec![I, n.clone()], Void),
         ("Clear_Injected", vec![I], Void),
     ] {
+        if !split_owner
+            && (name.starts_with("Internal_")
+                || matches!(name, "get_Root_Injected" | "GetVersion_Injected"))
+        {
+            continue;
+        }
         if name == "EnumerateChildrenPtr_Injected" && control.is_none() {
             continue;
         }
@@ -470,6 +517,7 @@ pub(super) fn install(
                 I4 => "System.Int32",
                 Bool => "System.Boolean",
                 ByRef(t) if t.as_ref() == &I4 => "System.Int32&",
+                TypeSig::Class(_) => OWNER,
                 x if x == &p => "System.IntPtr&",
                 _ => "Unity.Hierarchy.HierarchyNode&",
             })
@@ -478,14 +526,21 @@ pub(super) fn install(
         let node = node.clone();
         vm.bind(MethodKey::new(OWNER, name, &keys, true), move |vm, a| {
             let mut store = trees.lock().map_err(|_| host("hierarchy lock"))?;
-            let id = a[0].as_native_int()? as usize;
-            if name == "Create" {
+            let id = if name == "Internal_Create" {
+                0
+            } else {
+                a[0].as_native_int()? as usize
+            };
+            if matches!(name, "Create" | "Internal_Create") {
                 // Root and version pointers are retained and dereferenced by
                 // managed code. Keep their addresses stable across reallocations.
                 let ptr = vm.allocate_domain_storage(24, 8)?;
                 let init = (|| -> R<()> {
                     vm.write_native(ptr, &Key::ROOT.bytes())?;
                     vm.write_native(ptr + 8, &0i32.to_le_bytes())?;
+                    if split_owner {
+                        return Ok(());
+                    }
                     put(vm, &a[1], Value::NativeInt(ptr as isize))?;
                     put(vm, &a[2], Value::NativeInt((ptr + 8) as isize))
                 })();
@@ -496,13 +551,23 @@ pub(super) fn install(
                 store.insert(ptr, Tree::new(id as isize));
                 return Ok(Some(Value::NativeInt(ptr as isize)));
             }
-            if name == "Destroy" {
+            if matches!(name, "Destroy" | "Internal_Destroy") {
                 if let Some(mut tree) = store.remove(&id) {
+                    drop(store);
+                    let mut failure = None;
+                    for handler in tree.handlers.drain(..) {
+                        if let Err(err) = handler.dispose(vm, asm) {
+                            failure = Some(err);
+                        }
+                    }
                     tree.commands.release(vm)?;
                     tree.release_properties(vm)?;
                     vm.release_domain_storage(id)?;
                     if tree.owner != 0 {
                         vm.free_gc_handle(tree.owner)?;
+                    }
+                    if let Some(err) = failure {
+                        return Err(err);
                     }
                 }
                 return Ok(None);
@@ -510,6 +575,28 @@ pub(super) fn install(
             let tree = store
                 .get_mut(&id)
                 .ok_or_else(|| host("hierarchy disposed"))?;
+            match name {
+                // 0x11a4d10 retains an unpinned strong scripting handle.
+                "Internal_BindScriptingObject_Injected" => {
+                    let next = if a[1].is_null() {
+                        0
+                    } else {
+                        vm.create_rooted_gc_handle(a[1].as_object()?)?
+                    };
+                    let old = std::mem::replace(&mut tree.owner, next);
+                    if old != 0 {
+                        vm.free_gc_handle(old)?;
+                    }
+                    return Ok(None);
+                }
+                "get_Root_Injected" => {
+                    let root = vm.native_value_from_image(&node, &Key::ROOT.bytes())?;
+                    put(vm, &a[1], root)?;
+                    return Ok(None);
+                }
+                "GetVersion_Injected" => return Ok(Some(Value::I32(tree.version))),
+                _ => {}
+            }
             let version = tree.version;
             let key = if matches!(
                 name,
@@ -576,11 +663,8 @@ pub(super) fn install(
                             .try_reserve(cap.saturating_sub(tree.nodes.len()))
                             .map_err(|_| host("hierarchy capacity"))?;
                     } else {
-                        let len = tree.require(key)?.children.len();
-                        tree.edit(key)
-                            .children
-                            .try_reserve(cap.saturating_sub(len))
-                            .map_err(|_| host("hierarchy child capacity"))?;
+                        tree.require(key)?;
+                        tree.edit(key).reserve_children(vm, cap)?;
                     }
                     None
                 }
@@ -759,6 +843,28 @@ fn original_hierarchy_tree() -> anyhow::Result<()> {
         let value = invoke(vm, method, std::slice::from_ref(input))?.unwrap();
         Ok(String::from_utf16(&vm.string_value(&value)?)?)
     };
+    if version == "2023.2.22f1" {
+        children::exercise(&mut vm, &ty, obj, &next)?;
+        flattened::exercise(&mut vm, &ty, obj, &root, &arg, &next)?;
+        let before = invoke(&mut vm, "get_Version", &[])?.unwrap().as_i32()?;
+        let text = Value::Object(vm.string("子")?);
+        for step in 1..=2 {
+            assert_eq!(
+                invoke(&mut vm, "SetName", &[arg.clone(), text.clone()])?,
+                Some(Value::I32(1))
+            );
+            assert_eq!(read(&mut vm, "GetName", &arg)?, "子");
+            assert_eq!(
+                invoke(&mut vm, "get_Version", &[])?,
+                Some(Value::I32(before + step))
+            );
+        }
+        assert_eq!(invoke(&mut vm, "Remove", args)?, Some(Value::I32(1)));
+        assert_eq!(invoke(&mut vm, "get_Count", &[])?, Some(Value::I32(0)));
+        invoke(&mut vm, "Dispose", &[])?;
+        assert_eq!(invoke(&mut vm, "get_IsCreated", &[])?, Some(Value::I32(0)));
+        return Ok(());
+    }
     children::exercise(&mut vm, &ty, obj, &next)?;
     flattened::exercise(&mut vm, &ty, obj, &root, &arg, &next)?;
     properties::exercise(&mut vm, &ty, obj, &arg, &next)?;

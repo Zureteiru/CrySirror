@@ -168,7 +168,96 @@ pub(super) fn replace_mesh(
     Ok(())
 }
 
+// 2022.3.62f3 player.so UI::CanvasRenderer::GetMesh (0x1438140)
+// retains the view at +0x130, sharing vertex data (+0x48) with the
+// submission, then calls Mesh::RecalculateBounds at 0x1438866.
+fn mesh_view(e: &Engine, vm: &mut Runtime, id: i32, mesh_type: &TypeHandle) -> R<Option<i32>> {
+    let (mesh, view) = {
+        let gfx = e.gfx()?;
+        let Some(state) = gfx.renderers.get(&id) else {
+            return Ok(None);
+        };
+        let Some(mesh) = state.mesh.clone() else {
+            return Ok(None);
+        };
+        (mesh, state.mesh_view)
+    };
+    let mut w = e.world()?;
+    let view = if let Some(existing) = view.filter(|v| w.obj(*v).is_ok()) {
+        existing
+    } else {
+        let wrapper = vm.new_object(mesh_type)?;
+        let view = w.allocate_id(false);
+        w.insert(
+            vm,
+            view,
+            wrapper,
+            crate::native::bind::mesh::CLASS_MESH,
+            mesh_type.clone(),
+            String::new(),
+            Kind::Asset(crate::native::world::Asset {
+                source: None,
+                fields: None,
+            }),
+        )?;
+        // Preserve the shared revision until one Mesh writes via copy-on-write.
+        let mut gfx = e.gfx()?;
+        let mut mesh = mesh;
+        let bounds = mesh.geometry_bounds();
+        if mesh.bounds != bounds {
+            std::sync::Arc::make_mut(&mut mesh).bounds = bounds;
+        }
+        gfx.meshes.insert(view, mesh);
+        gfx.renderers.entry(id).or_default().mesh_view = Some(view);
+        view
+    };
+    Ok(Some(view))
+}
+
+fn install_direct_mesh(vm: &mut Runtime, e: &Shared) {
+    let Ok(owner) = e.managed_type(vm, OWNER) else {
+        return;
+    };
+    let Ok(get) = vm.find_method(owner.assembly, OWNER, "GetMesh", 0) else {
+        return;
+    };
+    let Ok(image) = vm.assembly(owner.assembly) else {
+        return;
+    };
+    let Ok(method) = image.method(get.token) else {
+        return;
+    };
+    let sig = &method.signature;
+    if method.owner != owner.token
+        || !sig.has_this
+        || method.impl_flags != 0x1000
+        || method.body.is_some()
+        || sig.generic_arity != 0
+        || !sig.params.is_empty()
+        || !matches!(sig.return_type, TypeSig::Class(t) if image.type_name(t).is_ok_and(|n| n=="UnityEngine.Mesh"))
+        || vm.has_any_binding(OWNER, "GetMesh", 0, false)
+    {
+        return;
+    }
+    let Ok(mesh_type) = e.managed_type(vm, "UnityEngine.Mesh") else {
+        return;
+    };
+    let e = e.clone();
+    vm.bind(
+        MethodKey::new(OWNER, "GetMesh", &[], false),
+        move |vm, a| {
+            let id = e.world()?.id(&a[0])?;
+            if e.world()?.obj(id)?.class != CLASS_CANVAS_RENDERER {
+                return Err(host("CanvasRenderer.GetMesh requires a CanvasRenderer"));
+            }
+            let view = mesh_view(&e, vm, id, &mesh_type)?;
+            Ok(Some(e.world()?.wrapper_opt(view)))
+        },
+    );
+}
+
 pub(super) fn install_mesh(vm: &mut Runtime, e: &Shared) {
+    install_direct_mesh(vm, e);
     const GET: &str = "GetMesh_Injected";
     // A procedural submission has no dependency on globalgamemanagers.
     // Require the player target and both exact managed modules.
@@ -212,40 +301,10 @@ pub(super) fn install_mesh(vm: &mut Runtime, e: &Shared) {
             };
             let this = component_receiver(&e, vm, &owner, CLASS_CANVAS_RENDERER, this)?;
             let id = e.world()?.id(&this)?;
-            let (mesh, view) = {
-                let gfx = e.gfx()?;
-                let Some(state) = gfx.renderers.get(&id) else {
-                    return Ok(Some(Value::NativeInt(0)));
-                };
-                let Some(mesh) = state.mesh.clone() else {
-                    return Ok(Some(Value::NativeInt(0)));
-                };
-                (mesh, state.mesh_view)
+            let Some(view) = mesh_view(&e, vm, id, &mesh_type)? else {
+                return Ok(Some(Value::NativeInt(0)));
             };
             let mut w = e.world()?;
-            let view = if let Some(existing) = view.filter(|v| w.obj(*v).is_ok()) {
-                existing
-            } else {
-                let wrapper = vm.new_object(&mesh_type)?;
-                let view = w.allocate_id(false);
-                w.insert(
-                    vm,
-                    view,
-                    wrapper,
-                    crate::native::bind::mesh::CLASS_MESH,
-                    mesh_type.clone(),
-                    String::new(),
-                    Kind::Asset(crate::native::world::Asset {
-                        source: None,
-                        fields: None,
-                    }),
-                )?;
-                // Preserve the shared revision until one Mesh writes via copy-on-write.
-                let mut gfx = e.gfx()?;
-                gfx.meshes.insert(view, mesh);
-                gfx.renderers.entry(id).or_default().mesh_view = Some(view);
-                view
-            };
             Ok(Some(Value::NativeInt(w.marshal_handle(vm, view)?)))
         },
     );

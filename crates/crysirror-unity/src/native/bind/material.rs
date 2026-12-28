@@ -14,6 +14,8 @@ mod legacy_globals55;
 mod legacy_global_texture55;
 pub(crate) use introspection::{render_pipeline_tag, tag_id};
 pub(crate) use introspection::{info as shader_info, render_type_tag, shader_tag};
+mod empty_texture;
+mod sprite_create;
 mod sprite_data;
 mod sprite_shapes;
 pub(crate) use sprite_shapes::physics_paths;
@@ -706,6 +708,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     volume::install_array(vm, e);
     volume::install_cube(vm, e);
     textures::install(vm, e);
+    empty_texture::install(vm, e);
     pages::install(vm, e);
     const MA: &str = "UnityEngine.Material";
     let create = |e: &Engine, vm: &mut Runtime, this: &Value, source: Option<MaterialData>, shader: Option<i32>| -> R<Option<Value>> {
@@ -1568,7 +1571,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     secondary_textures(vm, e);
     on(vm, e, SP, &["CreateSprite_Injected", "CreateSpriteWithoutTextureScripting_Injected"], 7, true, move |e, vm, a| create_sprite(e, vm, &a[0], &a[1], &a[2], f32_arg(&a[3])?, None, false));
-    on(vm, e, SP, &["CreateSpriteWithoutTextureScripting_Injected"], 4, true, move |e, vm, a| create_sprite(e, vm, &a[3], &a[0], &a[1], f32_arg(&a[2])?, None, false));
+    sprite_create::install(vm, e, move |e, vm, a| {
+        create_sprite(e, vm, &a[3], &a[0], &a[1], f32_arg(&a[2])?, None, false)
+    });
 
     const DU: &str = "UnityEngine.Sprites.DataUtility";
     // 2017: static DataUtility calls; 2018+: Sprite instance calls.

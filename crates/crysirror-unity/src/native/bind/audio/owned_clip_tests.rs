@@ -34,7 +34,11 @@ fn original_audio_source_clip_getters_return_live_owned_clips() -> anyhow::Resul
     let set = vm.find_method(asm, SOURCE, "set_clip", 1)?;
     let get = vm.find_method(asm, SOURCE, "get_clip", 0)?;
     let secondary = match version.as_str() {
-        "2023.1.22f1" => None,
+        "2020.3.49f1" | "2021.3.45f2" | "2022.3.62f3" | "2023.1.22f1" => {
+            assert!(vm.find_method(asm, SOURCE, "get_generatorObject", 0).is_err());
+            assert!(vm.find_method(asm, SOURCE, "get_resource", 0).is_err());
+            None
+        }
         "2023.2.22f1" | "6000.0.85f2" | "6000.1.17f1" | "6000.2.15f1" => {
             Some(vm.find_method(asm, SOURCE, "get_resource", 0)?)
         }

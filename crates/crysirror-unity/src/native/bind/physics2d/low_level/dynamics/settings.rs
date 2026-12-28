@@ -44,6 +44,10 @@ impl Settings {
         self.length_units * Self::SLOP_METERS
     }
 
+    pub(super) fn aabb_margin(self) -> f32 {
+        self.length_units * 0.05
+    }
+
     // Global enums are zero-based. World overrides reserve zero for Global.
     pub(super) fn filters(self, mode: i32, group: i32) -> (i32, i32) {
         (

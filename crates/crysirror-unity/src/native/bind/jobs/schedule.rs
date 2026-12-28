@@ -48,6 +48,7 @@ pub(super) struct Scheduler {
     reflections: Vec<Reflection>,
     next: isize,
     pending: BTreeMap<isize, Job>,
+    external: std::collections::BTreeSet<isize>,
     errors: BTreeMap<isize, Error>,
     active: Option<Active>,
     /// Guest cell behind GetSystemIdCellPtr; 0 before its first use.
@@ -319,6 +320,21 @@ fn execute(e: &Engine, vm: &mut Runtime, group: isize, job: Job) -> R<()> {
     result
 }
 
+// DSP request jobs are run by the graph mixer, not by flushing ordinary jobs.
+pub(in crate::native::bind) fn external_fence(e: &Engine) -> R<isize> {
+    let mut arrays = lock(&e.transform_arrays, "transform arrays")?;
+    let s = &mut arrays.scheduler;
+    s.next = s.next.checked_add(1).ok_or_else(|| host("job handle limit"))?;
+    s.external.insert(s.next);
+    Ok(s.next)
+}
+pub(in crate::native::bind) fn signal_fence(e: &Engine, group: isize) -> R<()> {
+    if group != 0 {
+        lock(&e.transform_arrays, "transform arrays")?.scheduler.external.remove(&group);
+    }
+    Ok(())
+}
+
 fn complete(e: &Engine, vm: &mut Runtime, group: isize) -> R<()> {
     let mut chain = Vec::new();
     {
@@ -329,6 +345,9 @@ fn complete(e: &Engine, vm: &mut Runtime, group: isize) -> R<()> {
         }
         let mut id = group;
         while id != 0 {
+            if s.external.contains(&id) {
+                return Err(host("job is waiting for the DSP mixer"));
+            }
             if let Some(error) = s.errors.get(&id) {
                 return Err(error.clone());
             }
@@ -638,7 +657,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         true,
         |e, vm, a| {
             let h = deref(vm, &a[0])?;
-            complete(e, vm, group_id(&field(vm, &h, "jobGroup")?)?)?;
+            let id = group_id(&field(vm, &h, "jobGroup")?)?;
+            if lock(&e.transform_arrays, "transform arrays")?.scheduler.external.contains(&id) {
+                return Ok(Some(Value::I32(0)));
+            }
+            complete(e, vm, id)?;
             Ok(Some(Value::I32(1)))
         },
     );

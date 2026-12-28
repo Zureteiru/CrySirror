@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact modern Linux Mono CanvasGroup payloads and setter notification.
+//! CanvasGroup instance setters and modern Linux Mono static payloads.
 //! Original setters compare the input before the alpha clamp, store one
 //! property, then broadcast OnCanvasGroupChanged from the enabled owner.
 use super::{CLASS_CANVAS_GROUP, props};
@@ -124,7 +124,10 @@ fn set(e: &Engine, vm: &mut Runtime, group: i32, property: Property, input: &Val
     let old = props::get_num(e, group, key, default)?;
     let value = if matches!(property, Property::Alpha) {
         let raw = input.as_f32()?;
-        if old as f32 == raw {
+        // A fade may overshoot to infinity. Clamp before inheritance, since
+        // even a transparent descendant would otherwise get 0 * inf = NaN.
+        // An unordered sample has no endpoint, so retain the last valid value.
+        if raw.is_nan() || old as f32 == raw {
             return Ok(());
         }
         FieldValue::Float(f64::from(raw.clamp(0.0, 1.0)))
@@ -150,6 +153,14 @@ fn set(e: &Engine, vm: &mut Runtime, group: i32, property: Property, input: &Val
         notify(e, vm, go)?;
     }
     Ok(())
+}
+
+pub(super) fn install_instance_alpha(vm: &mut Runtime, e: &Shared) {
+    super::on(vm, e, OWNER, &["set_alpha"], 1, false, |e, vm, args| {
+        let id = e.world()?.id(&args[0])?;
+        set(e, vm, id, Property::Alpha, &args[1])?;
+        Ok(None)
+    });
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {

@@ -104,6 +104,7 @@ pub(crate) fn on_gui(e: &Engine, vm: &mut Runtime) -> R<()> {
         let args = master_arguments(vm, &master)?;
         crate::native::lifecycle::guarded(e, vm, "Event.Internal_MakeMasterEventCurrent", |vm| vm.invoke(master, args))?;
     }
+    queued_passes(e, vm, &live, &methods, &mut run_script)?;
     let h = screen_height(e);
     let input = e.input()?.clone();
     let mouse = Vec2::new(input.mouse.x, h - input.mouse.y);
@@ -144,7 +145,29 @@ fn master_arguments(vm: &Runtime, master: &MethodHandle) -> R<&'static [Value]> 
 
 type Runner<'a> = &'a mut dyn FnMut(&Engine, &mut Runtime, i32) -> R<bool>;
 
+// Never keep the queue lock while calling OnGUI. Scripts may peek, pop
+// or post events themselves. Limit this frame to the initial batch size.
+fn queued_passes(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, run: Runner) -> R<()> {
+    let count = e.bags()?.queued_events.len();
+    for _ in 0..count {
+        let Some((d, mouse, snapshot)) = event::queue::take(e)? else { break };
+        if d.raw_type != LAYOUT {
+            pass(e, vm, scripts, m, event::Delivery { raw_type: LAYOUT, ..Default::default() }, mouse, run)?;
+        }
+        let saved = event::queue::master(e)?;
+        let result = pass_event(e, vm, scripts, m, d, mouse, Some(&snapshot), run);
+        event::queue::prime(e, &saved)?;
+        result?;
+    }
+    Ok(())
+}
+
 fn pass(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, d: event::Delivery, mouse: Vec2, run: Runner) -> R<()> {
+    pass_event(e, vm, scripts, m, d, mouse, None, run)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pass_event(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, d: event::Delivery, mouse: Vec2, queued: Option<&event::EventData>, run: Runner) -> R<()> {
     let repaint = d.raw_type == REPAINT;
     let mut order: Vec<(i32, i32)> = {
         let g = gui(e)?;
@@ -200,7 +223,11 @@ fn pass(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, d: event::De
                     continue;
                 }
             };
-            event::prime(e, d, mouse)?;
+            if let Some(snapshot) = queued {
+                event::queue::prime(e, snapshot)?;
+            } else {
+                event::prime(e, d, mouse)?;
+            }
             let (begin, end) = (m[0].clone(), m[1].clone());
             let owner = {
                 let sig = vm.assembly(begin.assembly)?.method(begin.token)?.signature.params[1].clone();
@@ -1035,6 +1062,7 @@ pub(crate) mod test_hooks {
             vm.invoke(m[2].clone(), args)?;
         }
         let mut run = |e: &Engine, vm: &mut Runtime, _: i32| f(e, vm).map(|()| false);
+        queued_passes(e, vm, &[0], &m, &mut run)?;
         for ty in [LAYOUT, REPAINT] {
             pass(e, vm, &[0], &m, event::Delivery { raw_type: ty, ..Default::default() }, Vec2::ZERO, &mut run)?;
         }

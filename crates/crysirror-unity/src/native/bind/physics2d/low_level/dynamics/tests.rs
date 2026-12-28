@@ -184,3 +184,74 @@ fn world_bounds_and_exhausted_generations_do_not_alias() -> R<()> {
     assert!(speed(f32::INFINITY).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires original 6000.3–7 modules"]
+fn original_physics_user_data_object() -> anyhow::Result<()> {
+    use crate::native::{bind::entity_ids, lifecycle};
+    use crysirror_dotnet::clr::value::ManagedByRef;
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in [
+        "UnityEngine.SharedInternalsModule.dll",
+        "UnityEngine.ScriptingModule.dll",
+        "UnityEngine.ManagedKernelModule.dll",
+        "Unity.Scripting.dll",
+        "UnityEngine.CoreModule.dll",
+        "UnityEngine.BurstModule.dll",
+        "UnityEngine.Physics2DModule.dll",
+        "UnityEngine.PhysicsCore2DModule.dll",
+    ] {
+        let p = dir.join(name);
+        if p.exists() {
+            vm.load_assembly(&fs::read(p)?)?;
+        }
+    }
+    let e = session::empty_engine_for_target(
+        &env::var("UNITY_FRAMEWORK_VERSION")?,
+        [360, 240],
+        Some(24),
+    );
+    crate::burst::install(&mut vm);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Data", "Data.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "User data object", false)?;
+    let wrapper = e.world()?.wrapper(go)?;
+    let api = store(&e)?
+        .dynamics
+        .api
+        .ok_or_else(|| host("2D module unavailable"))?;
+    let name = api.name("PhysicsUserData");
+    let ty = e.managed_type(&vm, &name)?;
+    let initial = vm.default_value(&ty)?;
+    let obj = vm.box_value(initial, &ty)?.as_object()?;
+    let _root = vm.root(obj)?;
+    let data = Value::ByRef(ManagedByRef::Boxed(obj));
+    let get = vm.find_method(ty.assembly, &name, "get_objectValue", 0)?;
+    let get_id = vm.find_method(ty.assembly, &name, "get_objectValueId", 0)?;
+    let set = vm.find_method(ty.assembly, &name, "set_objectValue", 1)?;
+    assert_eq!(vm.invoke(get.clone(), &[data.clone()])?, Some(Value::Null));
+    vm.invoke(set.clone(), &[data.clone(), wrapper.clone()])?;
+    let id = vm.invoke(get_id.clone(), &[data.clone()])?.unwrap();
+    assert_eq!(
+        entity_ids::decode(&mut vm, &id)?,
+        e.world()?.instance_id(go)?
+    );
+    assert_eq!(
+        vm.invoke(get.clone(), &[data.clone()])?,
+        Some(wrapper.clone())
+    );
+    vm.invoke(set.clone(), &[data.clone(), Value::Null])?;
+    assert_eq!(vm.invoke(get.clone(), &[data.clone()])?, Some(Value::Null));
+    vm.invoke(set, &[data.clone(), wrapper])?;
+    lifecycle::destroy_now(&e, &mut vm, go)?;
+    assert_eq!(vm.invoke(get, &[data.clone()])?, Some(Value::Null));
+    // A destroyed target leaves the serialized ID intact.
+    let stale = vm.invoke(get_id, &[data])?.unwrap();
+    assert_eq!(
+        entity_ids::decode(&mut vm, &stale)?,
+        entity_ids::decode(&mut vm, &id)?
+    );
+    Ok(())
+}

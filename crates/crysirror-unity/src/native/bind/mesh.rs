@@ -256,11 +256,41 @@ fn channel(e: &Engine, c: i32) -> (u8, usize) {
     }
 }
 
+// UI vertex uploads commonly provide a large Color32[] with an overlapping
+// rgba field. Verify the byte fields before using its packed representation.
+pub(crate) fn rgba_bytes<'a>(vm: &'a Runtime, values: &Value) -> R<Option<&'a [u8]>> {
+    if values.is_null() { return Ok(None); }
+    let ObjectData::Array { elements, element_type, .. } = vm.heap.get(values.as_object()?)? else {
+        return Ok(None);
+    };
+    let Some(p) = elements.packed() else { return Ok(None) };
+    let PackedKind::Fields(fields) = &p.layout().kind else { return Ok(None) };
+    if p.layout().size != 4 || vm.type_name(element_type)? != "UnityEngine.Color32" {
+        return Ok(None);
+    }
+    let mut mask = 0u8;
+    for (field, offset, layout) in fields {
+        let name = &vm.assembly(field.assembly)?.field(field.token)?.name;
+        if matches!(layout.kind, PackedKind::Scalar(PackedScalar::U8))
+            && ["r", "g", "b", "a"].get(*offset).copied() == Some(name.as_str())
+        {
+            mask |= 1 << offset;
+        }
+    }
+    Ok((mask == 15).then(|| p.bytes()))
+}
+
 fn set_channel(e: &Engine, vm: &mut Runtime, id: i32, ch: i32, values: &Value, size: usize, start: usize) -> R<()> {
+    let (kind, set) = channel(e, ch);
+    if kind == 3 && let Some(bytes) = rgba_bytes(vm, values)? {
+        let colors = bytes.chunks_exact(4).skip(start).take(size).map(|c| {
+            [c[0], c[1], c[2], c[3]].map(|x| f32::from(x) * (1. / 255.))
+        });
+        return update(e, id, |m| upload::write(&mut m.colors, m.dynamic, colors));
+    }
     let (ty, mut items) = elements(e, vm, values, Some(start + size))?;
     items.drain(..start.min(items.len()));
     let color32 = ty == "UnityEngine.Color32";
-    let (kind, set) = channel(e, ch);
     update(e, id, |m| {
         let v4 = |c: &Vec<f32>| Vec4::new(c.first().copied().unwrap_or(0.0), c.get(1).copied().unwrap_or(0.0), c.get(2).copied().unwrap_or(0.0), c.get(3).copied().unwrap_or(if kind == 3 { 1.0 } else { 0.0 }));
         match kind {

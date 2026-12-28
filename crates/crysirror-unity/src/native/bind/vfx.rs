@@ -36,6 +36,7 @@ macro_rules! owner {
     };
 }
 
+mod camera;
 mod resources;
 mod systems;
 mod noise_2019;
@@ -269,6 +270,12 @@ fn with_event<T>(e: &Engine, p: isize, callback: impl FnOnce(&mut Attributes) ->
     callback(payload)
 }
 
+pub(crate) fn destroy_attribute(e: &Engine, p: isize) -> R<()> {
+    event(e, p)?;
+    e.native_drop(p);
+    Ok(())
+}
+
 fn event(e: &Engine, p: isize) -> R<Attributes> {
     match e.native_get(p)? {
         NativeValue::Event(event) => Ok(event),
@@ -429,22 +436,30 @@ fn install_expression_mesh(vm: &mut Runtime, e: &Shared) {
     });
 }
 
-/// VFX Graph particle systems are not simulated here (spawner callbacks
-/// are): an effect has no live particles and is never drawn, so it reports
-/// none alive (3AB450) and culled (3AB520), and cameras need no VFX buffers
-/// (VFXManager 3A7520..3A76F0).
-fn install_unsimulated_systems(vm: &mut Runtime, e: &Shared) {
+fn install_systems(vm: &mut Runtime, e: &Shared) {
     const FX: &str = "UnityEngine.VFX.VisualEffect";
     if !e.since(2018, 3) {
         return;
     }
-    on(vm, e, FX, &["get_aliveParticleCount"], 0, false, |e, _, a| {
-        e.world()?.id(&a[0])?;
-        Ok(Some(Value::I32(0)))
-    });
-    on(vm, e, FX, &["get_culled"], 0, false, |e, _, a| {
-        e.world()?.id(&a[0])?;
-        Ok(boolean(true))
+    spawner::population::install(vm,e);
+    on(vm, e, owner!(e, "VisualEffect"), &["get_culled"], 0, false, |e, _, a| {
+        // 2019.1.15f1 Win64: +359 starts set (27b5fe). VFXRenderer
+        // visibility callbacks 273560/2735a0 change the effect on the
+        // same GameObject. Use the last published visibility set, even
+        // when the spawner clock is paused. Camera submission alone
+        // doesn't imply that this renderer passed culling.
+        let renderer = {
+            let w = e.world()?;
+            let go = w.owner(w.id(&a[0])?)?;
+            w.go(go)?.components.iter().copied().find(|&id| {
+                w.obj(id).is_ok_and(|o| o.class == 73398921)
+            })
+        };
+        let visible = match renderer {
+            Some(id) => e.gfx()?.visible_world.contains(&id),
+            None => false,
+        };
+        Ok(boolean(!visible))
     });
     const MAN: &str = "UnityEngine.VFX.VFXManager";
     fn camera(e: &Engine, v: &Value) -> R<()> {
@@ -481,23 +496,6 @@ fn install_unsimulated_systems(vm: &mut Runtime, e: &Shared) {
     on(vm, e, MAN, &["get_renderPipeSettingsPath"], 0, true, |e, vm, _| e.string(vm, ""));
     on(vm, e, MAN, &["get_runtimeResources"], 0, true, |_, _, _| Ok(Some(Value::Null)));
     on(vm, e, MAN, &["get_activateCameraCount"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, MAN, &["GetBatchedEffectInfos"], 1, true, |_, vm, a| {
-        vm.list_assign(a[0].as_object()?, Vec::new())?;
-        Ok(None)
-    });
-    on(vm, e, MAN, &["GetBatchedEffectInfo", "GetBatchedEffectInfo_Injected"], 1, true, |e, vm, _| {
-        match e.managed_type_if_loaded(vm, "UnityEngine.VFX.VFXBatchedEffectInfo")? {
-            Some(ty) => Ok(Some(vm.default_value(&ty)?)),
-            None => Ok(Some(Value::Null)),
-        }
-    });
-    on(vm, e, MAN, &["GetBatchedEffectInfo_Injected"], 2, true, |e, vm, a| {
-        if let Some(ty) = e.managed_type_if_loaded(vm, "UnityEngine.VFX.VFXBatchedEffectInfo")? {
-            let v = vm.default_value(&ty)?;
-            crate::native::math::put(vm, &a[1], v)?;
-        }
-        Ok(None)
-    });
     for (get, set, default) in [
         ("get_fixedTimeStep", "set_fixedTimeStep", 1.0f32 / 60.0),
         ("get_maxDeltaTime", "set_maxDeltaTime", 0.05f32),
@@ -643,7 +641,7 @@ fn install_unsimulated_systems(vm: &mut Runtime, e: &Shared) {
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     install_expression_mesh(vm, e);
-    install_unsimulated_systems(vm, e);
+    install_systems(vm, e);
     noise_2019::install(vm, e);
     if !supported(&e.unity_version) {
         return;
@@ -652,7 +650,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let attribute = owner!(e, "VFXEventAttribute");
     resources::install(vm, e);
     systems::install(vm, e);
-    spawner::install(vm, e);
+    if experimental(&e.unity_version) {
+        camera::install(vm, e);
+    }
     props::table(
         vm,
         e,
@@ -662,6 +662,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             ("resetSeedOnPlay", "m_ResetSeedOnPlay", props::P::Bool(true)),
         ],
     );
+    spawner::install(vm, e);
     on(vm, e, fx, &["get_startSeed"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         Ok(Some(Value::I32(props::with_fields(e, id, |f, _| {
@@ -758,8 +759,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, attribute, &["Internal_Destroy"], 1, true, |e, _, a| {
         let p = a[0].as_native_int()?;
-        event(e, p)?;
-        e.native_drop(p);
+        destroy_attribute(e, p)?;
         Ok(None)
     });
     on(
@@ -886,7 +886,7 @@ mod tests {
     fn record<const N: usize>(rows: [(&str, Field); N]) -> Field {
         Field::Struct(fields(rows))
     }
-    fn asset(tex: i32, mesh: i32) -> Fields {
+    pub(super) fn asset(tex: i32, mesh: i32) -> Fields {
         let mut exposed = vec![];
         let mut sheet = Fields::default();
         let mut layout = vec![];

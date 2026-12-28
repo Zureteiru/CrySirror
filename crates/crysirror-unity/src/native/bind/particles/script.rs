@@ -22,11 +22,19 @@ pub(super) struct Simulation {
 }
 
 impl Simulation {
-    pub(super) fn step(&mut self, now: f64) -> R<()> {
+    pub(super) fn step(&mut self, now: f64, limit: f32) -> R<()> {
+        self.step_contacts(now, limit, None)
+    }
+
+    pub(super) fn step_contacts(&mut self, now: f64, limit: f32, mut contacts: Option<&mut collision::Step>) -> R<()> {
         if !now.is_finite() || now <= self.time {
             return Ok(());
         }
-        let mut dt = now - self.time;
+        // GetTimeStep (Linux 2023.2 12702ee) divides a long step into
+        // equal pieces. A shorter last step would change trail positions.
+        let dt = now - self.time;
+        let steps = ((dt as f32 / limit).ceil() as usize).max(1);
+        let seconds = dt / steps as f64;
         self.time = now;
         self.particles.retain(|entry| {
             let p = &entry.particle;
@@ -41,8 +49,7 @@ impl Simulation {
         let init = &self.emitter.spec.initialize;
         let original = (init.color, init.color_max, init.size, init.size_max);
         let result = (|| {
-            while dt > 1e-9 {
-                let seconds = dt.min(1. / 60.);
+            for index in 0..steps {
                 for entry in &mut self.particles {
                     let init = &mut self.emitter.spec.initialize;
                     init.color = entry.color;
@@ -55,9 +62,12 @@ impl Simulation {
                         &self.emitter,
                         self.transform,
                         seconds as f32,
-                        (now - dt) as f32,
+                        (now - dt + index as f64 * seconds) as f32,
                     )
                     .map_err(|err| host(format!("script particle update: {err:#}")))?;
+                    if let Some(step) = contacts.as_deref_mut() {
+                        step.resolve(p).map_err(crate::native::anyhow_err)?;
+                    }
                     if !alive {
                         p.age = p.lifetime;
                     }
@@ -68,7 +78,6 @@ impl Simulation {
                 if self.particles.is_empty() {
                     break;
                 }
-                dt -= seconds;
             }
             Ok(())
         })();
@@ -77,8 +86,8 @@ impl Simulation {
         result
     }
 
-    pub(super) fn snapshot(&mut self, now: f64) -> R<Vec<Particle>> {
-        self.step(now)?;
+    pub(super) fn snapshot(&mut self, now: f64, limit: f32) -> R<Vec<Particle>> {
+        self.step(now, limit)?;
         Ok(self
             .particles
             .iter()
@@ -162,7 +171,7 @@ pub(super) fn prepare_system(e: &Engine, vm: &mut Runtime, id: i32, trigger_time
     };
     let mut state = e.particles()?;
     if let Some(previous) = state.scripted.get_mut(&id) {
-        previous.step(sim.time)?;
+        previous.step(sim.time, e.clock()?.particle_delta())?;
         sim.next = previous.next;
         sim.particles = std::mem::take(&mut previous.particles);
     }
@@ -181,6 +190,7 @@ pub(super) fn prepare_system(e: &Engine, vm: &mut Runtime, id: i32, trigger_time
 
 pub(super) fn emit_single(e: &Engine, vm: &mut Runtime, id: i32, item: &Value) -> R<()> {
     let scripted = prepare(e, vm, id)?;
+    collision::advance(e, vm, id)?;
     let frame = particle_io_frame(e, vm, id)?.ok_or_else(||host("particle system has no frame"))?;
     let v = crate::native::math::deref(vm, item)?;
     let spin = field(vm, &v, "m_AngularVelocity").and_then(f32_arg).unwrap_or_default();
@@ -189,7 +199,7 @@ pub(super) fn emit_single(e: &Engine, vm: &mut Runtime, id: i32, item: &Value) -
         let now = elapsed(e, id)?;
         let mut state = e.particles()?;
         let sim = state.scripted.get_mut(&id).ok_or_else(||host("particle system removed"))?;
-        sim.step(now)?;
+        sim.step(now, e.clock()?.particle_delta())?;
         if sim.particles.len() < sim.emitter.spec.capacity as usize {
             p.id = sim.next;
             sim.next = sim.next.wrapping_add(1);
@@ -202,7 +212,9 @@ pub(super) fn emit_single(e: &Engine, vm: &mut Runtime, id: i32, item: &Value) -
             p.id = list.iter().map(|p| p.id).max().map_or(0, |n| n.wrapping_add(1));
             list.push(p);
             let restarts = playback(e, id)?.restarts;
+            let now = elapsed(e, id)?;
             let mut s = e.particles()?;
+            s.explicit_time.insert(id, now);
             s.explicit_revision += 1;
             let rev = s.explicit_revision;
             s.explicit.insert(id, (restarts, rev, list));
@@ -218,6 +230,7 @@ pub(super) fn emit(e: &Engine, vm: &mut Runtime, id: i32, params: &Value, count:
     if !prepare(e, vm, id)? {
         return Ok(false);
     }
+    collision::advance(e, vm, id)?;
     let args = crate::native::math::deref(vm, params)?;
     let data = field(vm, &args, "m_Particle")?;
     let flag = |vm: &Runtime, name| -> R<bool> { bool_arg(field(vm, &args, name)?) };
@@ -266,7 +279,7 @@ pub(super) fn emit(e: &Engine, vm: &mut Runtime, id: i32, params: &Value, count:
         .scripted
         .get_mut(&id)
         .ok_or_else(|| host("script particle system removed"))?;
-    sim.step(now)?;
+    sim.step(now, e.clock()?.particle_delta())?;
     let room = (sim.emitter.spec.capacity as usize).saturating_sub(sim.particles.len());
     for _ in 0..room.min(count as usize) {
         let serial = seed.map_or(sim.next, |n| u64::from(n as u32));
@@ -398,7 +411,7 @@ mod tests {
                 assert_eq!(p.previous_position, p.position);
                 assert_eq!(p.lifetime, 1.);
             }
-            sim.step(1.1).unwrap();
+            sim.step(1.1, 0.03).unwrap();
             assert!(sim.empty());
         }
     }
@@ -431,12 +444,14 @@ mod tests {
             particles: vec![entry],
         };
         let before = sim.emitter.spec.initialize.clone();
-        let p = sim.snapshot(1.1).unwrap().remove(0);
+        let p = sim.snapshot(1.1, 0.03).unwrap().remove(0);
+        // Four equal 25ms steps move at 30 units/s.
+        assert!((p.previous_position[0] - 12.25).abs() < 1e-4);
         assert_eq!((p.id, p.size, p.color), (7, size, color));
         assert!((p.position[0] - 13.).abs() < 1e-4);
         assert!((p.rotation - 0.2).abs() < 1e-5);
-        assert_eq!(sim.snapshot(1.1).unwrap()[0].position, p.position);
-        assert!(sim.snapshot(1.6).unwrap().is_empty());
+        assert_eq!(sim.snapshot(1.1, 0.02).unwrap()[0].position, p.position);
+        assert!(sim.snapshot(1.6, 0.03).unwrap().is_empty());
         assert_eq!(sim.emitter.spec.initialize, before);
     }
 

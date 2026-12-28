@@ -275,6 +275,7 @@ mod tests {
         for name in [
             "mscorlib",
             "netstandard",
+            "Unity.Scripting",
             "UnityEngine.ScriptingModule",
             "UnityEngine.CoreModule",
             "UnityEngine.TextRenderingModule",
@@ -412,6 +413,36 @@ mod tests {
         if vm.find_method(asm, OWNER, "IsVariableFontFace", 0).is_ok() {
             assert_eq!(invoke!("IsVariableFontFace").as_i32()?, 0);
         }
+        fn verify_map(e: &Engine, vm: &Runtime, array: &Value) -> anyhow::Result<()> {
+            let pairs = vm.array_values(array)?;
+            let expected = face(e)?.glyph_index(65).unwrap();
+            let mut last = None;
+            let mut hit = false;
+            for pair in pairs {
+                let ch = get_field(vm, &pair, "unicode")?.as_i32()?;
+                if let Some(prev) = last {
+                    assert!(prev < ch)
+                }
+                last = Some(ch);
+                if ch == 65 {
+                    assert_eq!(
+                        get_field(vm, &pair, "glyphIndex")?.as_i32()?,
+                        i32::from(expected)
+                    );
+                    hit = true;
+                }
+            }
+            assert!(hit);
+            Ok(())
+        }
+        if vm
+            .find_method(asm, OWNER, "GetFontCharacterMap_Internal", 0)
+            .is_ok()
+        {
+            let array = invoke!("GetFontCharacterMap_Internal");
+            verify_map(&e, &vm, &array)?;
+            eprintln!("TextCore current character map OK");
+        }
         if let Some(ty) =
             e.managed_type_if_loaded(&vm, "UnityEngine.TextCore.LowLevel.FontFaceHandle")?
         {
@@ -431,32 +462,18 @@ mod tests {
             let value = crate::native::math::deref(&vm, &handle)?;
             assert_eq!(invoke!("IsColorFontFace", value).as_i32()?, 0);
             assert_eq!(invoke!("IsVariableFontFace", value).as_i32()?, 0);
+            super::super::single::verify_render(&e, &mut vm, asm, &handle)?;
             let array = invoke!("GetFontCharacterMap_FontFaceHandle_Internal", handle);
-            let pairs = vm.array_values(&array)?;
-            let expected = face(&e)?.glyph_index(65).unwrap();
-            let mut last = None;
-            let mut hit = false;
-            for pair in pairs {
-                let ch = get_field(&vm, &pair, "unicode")?.as_i32()?;
-                if let Some(prev) = last {
-                    assert!(prev < ch)
-                }
-                last = Some(ch);
-                if ch == 65 {
-                    assert_eq!(
-                        get_field(&vm, &pair, "glyphIndex")?.as_i32()?,
-                        i32::from(expected)
-                    );
-                    hit = true;
-                }
-            }
-            assert!(hit);
+            verify_map(&e, &vm, &array)?;
             assert_eq!(
                 invoke!("UnloadFontFace_FontFaceHandle_Internal", handle).as_i32()?,
                 SUCCESS
             );
             assert_eq!(invoke!("IsVariableFontFace", value).as_i32()?, 0);
         }
+        super::super::single::verify(&e, &mut vm, asm)?;
+        super::super::ligature::verify(&e, &mut vm, asm)?;
+        super::super::context::verify(&e, &mut vm, asm)?;
         super::super::asset::verify(&e, &mut vm, font_assets, &info, &path)?;
         let unknown = Value::Object(vm.string("missing-style-42")?);
         assert_eq!(
@@ -609,26 +626,36 @@ pub(super) fn install_face_queries(
             },
         );
     }
-    if let Some(arrays) = arrays.cloned() {
-        crate::native::bind::register(
-            vm,
-            e,
-            OWNER,
-            "GetFontCharacterMap_FontFaceHandle_Internal_Injected",
-            2,
-            true,
-            Arc::new(move |e, vm, a| {
-                let id = get_field(vm, &a[0], "fontInstanceID")?.as_i64()?;
-                let face = state(e)?.open.get(&id).cloned();
-                let mut words = Vec::new();
-                if let Some(face) = face {
-                    for (glyph, code) in face.character_map() {
-                        words.extend([i32::from(glyph), code as i32]);
+    if let Some(arrays) = arrays {
+        for (name, handle) in [
+            ("GetFontCharacterMap_FontFaceHandle_Internal_Injected", true),
+            ("GetFontCharacterMap_Internal_Injected", false),
+        ] {
+            let arrays = arrays.clone();
+            crate::native::bind::register(
+                vm,
+                e,
+                OWNER,
+                name,
+                1 + usize::from(handle),
+                true,
+                Arc::new(move |e, vm, a| {
+                    let face = if handle {
+                        let id = get_field(vm, &a[0], "fontInstanceID")?.as_i64()?;
+                        state(e)?.open.get(&id).cloned()
+                    } else {
+                        state(e)?.face.clone()
+                    };
+                    let mut words = Vec::new();
+                    if let Some(face) = face {
+                        for (glyph, code) in face.character_map() {
+                            words.extend([i32::from(glyph), code as i32]);
+                        }
                     }
-                }
-                arrays.write_words(vm, &a[1], 2, &words)?;
-                Ok(None)
-            }),
-        );
+                    arrays.write_words(vm, &a[usize::from(handle)], 2, &words)?;
+                    Ok(None)
+                }),
+            );
+        }
     }
 }

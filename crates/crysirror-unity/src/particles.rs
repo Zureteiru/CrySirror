@@ -536,7 +536,14 @@ fn convert_system(ps:&Fields, renderer:Option<&Fields>, world:Mat4, material:Opt
         } else { None };
         update.push(Module::ScaleBirthSizeOverLife { x: x.into(), y });
     }
-    for (k, what) in [("CollisionModule", "collision"), ("TrailModule", "trails"), ("LightsModule", "particle lights"), ("SizeBySpeedModule", "size by speed"), ("ColorBySpeedModule", "colour by speed"), ("RotationBySpeedModule", "rotation by speed"), ("ExternalForcesModule", "external forces"), ("LifetimeByEmitterSpeedModule", "lifetime by emitter speed")] {
+    if let Some(c) = module("CollisionModule") {
+        if c.int("type") == Some(1) && c.int("collisionMode") == Some(1) {
+            notes.push("2D particle collisions not converted".into());
+        } else if c.float("colliderForce").unwrap_or(0.) != 0. {
+            notes.push("particle reaction forces on rigidbodies not converted".into());
+        }
+    }
+    for (k, what) in [("TrailModule", "trails"), ("LightsModule", "particle lights"), ("SizeBySpeedModule", "size by speed"), ("ColorBySpeedModule", "colour by speed"), ("RotationBySpeedModule", "rotation by speed"), ("ExternalForcesModule", "external forces"), ("LifetimeByEmitterSpeedModule", "lifetime by emitter speed")] {
         if module(k).is_some() {
             notes.push(format!("{what} not converted"));
         }

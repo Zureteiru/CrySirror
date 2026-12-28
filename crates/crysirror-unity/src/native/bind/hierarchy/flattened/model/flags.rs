@@ -207,7 +207,15 @@ pub(super) fn exercise(
     let flags = if old { "AllFlags" } else { "Flags" };
     let count = format!("Has{flags}Count_Injected");
     assert_eq!(run(vm, &count, &[mask.clone()])?, Some(Value::I32(2)));
-    assert_eq!(run(vm, &count, &[Value::I32(3)])?, Some(Value::I32(1)));
+    // Linux 2023.2 HasFlagsCount (0x11aeb84) counts (bits & mask) != 0.
+    // The first node has 3, the second only 2. Later all-bit calls count one.
+    let either = vm
+        .find_method(asm, MODEL, "Internal_Create_Injected", 2)
+        .is_ok();
+    assert_eq!(
+        run(vm, &count, &[Value::I32(3)])?,
+        Some(Value::I32(if either { 2 } else { 1 }))
+    );
     length(vm, 1)?;
     vm.fill_guest_memory(data, 0x55, 32)?;
     assert_eq!(

@@ -64,7 +64,7 @@ fn vec2(f: &Fields, name: &str, default: Vec2) -> Vec2 {
 }
 
 /// The managed script class of a MonoBehaviour's `m_Script`.
-fn script_type(
+pub(super) fn script_type(
     engine: &Engine,
     vm: &mut Runtime,
     file: usize,
@@ -244,6 +244,10 @@ fn load_one(engine: &Engine, vm: &mut Runtime, src: Source) -> R<Option<i32>> {
             None if script_payload.is_some() => return Err(host("Unity legacy scalar script type unresolved")),
             None => return Ok(None),
         }
+    } else if class == classes::RAY_TRACING_SHADER
+        && let Some(t) = engine.managed_type_if_loaded(vm, "UnityEngine.Rendering.RayTracingShader")?
+    {
+        t
     } else {
         let Some(managed) = classes::managed(class) else {
             engine.warn(format!("Unity class {class} has no scripting type"));

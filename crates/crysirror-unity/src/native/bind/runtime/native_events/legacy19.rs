@@ -766,7 +766,10 @@ fn installed_kks_native_event_buffer_2019() -> anyhow::Result<()> {
     vm.invoke_static(module, TY, "Update", &[Value::I32(1)])?;
     assert_eq!(get(&mut vm, "Result")?, 112);
     assert_eq!(get(&mut vm, "Layout")?, 1);
-    assert_eq!(get(&mut vm, "FieldRef")?, 3);
+    // Two queued events plus the initial keyboard and mouse states.
+    assert_eq!(get(&mut vm, "Pending")?, 4);
+    assert_eq!(get(&mut vm, "Bytes")?, 142);
+    assert_eq!(get(&mut vm, "FieldRef")?, 5);
     let short = vm.allocate_domain_storage(19, 8)?;
     assert!(
         call(
@@ -802,7 +805,7 @@ fn installed_kks_native_event_buffer_2019() -> anyhow::Result<()> {
     );
     assert_eq!(
         i32::from_le_bytes(vm.read_native(addr + id, 4)?.try_into().unwrap()),
-        second_id + 1
+        second_id + 3, // keyboard, mouse, then the nested enqueue
     );
     enqueue(&mut vm, addr)?;
     phase(&e, &mut vm, 1)?;

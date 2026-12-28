@@ -21,6 +21,16 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def loop_report(line):
+    match = re.fullmatch(
+        rb"guest loop joins: (\d+) submitted entries, (\d+) dispatch hits, (\d+) workers, "
+        rb"(\d+) pending, (\d+) published groups, (\d+) stale", line.strip())
+    if not match:
+        raise ValueError("unexpected guest JIT report")
+    return dict(zip(("entries", "dispatch_hits", "workers", "pending", "published", "stale"),
+                    map(int, match.groups())))
+
+
 def run(args, root, ordinal, mode, player, role):
     path = root / f"{ordinal}-{mode}"
     path.mkdir()
@@ -29,10 +39,21 @@ def run(args, root, ordinal, mode, player, role):
     cmd = [str(player.resolve()), "play", str(args.game.resolve()), "--headless",
            "--no-audio", "--data-dir", str(path / "state"), "--frames", str(args.frames),
            "--capture", str(capture)]
-    env = dict(os.environ, CRYSIRROR_IL2CPP_GUEST="1", CRYSIRROR_GUEST_CACHE_REPORT="1",
+    env = dict(os.environ, CRYSIRROR_GUEST_CACHE_REPORT="1",
                CRYSIRROR_GUEST_CACHE="0" if mode == "off" else str(root / f"cache-{role}"),
                CRYSIRROR_UNITY_DRAW_REPORT=str(path / "draw.txt"),
                CRYSIRROR_HEADLESS_FRAME_CSV=str(timeline))
+    if args.input_track:
+        cmd.extend(["--input-track", str(args.input_track.resolve())])
+    joins = cpus = None
+    if args.compare_cpus or args.compare_workers:
+        env["CRYSIRROR_GUEST_MEMORY_REPORT"] = "1"
+    if args.compare_cpus:
+        env.pop("CRYSIRROR_GUEST_CPUS", None)
+        if role == "baseline":
+            env["CRYSIRROR_GUEST_CPUS"] = "1"
+    if args.compare_workers:
+        env["CRYSIRROR_GUEST_JIT_WORKERS"] = "0" if role == "baseline" else str(args.compare_workers)
     start = time.monotonic()
     with (path / "run.log").open("wb") as log, subprocess.Popen(
             cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
@@ -42,6 +63,15 @@ def run(args, root, ordinal, mode, player, role):
             log.write(line)
             if line.startswith(b"unity il2cpp-guest: connected"):
                 connected = time.monotonic() - start
+            if args.compare_cpus and line.startswith(b"guest vCPU:"):
+                text = line.decode()
+                counts = re.match(r"guest vCPU: (\d+) configured, (\d+) threads,", text)
+                if not counts:
+                    raise ValueError("unexpected guest CPU report")
+                cpus = dict(configured=int(counts[1]), threads=int(counts[2]))
+                cpus.update({k: int(v) for k, v in re.findall(r"(\w+): (\d+)", text)})
+            if (args.compare_cpus or args.compare_workers) and line.startswith(b"guest loop joins:"):
+                joins = loop_report(line)
             if line.startswith(b"guest stencils:"):
                 cache = dict(re.findall(r"(\w+)=(\w+)", line.decode()))
         # Per-process peak. RUSAGE_CHILDREN would carry the previous peak forward.
@@ -50,6 +80,17 @@ def run(args, root, ordinal, mode, player, role):
     elapsed = time.monotonic() - start
     if child.returncode or connected is None:
         raise RuntimeError(f"guest startup failed, see {path / 'run.log'}")
+    if args.compare_cpus:
+        if not cpus or "committed" not in cpus or "peak_concurrent" not in cpus:
+            raise RuntimeError(f"no scheduling evidence in {path}")
+        if role == "baseline" and (cpus["configured"] != 1 or cpus["committed"]):
+            raise RuntimeError(f"baseline must use a single guest CPU in {path}")
+    if args.compare_workers:
+        expected = int(env["CRYSIRROR_GUEST_JIT_WORKERS"])
+        if not joins or not joins["entries"] or joins["workers"] != expected:
+            raise RuntimeError(f"requested JIT path did not run in {path}")
+        if expected and not joins["published"]:
+            raise RuntimeError(f"no background compilation published in {path}")
     if (cache is not None) != (mode != "off"):
         raise RuntimeError(f"unexpected cache state in {path}")
     if cache:
@@ -69,14 +110,20 @@ def run(args, root, ordinal, mode, player, role):
                 cpu_user_seconds=usage.ru_utime, cpu_system_seconds=usage.ru_stime,
                 median_ms=statistics.median(frames), p95_ms=frames[math.ceil(.95 * len(frames)) - 1],
                 p99_ms=frames[math.ceil(.99 * len(frames)) - 1], peak_rss_bytes=peak,
-                png=digest(capture), cache=cache)
+                png=digest(capture), cache=cache, joins=joins, cpus=cpus)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("player", type=Path)
     parser.add_argument("game", type=Path)
-    parser.add_argument("--baseline", type=Path,
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-cpus", action="store_true",
+                            help="compare one guest CPU with automatic capacity, keeping JIT settings fixed")
+    comparison.add_argument("--compare-workers", type=int,
+                            help="compare synchronous joins with background codegen using one binary")
+    parser.add_argument("--input-track", type=Path, help="replay the same input for each launch")
+    comparison.add_argument("--baseline", type=Path,
                         help="prime each binary separately, then measure warm baseline, new, new, baseline")
     parser.add_argument("--output", default=Path("target"), type=Path)
     parser.add_argument("--frames", type=int, default=8)
@@ -91,10 +138,12 @@ def main():
     print(root, flush=True)
     players = {"new": args.player}
     schedule = [("new", mode) for mode in ("off", "cold", "hot", "hot", "off")]
-    if args.baseline:
+    if args.compare_workers is not None and args.compare_workers < 1:
+        parser.error("--compare-workers requires a positive worker count")
+    if args.baseline or args.compare_workers or args.compare_cpus:
         # Avoid sharing compiled output across binaries. Balance drift in machine
         # temperature by placing the baseline on both sides of the candidate.
-        players["baseline"] = args.baseline
+        players["baseline"] = args.baseline or args.player
         schedule = [("baseline", "cold"), ("new", "cold"),
                     ("baseline", "hot"), ("new", "hot"), ("new", "hot"), ("baseline", "hot")]
     hashes = {role: digest(player) for role, player in players.items()}
@@ -108,6 +157,8 @@ def main():
         rows.append(row)
         (root / "metrics.json").write_text(json.dumps(dict(
             binary=hashes["new"], binaries=hashes, runs=rows), indent=2))
+    if args.compare_cpus and not any(row["cpus"]["overlaps"] for row in rows):
+        print("No overlapping guest work recorded in this scene.", file=sys.stderr)
     if len({row["png"] for row in rows}) != 1:
         raise RuntimeError("last frames differ, review the images before comparing performance")
 

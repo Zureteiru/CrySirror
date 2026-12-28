@@ -9,8 +9,10 @@ use super::*;
 enum Slot {
     Plain(TypeHandle, usize),
     Reference(TypeHandle),
+    Managed(u64),
     EngineArray(TypeHandle, u64),
     ValueArray(TypeHandle, u64, usize),
+    Embedded(Box<Record>),
     RecordArray(Box<Record>, u64),
     Wrapper(TypeHandle, String, u64),
 }
@@ -54,6 +56,19 @@ impl Record {
     ) -> Option<Shape> {
         let raw = name.strip_suffix('&')?;
         let out = match (owner, method, raw) {
+            // DisplayModule's out parameters contain a Mesh (occlusionMesh)
+            // or RenderTexture (srcTex). Their old bytes are not input, even
+            // when the provider fails and no record is published.
+            (
+                "UnityEngine.XR.XRDisplaySubsystem/XRRenderPass",
+                "GetRenderParameter_Injected",
+                "UnityEngine.XR.XRDisplaySubsystem/XRRenderParameter",
+            )
+            | (
+                "UnityEngine.XR.XRDisplaySubsystem/XRMirrorViewBlitDesc",
+                "GetBlitParameter_Injected",
+                "UnityEngine.XR.XRDisplaySubsystem/XRBlitParams",
+            ) => true,
             (
                 "UnityEngine.Avatar",
                 "get_humanDescription_Injected",
@@ -101,7 +116,24 @@ impl Record {
                 "UnityEngine.ParticleSystem/MinMaxCurve"
                 | "UnityEngine.ParticleSystem/MinMaxGradient",
             ) if op.starts_with("set_") => false,
+            // These getters write the entire managed curve. Never interpret
+            // the incoming output bytes as references to live guest objects.
             (
+                "UnityEngine.ParticleSystem/MainModule",
+                "get_startSize_Injected",
+                "UnityEngine.ParticleSystem/MinMaxCurve",
+            )
+            | (
+                "UnityEngine.ParticleSystem/TextureSheetAnimationModule",
+                "get_frameOverTime_Injected",
+                "UnityEngine.ParticleSystem/MinMaxCurve",
+            )
+            | (
+                "UnityEngine.ParticleSystem/VelocityOverLifetimeModule",
+                "get_x_Injected" | "get_y_Injected" | "get_z_Injected",
+                "UnityEngine.ParticleSystem/MinMaxCurve",
+            )
+            | (
                 "UnityEngine.ParticleSystem/MainModule",
                 "get_startColor_Injected",
                 "UnityEngine.ParticleSystem/MinMaxGradient",
@@ -181,22 +213,29 @@ impl Record {
                         return None;
                     }
                 } else if field_ty == vm.builtin("System.String")
+                    || vm.type_name(&field_ty).ok()? == "System.Type"
                     || vm
                         .type_assignable(&field_ty, &find(vm, "UnityEngine.Object")?)
                         .ok()?
                 {
                     Slot::Reference(field_ty)
-                } else {
-                    let ptr = native_ptr_field(vm, &field_ty)?;
+                } else if let Some(ptr) = native_ptr_field(vm, &field_ty) {
                     let wrapper = map.class_for_type(vm, g, m, &field_ty).ok()??;
                     let off = g.field_offset_opt(m, wrapper, &ptr).ok()??;
                     if off < header as u64 {
                         return None;
                     }
                     Slot::Wrapper(field_ty, ptr, off)
+                } else {
+                    // Classes restored by the serializer already have guest
+                    // mirrors. Keep their identity and never fabricate a copy.
+                    let class = map.class_for_type(vm, g, m, &field_ty).ok()??;
+                    if g.class_is_valuetype(m, class).ok()? {
+                        return None;
+                    }
+                    Slot::Managed(class)
                 }
-            } else {
-                let width = vm.unmanaged_size(&field_ty).ok()??;
+            } else if let Some(width) = vm.unmanaged_size(&field_ty).ok()? {
                 if map
                     .type_to_class
                     .get(&field_ty)
@@ -206,9 +245,16 @@ impl Record {
                     return None;
                 }
                 Slot::Plain(field_ty, width)
+            } else {
+                // Nested value fields live inline, including their GC slots.
+                // The enclosing object or array remains the barrier owner.
+                let inner = Self::nested(vm, g, m, map, &field_ty, parents)?;
+                has_refs = true;
+                Slot::Embedded(Box::new(inner))
             };
             let end = offset.checked_add(match &value {
                 Slot::Plain(_, w) => *w,
+                Slot::Embedded(inner) => inner.size,
                 _ => 8,
             })?;
             if end > size || occupied.iter().any(|&(a, b)| a < end && offset < b) {
@@ -241,6 +287,7 @@ impl Record {
                 Slot::Plain(ty, size) => {
                     clr(vm.native_value_from_image(ty, &m.read(address, *size)?))?
                 }
+                Slot::Embedded(record) => record.read(b, m, vm, address)?,
                 Slot::RecordArray(record, class) => {
                     let array = m.r64(address)?;
                     if array == 0 {
@@ -292,6 +339,18 @@ impl Record {
                             items.push(b.guest_object_to_clr(m, vm, ptr, ty)?);
                         }
                         Value::Object(clr(vm.new_array(ty.clone(), items))?)
+                    }
+                }
+                Slot::Managed(class) => {
+                    let raw = m.r64(address)?;
+                    if raw == 0 {
+                        Value::Null
+                    } else {
+                        let actual = b.guest.class_of(m, raw)?;
+                        if actual != *class && !b.guest.class_is_assignable_from(m, *class, actual)? {
+                            return Err(Stop::Error("invalid record reference type".into()));
+                        }
+                        b.managed_reference(m, vm, raw)?
                     }
                 }
                 Slot::Reference(ty) => {
@@ -347,6 +406,7 @@ impl Record {
                     }
                     m.write(address, &bytes)?;
                 }
+                Slot::Embedded(record) => record.write(b, m, vm, owner, address, v)?,
                 Slot::RecordArray(record, _) => {
                     let array = if v.is_null() {
                         0
@@ -362,6 +422,21 @@ impl Record {
                         b.clr_array_to_guest(m, vm, v, element)?
                     };
                     b.guest.set_reference(m, owner, address, array)?;
+                }
+                Slot::Managed(class) => {
+                    let raw = if v.is_null() {
+                        0
+                    } else {
+                        let handle = b.managed.borrow().handle(clr(v.as_object())?)
+                            .ok_or_else(|| Stop::Error("record reference has no guest mirror".into()))?;
+                        let raw = b.guest.target(m, handle)?;
+                        let actual = b.guest.class_of(m, raw)?;
+                        if actual != *class && !b.guest.class_is_assignable_from(m, *class, actual)? {
+                            return Err(Stop::Error("wrong record mirror type".into()));
+                        }
+                        raw
+                    };
+                    b.guest.set_reference(m, owner, address, raw)?;
                 }
                 Slot::Reference(_) | Slot::Wrapper(..) => {
                     let object = b.clr_object_to_guest(m, vm, v)?;
@@ -495,6 +570,34 @@ impl GuestBridge {
 
 #[cfg(test)]
 impl GuestBridge {
+    pub(in crate::player_il2cpp) fn verify_embedded_keyword(&self, vm: &mut Runtime) -> Res<()> {
+        let mut m = self.machine.borrow_mut();
+        let ty = find(vm, "UnityEngine.KeywordPair").unwrap();
+        let layout = Record::inspect(vm, &self.guest, &mut m, &self.metadata, &ty).unwrap();
+        let ptr = m.alloc(96)?;
+        m.write(ptr, &[0; 96])?;
+        m.w32(ptr, 16)?;
+        let name = self.guest.new_string(&mut m, "sample")?;
+        m.w64(ptr + 8, name)?;
+        m.w32(ptr + 16, 0xABC)?;
+        m.w32(ptr + 24, 59)?;
+        let src = layout.read(self, &mut m, vm, ptr)?;
+        m.w32(ptr + 52, 0x55)?;
+        assert!(self.restore_record(&mut m, vm, ptr, ptr + 48, &ty, &src)?);
+        assert_eq!(m.r32(ptr + 48)?, 16);
+        assert_eq!(m.r32(ptr + 52)?, 0x55); // adjacent padding is not a field
+        let out = m.r64(ptr + 56)?;
+        assert_eq!(self.guest.string(&mut m, out)?, "sample");
+        assert_eq!(m.r32(ptr + 64)?, 0xABC);
+        assert_eq!(m.r32(ptr + 72)?, 59);
+        let blank = clr(vm.default_value(&ty))?;
+        layout.write(self, &mut m, vm, ptr, ptr + 48, &blank)?;
+        assert_eq!(m.r64(ptr + 56)?, 0);
+        assert_eq!(m.r32(ptr + 64)?, 0);
+        m.dealloc(ptr);
+        Ok(())
+    }
+
     pub(in crate::player_il2cpp) fn verify_font_output(&self, vm: &mut Runtime) {
         let mut m = self.machine.borrow_mut();
         let Some(Shape::RecordOut(layout)) = Record::parameter(
@@ -730,3 +833,47 @@ fn original_guest_window_move() -> Res<()> {
     Ok(())
 }
 
+
+#[test]
+#[ignore = "requires Win64 IL2CPP HDRP RenderPipelineSettings metadata"]
+fn original_guest_pipeline_records() -> Res<()> {
+    let (mut vm, b, _) = crate::player_il2cpp::installed::boot()?;
+    let _guard = ActiveGuard::enter(&b);
+    let mut m = b.machine.borrow_mut();
+    let ty = find(&vm, "UnityEngine.Rendering.HighDefinition.RenderPipelineSettings").unwrap();
+    let g = &b.guest;
+    let class = b.metadata.class_for_type(&vm, g, &mut m, &ty)?.unwrap();
+    let (size, _) = g.class_value_size(&mut m, class)?;
+    let layout = Record::inspect(&mut vm, g, &mut m, &b.metadata, &ty);
+    let layout = layout.expect("embedded HDRP records");
+    assert_eq!(layout.size, size as usize);
+    assert!(layout.fields.iter().any(|(_, _, s)| matches!(s, Slot::Embedded(_))));
+    let asset = g.class(&mut m, "UnityEngine.Rendering.HighDefinition", "HDRenderPipelineAsset")?.unwrap();
+    let owner = g.new_object(&mut m, asset)?;
+    let held = g.retain(&mut m, owner)?;
+    let at = owner + g.field_offset(&mut m, asset, "m_RenderPipelineSettings")?;
+    let value = clr(vm.default_value(&ty))?;
+    layout.write(&b, &mut m, &mut vm, owner, at, &value)?;
+    assert_eq!(layout.read(&b, &mut m, &mut vm, at)?, value);
+
+    // Use the native field offsets for this input. A null-only test cannot
+    // detect a missed reference, wrong offset or loss of guest identity.
+    let (_, outer_offset, Slot::Embedded(light)) = layout.fields.iter().find(|(f, _, _)|
+        vm.assembly(f.assembly).unwrap().field(f.token).unwrap().name == "lightSettings"
+    ).expect("embedded light settings") else { panic!("inline light settings") };
+    let (_, offset, Slot::Managed(child_class)) = light.fields.iter().find(|(_,_,s)|
+        matches!(s, Slot::Managed(_))
+    ).expect("scalable light property") else { unreachable!() };
+    let header = g.object_header_size(&mut m)?;
+    assert_eq!(*outer_offset as u64, g.field_offset(&mut m, class, "lightSettings")? - header);
+    let slot = at + *outer_offset as u64 + *offset as u64;
+    let child = g.new_object(&mut m, *child_class)?;
+    g.set_reference(&mut m, owner, slot, child)?;
+    let restored = layout.read(&b, &mut m, &mut vm, at)?;
+    layout.write(&b, &mut m, &mut vm, owner, at, &value)?;
+    assert_eq!(m.r64(slot)?, 0);
+    assert!(b.restore_record(&mut m, &mut vm, owner, at, &ty, &restored)?);
+    assert_eq!(m.r64(slot)?, child);
+    g.release(&mut m, held)?;
+    Ok(())
+}

@@ -8,6 +8,15 @@ use std::{
     sync::MutexGuard,
 };
 
+pub(crate) fn destroy_state(e: &Engine, ptr: isize) -> R<()> {
+    let ev = with_state(e, ptr, |s| s.event)?;
+    e.native_drop(ev);
+    e.native_drop(ptr);
+    Ok(())
+}
+
+pub(super) mod population;
+mod batches;
 const CUSTOM: i64 = 0x10000004;
 const CLASS: i32 = 2083052967;
 
@@ -16,8 +25,11 @@ pub(crate) struct Manager {
     fixed: Option<f32>,
     max: Option<f32>,
     path: String,
+    batches: batches::Batches,
+    ray: population::standalone::RayState,
     instances: HashMap<i32, Instance>,
     active: HashSet<i32>,
+    pub(super) buffers: camera::Buffers,
 }
 impl Manager {
     pub(crate) fn load(files: &Files, file: usize) -> anyhow::Result<Self> {
@@ -34,6 +46,12 @@ impl Manager {
             };
             if files.tree(src).is_some() {
                 let f = files.decode(src)?;
+                if let Some(n) = f.int("m_BatchEmptyLifetime") {
+                    result.batches.lifetime = n as u32;
+                }
+                if let Some(n) = f.int("m_MaxCapacity") {
+                    result.batches.max_capacity = n as u32;
+                }
                 result.fixed = f.float("m_FixedTimeStep").map(|v| v as f32);
                 result.max = f.float("m_MaxDeltaTime").map(|v| v as f32);
                 result.path = f
@@ -46,7 +64,7 @@ impl Manager {
     }
 }
 
-fn manager(e: &Engine) -> R<MutexGuard<'_, Manager>> {
+pub(super) fn manager(e: &Engine) -> R<MutexGuard<'_, Manager>> {
     e.vfx.lock().map_err(|_| host("VFX manager lock"))
 }
 #[derive(Clone, Debug, Default)]
@@ -80,6 +98,8 @@ struct Instance {
     asset: i32,
     started: bool,
     elapsed: f64,
+    counts: HashMap<usize, u32>,
+    padding: HashMap<usize, [f32; 3]>,
     lanes: BTreeMap<usize, Lane>,
     queue: VecDeque<(String, Option<Attributes>)>,
 }
@@ -106,9 +126,7 @@ fn state_methods(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, owner!(e, "VFXSpawnerState"), &["Internal_Destroy"], 1, true, |e, _, a| {
         let ptr = a[0].as_native_int()?;
-        let ev = with_state(e, ptr, |s| s.event)?;
-        e.native_drop(ev);
-        e.native_drop(ptr);
+        destroy_state(e, ptr)?;
         Ok(None)
     });
     macro_rules! field {
@@ -208,6 +226,16 @@ fn expression(e: &Engine, vm: &mut Runtime, a: &[Value], field: &str) -> R<(Fiel
             .ok_or_else(|| host(format!("unknown VFX task input {key}")))?;
         (ctx.asset, ctx.component, index)
     };
+    expression_at(e, vm, asset, component, index, field)
+}
+fn expression_at(
+    e: &Engine,
+    vm: &mut Runtime,
+    asset: i32,
+    component: i32,
+    index: i64,
+    field: &str,
+) -> R<(Field, Option<usize>)> {
     let (name, constant) = props::with_fields(e, asset, |f, file| {
         let info = f.fields("m_Infos")?;
         let name = records(info, "m_ExposedExpressions")
@@ -298,14 +326,18 @@ fn expression_methods(vm: &mut Runtime, e: &Shared) {
     }
 }
 
-struct Task {
-    processor: crate::PPtr,
-    inputs: HashMap<i32, i64>,
+enum Task {
+    Rate(i64),
+    Callback {
+        processor: crate::PPtr,
+        inputs: HashMap<i32, i64>,
+    },
 }
 struct Graph {
     file: Option<usize>,
     initial: String,
     events: HashMap<String, (Vec<usize>, Vec<usize>)>,
+    particles: Vec<population::Particle>,
     systems: Vec<Vec<Task>>,
 }
 fn indices(f: &Fields, name: &str) -> R<Vec<usize>> {
@@ -349,11 +381,22 @@ fn graph(e: &Engine, asset: i32) -> R<Graph> {
             f.array("m_Systems").unwrap_or_default().to_vec(),
         ))
     })??;
+    let mut particles = population::compile(&systems)?;
+    // VFXManager.maxCapacity applies per particle system at graph setup,
+    // independently of how many VisualEffect instances share a batch.
+    if e.since(2023, 2) {
+        let max = manager(e)?.batches.max_capacity;
+        particles.retain(|p| p.capacity <= max);
+    }
     let mut compiled = vec![];
     for system in systems {
         let Field::Struct(sys) = system else {
             return Err(host("VFX system layout"));
         };
+        if sys.int("type") == Some(1) {
+            compiled.push(vec![]);
+            continue;
+        }
         if sys.int("type") != Some(0) {
             return Err(host(format!(
                 "unsupported VFX system type {:?}",
@@ -362,6 +405,12 @@ fn graph(e: &Engine, asset: i32) -> R<Graph> {
         }
         let mut tasks = vec![];
         for task in records(&sys, "tasks") {
+            if task.int("type") == Some(0x10000000) {
+                let index = population::binding(task, "values", "Rate")
+                    .ok_or_else(|| host("missing VFX Rate expression"))?;
+                tasks.push(Task::Rate(index));
+                continue;
+            }
             if task.int("type") != Some(CUSTOM) {
                 return Err(host(format!(
                     "unsupported VFX spawner task {:?}",
@@ -383,19 +432,24 @@ fn graph(e: &Engine, asset: i32) -> R<Graph> {
                     .ok_or_else(|| host("missing task expression index"))?;
                 inputs.insert(key, index);
             }
-            tasks.push(Task { processor, inputs });
+            tasks.push(Task::Callback { processor, inputs });
         }
         compiled.push(tasks);
     }
     for (play, stop) in events.values() {
-        if play.iter().chain(stop).any(|&k| k >= compiled.len()) {
-            return Err(host("VFX event system index out of range"));
+        if play
+            .iter()
+            .chain(stop)
+            .any(|&k| k >= compiled.len() || particles.iter().any(|p| p.index == k))
+        {
+            return Err(host("invalid VFX event spawner index"));
         }
     }
     Ok(Graph {
         file,
         initial,
         events,
+        particles,
         systems: compiled,
     })
 }
@@ -429,11 +483,27 @@ fn dispatch(
     lane: &mut Lane,
     method: &str,
 ) -> R<()> {
-    let base = e.managed_type(vm, owner!(e, "VFXSpawnerCallbacks"))?;
-    let entry = vm.find_method(base.assembly, owner!(e, "VFXSpawnerCallbacks"), method, 3)?;
-    let component = e.world()?.wrapper(id)?;
     for task in &g.systems[system] {
-        let receiver = props::resolve_pointer(e, vm, g.file, Some(task.processor))?;
+        let (processor, inputs) = match task {
+            Task::Rate(index) => {
+                if method == "OnUpdate" && lane.state.phase == 2 {
+                    let asset = lane
+                        .event
+                        .asset
+                        .ok_or_else(|| host("missing VFX task asset"))?;
+                    let (rate, _) = expression_at(e, vm, asset, id, *index, "m_Float")?;
+                    let rate =
+                        props::num(Some(&rate)).ok_or_else(|| host("invalid VFX Rate"))? as f32;
+                    lane.state.spawn += rate * lane.state.delta;
+                }
+                continue;
+            }
+            Task::Callback { processor, inputs } => (*processor, inputs),
+        };
+        let base = e.managed_type(vm, owner!(e, "VFXSpawnerCallbacks"))?;
+        let entry = vm.find_method(base.assembly, owner!(e, "VFXSpawnerCallbacks"), method, 3)?;
+        let component = e.world()?.wrapper(id)?;
+        let receiver = props::resolve_pointer(e, vm, g.file, Some(processor))?;
         if receiver.is_null() {
             return Err(host("unresolved VFX callback processor"));
         }
@@ -450,7 +520,7 @@ fn dispatch(
                 .asset
                 .ok_or_else(|| host("missing VFX task asset"))?,
             component: id,
-            bindings: task.inputs.clone(),
+            bindings: inputs.clone(),
         };
         let expr = scope.push(NativeValue::Expressions(ctx))?;
         let args = [
@@ -481,7 +551,7 @@ impl State {
     fn advance(&mut self, dt: f32) -> R<bool> {
         self.delta = dt;
         self.total += dt;
-        self.spawn = 0.;
+        self.spawn = self.spawn.fract();
         self.phase_time += f64::from(dt);
         if self.loop_count == 0 {
             self.phase = 0;
@@ -595,6 +665,15 @@ fn step(
         dispatch(e, vm, id, g, sys, lane, "OnUpdate")?;
         lane.state.new_loop = false;
     }
+    for p in &g.particles {
+        p.sample_padding(e, vm, id, instance)?;
+        let n = instance.counts.entry(p.index).or_default();
+        for source in &p.sources {
+            if let Some(lane) = instance.lanes.get(source) {
+                *n = n.saturating_add(lane.state.spawn as u32).min(p.capacity);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -697,8 +776,13 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
         }
         (all, enabled)
     };
+    if experimental(&e.unity_version) {
+        camera::prepare(e, vm, &enabled)?;
+    }
+    batches::sync(e, vm, &all, None, true)?;
     let max = {
         let mut m = manager(e)?;
+        m.ray.tick();
         m.instances.retain(|id, _| all.contains(id));
         m.max.unwrap_or(f32::INFINITY)
     };
@@ -745,6 +829,7 @@ fn enqueue(e: &Engine, vm: &mut Runtime, component: &Value, name: String, attrib
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    batches::install(vm, e);
     state_methods(vm, e);
     expression_methods(vm, e);
     props::table(

@@ -7,7 +7,7 @@ const HEADER: &str = "Unity.Hierarchy.HierarchyNodeChildrenAlloc";
 
 // Sampled 6000.0–2 read Reserved[0] at 20. Later modules use ControlBit
 // at 16 and store the number of holes at 20. Read the original declaration.
-pub(super) fn flag_offset(vm: &mut Runtime, asm: usize) -> Option<usize> {
+pub(super) fn flag_offset(vm: &mut Runtime, asm: usize, split_owner: bool) -> Option<usize> {
     let ty = vm.find_type(asm, HEADER).ok()?;
     for field in vm.instance_fields(&ty).ok()? {
         let name = vm
@@ -19,6 +19,8 @@ pub(super) fn flag_offset(vm: &mut Runtime, asm: usize) -> Option<usize> {
             .as_str();
         let expected = match name {
             "ControlBit" => 16,
+            // 2023.2 reads Reserved[0] immediately after Capacity.
+            "Reserved" if split_owner => 16,
             "Reserved" => 20,
             _ => continue,
         };
@@ -32,6 +34,37 @@ pub(super) fn flag_offset(vm: &mut Runtime, asm: usize) -> Option<usize> {
 }
 
 impl Node {
+    // Linux 6000.7 1ab1530, 1aa6507 and 1a9b090. The compact array
+    // stores four inline keys, then grows by powers of two. Track this
+    // separately from the allocator-dependent capacity of Vec.
+    pub(super) fn capacity(&self) -> usize {
+        self.child_capacity.max(4)
+    }
+    pub(super) fn append_child(&mut self, key: Key) {
+        self.children.push(key);
+        self.note_growth();
+    }
+    pub(super) fn note_growth(&mut self) {
+        self.child_capacity = self.capacity().max(self.children.len().next_power_of_two());
+    }
+    pub(super) fn reserve_children(&mut self, vm: &mut Runtime, cap: usize) -> R<()> {
+        if cap <= self.capacity() {
+            return Ok(());
+        }
+        let rounded = cap.next_power_of_two();
+        if rounded > crate::MAX_OBJECTS {
+            return Err(host("hierarchy child capacity"));
+        }
+        self.children
+            .try_reserve(rounded.saturating_sub(self.children.len()))
+            .map_err(|_| host("hierarchy child capacity"))?;
+        if let Some((_, addr)) = self.child_storage.take() {
+            vm.release_domain_storage(addr)?;
+        }
+        self.child_capacity = rounded;
+        Ok(())
+    }
+
     pub(super) fn children_ptr(&mut self, vm: &mut Runtime, version: i32, flag: usize) -> R<Value> {
         if let Some((rev, addr)) = self.child_storage {
             if rev == version {
@@ -41,15 +74,15 @@ impl Node {
             self.child_storage = None;
         }
         let count = self.children.len();
-        let inline = count <= 4;
-        let mut image = vec![0; 32 + if inline { 0 } else { count * 8 }];
+        let inline = self.capacity() == 4;
+        let mut image = vec![0; 32 + if inline { 0 } else { self.capacity() * 8 }];
         let base = vm.allocate_domain_storage(image.len(), 8)?;
         let keys = if inline {
             &mut image[..]
         } else {
             image[..8].copy_from_slice(&((base + 32) as u64).to_le_bytes());
             image[8..12].copy_from_slice(&(count as i32).to_le_bytes());
-            image[12..16].copy_from_slice(&(count as i32).to_le_bytes());
+            image[12..16].copy_from_slice(&(self.capacity() as i32).to_le_bytes());
             image[flag..flag + 4].copy_from_slice(&i32::MIN.to_le_bytes());
             &mut image[32..]
         };

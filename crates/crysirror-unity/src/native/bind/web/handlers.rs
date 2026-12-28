@@ -11,7 +11,7 @@ fn has_load_option(e: &Engine, vm: &Runtime) -> bool {
         .any(|method| method.name == "set_autoLoadAssetBundle" && method.signature.has_this))
 }
 
-fn make(e: &Engine, h: Handler) -> R<Option<Value>> {
+pub(super) fn make(e: &Engine, h: Handler) -> R<Option<Value>> {
     let mut s = state(e)?;
     let id = s.allocate()?;
     s.handlers.insert(id, h);
@@ -250,6 +250,10 @@ pub(super) fn finish(e: &Engine, vm: &mut Runtime, id: isize, ok: bool) -> R<()>
         let Some(h) = s.handlers.get(&id) else { return Ok(()) };
         let w = match &h.sink {
             Sink::File { path, append, remove_on_abort } => Work::File(path.clone(), *append, *remove_on_abort),
+            Sink::StreamDownload { .. } => {
+                drop(s);
+                return streams::finish(e, vm, id);
+            }
             Sink::Script { object, buffer } => Work::Script(object.object(), buffer.as_ref().map(|b| b.object())),
             _ => return Ok(()),
         };

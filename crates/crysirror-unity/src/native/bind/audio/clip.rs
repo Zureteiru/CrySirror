@@ -12,6 +12,26 @@ pub(crate) struct Resident {
     pub(super) samples: std::sync::Arc<Vec<f32>>,
 }
 
+impl Resident {
+    // A mixer may retain a snapshot. Repeating identical writes must not
+    // allocate a full track. Detach only on a real edit, within the same
+    // budget as AudioClip.Create. Do not mutate a mixer's live samples.
+    pub(super) fn edit_samples(&mut self) -> R<&mut [f32]> {
+        use std::sync::Arc;
+        if Arc::get_mut(&mut self.samples).is_none() {
+            let mut detached = Vec::new();
+            let n = self.samples.len();
+            if n > 2 * crysirror_core::service::MAX_PCM_FRAMES {
+                return Err(host("AudioClip snapshot exceeds PCM budget"));
+            }
+            detached.try_reserve_exact(n).map_err(|_| host("AudioClip snapshot allocation"))?;
+            detached.extend_from_slice(&self.samples);
+            self.samples = Arc::new(detached);
+        }
+        Arc::get_mut(&mut self.samples).map(Vec::as_mut_slice).ok_or_else(|| host("shared AudioClip edit"))
+    }
+}
+
 const CLIP: &str = "UnityEngine.AudioClip";
 
 /// Imported clips decode on demand only in decompressed load mode.
@@ -37,9 +57,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     );
     on(vm, e, CLIP, &["Init_Internal"], 6, false, |e, vm, a| {
         let spatial = bool_arg(&a[5])?;
-        let name = text(vm, &a[1])?;
         let id = e.world()?.id(&a[0])?;
-        create_resident(e, vm, &a[0], name, &[a[2].clone(), a[3].clone(), a[4].clone(), a[6].clone()])?;
+        initialize(e, vm, &a[0], &a[1], &[a[2].clone(), a[3].clone(), a[4].clone(), a[6].clone()])?;
         props::update_fields(e, id, |f| props::set_field(f, "m_3D", managed::Value::Bool(spatial)))?;
         Ok(None)
     });
@@ -86,7 +105,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 let start = offset as usize * pcm.channels as usize;
                 let total = pcm.samples.len();
                 if writing {
-                    let samples = std::sync::Arc::make_mut(&mut pcm.samples);
+                    if bytes.chunks_exact(4).enumerate().all(|(i, b)| {
+                        pcm.samples[(start + i) % total].to_le_bytes() == b
+                    }) {
+                        return Ok(boolean(true));
+                    }
+                    let samples = pcm.edit_samples()?;
                     for (i, b) in bytes.chunks_exact(4).enumerate() {
                         samples[(start + i) % total] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                     }
@@ -152,7 +176,14 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                     .ok_or_else(|| host("AudioClip buffer is too short"))?;
                 let start = offset as usize * channels;
                 if writing {
-                    let samples = std::sync::Arc::make_mut(&mut pcm.samples);
+                    let mut changed = false;
+                    for (i, v) in elements.iter().take(len).enumerate() {
+                        changed |= pcm.samples[(start + i) % pcm.samples.len()].to_bits() != f32_arg(&v)?.to_bits();
+                    }
+                    if !changed {
+                        return Ok(boolean(true));
+                    }
+                    let samples = pcm.edit_samples()?;
                     for (i, v) in elements.iter().take(len).enumerate() {
                         let k = (start + i) % samples.len();
                         samples[k] = f32_arg(&v)?;
@@ -172,8 +203,23 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 fn create(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
-    let name = text(vm, &a[1])?;
-    create_resident(e, vm, &a[0], name, &a[2..])
+    initialize(e, vm, &a[0], &a[1], &a[2..])
+}
+
+fn initialize(e: &Engine, vm: &mut Runtime, clip: &Value, name: &Value, args: &[Value]) -> R<Option<Value>> {
+    // Construct_Internal publishes a wrapper before the managed factory
+    // asks for PCM. A failed constructor must not leave that wrapper rooted.
+    let id = e.world()?.id(clip)?;
+    if !matches!(&e.world()?.obj(id)?.kind, crate::native::world::Kind::Asset(asset) if asset.source.is_none())
+        || e.audio()?.runtime_clips.contains_key(&id)
+    {
+        return Err(host("AudioClip creation requires a new runtime clip"));
+    }
+    let result = text(vm, name).and_then(|name| create_resident(e, vm, clip, name, args));
+    if result.is_err() {
+        crate::native::lifecycle::destroy_now(e, vm, id)?;
+    }
+    result
 }
 
 pub(super) fn create_resident(

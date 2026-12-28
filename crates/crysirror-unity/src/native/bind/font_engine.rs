@@ -32,6 +32,9 @@ use std::sync::Arc;
 
 pub(crate) mod asset;
 mod open_type;
+mod single;
+mod ligature;
+mod context;
 pub(super) mod system;
 
 const OWNER: &str = "UnityEngine.TextCore.LowLevel.FontEngine";
@@ -55,6 +58,9 @@ pub(crate) struct FontEngineState {
     shared_texture: Option<i32>,
     pairs: Vec<(u16, u16, PairAdjustment)>,
     records: open_type::Records,
+    singles: Vec<(u16, [i16; 4])>,
+    ligatures: Vec<crysirror_text::font_face::layout::LigatureAttachment>,
+    contexts: [Vec<crysirror_text::font_face::layout::ContextRule>; 2],
 }
 
 fn state(e: &Engine) -> R<std::sync::MutexGuard<'_, FontEngineState>> {
@@ -332,13 +338,14 @@ fn render_list(e: &Engine, vm: &mut Runtime, glyphs: &Value, count: i32, padding
     Ok(SUCCESS)
 }
 
-fn pair_value(e: &Engine, vm: &mut Runtime, a: u16, b: u16, p: &PairAdjustment) -> R<Value> {
-    let record = |e: &Engine, vm: &mut Runtime, glyph: u16, v: [f32; 4]| -> R<Value> {
+fn adjustment_record(e: &Engine, vm: &mut Runtime, glyph: u16, v: [f32; 4]) -> R<Value> {
         let values = make_struct(e, vm, "UnityEngine.TextCore.LowLevel.GlyphValueRecord", &[("m_XPlacement", Value::F32(v[0])), ("m_YPlacement", Value::F32(v[1])), ("m_XAdvance", Value::F32(v[2])), ("m_YAdvance", Value::F32(v[3]))])?;
         make_struct(e, vm, "UnityEngine.TextCore.LowLevel.GlyphAdjustmentRecord", &[("m_GlyphIndex", Value::I32(i32::from(glyph))), ("m_GlyphValueRecord", values)])
-    };
-    let first = record(e, vm, a, p.first)?;
-    let second = record(e, vm, b, p.second)?;
+}
+
+fn pair_value(e: &Engine, vm: &mut Runtime, a: u16, b: u16, p: &PairAdjustment) -> R<Value> {
+    let first = adjustment_record(e, vm, a, p.first)?;
+    let second = adjustment_record(e, vm, b, p.second)?;
     make_struct(e, vm, "UnityEngine.TextCore.LowLevel.GlyphPairAdjustmentRecord", &[("m_FirstAdjustmentRecord", first), ("m_SecondAdjustmentRecord", second)])
 }
 
@@ -387,6 +394,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&super::mesh:
         });
     }
     open_type::install(vm, e);
+    single::install(vm, e);
+    ligature::install(vm, e);
+    context::install(vm, e);
     asset::install(vm, e);
     system::install_face_queries(vm, e, arrays);
     on(vm, e, OWNER, &["SetFaceSize_Internal"], 1, true, |e, _, a| {
@@ -522,6 +532,27 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&super::mesh:
     });
 
     // ---- Rendering ----
+    // Keep the actual loaded face independent of the current font. In 6000.7
+    // the native call rejects a stale handle before touching the texture.
+    on(vm, e, OWNER, &["RenderGlyphToTexture_FontFaceHandle_Internal_Injected"], 5, true, |e, vm, a| {
+        let id = get_field(vm, &a[0], "fontInstanceID")?.as_i64()?;
+        let Some(f) = state(e)?.open.get(&id).cloned() else {
+            return Ok(Some(Value::I32(single::INVALID_HANDLE)));
+        };
+        let Some(texture) = e.world()?.try_id(&a[4]) else {
+            return Ok(Some(Value::I32(INVALID_SHARED_TEXTURE)));
+        };
+        let (width, height) = super::material::texture_size(e, texture)?;
+        let mode = a[3].as_i32()?;
+        if width < 2 || height < 2 || (mode & 0x10000 != 0
+            && super::material::raw_size(e, texture)? < width as usize * height as usize * 4)
+        {
+            return Ok(Some(Value::I32(INVALID_SHARED_TEXTURE)));
+        }
+        let g = read_glyph(vm, &a[1])?;
+        render_glyph(e, &f, &g, a[2].as_i32()?, mode, &mut to_texture(e, texture))?;
+        Ok(Some(Value::I32(SUCCESS)))
+    });
     on(vm, e, OWNER, &["RenderGlyphToTexture_Internal_Injected"], 4, true, |e, vm, a| {
         let g = read_glyph(vm, &a[0])?;
         let Some(texture) = e.world()?.try_id(&a[3]) else { return Ok(Some(Value::I32(INVALID_FILE))) };

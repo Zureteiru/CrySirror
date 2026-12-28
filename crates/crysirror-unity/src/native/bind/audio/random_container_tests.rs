@@ -7,6 +7,16 @@ use std::{fs, path::PathBuf};
 #[test]
 #[ignore = "requires Unity 6 Linux Mono managed modules"]
 fn original_container_level_follows_pcm_and_transport() -> Result<()> {
+    run_container(false)
+}
+
+#[test]
+#[ignore = "requires original 2023.2 / Unity 6 Linux Mono managed modules"]
+fn original_container_observers() -> Result<()> {
+    run_container(true)
+}
+
+fn run_container(observers: bool) -> Result<()> {
     let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
     let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
     let mut vm = Runtime::with_game_config(Default::default());
@@ -75,10 +85,10 @@ fn original_container_level_follows_pcm_and_transport() -> Result<()> {
     method!(ELEM, ".ctor", element);
     method!(ELEM, "set_audioClip", element, clip);
     method!(ARC, ".ctor", container);
-    let list = Value::Object(vm.new_array(elem, vec![element])?);
+    let list = Value::Object(vm.new_array(elem.clone(), vec![element.clone()])?);
     method!(ARC, "set_elements", container, list);
     method!(AS, "set_resource", source, container);
-    assert_eq!(method!(AS, "get_resource", source), Some(container));
+    assert_eq!(method!(AS, "get_resource", source), Some(container.clone()));
     method!(AS, "Play", source);
     e.clock.lock().unwrap().realtime += 0.03125;
     assert_eq!(
@@ -94,6 +104,68 @@ fn original_container_level_follows_pcm_and_transport() -> Result<()> {
         e.audio()?.voices.get(&id),
         props::component_fields(&e, id)?.0
     );
+    if observers {
+        assert_eq!(method!(ARC, "get_volume", container), Some(Value::F32(0.)));
+        assert_eq!(method!(ARC, "get_pitch", container), Some(Value::F32(0.)));
+        method!(AS, "set_volume", source, Value::F32(0.5));
+        method!(ARC, "set_volume", container, Value::F32(-6.));
+        let level = read(&mut vm)?;
+        assert!((level + 24.0618).abs() < 0.002, "container volume {level}");
+        method!(ELEM, "set_volume", element, Value::F32(-3.));
+        assert_eq!(read(&mut vm)?, level);
+        method!(ARC, "NotifyObservers", container, Value::I32(0));
+        assert!((read(&mut vm)? + 27.0618).abs() < 0.002);
+        assert_eq!(method!(AS, "get_volume", source), Some(Value::F32(0.5)));
+        assert_eq!(
+            method!(AS, "get_timeSamples", source),
+            Some(Value::I32(1500))
+        );
+        method!(ARC, "set_pitch", container, Value::F32(1200.));
+        method!(ARC, "NotifyObservers", container, Value::I32(1));
+        assert_eq!(method!(AS, "get_pitch", source), Some(Value::F32(1.)));
+        assert_eq!(
+            method!(AS, "get_timeSamples", source),
+            Some(Value::I32(1500))
+        );
+        e.clock.lock().unwrap().realtime += 0.015625;
+        assert_eq!(
+            method!(AS, "get_timeSamples", source),
+            Some(Value::I32(3000))
+        );
+        // List changes call Stop(false): unrelated one-shots keep playing.
+        method!(AS, "PlayOneShot", source, clip, Value::F32(0.25));
+        method!(ARC, "NotifyObservers", container, Value::I32(2));
+        assert_eq!(method!(AS, "get_isPlaying", source), Some(Value::I32(1)));
+        assert_eq!(e.audio()?.voices[&id].outstanding_shots, 1);
+        assert_eq!(
+            method!(AS, "get_isContainerPlaying", source),
+            Some(Value::I32(0))
+        );
+        assert_eq!(method!(AS, "get_resource", source), Some(container.clone()));
+        assert_eq!(read(&mut vm)?, -80.);
+        method!(ARC, "set_pitch", container, Value::F32(-3000.));
+        method!(ARC, "set_volume", container, Value::F32(5.));
+        method!(ELEM, "set_volume", element, Value::F32(-99.));
+        assert_eq!(
+            method!(ARC, "get_pitch", container),
+            Some(Value::F32(-2400.))
+        );
+        assert_eq!(method!(ARC, "get_volume", container), Some(Value::F32(0.)));
+        assert_eq!(method!(ELEM, "get_volume", element), Some(Value::F32(-80.)));
+        method!(AS, "Play", source);
+        assert_eq!(
+            method!(AS, "get_isContainerPlaying", source),
+            Some(Value::I32(1))
+        );
+        let empty = Value::Object(vm.new_array(elem, vec![])?);
+        method!(ARC, "set_elements", container, empty);
+        method!(AS, "Play", source);
+        assert_eq!(
+            method!(AS, "get_isContainerPlaying", source),
+            Some(Value::I32(0))
+        );
+        return Ok(());
+    }
     method!(AS, "set_mute", source, Value::I32(1));
     assert_eq!(read(&mut vm)?, -80.);
     method!(AS, "set_mute", source, Value::I32(0));

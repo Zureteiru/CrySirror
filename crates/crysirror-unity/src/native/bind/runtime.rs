@@ -72,6 +72,7 @@ impl InputState {
     }
 }
 
+pub(super) mod log_callbacks;
 mod reports;
 /// Mutable engine settings scripts read back.
 #[derive(Clone, Debug)]
@@ -81,6 +82,7 @@ pub(crate) struct Settings {
     pub panther: Option<bool>,
     pub publisher_version: Option<String>,
     pub capture_exceptions: bool,
+    pub(crate) log_callback_main: Option<u64>,
     pub(crate) report_metadata_2019: std::collections::BTreeMap<String, String>,
     pub(crate) report_log_lines_2019: u32,
     pub graphics_tier:i32,
@@ -99,6 +101,7 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            log_callback_main: None,
             publisher: None,
             curve_key_verified: false,
             panther: None,
@@ -288,7 +291,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         e.warn(format!("Application.OpenURL({url}) is not opened by the player"));
         Ok(None)
     });
-    on(vm, e, A, &["SetLogCallbackDefined"], 1, true, |_, _, _| Ok(None));
+    log_callbacks::install(vm, e);
     on(vm, e, A, &["CanStreamedLevelBeLoaded", "CanStreamedLevelBeLoadedByName"], 1, true, |e, vm, a| Ok(boolean(super::scenes::can_stream(e, vm, &a[0])?)));
     on(vm, e, A, &["get_genuine", "get_genuineCheckAvailable"], 0, true, |_, _, _| Ok(boolean(true)));
     on(vm, e, A, &["get_installMode"], 0, true, |_, _, _| Ok(Some(Value::I32(3))));
@@ -302,7 +305,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         time("get_time", |c| Value::F32(c.current_time() as f32)),
         time("get_timeAsDouble", |c| Value::F64(c.current_time())),
         time("get_deltaTime", |c| Value::F32(if c.in_fixed { c.fixed_delta } else { c.delta })),
-        time("get_smoothDeltaTime", |c| Value::F32(c.delta)),
+        time("get_smoothDeltaTime", |c| Value::F32(c.smooth_delta)),
         time("get_unscaledTime", |c| Value::F32(c.current_unscaled_time() as f32)),
         time("get_unscaledDeltaTime", |c| Value::F32(if c.in_fixed { c.fixed_unscaled_delta() } else { c.unscaled_delta })),
         time("get_fixedTime", |c| Value::F32(c.fixed_time as f32)),
@@ -311,7 +314,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         time("get_fixedUnscaledDeltaTime", |c| Value::F32(c.fixed_unscaled_delta())),
         time("get_timeScale", |c| Value::F32(c.time_scale)),
         time("get_frameCount", |c| Value::I32(c.frame)),
-        time("get_renderedFrameCount", |c| Value::I32(c.frame)),
+        time("get_renderedFrameCount", |c| Value::I32(c.rendered_frames)),
         time("get_realtimeSinceStartup", |c| Value::F32(c.realtime as f32)),
         time("get_timeSinceLevelLoad", |c| Value::F32((c.current_time() - c.level_load_time) as f32)),
         time("get_maximumDeltaTime", |c| Value::F32(c.maximum_delta)),
@@ -429,6 +432,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         } else {
             e.warn(message);
         }
+        log_callbacks::notify(e, vm, &m, "", level.as_i32()?)?;
         Ok(None)
     };
     on(vm, e, D, &["Internal_Log"], 3, true, move |e, vm, a| log(e, vm, &a[0], &a[1]));
@@ -445,6 +449,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let trace: String = stack.iter().take(12).map(|l| format!("\n  at {l}")).collect();
         let detail = format!("{ty}: {msg}{trace}");
         record_exception(e, &detail)?;
+        log_callbacks::notify(e, vm, &format!("{ty}: {msg}"), &trace, 4)?;
         Ok(None)
     });
     const DBG: &str = "UnityEngine.Debug";
@@ -474,7 +479,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     const SI: &str = "UnityEngine.SystemInfo";
     let ints: [(&[&str], i32); 12] = [
         (&["GetGraphicsShaderLevel", "get_graphicsShaderLevel"], 50),
-        (&["GetProcessorCount", "get_processorCount"], 8),
+        (&["GetProcessorCount", "get_processorCount"], std::thread::available_parallelism().map_or(1, |n| n.get() as i32)),
         (&["GetPhysicalMemoryMB", "get_systemMemorySize"], 16384),
         (&["GetGraphicsMemorySize", "get_graphicsMemorySize"], 8192),
         (&["GetMaxTextureSize", "get_maxTextureSize"], 16384),
@@ -524,7 +529,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     ] {
         on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(true)));
     }
-    // Compute programs are not executed (see bind/compute.rs).
+    // The bounded DXBC path lacks sampling and other operations required by general compute.
     for name in ["SupportsComputeShaders", "get_supportsComputeShaders"] {
         on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(false)));
     }
@@ -969,7 +974,7 @@ fn math(vm: &mut Runtime, e: &Shared) {
 
 /// `Mathf.PerlinNoise`: the reference improved noise in the plane z = 0, on
 /// absolute coordinates, scaled to about [0, 1] (2019.4 0x7580e0).
-fn perlin(x: f32, y: f32) -> f32 {
+pub(super) fn perlin(x: f32, y: f32) -> f32 {
     const P: [u8; 256] = [
         151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225, 140, 36, 103, 30, 69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148,
         247, 120, 234, 75, 0, 26, 197, 62, 94, 252, 219, 203, 117, 35, 11, 32, 57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136, 171, 168, 68, 175,

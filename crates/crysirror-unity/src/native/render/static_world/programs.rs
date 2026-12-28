@@ -1023,6 +1023,7 @@ pub(crate) fn draw(
     let m = match &block {
         Some(b) => {
             let mut merged = (*base).clone();
+            merged.batch_node = b.batch_node.clone();
             merged.colors.extend(b.colors.iter().map(|(k, v)| (k.clone(), *v)));
             merged.textures.extend(b.textures.iter().map(|(k, v)| (k.clone(), v.clone())));
             merged.integers.extend(b.integers.iter().map(|(k, v)| (k.clone(), *v)));
@@ -1095,6 +1096,23 @@ fn constants(e: &Engine, t: &Translated, frame: &Frame, object: Mat4, m: &Materi
     lit_constants(e, t, &[], None, frame, frame.directionals.scene, object, m, local_probe, wind, lights, reflection)
 }
 
+// URP UnityInput.hlsl uses asuint on unity_RenderingLayer.x (the
+// layer mask) and .y (unity_RendererUserValue). Preserve all 32 bits.
+pub(crate) fn renderer_layer_words(e: &Engine, renderer: Option<i32>) -> Vec4 {
+    let (mask, user) = renderer.and_then(|id| props::with_fields(e, id, |f, _| {
+        (f.int("m_RenderingLayerMask").unwrap_or(1), f.int("m_ShaderUserValue").unwrap_or(0))
+    }).ok()).unwrap_or((1, 0));
+    Vec4::new(f32::from_bits(mask as u32), f32::from_bits(user as u32), 0., 0.)
+}
+
+#[cfg(test)]
+pub(crate) fn renderer_layer_uniform(e: &Engine, id: i32) -> [u32; 4] {
+    let mut words = [0; 4];
+    let p = Param { name: "unity_RenderingLayer".into(), offset: 0, array: 0, ty: 0, kind: ParamKind::Vector { dim: 4 } };
+    write(&mut words, &p, &Value::V(renderer_layer_words(e, Some(id))));
+    words
+}
+
 fn lit_constants(e: &Engine, t: &Translated, shared: &[sp::SharedData], renderer: Option<i32>, frame: &Frame, light: Option<super::DirectionalLight>, object: Mat4, m: &MaterialData, local_probe: Option<[f32; 27]>, wind: Option<&wind::Sample>, lights: Option<&lights::Packed>, reflection: reflections::Blend) -> Result<Vec<sp::UniformData>> {
     // Constants, per draw and frame.
     let additional = renderer.and_then(|id| frame.object_lights.get(&id)).map_or(&[][..], |l| &l[..]);
@@ -1112,8 +1130,10 @@ fn lit_constants(e: &Engine, t: &Translated, shared: &[sp::SharedData], renderer
         })
     };
     let rendering_layers = || {
-        let mask = renderer.and_then(|id| props::with_fields(e, id, |f, _| f.int("m_RenderingLayerMask")).ok().flatten()).unwrap_or(1);
-        Vec4::new(f32::from_bits(mask as u32), 0., 0., 0.)
+        if renderer.is_some_and(|id| id < 0) && let Some(mask) = m.colors.get("unity_RenderingLayer") {
+            return *mask;
+        }
+        renderer_layer_words(e, renderer)
     };
     let probe = gfx.indirect.probe_with_radiance(frame.ambient,local_probe.or_else(||gfx.indirect.environment(frame.scene)).or(frame.radiance),object.w_axis.truncate(),frame.scene);
     let mut uniforms = Vec::new();
@@ -1125,6 +1145,10 @@ fn lit_constants(e: &Engine, t: &Translated, shared: &[sp::SharedData], renderer
             let mut set = false;
             let mut words = vec![0u32; *size as usize * 4];
             if let Some(cb) = sub.buffers.iter().find(|c| c.slot == *slot) {
+                if m.batch_node.as_ref().is_some_and(|node| node.uniform(&cb.name, &mut words)) {
+                    uniforms.push(sp::UniformData { group, binding: *binding, words });
+                    continue;
+                }
                 for p in &cb.params {
                     if lights.is_some_and(|l| l.write(&mut words, p)) || light_indices(&mut words, p, additional) { set = true; continue; }
                     if t.visibility.is_some() && mask_constant(&mut words, p, light, behind) { set = true; continue; }

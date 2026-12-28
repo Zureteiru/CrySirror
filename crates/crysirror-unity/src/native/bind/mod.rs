@@ -4,6 +4,9 @@
 //! 2018.2 and 2019.4 (`get_x_Injected`) spellings share one implementation.
 pub(crate) mod animation;
 mod binding_spans;
+mod string_marshalling;
+mod sprite_masks;
+pub(crate) mod coreclr7;
 mod hierarchy;
 pub(crate) mod assets;
 pub(crate) mod audio;
@@ -20,6 +23,8 @@ mod transform_handle;
 mod renamed6000;
 mod late6000;
 mod text_edit;
+#[cfg(all(test, feature = "il2cpp-guest"))]
+mod textcore_guest;
 pub(crate) mod late_misc;
 #[cfg(test)]
 mod early_objects_tests;
@@ -36,6 +41,7 @@ mod historical_names;
 mod modern_calls;
 mod release2020;
 mod late2022;
+mod virtual_texturing;
 mod leaves2022;
 mod release2022;
 mod release2023;
@@ -96,6 +102,11 @@ pub(crate) mod analytics;
 pub(crate) mod misc_core;
 pub(crate) mod core_rest;
 pub(crate) mod font_engine;
+mod diagnostic_switch;
+pub(crate) mod managed_references;
+pub(crate) mod object_dispatcher;
+mod accessibility_nodes;
+mod visual_manager;
 pub(crate) mod runtime_services;
 pub(crate) mod device_settings;
 mod ray_tracing;
@@ -409,6 +420,7 @@ pub(crate) use physics::body::joints::is_joint;
 pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     let binding_spans = binding_spans::install(vm, engine);
     core::install(vm, engine, binding_spans.as_ref());
+    string_marshalling::install(vm, engine, binding_spans.as_ref());
     animation::install(vm, engine);
     if let Some(allocator) = &binding_spans {
         animation::install_modern_queries(vm, engine, allocator.clone());
@@ -450,10 +462,13 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     json::install(vm, engine);
     camera::install(vm, engine);
     let arrays = mesh::install(vm, engine);
+    managed_references::install(vm, engine, arrays.as_ref());
     if let Some(allocator) = &binding_spans {
         text_edit::install(vm, engine, allocator, arrays.as_ref());
     }
     hierarchy::install(vm, engine, binding_spans.as_ref(), arrays.as_ref());
+    accessibility_nodes::install(vm, engine, binding_spans.as_ref());
+    visual_manager::install(vm, engine, binding_spans.as_ref());
     material::install(vm, engine);
     material::install_tracking(vm, engine, arrays.as_ref());
     if let Some(allocator) = &binding_spans {
@@ -487,7 +502,7 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     vfx::install(vm, engine);
     playables::install(vm, engine);
     video::install(vm, engine);
-    terrain::install(vm, engine);
+    terrain::install(vm, engine, arrays.as_ref());
     physics2d::install(vm, engine, binding_spans.as_ref());
     lines::install(vm, engine);
     culling::install(vm, engine);
@@ -500,7 +515,8 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     misc_core::install(vm, engine);
     core_rest::install(vm, engine);
     font_engine::install(vm, engine, arrays.as_ref());
-    runtime_services::install(vm, engine);
+    object_dispatcher::install(vm, engine);
+    runtime_services::install(vm, engine, binding_spans.as_ref(), arrays.as_ref());
     device_settings::install(vm, engine);
     ray_tracing::install(vm, engine);
     graphics_state_collection::install(vm, engine);
@@ -526,6 +542,7 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     release2020::install(vm, engine);
     release2022::install(vm, engine);
     leaves2022::install(vm, engine);
+    sprite_masks::install(vm, engine);
     release2023::install(vm, engine);
     entity_ids::install(vm, engine);
     baselib_time::install(vm, engine);
@@ -541,8 +558,22 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     historical_names::install(vm, engine);
     historical_calls::install(vm, engine);
     player_stubs::install(vm, engine);
+    diagnostic_switch::install(vm, engine);
+    // Win64 standalone Mono 2018.1.9f2 UnityPlayer.dll, SHA-256
+    // b783e74da17c27ffb6b66a1ca23fb9d3d9facfbcba53e0e8804ccbfa71ea836e.
+    // Name and function tables 1402f68/1403028 -> 5fdfb0 (mov eax,31)
+    // and 1405980/1405a10 -> 404db0 (mov al,1). The preview layer is an
+    // index. A standalone player is never recording editor animations.
+    if engine.build_target == Some(19) && engine.unity_version == "2018.1.9f2" {
+        on(vm, engine, "UnityEngine.Camera", &["get_PreviewCullingLayer"], 0, true,
+            |_, _, _| Ok(Some(Value::I32(31))));
+        on(vm, engine, "UnityEngine.DrivenRectTransformTracker", &["CanRecordModifications"], 0, true,
+            |_, _, _| Ok(Some(Value::I32(1))));
+    }
     // Last: only accessors no subsystem bound.
     auto::install(vm, engine);
+    virtual_texturing::install(vm, engine);
     late2022::install(vm, engine);
     generated_wrappers::finish(vm, engine);
+    coreclr7::install(vm, engine);
 }

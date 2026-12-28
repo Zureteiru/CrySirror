@@ -50,6 +50,7 @@ pub(super) struct Linked {
     pub ends: [BodyHandle; 2],
     plan: Plan,
     pub frames: [Pose; 2],
+    pub reduced: Option<Box<articulation::StepState>>,
 }
 
 fn find<'a>(f: &'a Fields, key: &str) -> Option<&'a Field> {
@@ -398,6 +399,7 @@ impl Dynamics {
             pair.reverse();
         }
         let desc = AxisJoint { frames: pair, ..plan.joint };
+        let reduced = (class == ARTICULATION).then(|| kept.and_then(|l| l.reduced.clone()).unwrap_or_default());
         let joint = match kept.map(|l| l.joint) {
             Some(joint) => {
                 self.world.update_axis_joint(joint, &desc).map_err(anyhow_err)?;
@@ -408,7 +410,7 @@ impl Dynamics {
                 self.world.create_axis_joint(order[0], order[1], &desc).map_err(anyhow_err)?
             }
         };
-        self.joints.insert(id, Linked { joint, ends, plan, frames });
+        self.joints.insert(id, Linked { joint, ends, plan, frames, reduced });
         Ok(true)
     }
 

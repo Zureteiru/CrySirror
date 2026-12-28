@@ -56,10 +56,10 @@ pub(crate) fn sorting_key(e: &Engine, fields: &Fields) -> (i32, i32) {
 }
 
 pub(super) fn bind_sorting(vm: &mut Runtime, e: &Shared, ty: &'static str) {
-    props::table(vm, e, ty, &[
-        ("sortingLayerID", "m_SortingLayerID", props::P::Int(0)),
-        ("sortingOrder", "m_SortingOrder", props::P::Int(0)),
-    ]);
+    props::table(vm, e, ty, &[("sortingLayerID", "m_SortingLayerID", props::P::Int(0))]);
+    if ty != super::sorting::SG || !e.since(2022, 3) {
+        props::table(vm, e, ty, &[("sortingOrder", "m_SortingOrder", props::P::Int(0))]);
+    }
     on(vm, e, ty, &["get_sortingLayerName"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let layer = props::with_fields(e, id, |f, _| f.int("m_SortingLayerID").unwrap_or(0) as i32)?;

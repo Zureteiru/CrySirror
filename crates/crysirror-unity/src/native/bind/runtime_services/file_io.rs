@@ -2,6 +2,9 @@
 //! Baselib positioned I/O. Linux 6000.7 SyncOpen 305c630, handle
 //! conversion 2c8b730, pread/pwrite 2c8b780/2c8b940, flush through close
 //! 2c8bb00..2c8be00. Descriptors are domain-local and never host fds.
+mod event_queue;
+#[cfg(all(test, feature = "il2cpp-guest"))]
+mod player_tests;
 use super::pages_2019::ErrorSlot;
 use super::*;
 use crate::{
@@ -251,9 +254,38 @@ impl Op {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !e.since(6000, 0) || e.build_target != Some(24) {
+    // Linux x64 2021.3.45f2 (7ae1c0..7ae2b3) and 2022.3.62f3
+    // (724400..7244f3) use the same fifteen injected ABIs. The handles
+    // are byref without the later [in] metadata flag. Dequeue bodies
+    // 1855740/18f9050 consume the same 72-byte completion rows.
+    let lts = match e.unity_version.as_str() {
+        "2021.3.45f2" => Some([
+            0x15, 0x48, 0x3e, 0x67, 0x6b, 0x1d, 0x82, 0x4f, 0xb5, 0x9a, 0xb0, 0x75, 0x7a, 0x77,
+            0x4a, 0x1d,
+        ]),
+        "2022.3.62f3" => Some([
+            0x22, 0x28, 0xa8, 0xc3, 0xa5, 0x90, 0x81, 0x4e, 0x98, 0xee, 0xe7, 0x53, 0x62, 0x86,
+            0x28, 0x10,
+        ]),
+        _ => None,
+    };
+    // Linux 2023.1 / 2023.2 retain the same 15 injected signatures and
+    // completion layouts as 2022.3. The readonly byrefs gain [in].
+    let linux_2023 = e.unity_version.starts_with("2023.") && vm.assemblies().any(|(_, a)| {
+        a.name == "UnityEngine.CoreModule"
+            && super::super::props::mono6::verified_linux_core(e, a.module_version_id)
+    });
+    if e.build_target != Some(24)
+        || !(e.since(6000, 0)
+            || linux_2023
+            || lts.is_some_and(|mvid| {
+                vm.assemblies()
+                    .any(|(_, a)| a.name == "UnityEngine.CoreModule" && a.module_version_id == mvid)
+            }))
+    {
         return;
     }
+    event_queue::install(vm, e);
     let files = Arc::new(Mutex::new(Files::default()));
     let opened = files.clone();
     on(
@@ -334,7 +366,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to a Linux Unity 6 player"]
+#[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to a supported Linux Mono player"]
 fn original_baselib_sync_files() -> anyhow::Result<()> {
     use crysirror_core::state::ClientId;
     use std::{env, fs, path::PathBuf};
@@ -371,6 +403,7 @@ fn original_baselib_sync_files() -> anyhow::Result<()> {
     );
     Arc::get_mut(&mut e).unwrap().build_target = Some(24);
     crate::native::bind::install(&mut vm, &e);
+    event_queue::exercise(&e, &mut vm, core)?;
     let status = vm.allocate_domain_storage(48, 8)?;
     let ptr = vm.allocate_domain_storage(256, 8)?;
     let buf = Value::NativeInt(ptr as isize);
@@ -417,6 +450,14 @@ fn original_baselib_sync_files() -> anyhow::Result<()> {
         .unwrap()
         .as_i64()
     };
+    // An outstanding Baselib error is sticky. In particular, the
+    // write must not run even if the descriptor and range are valid.
+    vm.write_native(ptr, b"XX")?;
+    vm.write_native(status + 40, &DENIED.to_ne_bytes())?;
+    assert_eq!(xfer(&mut vm, &alias, "Write", 0, 2)?, 0);
+    assert_eq!(error(&mut vm)?, DENIED);
+    assert_eq!(xfer(&mut vm, &alias, "Read", 0, 2)?, 2);
+    assert_eq!(vm.read_native(ptr, 2)?, b"ab");
     vm.write_native(ptr, b"XY")?;
     assert_eq!(xfer(&mut vm, &f, "Write", 1, 2)?, 2);
     call(&mut vm, "SetFileSize", &[alias.clone(), Value::I64(8)])?;

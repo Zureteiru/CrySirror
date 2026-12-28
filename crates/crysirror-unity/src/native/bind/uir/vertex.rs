@@ -29,6 +29,7 @@ pub(super) struct Declaration {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
+    Early2019,
     R2019,
     R2020,
     R2021,
@@ -89,6 +90,22 @@ pub(super) struct Decoded {
 }
 
 impl Declaration {
+    // 2019.1 and 2019.2 use float indices and flags at the same offsets
+    // where 2019.3 begins packing page addresses. Both layouts are 36 bytes.
+    pub fn legacy_2019(stride: usize) -> R<Self> {
+        if stride != 36 {
+            return Err(host("expected a 36-byte UIR.Vertex"));
+        }
+        Ok(Self {
+            attributes: vec![
+                (POSITION, Format::Float, 3, 0), (COLOR, Format::Byte, 4, 12),
+                (UV, Format::Float, 2, 16), (UV + 1, Format::Float, 3, 24),
+            ],
+            stride,
+            form: Form::Early2019,
+        })
+    }
+
     /// 36 bytes: position, tint, uv, pages, ids + type, opacity.
     pub fn fixed_2019(stride: usize) -> Self {
         Self {
@@ -178,6 +195,32 @@ impl Declaration {
         if self.form == Form::Packed {
             return self.packed(vertex);
         }
+        if self.form == Form::Early2019 {
+            let [transform, clip, flags] = self.floats::<3>(vertex, UV + 1)?;
+            let index = |v: f32| (v.fract() == 0. && (0.0..=u16::MAX as f32).contains(&v))
+                .then_some(Entry::Id(v as u16));
+            let position = Vec3::from(self.floats::<3>(vertex, POSITION)?);
+            let kind = match flags {
+                0. => Kind::Solid,
+                1. => Kind::Text,
+                2. => Kind::Textured { custom: false },
+                3. => Kind::Textured { custom: true },
+                // The edge and SVG shaders require separate coverage and
+                // gradient data. Don't decode them as an ordinary image.
+                _ => return None,
+            };
+            return Some(Decoded {
+                position,
+                tint: Vec4::from(self.bytes(vertex, COLOR)?.map(f32::from)) / 255.,
+                uv: self.floats::<2>(vertex, UV)?.into(),
+                kind,
+                transform: index(transform)?,
+                clip: index(clip),
+                mask: position.z > 0.99,
+                element: None, opacity: None, color: None, bold: false,
+                arc: None, texture: 0., gradient: 0,
+            });
+        }
         let pages = self.bytes(vertex, UV + 1)?;
         let ids = self.bytes(vertex, UV + 2)?;
         let clip_slot = |id: u8| (pages[2..] != [0, 4] || id != 0).then_some(Entry::At([pages[2], pages[3]], id));
@@ -201,6 +244,7 @@ impl Declaration {
             gradient: 0,
         };
         match self.form {
+            Form::Early2019 => unreachable!("decoded float attributes above"),
             Form::R2019 => out.kind = if ids[3] == 1 { Kind::Text } else { Kind::Textured { custom: false } },
             Form::R2020 => {
                 let opacity = self.bytes(vertex, UV + 3)?;

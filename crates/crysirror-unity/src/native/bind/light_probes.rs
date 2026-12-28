@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 mod modern_self;
+mod batch;
 mod data;
 mod arrays;
 
@@ -317,6 +318,20 @@ fn get_interpolated(e: &Engine, vm: &mut Runtime, position: &Value, renderer: &V
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_self::install(vm, e);
     data::install(vm, e);
+    // 2018.1.9f2 Win64 CoreModule, MethodDefs 1472/1473. This is the
+    // editor's authoring component, separate from the baked LightProbes.
+    // https://docs.unity3d.com/2018.1/Documentation/ScriptReference/LightProbeGroup-probePositions.html
+    // The Player exposes an empty Vector3[] and leaves authoring data
+    // untouched on assignment. Win64 name slot 1404220 maps via 1404238
+    // to RVA 943130 (ret 0) for the setter. Override the serialized getter too.
+    if e.unity_version == "2018.1.9f2" && e.build_target == Some(19) {
+        const GROUP: &str = "UnityEngine.LightProbeGroup";
+        on(vm, e, GROUP, &["get_probePositions"], 0, false, |e, vm, _| {
+            let ty = e.managed_type(vm, "UnityEngine.Vector3")?;
+            Ok(Some(Value::Object(vm.new_array(ty, Vec::new())?)))
+        });
+        on(vm, e, GROUP, &["set_probePositions"], 1, false, |_, _, _| Ok(None));
+    }
     // Pre-SphericalHarmonicsL2 versions pass all 27 coefficients in a
     // flat Single[] and select the probe set with an explicit receiver.
     on(vm, e, LP, &["get_coefficients"], 0, false, |e, vm, a| {
@@ -355,26 +370,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, LP, &["GetInterpolatedProbe_Injected", "INTERNAL_CALL_GetInterpolatedProbe"], 3, true, |e, vm, a| {
         get_interpolated(e, vm, &a[0], &a[1], &a[2])
     });
-    on(vm, e, LP, &["CalculateInterpolatedLightAndOcclusionProbes_Internal"], 4, true, |e, vm, a| {
-        let positions = vm.array_values(&a[0])?;
-        let n = (a[1].as_i32()?.max(0) as usize).min(positions.len());
-        let pr = current_probes(e, vm)?;
-        let sh_array = (!a[2].is_null()).then(|| a[2].as_object()).transpose()?;
-        let occlusion_array = (!a[3].is_null()).then(|| a[3].as_object()).transpose()?;
-        for (index, position) in positions.iter().take(n).enumerate() {
-            let p = e.layouts.vec3(vm, position)?;
-            let (sh, occlusion) = interpolate(e, &pr, p, None)?;
-            if let Some(array) = sh_array {
-                let v = e.layouts.make(vm, SH, &sh)?;
-                vm.write_byref(&crysirror_dotnet::clr::value::ManagedByRef::ArrayElement { array, index }, v)?;
-            }
-            if let Some(array) = occlusion_array {
-                let v = e.layouts.make(vm, "UnityEngine.Vector4", &occlusion)?;
-                vm.write_byref(&crysirror_dotnet::clr::value::ManagedByRef::ArrayElement { array, index }, v)?;
-            }
-        }
-        Ok(None)
-    });
+    on(vm, e, LP, &[
+        "Internal_CalculateInterpolatedLightAndOcclusionProbes",
+        "CalculateInterpolatedLightAndOcclusionProbes_Internal",
+    ], 4, true, batch::calculate);
     // `LightProbesQuery` (2022.2+): the same samples through plain memory,
     // with the enclosing cell carried between calls.
     const QUERY: &str = "UnityEngine.LightProbesQuery";

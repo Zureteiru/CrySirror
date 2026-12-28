@@ -79,45 +79,60 @@ fn space(f: &Fields, key: &str) -> R<i32> {
     Ok(-1)
 }
 
+fn descriptor_source(e: &Engine, vm: &mut Runtime, receiver: &Value, component: bool) -> R<Option<i32>> {
+    let id = e.world()?.id(receiver)?;
+    if component {
+        props::object_id(e, vm, id, "m_Asset")
+    } else {
+        Ok(Some(id))
+    }
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let asset = owner!(e, "VisualEffectAsset");
-    // The component's own CIL checks null, resolves the current m_Asset,
-    // then calls the asset, or clears names if the asset was detached.
-    for (method, kind) in QUERIES {
-        on(vm, e, asset, &[method], 1, false, move |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
-            if a[1].is_null() {
-                return Err(crysirror_dotnet::clr::Error::Managed {
-                    type_name: "System.ArgumentNullException".into(),
-                    message: "names".into(),
-                    stack_trace: Vec::new(),
-                });
-            }
-            let list = a[1].as_object()?;
-            let strings = props::with_fields(e, id, |f, _| names(f, kind))??;
-            let values = strings
-                .iter()
-                .map(|s| vm.string(s).map(Value::Object))
-                .collect::<R<Vec<_>>>()?;
-            vm.list_assign(list, values)?;
-            Ok(None)
+    // 2020.3 exports these icalls on VisualEffect. Later players have
+    // managed component wrappers and an internal call on VisualEffectAsset.
+    // A named binding does not replace the managed wrapper.
+    for (owner, component) in [(asset, false), (owner!(e, "VisualEffect"), true)] {
+        for (method, kind) in QUERIES {
+            on(vm, e, owner, &[method], 1, false, move |e, vm, a| {
+                if a[1].is_null() {
+                    return Err(crysirror_dotnet::clr::Error::Managed {
+                        type_name: "System.ArgumentNullException".into(),
+                        message: "names".into(),
+                        stack_trace: Vec::new(),
+                    });
+                }
+                let list = a[1].as_object()?;
+                let strings = match descriptor_source(e, vm, &a[0], component)? {
+                    Some(id) => props::with_fields(e, id, |f, _| names(f, kind))??,
+                    None => Vec::new(),
+                };
+                let values = strings.iter()
+                    .map(|s| vm.string(s).map(Value::Object))
+                    .collect::<R<Vec<_>>>()?;
+                vm.list_assign(list, values)?;
+                Ok(None)
+            });
+        }
+        on(vm, e, owner, &["HasSystem"], 1, false, move |e, vm, a| {
+            let Some(key) = property(e, vm, &a[1])? else {
+                return Ok(boolean(false));
+            };
+            let Some(id) = descriptor_source(e, vm, &a[0], component)? else {
+                return Ok(boolean(false));
+            };
+            let matched = props::with_fields(e, id, |f, _| -> R<bool> {
+                for row in systems(f)? {
+                    if name(system(row)?)? == key {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })??;
+            Ok(boolean(matched))
         });
     }
-    on(vm, e, asset, &["HasSystem"], 1, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let Some(key) = property(e, vm, &a[1])? else {
-            return Ok(boolean(false));
-        };
-        let matched = props::with_fields(e, id, |f, _| -> R<bool> {
-            for row in systems(f)? {
-                if name(system(row)?)? == key {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        })??;
-        Ok(boolean(matched))
-    });
     on(vm, e, asset, &["GetExposedSpace"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let result = match property(e, vm, &a[1])? {

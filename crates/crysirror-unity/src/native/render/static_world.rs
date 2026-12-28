@@ -939,6 +939,29 @@ impl Presentation {
         let report = super::draw_report().is_some();
         let renderers = candidates(e)?;
         let mut systems = particle_candidates(e)?;
+        if report {
+            use std::fmt::Write;
+            let w = e.world()?;
+            let mut scene = 0;
+            let mut enabled = 0;
+            let mut active = 0;
+            let mut linked = 0;
+            let mut layers = BTreeMap::new();
+            for &id in w.component_ids(renderer::CLASS_SKINNED_MESH_RENDERER) {
+                let Some(Kind::Component(c)) = w.objects.get(&id).map(|o| &o.kind) else { continue };
+                let Ok(go) = w.go(c.go) else { continue };
+                if go.scene == ASSET_SCENE { continue; }
+                scene += 1;
+                if !c.fields.bool("m_Enabled").unwrap_or(c.enabled) { continue; }
+                enabled += 1;
+                if !w.active_in_hierarchy(c.go) || c.fields.bool("m_ForceRenderingOff") == Some(true) { continue; }
+                active += 1;
+                *layers.entry(go.layer).or_insert(0usize) += 1;
+                if c.fields.pptr("m_Mesh").is_some_and(|p| p.path_id != 0) { linked += 1; }
+            }
+            let _ = writeln!(self.lighting_report,
+                "SkinnedCandidates scene={scene} enabled={enabled} active={active} linked={linked} layers={layers:?}");
+        }
         // Sub-emitter children are drawn as emitters of their parents.
         let mut children = BTreeSet::new();
         for &(ps, _, _) in &systems {
@@ -1080,9 +1103,20 @@ impl Presentation {
                         staged_particles.insert(ps, draw);
                     }
                 }
+                let count_skins = |items: &[(i32, i32)]| -> Result<usize> {
+                    let w = e.world()?;
+                    Ok(items.iter().filter(|(id, layer)| layer_matches(*mask, *layer)
+                        && w.objects.get(id).is_some_and(|o| o.class == renderer::CLASS_SKINNED_MESH_RENDERER)).count())
+                };
                 let mut renderers=renderers;
+                if report {
+                    self.lighting_report.push_str(&format!("SkinnedView mask={:#010x} in_mask={}", *mask, count_skins(&renderers)?));
+                }
                 let camera_view = camera::view(e, view.camera)?;
                 lod::filter(e, &camera_view, &mut renderers)?;
+                if report {
+                    self.lighting_report.push_str(&format!(" after_lod={}", count_skins(&renderers)?));
+                }
                 let clip = props::with_fields(e,view.camera,|f,_|camera::culling(f,&camera_view))?;
                 {
                     let gfx=e.gfx()?;
@@ -1092,6 +1126,9 @@ impl Presentation {
                         renderers.retain(|(id,_)|rank.contains_key(id));
                         renderers.sort_by_key(|(id,_)|rank[id]);
                     }
+                }
+                if report {
+                    self.lighting_report.push_str(&format!(" srp={} admitted={}\n", e.gfx()?.srp.active, count_skins(&renderers)?));
                 }
                 if report && let Some(frame) = &frame {
                     use std::fmt::Write;
@@ -1426,7 +1463,7 @@ impl Presentation {
                             }
                             if !instance.is_some_and(|i| i.casting == 3) {
                                 transient.push((d.mesh, d.submesh, m, d.matrix, d.layer,
-                                    instance.is_none_or(|i| i.receive), instance.and_then(|i| i.block.clone())));
+                                    instance.is_none_or(|i| i.receive), instance.and_then(|i| i.block.clone()), false));
                             }
                         }
                     }
@@ -1475,13 +1512,13 @@ impl Presentation {
                         animation:None, casting:ShadowCasting::Only, program_materials:None});
                 }
                 for i in crate::native::bind::batch_renderer_group::visible(e, vm, view.camera)? {
-                    transient.push((i.mesh, i.submesh, i.material, i.matrix, i.layer, i.receive, Some(std::sync::Arc::new(i.values))));
+                    transient.push((i.mesh, i.submesh, i.material, i.matrix, i.layer, i.receive, Some(std::sync::Arc::new(i.values)), i.invert));
                 }
                 if frame.is_none() && !transient.is_empty() {
                     self.warn_once(e, "script mesh draws are presented only by the program renderer".into());
                 }
                 if let Some(frame) = frame.as_ref() {
-                    for (n, (mesh_id, sub, mat, matrix, layer, receive, values)) in transient.into_iter().enumerate() {
+                    for (n, (mesh_id, sub, mat, matrix, layer, receive, values, invert)) in transient.into_iter().enumerate() {
                         if !layer_matches(*mask, layer) {
                             continue;
                         }
@@ -1498,7 +1535,15 @@ impl Presentation {
                         } else { Vec::new() };
                         for (pass, choice) in programs::material_passes(e, vm, mat, &modes)?.into_iter().enumerate() {
                         match programs::draw(&mut self.programs, e, vm, host, client, frame, mesh_id, (sub.max(0) as usize, 0), mat, matrix, None, receive, (key, 0), None, layer, &reflections, 1, choice) {
-                            Ok(Some(spec)) => {
+                            Ok(Some(mut spec)) => {
+                                if invert {
+                                    use crysirror_scene::program::Cull;
+                                    spec.state.cull = match spec.state.cull {
+                                        Cull::None => Cull::None,
+                                        Cull::Front => Cull::Back,
+                                        Cull::Back => Cull::Front,
+                                    };
+                                }
                                 let eid = 0x7000_0000 | (pass as u32 & 7) << 25 | (n as u32 & 0x01ff_ffff);
                                 match self.program_entities.get(&eid) {
                                     None => ops.push(json!({"op":"spawn","entity":{"id":eid,"name":format!("draw#{n}"),"geometry":crysirror_scene::model::Geometry::Program(spec.clone())}})),

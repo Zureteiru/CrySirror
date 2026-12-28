@@ -8,6 +8,7 @@ pub(super) struct Chain {
     body: u64,
     pub(super) segments: Vec<u64>,
     closed: bool,
+    world_drawing: bool,
 }
 
 fn defaults(api: Api, e: &Engine, vm: &mut Runtime) -> R<Value> {
@@ -212,6 +213,7 @@ fn create(api: Api, e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value
     let mut segments = Vec::with_capacity(count);
     for (collider, geometry) in edges {
         let item = Attached {
+            proxy: None,
             body,
             collider,
             geometry,
@@ -222,7 +224,10 @@ fn create(api: Api, e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value
             visitors: Vec::new(),
         };
         match s.shapes.add(item) {
-            Ok(id) => segments.push(id),
+            Ok(id) => {
+                s.rebuild_proxy(id);
+                segments.push(id);
+            }
             Err(err) => {
                 for id in segments {
                     s.shapes.remove(id);
@@ -240,6 +245,7 @@ fn create(api: Api, e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value
             body,
             segments,
             closed,
+            world_drawing: true,
         },
     );
     let r = api.out(e, vm, "PhysicsChain", &key.to_le_bytes(), &a[3]);
@@ -263,11 +269,15 @@ fn update(api: Api, e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value
         return Ok(None);
     }
     let edges = geometry(api, e, vm, &points, closed, key)?;
-    for (id, (collider, geometry)) in chain.segments.clone().into_iter().zip(edges) {
+    let segments = chain.segments.clone();
+    for (id, (collider, geometry)) in segments.iter().copied().zip(edges) {
         let item = s.get_mut(id)?;
         item.collider = collider;
         item.geometry = geometry;
         s.invalidate(id);
+    }
+    for id in segments {
+        g.dynamics.rebuild_proxy(id);
     }
     Ok(None)
 }
@@ -322,6 +332,68 @@ fn material(vm: &mut Runtime, e: &Shared, api: Api) {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
+    // Linux 0x1610c23 and 0x1610dce write independent chain and segment
+    // flags. A later shape override never changes the chain getter (161111e).
+    for chain in [false, true] {
+        let owner = if chain {
+            "PhysicsChain"
+        } else {
+            "PhysicsShape"
+        };
+        for write in [false, true] {
+            let op = if write { "Set" } else { "Get" };
+            api.bind(
+                vm,
+                e,
+                &format!("{owner}_{op}WorldDrawing_Injected"),
+                if write { 2 } else { 1 },
+                move |e, vm, a| {
+                    let id = body_id(vm, &a[0])?;
+                    let mut g = store(e)?;
+                    let shapes = &mut g.dynamics.shapes;
+                    let drawing = if chain {
+                        shapes.chains.get(&id).map(|c| c.world_drawing)
+                    } else if let Some(s) = shapes.objects.get(&id) {
+                        let def = s.def.value(api, e, vm)?;
+                        Some(bool_arg(&member(vm, &def, "m_WorldDrawing")?)?)
+                    } else {
+                        None
+                    };
+                    let Some(drawing) = drawing else {
+                        e.warn("Drawing property on invalid PhysicsShape or PhysicsChain");
+                        return Ok(if write { None } else { boolean(false) });
+                    };
+                    if !write {
+                        return Ok(boolean(drawing));
+                    }
+                    let next = bool_arg(&a[1])?;
+                    let segments = if chain {
+                        let c = shapes
+                            .chains
+                            .get_mut(&id)
+                            .ok_or_else(|| host("invalid chain"))?;
+                        c.world_drawing = next;
+                        c.segments.clone()
+                    } else {
+                        vec![id]
+                    };
+                    for segment in segments {
+                        shapes.update_property(
+                            segment,
+                            api,
+                            e,
+                            vm,
+                            "m_WorldDrawing",
+                            false,
+                            Value::I32(next as i32),
+                        )?;
+                    }
+                    Ok(None)
+                },
+            );
+        }
+    }
+
     api.bind(
         vm,
         e,

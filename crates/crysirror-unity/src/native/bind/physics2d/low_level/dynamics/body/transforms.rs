@@ -446,6 +446,22 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
             Ok(None)
         },
     );
+    // 6000.3/4 PhysicsUserData.objectValue and the renamed .5+ global
+    // entry both feed an EntityId into UnmarshalUnityObject<Object>. The
+    // public ID may now denote a replacement generation of a loaded asset.
+    let object = if e.since(6000, 5) {
+        "PhysicsGlobal_GetObject_Injected"
+    } else {
+        "PhysicsUserData_GetObject_Injected"
+    };
+    api.bind(vm, e, object, 1, |e, vm, a| {
+        let instance = entity_ids::decode(vm, &a[0])?;
+        let id = e
+            .world()?
+            .generation_from_instance_id(instance)
+            .unwrap_or(0);
+        marshal(e, vm, id)
+    });
     if !e.since(6000, 5) {
         api.bind(
             vm,
@@ -544,10 +560,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
             ))
         },
     );
-    api.bind(vm, e, "PhysicsGlobal_GetObject_Injected", 1, |e, vm, a| {
-        let id = entity_ids::decode(vm, &a[0])?;
-        marshal(e, vm, id)
-    });
     api.bind(
         vm,
         e,

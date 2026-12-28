@@ -80,6 +80,7 @@ pub(super) fn time_of_impact(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<()>
     sweep::impact::query(e, vm, a)
 }
 mod polygon;
+pub(super) use polygon::{compose, partition_paths};
 mod shapes;
 mod sweep;
 

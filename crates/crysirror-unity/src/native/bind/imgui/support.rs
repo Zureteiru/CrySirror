@@ -270,8 +270,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, D, &["LogLayoutGroupEntry_Injected"], 7, true, |_, _, _| Ok(None));
 
     const EV: &str = "UnityEngine.Event";
-    on(vm, e, EV, &["GetEventCount"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, EV, &["PopEvent"], 1, true, |_, _, _| Ok(boolean(false)));
+    super::event::queue::install(vm, e);
     on(vm, e, EV, &["InitPtr"], 1, false, |_, vm, a| {
         vm.set_field(a[0].as_object()?, "m_Ptr", a[1].clone())?;
         Ok(None)
@@ -302,6 +301,37 @@ fn original_imgui_window_layout_and_callback() -> anyhow::Result<()> {
     // Supply an actual GUISkin before BeginGUI requests the default skin.
     let skin = vm.invoke_static(asm, "GuiWindowProbe", "MakeSkin", &[])?.unwrap();
     e.bags()?.default_skin = Some(vm.root(skin.as_object()?)?);
+    let ty = e.managed_type(&vm, "UnityEngine.Event")?;
+    let event_method = |vm: &Runtime, name, arity| {
+        vm.find_method(ty.assembly, "UnityEngine.Event", name, arity)
+    };
+    if let Ok(enqueue) = event_method(&vm, "QueueEvent", 1) {
+        // Exercise the real managed Event.current and Use inside BeginGUI,
+        // after mutating the source of the enqueued KeyDown.
+        let input = Value::Object(vm.new_object(&ty)?);
+        let _root = vm.root(input.as_object()?)?;
+        vm.invoke(event_method(&vm, ".ctor", 0)?, &[input.clone()])?;
+        vm.invoke(event_method(&vm, "set_type", 1)?, &[input.clone(), Value::I32(4)])?;
+        vm.invoke(event_method(&vm, "set_keyCode", 1)?, &[input.clone(), Value::I32(97)])?;
+        vm.invoke(enqueue, &[input.clone()])?;
+        vm.invoke(event_method(&vm, "set_keyCode", 1)?, &[input, Value::I32(98)])?;
+        let mut events = Vec::new();
+        draw::test_hooks::layout_and_repaint(&e, &mut vm, &mut |_, vm| {
+            let current = vm.invoke(event_method(vm, "get_current", 0)?, &[])?.unwrap();
+            let args = std::slice::from_ref(&current);
+            let get = event_method(vm, "get_type", 0)?;
+            let kind = vm.invoke(get.clone(), args)?.unwrap().as_i32()?;
+            events.push(kind);
+            if kind == 4 {
+                assert_eq!(vm.invoke(event_method(vm, "get_keyCode", 0)?, args)?, Some(Value::I32(97)));
+                vm.invoke(event_method(vm, "Use", 0)?, args)?;
+                assert_eq!(vm.invoke(get, args)?, Some(Value::I32(12)));
+            }
+            Ok(())
+        })?;
+        assert_eq!(events, [8, 4, 8, 7]);
+        assert_eq!(vm.invoke(event_method(&vm, "GetEventCount", 0)?, &[])?, Some(Value::I32(0)));
+    }
     let paint = vm.find_method(asm, "GuiWindowProbe", "Paint", 0)?;
     let mut calls = Vec::new();
     draw::test_hooks::layout_and_repaint(&e, &mut vm, &mut |e, vm| {

@@ -22,8 +22,10 @@ use crysirror_dotnet::clr::{Runtime, Value};
 use std::collections::BTreeMap;
 
 mod async_reads;
+pub(super) mod content;
 mod memory_2019;
 mod network_address_2019;
+mod sockets;
 mod pages_2019;
 mod file_io;
 mod registered_net_2019;
@@ -33,11 +35,12 @@ pub(crate) struct Services {
     gc_mode: i32,
     slice_ns: u64,
     files: async_reads::Reads,
+    content: content::State,
 }
 
 impl Default for Services {
     fn default() -> Self {
-        Self { gc_mode: 1, slice_ns: 3_000_000, files: Default::default() }
+        Self { gc_mode: 1, slice_ns: 3_000_000, files: Default::default(), content: Default::default() }
     }
 }
 
@@ -81,12 +84,14 @@ fn install_coverage(vm: &mut Runtime, e: &Shared) {
     });
 }
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+pub(super) fn install(vm: &mut Runtime, e: &Shared, spans: Option<&super::binding_spans::Allocator>, arrays: Option<&super::mesh::ArrayCapsule>) {
+    content::install(vm, e, spans, arrays);
     memory_2019::install(vm, e);
     network_address_2019::install(vm, e);
-    pages_2019::install(vm, e);
+    let transport = sockets::install(vm, e);
+    let pages = pages_2019::install(vm, e);
     file_io::install(vm, e);
-    registered_net_2019::install(vm, e);
+    registered_net_2019::install(vm, e, transport, pages);
     install_coverage(vm, e);
     // ---- Samplers ----
     const S: &str = "UnityEngine.Profiling.Sampler";

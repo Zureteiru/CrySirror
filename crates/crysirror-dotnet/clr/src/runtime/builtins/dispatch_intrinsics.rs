@@ -174,6 +174,23 @@ pub(super) fn call(
     if let Some(result) = super::super::binary_io::call(vm, e, args, &key) {
         return result;
     }
+    // A direct invocation carries the original MethodDef owner. A call
+    // from retained mscorlib IL instead arrives with the builtin owner.
+    // Only normalize the selected library's actual internal call.
+    if e.name == "FastAllocateString" && key.type_name == "System.String"
+        && vm.corlib_il == Some(e.assembly) && e.owner.assembly == e.assembly
+        && e.owner.generic_args.is_empty()
+        && let Some(token) = e.method_token
+        && let method = vm.assembly(e.assembly)?.method(token)?
+        && method.owner == e.owner.token && method.name == e.name
+        && method.signature == e.signature && method.impl_flags & 0x1000 != 0
+        && method.body.is_none()
+    {
+        vm.validate_intrinsic_modifiers(e)?;
+        let mut intrinsic = e.clone();
+        intrinsic.owner = TypeHandle::builtin(14);
+        return vm.string_call(&intrinsic, args, &key);
+    }
     if key.type_name == "System.Array"
         && let Some(result) = vm.arr_mono_call(e, args, &key)
     {

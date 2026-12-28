@@ -581,6 +581,13 @@ pub(crate) fn render_meshes_to_target(
     target: i32,
     flags: i32,
 ) -> R<()> {
+    render_from_view(e, vm, cam, target, flags, None)
+}
+
+pub(crate) fn render_from_view(
+    e: &Engine, vm: &mut Runtime, cam: i32, target: i32, flags: i32,
+    face: Option<(&camera::View, u32)>,
+) -> R<()> {
     let (cam_fields, _) = props::component_fields(e, cam)?;
     rendertexture::ensure_pixels(e, target)?;
     let (w, h, invert) = {
@@ -588,15 +595,21 @@ pub(crate) fn render_meshes_to_target(
         let p = &g.textures[&target];
         (p.width, p.height, g.gl.invert_culling)
     };
-    let view = camera::view_on_render_texture(e, cam, [w, h])?;
-    let clip = camera::culling(&cam_fields, &view);
+    let camera_view;
+    let (view, clip) = match face {
+        Some((view, _)) => (view, view.projection * view.world_to_camera),
+        None => {
+            camera_view = camera::view_on_render_texture(e, cam, [w, h])?;
+            (&camera_view, camera::culling(&cam_fields, &camera_view))
+        }
+    };
     let linear = e.settings()?.quality.color_space == 1;
     let srgb = linear && props::get_num(e, target, "m_Flags", 0.)? as i64 & 4 != 0;
-    let mask = cam_fields
+    let mask = face.map(|(_, mask)| mask).unwrap_or_else(|| cam_fields
         .fields("m_CullingMask")
         .and_then(|s| s.int("m_Bits"))
         .or_else(|| cam_fields.int("m_CullingMask"))
-        .unwrap_or(-1) as u32;
+        .unwrap_or(-1) as u32);
     let renderers = {
         let w = e.world()?;
         let mut out = Vec::new();

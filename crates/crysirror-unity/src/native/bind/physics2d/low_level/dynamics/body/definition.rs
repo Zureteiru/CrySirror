@@ -99,7 +99,10 @@ impl State {
             transforms::body_mode(member(vm, v, "m_TransformWriteMode")?.as_i32()?)?;
         let mut refresh = false;
         if let Some((m, flags)) = mass {
-            body.draw_target = member(vm, v, "m_DrawTarget")?.as_i32()?;
+            let target = member(vm, v, "m_DrawTarget")?.as_i32()?;
+            if (0..=2).contains(&target) {
+                body.draw_target = target;
+            }
             let depth = f32_arg(&member(vm, v, "m_DrawDepth")?)?;
             if depth.is_finite() {
                 body.draw_depth = depth;
@@ -167,6 +170,57 @@ impl State {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
+    // 6000.7 Linux 0x14ebdca rejects targets outside [0, 2].
+    // 0x14ec201 checks only finiteness: negative depth is valid.
+    for suffix in ["WorldDrawing", "DrawTarget", "DrawDepth"] {
+        for write in [false, true] {
+            let op = if write { "Set" } else { "Get" };
+            api.bind(
+                vm,
+                e,
+                &format!("PhysicsBody_{op}{suffix}_Injected"),
+                if write { 2 } else { 1 },
+                move |e, vm, a| {
+                    let id = body_id(vm, &a[0])?;
+                    let mut g = store(e)?;
+                    let Some(b) = g.dynamics.bodies.get_mut(&id) else {
+                        e.warn("Drawing property on invalid PhysicsBody");
+                        return Ok(if write {
+                            None
+                        } else if suffix == "DrawDepth" {
+                            Some(Value::F32(0.))
+                        } else {
+                            Some(Value::I32(0))
+                        });
+                    };
+                    if !write {
+                        return Ok(match suffix {
+                            "WorldDrawing" => boolean(b.world_drawing),
+                            "DrawTarget" => Some(Value::I32(b.draw_target)),
+                            _ => Some(Value::F32(b.draw_depth)),
+                        });
+                    }
+                    match suffix {
+                        "WorldDrawing" => b.world_drawing = bool_arg(&a[1])?,
+                        "DrawTarget" => {
+                            let target = a[1].as_i32()?;
+                            if (0..=2).contains(&target) {
+                                b.draw_target = target;
+                            }
+                        }
+                        _ => {
+                            let depth = f32_arg(&a[1])?;
+                            if depth.is_finite() {
+                                b.draw_depth = depth;
+                            }
+                        }
+                    }
+                    Ok(None)
+                },
+            );
+        }
+    }
+
     api.bind(
         vm,
         e,

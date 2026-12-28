@@ -292,7 +292,10 @@ impl Walk<'_> {
             if let Some(c) = nested
                 && canvas_num(self.e, c, "m_OverrideSorting", 0.0) != 0.0
             {
-                let key = self.sort_key(c)?;
+                // overrideSorting changes the layer and order, but a nested
+                // canvas is still drawn in the render pass of its root.
+                let mut key = self.sort_key(c)?;
+                key.0 = self.groups[group].key.0;
                 self.groups.push(Group { key, parts: Vec::new() });
                 let g = self.groups.len() - 1;
                 self.walk(g, child, alpha, clip)?;
@@ -432,4 +435,56 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<Frame> {
         g.gl.primitives.clear();
     }
     Ok(Frame { size: screen, clears, groups, skyboxes })
+}
+
+#[test]
+#[ignore = "requires original Unity Core and UI modules"]
+fn original_nested_canvas_preserves_root_pass_and_own_sorting_order() -> anyhow::Result<()> {
+    use crate::managed::Value as Field;
+    use crate::native::{bind, session};
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    for module in [
+        "mscorlib", "netstandard", "UnityEngine.SharedInternalsModule",
+        "UnityEngine.ManagedKernelModule", "UnityEngine.ScriptingModule",
+        "UnityEngine.CoreModule", "UnityEngine.UIModule",
+    ] {
+        let file = dir.join(format!("{module}.dll"));
+        if file.is_file() {
+            vm.load_assembly(&std::fs::read(file)?)?;
+        }
+    }
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    bind::install(&mut vm, &e);
+    let ty = e.managed_type(&vm, "UnityEngine.Canvas")?;
+    let root = bind::core::create_game_object(&e, &mut vm, None, "Root", false)?;
+    let child = bind::core::create_game_object(&e, &mut vm, None, "Overlay", false)?;
+    let canvas = bind::core::add_component(&e, &mut vm, root, &ty)?;
+    let nested = bind::core::add_component(&e, &mut vm, child, &ty)?;
+    {
+        let mut w = e.world()?;
+        let (parent, tr) = (w.transform_of(root)?, w.transform_of(child)?);
+        w.set_parent(tr, Some(parent), false)?;
+    }
+    for (parent_mode, child_mode, order) in [(0, 1, 100), (1, 0, -12)] {
+        props::update_fields(&e, canvas, |f| {
+            props::set_field(f, "m_RenderMode", Field::Int(parent_mode));
+        })?;
+        props::update_fields(&e, nested, |f| {
+            props::set_field(f, "m_RenderMode", Field::Int(child_mode));
+            props::set_field(f, "m_SortingOrder", Field::Int(order));
+            props::set_field(f, "m_OverrideSorting", Field::Int(1));
+        })?;
+        let mut walk = Walk { e: &e, vm: &mut vm, screen: Vec2::new(320., 180.), groups: vec![], seq: 0 };
+        let key = walk.sort_key(canvas)?;
+        walk.groups.push(Group { key, parts: Vec::new() });
+        walk.walk(0, root, 1., None)?;
+        assert_eq!(walk.groups.len(), 2);
+        let nested_key = walk.groups[1].key;
+        assert_eq!(nested_key.0, key.0);
+        assert_eq!(nested_key.2, order as i32);
+        assert_eq!(key < nested_key, order > 0);
+    }
+    Ok(())
 }

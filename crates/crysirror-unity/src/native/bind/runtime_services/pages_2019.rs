@@ -22,9 +22,36 @@ const UNSUPPORTED_PAGE_STATE: i32 = 0x0200_0003;
 const RANGE_LIMIT: u64 = 0x7FFF_FFFF_0000;
 
 #[derive(Default)]
-struct Pages {
+pub(super) struct Pages {
+    next_buffer: isize,
+    registered: BTreeMap<isize, (usize, usize)>,
     /// Allocation base -> page count.
     live: BTreeMap<usize, usize>,
+}
+
+impl Pages {
+    pub(super) fn register(&mut self, ptr: usize, size: u64, count: u64) -> Option<isize> {
+        if size != PAGE || count == 0 || self.live.get(&ptr).copied()? as u64 != count {
+            return None;
+        }
+        let len = usize::try_from(size.checked_mul(count)?).ok()?;
+        self.next_buffer = self.next_buffer.checked_add(1)?;
+        self.registered.insert(self.next_buffer, (ptr, len));
+        Some(self.next_buffer)
+    }
+
+    pub(super) fn deregister(&mut self, id: isize) {
+        self.registered.remove(&id);
+    }
+
+    pub(super) fn slice(&self, id: isize, offset: u32, size: u32) -> Option<usize> {
+        let &(base, length) = self.registered.get(&id)?;
+        let offset = offset as usize;
+        if offset.checked_add(size as usize)? > length {
+            return None;
+        }
+        base.checked_add(offset)
+    }
 }
 
 /// Windows 2019.4 puts code first. On the 6000.7 Linux player it follows
@@ -58,8 +85,18 @@ impl ErrorSlot {
         }
         Err(host("missing Baselib error code"))
     }
+    pub(super) fn code(&self, vm: &mut Runtime) -> R<i32> {
+        if self.ptr == 0 {
+            return Ok(0);
+        }
+        Ok(i32::from_le_bytes(
+            vm.read_native(self.ptr + self.offset, 4)?
+                .try_into()
+                .unwrap(),
+        ))
+    }
     pub(super) fn failed(&self, vm: &mut Runtime) -> R<bool> {
-        Ok(self.ptr != 0 && vm.read_native(self.ptr + self.offset, 4)? != [0; 4])
+        Ok(self.code(vm)? != 0)
     }
     pub(super) fn fail(&self, vm: &mut Runtime, code: i32) -> R<()> {
         if self.ptr != 0 && !self.failed(vm)? {
@@ -220,11 +257,12 @@ fn change(e: &Engine, vm: &mut Runtime, a: &[Value], pages: &Mutex<Pages>) -> R<
     Ok(None)
 }
 
-pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Arc<Mutex<Pages>> {
+    let table = Arc::new(Mutex::new(Pages::default()));
     if !e.since(2019, 1) {
-        return;
+        return table;
     }
-    let pages = Arc::new(Mutex::new(Pages::default()));
+    let pages = table.clone();
     on(
         vm,
         e,
@@ -293,9 +331,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             }
             vm.release_domain_storage(ptr)?;
             guard.live.remove(&ptr);
+            guard.registered.retain(|_, (base, _)| *base != ptr);
             Ok(None)
         },
     );
+    table
 }
 
 #[test]

@@ -174,7 +174,7 @@ pub struct JITModule {
     memory: Box<dyn JITMemoryProvider + Send>,
     declarations: ModuleDeclarations,
     #[cfg(feature = "incremental-cache")]
-    cache: Option<Box<dyn crate::CacheKvStore + Send + Sync>>,
+    cache: Option<crate::incremental::SharedStore>,
     compiled_functions: SecondaryMap<FuncId, Option<CompiledBlob>>,
     compiled_data_objects: SecondaryMap<DataId, Option<CompiledBlob>>,
     #[cfg(feature = "wasmtime-unwinder")]
@@ -183,7 +183,40 @@ pub struct JITModule {
     data_objects_to_finalize: Vec<DataId>,
 }
 
+/// A cloneable code generator without access to the executable allocator,
+/// module declarations or live function pointers.
+#[derive(Clone)]
+pub struct BackgroundCompiler {
+    isa: OwnedTargetIsa,
+    #[cfg(feature = "incremental-cache")]
+    cache: Option<crate::incremental::SharedStore>,
+}
+
+impl BackgroundCompiler {
+    /// Produce relocatable code in the worker's own context. The module
+    /// owner is responsible for installing the resulting code.
+    pub fn compile(&mut self, ctx: &mut cranelift_codegen::Context) -> ModuleResult<()> {
+        let mut plane = ControlPlane::default();
+        #[cfg(feature = "incremental-cache")]
+        if let Some(cache) = &mut self.cache {
+            ctx.compile_with_cache(&*self.isa, cache, &mut plane)?;
+            return Ok(());
+        }
+        ctx.compile(&*self.isa, &mut plane)?;
+        Ok(())
+    }
+}
+
 impl JITModule {
+    /// Share the target settings and optional stencil store with a compiler.
+    pub fn background_compiler(&self) -> BackgroundCompiler {
+        BackgroundCompiler {
+            isa: self.isa.clone(),
+            #[cfg(feature = "incremental-cache")]
+            cache: self.cache.clone(),
+        }
+    }
+
     /// Encode a per-instance integer as an absolute relocation for a cached,
     /// non-PIC guest module. Its identity belongs to FunctionParameters, not
     /// the stencil. This symbol is a number and must never be dereferenced.
@@ -508,7 +541,7 @@ impl Module for JITModule {
 
         // work around borrow-checker to allow reuse of ctx below
         #[cfg(feature = "incremental-cache")]
-        let res = match self.cache.as_deref_mut() {
+        let res = match self.cache.as_mut() {
             Some(cache) => ctx.compile_with_cache(&*self.isa, cache, ctrl_plane)?.0,
             None => ctx.compile(self.isa(), ctrl_plane)?,
         };

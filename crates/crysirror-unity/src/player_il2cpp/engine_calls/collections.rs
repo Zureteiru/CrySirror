@@ -5,8 +5,45 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Buffers {
-    blocks: HashMap<u64, (u64, i32)>,
+    blocks: std::collections::BTreeMap<u64, Block>,
+    serial: u64,
     pins: HashSet<u64>,
+}
+
+struct Block {
+    base: u64,
+    label: i32,
+    len: u64,
+    serial: u64,
+}
+
+// A NativeSlice may begin inside a persistent allocation. The address alone
+// cannot identify it across deferred command execution and allocator reuse.
+pub(crate) fn guest_buffer_serial(
+    engine: &crate::native::Engine,
+    at: usize,
+    len: usize,
+) -> crate::native::R<Option<u64>> {
+    let Some(b) = ACTIVE_BRIDGE.with(|s| s.borrow().clone()) else {
+        return Ok(None);
+    };
+    if !std::ptr::eq(engine, b.engine.as_ref()) {
+        return Ok(None);
+    }
+    let blocks = b.buffers.borrow();
+    let at = at as u64;
+    let Some((&start, block)) = blocks.blocks.range(..=at).next_back() else {
+        return Err(crate::native::host("unknown IL2CPP NativeArray allocation"));
+    };
+    if (at - start)
+        .checked_add(len as u64)
+        .is_none_or(|end| end > block.len)
+    {
+        return Err(crate::native::host(
+            "IL2CPP NativeArray destination out of range",
+        ));
+    }
+    Ok(Some(block.serial))
 }
 
 fn err(message: &str) -> Stop {
@@ -21,9 +58,9 @@ pub(crate) fn expire_guest_temp(engine: &crate::native::Engine) {
         return;
     }
     let mut m = b.machine.borrow_mut();
-    b.buffers.borrow_mut().blocks.retain(|_, (base, label)| {
-        if *label == 2 {
-            m.dealloc(*base);
+    b.buffers.borrow_mut().blocks.retain(|_, block| {
+        if block.label == 2 {
+            m.dealloc(block.base);
             false
         } else {
             true
@@ -54,16 +91,30 @@ impl Buffers {
             .checked_add(align - 1)
             .filter(|&n| n <= i32::MAX as u64)
             .ok_or_else(|| err("allocation size overflow"))?;
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or_else(|| err("allocation serial overflow"))?;
         let base = m.alloc(size)?;
         let address = (base + align - 1) & !(align - 1);
-        self.blocks.insert(address, (base, label));
+        self.blocks.insert(
+            address,
+            Block {
+                base,
+                label,
+                len,
+                serial: self.serial,
+            },
+        );
         Ok(address)
     }
     fn free(&mut self, m: &mut Machine, address: u64, label: i32) -> Res<()> {
         if address == 0 {
             return Ok(());
         }
-        let &(base, owner) = self
+        let &Block {
+            base, label: owner, ..
+        } = self
             .blocks
             .get(&address)
             .ok_or_else(|| err("unknown allocation"))?;

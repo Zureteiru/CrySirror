@@ -68,7 +68,7 @@ pub(crate) fn write_view(
     Ok(())
 }
 
-fn acquire(e: &Engine, vm: &mut Runtime, object: &Value, stream: Option<i32>) -> R<isize> {
+pub(super) fn acquire(e: &Engine, vm: &mut Runtime, object: &Value, stream: Option<i32>) -> R<isize> {
     let id = e.world()?.id(object)?;
     let addr = plugin_view(e, vm, id, stream)?.as_native_int()? as usize;
     if addr == 0 {
@@ -293,5 +293,8 @@ pub(crate) fn exercise(
     assert!(vm.domain_storage_length(start).is_none());
     assert_eq!(draw_mesh(e, id)?.positions[0].x, -2.);
     super::weights::exercise(e, vm, asm, id, asset)?;
+    if e.unity_version == "2023.2.22f1" || e.unity_version.starts_with("6000.") {
+        super::blend::exercise(e, vm, asm, id, asset)?;
+    }
     Ok(())
 }

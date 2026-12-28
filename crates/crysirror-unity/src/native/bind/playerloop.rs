@@ -160,7 +160,7 @@ fn invoke_delegate(e: &Engine, vm: &mut Runtime, d: &Value) -> R<()> {
 }
 
 /// Native work of an engine system, by phase and system name.
-fn native_step(e: &Engine, vm: &mut Runtime, phase: &str, system: &str) -> R<()> {
+pub(super) fn native_step(e: &Engine, vm: &mut Runtime, phase: &str, system: &str) -> R<()> {
     match (phase, system) {
         ("EarlyUpdate", "ScriptRunDelayedStartupFrame") => lifecycle::run_starts(e, vm),
         ("EarlyUpdate", "UpdateInputManager") => super::runtime::native_events::phase(e, vm, 1),
@@ -187,7 +187,12 @@ fn native_step(e: &Engine, vm: &mut Runtime, phase: &str, system: &str) -> R<()>
             super::physics2d::low_level::run_phase(e,vm,super::physics2d::low_level::Phase::Late),
         ("PreLateUpdate","PhysicsCore2DLateUpdate") if e.since(6000,5) =>
             super::physics2d::low_level::run_phase(e,vm,super::physics2d::low_level::Phase::Late),
-        ("FixedUpdate", "DirectorFixedUpdate") => super::animation::fixed_frame(e, vm),
+        ("FixedUpdate", "DirectorFixedUpdate") => {
+            super::playables::system_stage(e, vm, 0)?;
+            super::animation::fixed_frame(e, vm)
+        }
+        ("FixedUpdate", "DirectorFixedUpdatePostPhysics") => super::playables::system_stage(e, vm, 1),
+        ("Update", "DirectorUpdate") => super::playables::system_stage(e, vm, 2),
         ("FixedUpdate", "ScriptRunDelayedFixedFrameRate") => {
             lifecycle::run_coroutines(e, vm, lifecycle::CoroutinePhase::Fixed)?;
             super::runtime::native_events::legacy_end_phase(e, vm, 8)
@@ -208,7 +213,11 @@ fn native_step(e: &Engine, vm: &mut Runtime, phase: &str, system: &str) -> R<()>
             super::culling::frame(e, vm)?;
             super::animation::frame(e, vm)
         }
-        ("PreLateUpdate", "DirectorUpdateAnimationEnd") => super::animation::stream::frame(e, vm),
+        ("PreLateUpdate", "DirectorUpdateAnimationEnd") => {
+            super::animation::stream::frame(e, vm)?;
+            super::playables::system_stage(e, vm, 4)
+        }
+        ("PostLateUpdate", "DirectorLateUpdate") => super::playables::system_stage(e, vm, 5),
         ("PreLateUpdate", "UNetUpdate") => super::legacy_network::frame(e, vm),
         ("PreLateUpdate", "ScriptRunBehaviourLateUpdate") => {
             lifecycle::run_starts(e, vm)?;
@@ -219,6 +228,7 @@ fn native_step(e: &Engine, vm: &mut Runtime, phase: &str, system: &str) -> R<()>
             super::runtime::native_events::phase(e, vm, 4)?;
             lifecycle::will_render_canvases(e, vm)
         }
+        ("PostLateUpdate", "ParticleSystemEndUpdateAll") => super::particles::collision::frame(e, vm),
         ("PostLateUpdate", "VFXUpdate") => super::vfx::spawner::frame(e, vm),
         ("PostLateUpdate", "PhysicsSkinnedClothBeginUpdate") => super::cloth::frame(e, vm),
         _ => Ok(()),
@@ -354,11 +364,18 @@ fn original_player_loop_phases_round_trip() -> anyhow::Result<()> {
         i += 1 + entries[i].children as usize;
     }
     assert_eq!(i, entries.len());
-    if version.starts_with("6000.") {
+    if matches!(version.split('.').next(), Some("2020" | "2021" | "2022" | "2023" | "6000")) {
         assert_eq!(roots, PHASES);
-        assert_eq!(entries[1].children, 2);
         assert_eq!(entries[2].name, "WaitForLastPresentationAndUpdateTime");
-        assert_eq!(entries[3].name, "ProfilerStartFrame");
+        if version.starts_with("2020.") {
+            // In 2020.3 ProfilerStartFrame is nested under EarlyUpdate.
+            assert_eq!(entries[1].children, 1);
+            let start = entries.iter().position(|e| e.name == "EarlyUpdate").unwrap();
+            assert!(entries[start+1..=start+entries[start].children as usize].iter().any(|e| e.name == "ProfilerStartFrame"));
+        } else {
+            assert_eq!(entries[1].children, 2);
+            assert_eq!(entries[3].name, "ProfilerStartFrame");
+        }
     } else {
         assert!(version.starts_with("2019.") || version.starts_with("2018."));
         assert_eq!(roots, PHASES[1..]);

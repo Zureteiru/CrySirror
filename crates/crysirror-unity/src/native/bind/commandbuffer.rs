@@ -4,8 +4,8 @@
 //! value give Unity's result for a recorded command (true for validation,
 //! a fence handle, 0 bytes). Executing a buffer applies the commands that
 //! change engine state: global shader properties, keywords and blits.
-//! Draw, compute and readback commands need a GPU pipeline and are skipped
-//! on execution.
+//! Async readback captures CPU-visible texture and buffer data in command
+//! order. Buffer-only compute dispatches share the direct CPU execution path.
 use super::on;
 use crate::native::{Engine, R, Shared, host, math::f32_arg};
 use crysirror_dotnet::clr::{Runtime, Value, heap::RootedObject, metadata::TypeSig};
@@ -32,6 +32,7 @@ pub(crate) struct Command {
     elements: Vec<Vec<Value>>,
     /// The property block of a draw, whose owner may reuse it.
     block: Option<Box<crate::native::gfx::MaterialData>>,
+    readback: Option<super::readback::Recorded>,
     _roots: Vec<RootedObject>,
 }
 
@@ -124,8 +125,9 @@ fn record(e: &Engine, vm: &mut Runtime, buffer: &Value, name: &str, args: &[Valu
         Some(block @ Value::Object(_)) if name.starts_with("Internal_Draw") => super::renderer::block(e, vm, block).ok().map(|(_, b)| Box::new(b)),
         _ => None,
     };
+    let readback = super::readback::Recorded::parse(e, vm, name, &values)?;
     if let Some((_, list)) = e.buffers()?.lists.get_mut(&p) {
-        list.push(Command { name: name.to_owned(), args: values, numbers, elements, block, _roots: roots });
+        list.push(Command { name: name.to_owned(), args: values, numbers, elements, block, readback, _roots: roots });
     }
     Ok(())
 }
@@ -248,10 +250,44 @@ pub(super) fn snapshot(e: &Engine, vm: &mut Runtime, buffer: &Value) -> R<Vec<Co
 }
 
 pub(super) fn execute_snapshot(e: &Engine, vm: &mut Runtime, commands: Vec<Command>) -> R<()> {
-    for Command { name, args, numbers, elements, block, _roots } in commands {
+    for Command { name, args, numbers, elements, block, readback, _roots } in commands {
+        if let Some(op) = readback {
+            op.execute(e, vm, &args)?;
+            continue;
+        }
         let prop = |e: &Engine, v: &Value| -> R<String> { Ok(e.gfx()?.property_name(v.as_i32()?)) };
         // Generated wrappers record under their public name.
         match name.strip_suffix("_Injected").unwrap_or(&name) {
+            "SetComputeIntParam" | "SetComputeFloatParam" if args.len()==3 => {
+                let value=if name.starts_with("SetComputeInt") {
+                    crate::managed::Value::Int(i64::from(args[2].as_i32()?))
+                } else {
+                    crate::managed::Value::Float(f64::from(f32_arg(&args[2])?))
+                };
+                super::compute::param(e,&args[0],args[1].as_i32()?.to_string(),value)?;
+            }
+            "SetComputeVectorParam" | "SetComputeMatrixParam" if args.len()==3 => {
+                let values=if name.starts_with("SetComputeVector") {
+                    e.layouts.vec4(vm,&args[2])?.to_array().to_vec()
+                } else {
+                    e.layouts.mat4(vm,&args[2])?.to_cols_array().to_vec()
+                };
+                super::compute::param(e,&args[0],args[1].as_i32()?.to_string(),crate::managed::Value::Floats(values))?;
+            }
+            "Internal_SetComputeTextureParam" if matches!(args.len(), 5 | 6) => {
+                let target = super::srp::targets::global_texture(e, vm, &args[3])?;
+                super::compute::textures::set(e, &args, target)?;
+            }
+            "Internal_SetComputeBufferParam" | "Internal_SetComputeGraphicsBufferParam" if args.len()==4 => {
+                super::compute::bind_buffer(e,vm,&args)?;
+            }
+            "Internal_SetComputeConstantComputeBufferParam" | "Internal_SetComputeConstantGraphicsBufferParam" if args.len()==5 => {
+                super::compute::bind_constant(e,vm,&args)?;
+            }
+            "Internal_DispatchCompute" if args.len()==5 => { super::compute::dispatch(e,vm,&args)?; }
+            "Internal_DispatchComputeIndirect" | "Internal_DispatchComputeIndirectGraphicsBuffer" if args.len()==4 => {
+                super::compute::dispatch(e,vm,&args)?;
+            }
             "SignalGPUFence" => e.buffers()?.fences.signal(args[0].as_native_int()?)?,
             "WaitOnGPUFence_Internal" => e.buffers()?.fences.wait(args[0].as_native_int()?)?,
             "SetGlobalFloat" | "SetGlobalInt" if args.len() == 2 => {

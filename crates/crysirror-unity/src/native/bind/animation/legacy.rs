@@ -5,6 +5,7 @@ mod bindings;
 mod culling;
 mod curves;
 mod events;
+pub(super) use events::info::install as install_event_info;
 use super::*;
 use crate::animator::{Binding, mix_poses};
 use crate::managed::Value as Field;
@@ -57,6 +58,8 @@ pub(super) fn sample_clip(e:&Engine, vm:&mut Runtime, go:i32, cl:i32, time:f32, 
 
 #[derive(Default)]
 pub(super) struct Registry {
+    next_event: isize,
+    borrowed_events: HashMap<isize, native_event::Data>,
     next: isize,
     components: HashMap<i32, Component>,
     states: HashMap<isize, State>,

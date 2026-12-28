@@ -598,6 +598,15 @@ mod tests {
             file[slot + 8..slot + 12].copy_from_slice(&(if fields { 44u32 } else { 40 }).to_le_bytes());
             file[slot + 12..slot + 16].copy_from_slice(&1u32.to_le_bytes());
         }
+        if !fields {
+            // A nonzero high byte makes wLongsPerEntry 260, not a field index.
+            let mut invalid = file.clone();
+            invalid[at - 23] = 1;
+            let mut m = stream::Movie::open(std::io::Cursor::new(&invalid))?;
+            assert_eq!(m.next_picture(|| false)?.unwrap().pts_ms, 0);
+            assert!(!m.skip_to_keyframe(70, || false)?);
+            assert_eq!(m.next_picture(|| false)?.unwrap().pts_ms, 67);
+        }
         for valid in [true, false] {
             if !valid {
                 if fields {

@@ -412,6 +412,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, PHYS, &["ResolveShapeToInstanceID", "ResolveActorToInstanceID"], 1, true, |_, _, a| {
         Ok(Some(Value::I32(a[0].as_native_int()? as i32)))
     });
+    // 2021.3 PhysicsManager::Resolve{Collider,Body}InstanceID (Linux
+    // d407b0/d407c0) reads the instance id of the object associated with
+    // the shape or actor. A static actor can lack a component association.
+    for (name, shape) in [("ResolveColliderInstanceID", true), ("ResolveBodyInstanceID", false)] {
+        on(vm, e, MODIFIED, &[name], 1, true, move |e, _, a| {
+            let w = e.world()?;
+            let id = i32::try_from(a[0].as_native_int()?).ok()
+                .filter(|handle| w.generation_from_instance_id(*handle)
+                    .and_then(|g| w.objects.get(&g))
+                    .is_some_and(|obj| if shape {
+                        super::super::geometry::collider_class(obj.class)
+                    } else {
+                        matches!(obj.class, 54 | crate::native::world::ARTICULATION)
+                    }))
+                .unwrap_or(0);
+            Ok(Some(Value::I32(id)))
+        });
+    }
     // 6000.5 moved these to the contact pair and returns entity ids.
     on(vm, e, MODIFIED, &["ResolveShapeToEntityId", "ResolveActorToEntityId"], 1, true, |_, _, a| Ok(Some(Value::I32(a[0].as_native_int()? as i32))));
     on(vm, e, MODIFIED, &["TranslateTriangleIndex"], 2, true, |_, _, a| Ok(Some(a[1].clone())));
@@ -529,4 +547,45 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
+}
+
+#[test]
+#[ignore = "2021.3 Linux Mono CoreModule and PhysicsModule"]
+fn original_modifiable_pair_instance_ids() -> anyhow::Result<()> {
+    use crate::native::bind::core::{add_component, create_game_object};
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.PhysicsModule.dll"))?)?;
+    let e = crate::native::session::empty_engine_for_target(&version, [64, 64], Some(24));
+    crate::native::bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Physics", "Physics.unity", 0);
+    e.world()?.active_scene = scene;
+    let mut create = |name, body| -> anyhow::Result<_> {
+        let go = create_game_object(&e, &mut vm, None, name, false)?;
+        let ty = vm.find_type(asm, if body { "UnityEngine.Rigidbody" } else { "UnityEngine.BoxCollider" })?;
+        let component = add_component(&e, &mut vm, go, &ty)?;
+        Ok(e.world()?.instance_id(component)?)
+    };
+    let body = create("actor", true)?;
+    let first = create("first", false)?;
+    let second = create("second", false)?;
+    assert!(body != 0 && first != 0 && second != 0 && first != second);
+    let pair = make_struct(&e, &mut vm, MODIFIED, &[
+        ("actor", Value::NativeInt(body as isize)),
+        ("otherActor", Value::NativeInt(0)),
+        ("shape", Value::NativeInt(first as isize)),
+        ("otherShape", Value::NativeInt(second as isize)),
+    ])?;
+    for (name, expected) in [
+        ("get_colliderInstanceID", first),
+        ("get_otherColliderInstanceID", second),
+        ("get_bodyInstanceID", body),
+        ("get_otherBodyInstanceID", 0),
+    ] {
+        let getter = vm.find_method(asm, MODIFIED, name, 0)?;
+        assert_eq!(vm.invoke(getter, std::slice::from_ref(&pair))?, Some(Value::I32(expected)), "{name}");
+    }
+    Ok(())
 }

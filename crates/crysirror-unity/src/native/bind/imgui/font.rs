@@ -4,6 +4,8 @@ use super::{Bags, Engine, R, Runtime, Shared, Value, on, ptr};
 use crate::native::bind::{text, values::NativeValue};
 use crate::native::{host, math::f32_arg};
 
+mod text_rect;
+
 const STYLE: &str = "UnityEngine.GUIStyle";
 
 fn property(bags: &Bags, style: isize, name: &str) -> Value {
@@ -217,6 +219,7 @@ pub(super) fn draw_cursor(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    text_rect::install(vm, e);
     on(
         vm,
         e,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! AnimationClip time bounds and the original controller's ordered clip table.
 mod edit;
+mod injected_events;
 use super::{on, props};
 use crate::managed::{Fields, Value as Field};
 use crate::native::{Engine, R, Shared, host, loader};
@@ -293,6 +294,7 @@ fn install_clip_data(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     };
     on(vm, e, CLIP, &["SetEventsInternal"], 1, false, set_events);
+    injected_events::install(vm, e, get_events, set_events);
     // From 2023 the internal calls exchange event records whose references
     // are handles; the public property still carries the managed array.
     if crate::native::bind::generated_wrappers::applies(&e.unity_version) {

@@ -108,7 +108,7 @@ impl TrailLayout {
                         "ParticleSystem.TrailData has not been initialized".into(),
                     ));
                 }
-                let layout = Layout::load(&b.guest, m, object)?;
+                let layout = Layout::load(b, m, object)?;
                 let elem = b
                     .metadata
                     .type_for_class(vm, &b.guest, m, layout.element)?
@@ -234,7 +234,7 @@ fn original_guest_trail_roundtrip() -> Res<()> {
             let cls = b.guest.class_from_type(&mut m, field.ty)?;
             let obj = b.guest.new_object(&mut m, cls)?;
             let held = b.guest.retain(&mut m, obj)?;
-            let layout = Layout::load(&b.guest, &mut m, obj)?;
+            let layout = Layout::load(&b, &mut m, obj)?;
             let n = if i == 0 { 2 } else { 1 };
             let items = b.guest.new_array(&mut m, layout.element, n)?;
             b.guest.set_reference(&mut m, obj, layout.items, items)?;

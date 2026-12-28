@@ -27,6 +27,13 @@ impl Files for Data {
 }
 
 pub(super) fn boot() -> Res<(Runtime, Rc<GuestBridge>, Coverage)> {
+    boot_with_services(None)
+}
+
+// Keep the bare engine audit distinct from the effective player bindings.
+// The test engine's storage is empty and read-only. Its build list is supplied
+// by the fixture and never loaded as a scene.
+pub(super) fn boot_with_services(levels: Option<Vec<String>>) -> Res<(Runtime, Rc<GuestBridge>, Coverage)> {
     let root = PathBuf::from(std::env::var_os("CRYSIRROR_IL2CPP_GAME").unwrap())
         .canonicalize()
         .unwrap();
@@ -48,7 +55,64 @@ pub(super) fn boot() -> Res<(Runtime, Rc<GuestBridge>, Coverage)> {
     vm.set_resource_limits(limits).unwrap();
     let metadata = metadata::populate(&mut m, &g, &mut vm)?;
     let e = crate::native::session::empty_engine_for_target(&version, [640, 360], Some(19));
+    let player = levels.is_some();
+    if let Some(levels) = levels {
+        crate::player_bindings::install_platform(&mut vm, 19);
+        crate::player_prefs::install(&mut vm, e.storage.clone(), "fixture", "abi")
+            .map_err(|e| crysirror_guest_x64::Stop::Error(e.to_string()))?;
+        crate::player_paths::install(&mut vm, &data, e.storage.clone());
+        crate::burst::install(&mut vm);
+        crate::scene_utility::install(&mut vm, levels);
+    }
     crate::native::bind::install(&mut vm, &e);
     let (bridge, coverage) = GuestBridge::new(m, g.clone(), e, metadata, &mut vm, &image)?;
+    if player {
+        super::install_host_overrides(&bridge, &data, &version)?;
+        super::burst::install(&bridge)?;
+    }
     Ok((vm, bridge, coverage))
+}
+
+#[test]
+#[ignore = "requires a Win64 IL2CPP player with RG.Settings.SceneSettings.SceneDictionary"]
+fn original_guest_inherited_list_parameters() -> Res<()> {
+    let (mut vm, bridge, _) = boot()?;
+    let dictionary = &bridge.metadata.class_to_type[
+        &bridge.metadata.name_to_class["RG.Settings.SceneSettings+SceneDictionary"]
+    ];
+    let value = &bridge.metadata.class_to_type[
+        &bridge.metadata.name_to_class["RG.Settings.SceneSettings+SceneParameter"]
+    ];
+    let fields = vm.instance_fields(dictionary).unwrap();
+    for (name, elem) in [("_keyData", vm.builtin("System.Int32")), ("_valueData", value.clone())] {
+        let field = fields.iter().find(|f| {
+            vm.assembly(f.assembly).unwrap().field(f.token).unwrap().name == name
+        }).unwrap();
+        let ty = vm.field_type(field).unwrap();
+        let mut expected = vm.builtin("System.Collections.Generic.List`1");
+        expected.generic_args = vec![elem].into();
+        assert_eq!(ty, expected, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Win64 IL2CPP player with SimpleAnimationPlayable"]
+fn original_guest_constructed_playable_type() -> Res<()> {
+    let (mut vm, bridge, _) = boot()?;
+    let map = &bridge.metadata;
+    let mut m = bridge.machine.borrow_mut();
+    let g = &bridge.guest;
+    let open = map.name_to_class["UnityEngine.Playables.ScriptPlayable`1"];
+    let argument = map.name_to_class["SimpleAnimationPlayable"];
+    let mut ty = map.class_to_type[&open].clone();
+    ty.generic_args = vec![map.class_to_type[&argument].clone()].into();
+    let closed = map.class_for_type(&vm, g, &mut m, &ty)?.unwrap();
+    assert_ne!(closed, open);
+    let args = g.generic_arguments(&mut m, closed)?.unwrap();
+    assert_eq!(args.len(), 1);
+    assert_eq!(g.class_from_type(&mut m, args[0])?, argument);
+    assert_eq!(map.class_for_type(&vm, g, &mut m, &ty)?, Some(closed));
+    assert_eq!(map.type_for_class(&mut vm, g, &mut m, closed)?, Some(ty));
+    Ok(())
 }

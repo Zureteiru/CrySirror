@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 mod legacy;
+mod scatter;
+mod surface;
 #[cfg(test)]
 mod prototype_tests;
 pub(crate) mod early;
@@ -65,7 +67,8 @@ fn load(e: &Engine, id: i32) -> R<Data> {
         return Err(host("terrain height sample count does not match dimensions"));
     }
     let scale = props::floats(props::field(&hm, "m_Scale"), 3).map_or(Vec3::ONE, |s| Vec3::new(s[0], s[1], s[2]));
-    let data = Data { width, height, heights, scale, ..Default::default() };
+    let holes = surface::decode_holes(&hm, width, height)?;
+    let data = Data { width, height, heights, scale, holes, ..Default::default() };
     e.gfx()?.terrain_data.insert(id, data.clone());
     Ok(data)
 }
@@ -319,20 +322,22 @@ fn copy_active(e: &Engine, id: i32, (rx, ry, rw, rh): (i32, i32, i32, i32), (dx,
     let d = load(e, id)?;
     let (w, h) = (px.width as i32, px.height as i32);
     update(e, id, |d| {
-        if holes && d.holes.len() != d.width * d.height {
-            d.holes = vec![false; d.width * d.height];
+        let cols = d.width.saturating_sub(usize::from(holes));
+        let rows = d.height.saturating_sub(usize::from(holes));
+        if holes && d.holes.len() != cols * rows {
+            d.holes = vec![false; cols * rows];
         }
         for j in 0..rh.max(0) {
             for i in 0..rw.max(0) {
                 let (sx, sy) = (rx + i, ry + j);
                 let (tx, ty) = (dx + i, dy + j);
-                if sx < 0 || sy < 0 || sx >= w || sy >= h || tx < 0 || ty < 0 || tx as usize >= d.width || ty as usize >= d.height {
+                if sx < 0 || sy < 0 || sx >= w || sy >= h || tx < 0 || ty < 0 || tx as usize >= cols || ty as usize >= rows {
                     continue;
                 }
                 // Pixel rows are stored top first; y counts from the bottom.
                 let at = (((h - 1 - sy) * w + sx) * 4) as usize;
                 let r = f32::from(px.rgba[at]) / 255.0;
-                let k = ty as usize * d.width + tx as usize;
+                let k = ty as usize * cols + tx as usize;
                 if holes {
                     d.holes[k] = r < 0.5;
                 } else {
@@ -345,7 +350,8 @@ fn copy_active(e: &Engine, id: i32, (rx, ry, rw, rh): (i32, i32, i32, i32), (dx,
     Ok(())
 }
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+pub(super) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&super::mesh::ArrayCapsule>) {
+    scatter::install(vm, e, arrays);
     install_rest(vm, e);
     legacy::install(vm, e);
     fn me(e: &Engine, a: &[Value]) -> R<i32> { e.world()?.id(&a[0]) }
@@ -440,7 +446,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let (x, y) = (a[1].as_i32()?.max(0) as usize, a[2].as_i32()?.max(0) as usize);
         let (dims, values) = vm.array_dims(&a[5])?;
         let (h, w) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(0));
-        let values: Vec<f32> = values.iter().map(|v| crate::native::math::f32_arg(v).unwrap_or(0.0).clamp(0.0, 1.0)).collect();
+        let values = scatter::height_samples(e, &values)?;
         update(e, id, |d| for row in 0..h {
             for col in 0..w {
                 if y + row < d.height && x + col < d.width {
@@ -453,11 +459,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, TD, &["GetInterpolatedNormal_Injected"], 3, false, |e, vm, a| {
         let d = load(e, me(e, a)?)?;
         let (u, v) = (crate::native::math::f32_arg(&a[1])?, crate::native::math::f32_arg(&a[2])?);
-        let s = size(&d);
-        let (du, dv) = (1.0 / (d.width.max(2) - 1) as f32, 1.0 / (d.height.max(2) - 1) as f32);
-        let dx = (sample(&d, u + du, v) - sample(&d, u - du, v)) / (2.0 * du * s.x).max(1e-6);
-        let dz = (sample(&d, u, v + dv) - sample(&d, u, v - dv)) / (2.0 * dv * s.z).max(1e-6);
-        e.layouts.put_vec3(vm, &a[3], Vec3::new(-dx, 1.0, -dz).normalize())?;
+        e.layouts.put_vec3(vm, &a[3], surface::normal(&d, u, v))?;
         Ok(None)
     });
     // ---- Alphamaps: layer weights in the RGBA of the splat alpha textures ----
@@ -687,16 +689,12 @@ fn bool_2d(vm: &mut Runtime, rows: usize, cols: usize, values: Vec<bool>) -> R<V
 
 /// Steepness in degrees of the surface normal at (u, v).
 fn steepness(d: &Data, u: f32, v: f32) -> f32 {
-    let s = size(d);
-    let (du, dv) = (1.0 / (d.width.max(2) - 1) as f32, 1.0 / (d.height.max(2) - 1) as f32);
-    let dx = (sample(d, u + du, v) - sample(d, u - du, v)) / (2.0 * du * s.x).max(1e-6);
-    let dz = (sample(d, u, v + dv) - sample(d, u, v - dv)) / (2.0 * dv * s.z).max(1e-6);
-    Vec3::new(-dx, 1.0, -dz).normalize().y.clamp(-1.0, 1.0).acos().to_degrees()
+    surface::normal(d, u, v).y.clamp(-1.0, 1.0).acos().to_degrees()
 }
 
 fn is_hole(d: &Data, x: usize, y: usize) -> bool {
     let cells = d.width.saturating_sub(1);
-    !d.holes.is_empty() && d.holes.get(y * cells + x).copied().unwrap_or(false)
+    x < cells && y < d.height.saturating_sub(1) && d.holes.get(y * cells + x).copied().unwrap_or(false)
 }
 
 const TREES: &str = "crysirror:Internal_GetTreeInstances";
@@ -797,7 +795,7 @@ fn install_more(vm: &mut Runtime, e: &Shared) {
         let (x, y) = (a[1].as_i32()?.max(0) as usize, a[2].as_i32()?.max(0) as usize);
         let (dims, values) = vm.array_dims(&a[5])?;
         let (h, w) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(0));
-        let values: Vec<f32> = values.iter().map(|v| f32_arg(v).unwrap_or(0.0).clamp(0.0, 1.0)).collect();
+        let values = scatter::height_samples(e, &values)?;
         update(e, id, |d| for row in 0..h {
             for col in 0..w {
                 if y + row < d.height && x + col < d.width {
@@ -879,11 +877,14 @@ fn install_more(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, TD, &["Internal_SetHoles", "Internal_SetHolesDelayLOD"], 5, false, |e, vm, a| {
         let id = me(e, a)?;
-        load(e, id)?;
         let (x, y) = (a[1].as_i32()?.max(0) as usize, a[2].as_i32()?.max(0) as usize);
         let (dims, values) = vm.array_dims(&a[5])?;
         let (h, w) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(0));
         let surface: Vec<bool> = values.iter().map(|v| v.as_i32().unwrap_or(1) != 0).collect();
+        let d = load(e, id)?;
+        if x + w > d.width.saturating_sub(1) || y + h > d.height.saturating_sub(1) {
+            return Err(host("TerrainData.SetHoles region outside the hole map"));
+        }
         update(e, id, |d| {
             let cells = d.width.saturating_sub(1);
             if d.holes.is_empty() {

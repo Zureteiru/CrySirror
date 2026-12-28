@@ -195,6 +195,8 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         "UnityEngine.TestOps::Overload(System.String)",
         "UnityEngine.TestOps::Fail()",
         "UnityEngine.TestOps::EchoSpan(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+        "UnityEngine.U2D.SpriteRendererDataAccessExtensions::SetBoneTransforms_Injected(System.IntPtr,System.Void*,System.Int32)",
+        "UnityEngine.U2D.SpriteRendererDataAccessExtensions::SetBoneTransformsArray(UnityEngine.SpriteRenderer[],System.Void*,System.Void*,System.Void*,System.Int32)",
     ];
     let exports = [
         "il2cpp_set_data_dir",
@@ -291,7 +293,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     m.w64(scratch + 0x70, in_span_buf).unwrap();
     m.w32(scratch + 0x78, 6).unwrap();
 
-    let icall_table = m.alloc(0x80).unwrap(); // 11 function pointers at +0..+80
+    let icall_table = m.alloc(0x80).unwrap(); // 13 function pointers at +0..+96
 
     // Real x86-64 guest code for `TestScript::Awake(this)` executed under Cranelift JIT:
     //   push rbx; push r12; push r13; sub rsp, 0x20
@@ -412,6 +414,12 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         let ty_intptr = 0x3003;
         let ty_str = 0x3004;
         let ty_i32 = 0x3005;
+        let ptr = m.alloc(16).unwrap();
+        let ptr_ref = m.alloc(16).unwrap();
+        let ptr_void = m.alloc(16).unwrap();
+        m.w64(ptr_void, ty_void).unwrap();
+        m.w64(ptr, ty_i32).unwrap();
+        m.w64(ptr_ref, ptr).unwrap();
         let ty_obj = 0x3010;
         let ty_go = 0x3011;
         let ty_comp = 0x3012;
@@ -450,6 +458,9 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
             (ty_f32, MockType { kind: 0x0c, byref: false, name: "System.Single", class: 0 }),
             (ty_intptr, MockType { kind: 0x18, byref: false, name: "System.IntPtr", class: 0 }),
             (ty_str, MockType { kind: 0x0e, byref: false, name: "System.String", class: 0 }),
+            (ptr_void, MockType { kind: 0x0f, byref: false, name: "System.Void*", class: 0 }),
+            (ptr, MockType { kind: 0x0f, byref: false, name: "System.Int32*", class: 0 }),
+            (ptr_ref, MockType { kind: 0x0f, byref: true, name: "System.Int32**&", class: 0 }),
             (ty_i32, MockType { kind: 0x08, byref: false, name: "System.Int32", class: 0 }),
             (ty_obj, MockType { kind: 0x12, byref: false, name: "UnityEngine.Object", class: cls_obj }),
             (ty_go, MockType { kind: 0x12, byref: false, name: "UnityEngine.GameObject", class: cls_go }),
@@ -663,6 +674,12 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
                 ty: ty_script,
                 fields: vec![],
                 methods: vec![MockMethod {
+                    ptr: 0x60f0,
+                    name: "PointerSignature",
+                    flags: 0x0016,
+                    return_type: ptr,
+                    params: vec![ptr_ref, ptr_void],
+                }, MockMethod {
                     ptr: 0x6010,
                     name: "Awake",
                     flags: 0x0006, // instance
@@ -781,6 +798,17 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         keyword.ty = 0x3096;
         st.types.insert(keyword.ty, MockType { kind: 0x11, byref: false, name: "UnityEngine.Rendering.GlobalKeyword", class: keyword.ptr });
         st.classes.insert(keyword.ptr, keyword);
+        let mut pair = st.classes[&cls_vec3].clone();
+        pair.ptr = 0x40f5;
+        pair.name = "KeywordPair";
+        pair.ty = 0x30f5;
+        pair.fields = vec![
+            MockField { ptr: 0x50f7, name: "first", ty: ty_i32, flags: 6, offset: 16 },
+            MockField { ptr: 0x50f8, name: "keyword", ty: 0x3096, flags: 6, offset: 24 },
+            MockField { ptr: 0x50f9, name: "last", ty: ty_i32, flags: 6, offset: 40 },
+        ];
+        st.types.insert(pair.ty, MockType { kind: 0x11, byref: false, name: "UnityEngine.KeywordPair", class: pair.ptr });
+        st.classes.insert(pair.ptr, pair);
         // TextCore.FontReference as reported by the 2021.3.33 Win64 player.
         let mut font = st.classes[&cls_vec3].clone();
         font.ptr = 0x40f0;
@@ -795,6 +823,37 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         ];
         st.types.insert(font.ty, MockType { kind: 0x11, byref: false, name: "UnityEngine.TextCore.LowLevel.FontReference", class: font.ptr });
         st.classes.insert(font.ptr, font);
+        // Unity 2023.1–6000.4 skinning declarations from the CoreModule.
+        // As with ManagedSpanWrapper, this is a mixed ABI fixture, not a game.
+        for (class, name, base, full) in [
+            (0x40e1, "SpriteRenderer", cls_comp, "UnityEngine.SpriteRenderer"),
+            (0x40e2, "Sprite", cls_obj, "UnityEngine.Sprite"),
+            (0x40e3, "Material", cls_obj, "UnityEngine.Material"),
+            (0x40e4, "SpriteRendererDataAccessExtensions", 0, "UnityEngine.U2D.SpriteRendererDataAccessExtensions"),
+        ] {
+            let ty = class - 0x1000;
+            let mut c = MockClass {
+                ptr: class, image: img_core, name, ns: "UnityEngine",
+                parent: base, flags: 1, is_valuetype: false, ty,
+                fields: vec![], methods: vec![],
+            };
+            if class == 0x40e4 {
+                c.ns = "UnityEngine.U2D";
+                c.methods = vec![
+                    MockMethod {
+                        ptr: 0x60e1, name: "SetBoneTransforms_Injected", flags: 0x11,
+                        return_type: ty_void, params: vec![ty_intptr, ptr_void, ty_i32],
+                    },
+                    MockMethod {
+                        ptr: 0x60e2, name: "SetBoneTransformsArray", flags: 0x11,
+                        return_type: ty_void, params: vec![0x30e5, ptr_void, ptr_void, ptr_void, ty_i32],
+                    },
+                ];
+            }
+            st.types.insert(ty, MockType { kind: 0x12, byref: false, name: full, class });
+            st.classes.insert(class, c);
+        }
+        st.types.insert(0x30e5, MockType { kind: 0x1d, byref: false, name: "UnityEngine.SpriteRenderer[]", class: 0x40e5 });
         // Sparse metadata harness for an out struct with an array of
         // string-bearing value records, including a null string element.
         let mut bone = st.classes[&cls_vec3].clone();
@@ -1417,7 +1476,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     m.provide("il2cpp_class_value_size", Arc::new(|m| {
         let out = m.arg(1)?;
         m.w32(out, 8)?;
-        Ok(Out::Ret(match m.arg(0)? { 0x4007 => 12, 0x400d => 8, 0x4097 => 160, 0x4096 | 0x40a0 | 0x40f1 => 16, 0x40f0 => 32, 0x40f3 => 8, _ => 0 }))
+        Ok(Out::Ret(match m.arg(0)? { 0x4007 => 12, 0x400d => 8, 0x4097 => 160, 0x4096 | 0x40a0 | 0x40f1 => 16, 0x40f0 | 0x40f5 => 32, 0x40f3 => 8, _ => 0 }))
     }));
     for (name, text) in [
         ("il2cpp_format_exception", "Game.TestException: engine failure"),
@@ -1651,6 +1710,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     m.exports.insert("il2cpp_array_element_size".into(),stride);
     let array_element=m.provide("il2cpp_class_get_element_class",Arc::new(move |m| {
         if m.arg(0)? == 0x40f2 {return Ok(Out::Ret(0x40f1));}
+        if m.arg(0)? == 0x40e5 {return Ok(Out::Ret(0x40e1));}
         if m.arg(0)? == 0x9014 {return Ok(Out::Ret(0x9010));}
         if m.arg(0)? == 0x40a1 {return Ok(Out::Ret(cls_go));}
         assert_eq!(m.arg(0)?,0x4071);
@@ -1663,6 +1723,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         let (class,stride)=match component {
             0x4072 => (0x4071,8),
             0x40f1 => (0x40f2,16),
+            0x40e1 => (0x40e5,8),
             x if x==cls_go => (0x40a1,8),
             _ => panic!("unknown test element class"),
         };
@@ -1692,7 +1753,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     m.exports.insert("il2cpp_runtime_invoke".into(), invoke_trampoline);
     assert!(state.lock().unwrap().handles.is_empty());
     assert_eq!(map.assembly_count, 2);
-    assert_eq!(map.type_count, 25);
+    assert_eq!(map.type_count, 30); // Includes the four sprite fixture classes.
 
     // Verify GenericParam row was emitted for `Game.Boxed`1`.
     let game_asm_id = vm
@@ -1700,6 +1761,17 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
         .find(|(_, a)| a.name == "Assembly-CSharp")
         .map(|(id, _)| id)
         .unwrap();
+    {
+        use crysirror_dotnet::clr::metadata::TypeSig;
+        let method = vm.find_method(game_asm_id, "TestScript", "PointerSignature", 2).unwrap();
+        let sig = &vm.assembly(game_asm_id).unwrap().method(method.token).unwrap().signature;
+        let ptr = TypeSig::Ptr(Box::new(TypeSig::I4));
+        assert_eq!(sig.return_type, ptr);
+        assert_eq!(sig.params, [
+            TypeSig::ByRef(Box::new(TypeSig::Ptr(Box::new(ptr)))),
+            TypeSig::Ptr(Box::new(TypeSig::Void)),
+        ]);
+    }
     let box_ty = vm.find_type(game_asm_id, "Game.Boxed`1").unwrap();
     let derived = vm.find_type(game_asm_id, "Game.Derived").unwrap();
     let mut closed = box_ty.clone();
@@ -1740,6 +1812,44 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     image[156..].copy_from_slice(&(-22.5f32).to_le_bytes());
     let value = vm.native_value_from_image(&buffer, &image).unwrap();
     assert_eq!(vm.native_value_image(&buffer, &value).unwrap(), image);
+    // Warm layout reuse must not alias the buffer or retain a previous call's
+    // image. Interleave another type, malformed lengths and a reference type.
+    let mut next = image.clone();
+    next[156..].copy_from_slice(&3.5f32.to_le_bytes());
+    let later = vm.native_value_from_image(&buffer, &next).unwrap();
+    let xyz = [1.25f32, -0., -8.5].map(f32::to_ne_bytes).concat();
+    let vec = vm.native_value_from_image(&vec3_ty, &xyz).unwrap();
+    assert!(vm.native_value_from_image(&buffer, &next[..159]).is_err());
+    assert!(vm.native_value_from_image(&vec3_ty, &next).is_err());
+    assert!(vm.native_value_from_image(&map.class_to_type[&cls_go], &xyz).is_err());
+    assert_eq!(vm.native_value_image(&vec3_ty, &vec).unwrap(), xyz);
+    assert_eq!(vm.native_value_image(&buffer, &later).unwrap(), next);
+    assert_eq!(vm.native_value_image(&buffer, &value).unwrap(), image);
+
+    // Array arguments remain writable across an engine callback. Preserve
+    // signed zero and NaN payloads, including in a rectangular value array.
+    let second = [0x7fc0_1234_u32, 0x8000_0000, 9].map(u32::to_ne_bytes).concat();
+    let raw = [xyz.clone(), second.clone()].concat();
+    let id = vm.array_from_native_image(&vec3_ty, &[2, 1], raw.clone()).unwrap();
+    let array = Value::Object(id);
+    let (dims, bytes) = vm.native_array_image(&array, &vec3_ty).unwrap();
+    assert_eq!(dims, [2, 1]);
+    assert!(matches!(bytes, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(&*bytes, raw);
+    let crysirror_dotnet::clr::value::ObjectData::Array { elements, .. } =
+        vm.heap.get_mut(id).unwrap() else { unreachable!() };
+    elements.set(1, vec.clone()).unwrap();
+    assert_eq!(&*vm.native_array_image(&array, &vec3_ty).unwrap().1, xyz.repeat(2));
+    assert!(vm.native_array_image(&array, &buffer).is_err());
+    let empty = vm.array_from_native_image(&vec3_ty, &[0], Vec::new()).unwrap();
+    assert!(vm.native_array_image(&Value::Object(empty), &vec3_ty).unwrap().1.is_empty());
+    let both = [image.clone(), next.clone()].concat();
+    let fixed = vm.array_from_native_image(&buffer, &[2], both.clone()).unwrap();
+    assert_eq!(&*vm.native_array_image(&Value::Object(fixed), &buffer).unwrap().1, both);
+    for bad in [&[][..], &[usize::MAX, 2], &[1], &[3]] {
+        assert!(vm.array_from_native_image(&vec3_ty, bad, raw.clone()).is_err());
+    }
+    assert!(vm.array_from_native_image(&map.class_to_type[&cls_go], &[0], vec![]).is_err());
 
     // 3. Create CrySirror's real Unity Engine & install all Unity internal calls.
     let engine = empty_engine("2020.3.33f1", [1280, 720]);
@@ -1852,18 +1962,19 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     m.w64(scratch + 0x28, fresh_go).unwrap();
     m.w64(scratch + 0x30, hero_str).unwrap();
 
-    // 4. Construct GuestBridge and verify all 11 engine calls connected!
+    // 4. Construct GuestBridge and verify every engine call connected!
     let iter = m.names.iter().position(|s| s == "il2cpp_class_get_methods").unwrap();
     let enumerations = m.calls[iter];
     assert!(enumerations > 0 && !map.link_methods.is_empty());
     let (bridge, coverage) = GuestBridge::new(m, guest.clone(), engine.clone(), map, &mut vm, &pe).unwrap();
     assert_eq!(bridge.machine.borrow().calls[iter], enumerations, "linking enumerated classes again");
     assert!(bridge.metadata.link_methods.is_empty(), "transient reflection table retained");
-    assert_eq!(coverage.connected, 11, "unbound={:?} unconverted={:?}", coverage.unbound, coverage.unconverted);
+    assert_eq!(coverage.connected, icall_sigs.len(), "unbound={:?} unconverted={:?}", coverage.unbound, coverage.unconverted);
     assert!(coverage.unbound.is_empty());
     assert!(coverage.unconverted.is_empty());
     bridge.verify_reference_identity(&mut vm, 0x4098);
     bridge.verify_message_argument(&mut vm, cls_vec3);
+    bridge.verify_boxed_return(&mut vm, 0x400d, fresh_go);
     {
         let mut m = bridge.machine.borrow_mut();
         let error = guest.new_object(&mut m, 0x4098).unwrap();
@@ -1926,6 +2037,7 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     {
         let _guard=ActiveGuard::enter(&bridge);
         bridge.verify_keyword_layout(&mut vm);
+        bridge.verify_embedded_keyword(&mut vm).unwrap();
         bridge.verify_font_output(&mut vm);
         bridge.verify_native_arrays(args);
         bridge.verify_producer(args).unwrap();
@@ -2029,6 +2141,10 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     let go = world.wrapper(go_id).unwrap();
     let transform = world.wrapper(tr_id).unwrap();
     drop(world);
+    {
+        let _guard = ActiveGuard::enter(&bridge);
+        verify_sprite_skin(&bridge, &mut vm, go_id, icall_table);
+    }
     let request = Value::Object(vm.type_object(&bridge.metadata.class_to_type[&cls_tr]).unwrap());
     let found = crate::native::bind::core::fast_component(&engine, &mut vm, &go, &request).unwrap();
     assert_eq!(found, transform);
@@ -2099,5 +2215,86 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     bridge.retire_managed(&vm).unwrap();
     assert_eq!(vm.heap.stats().collections, collections);
     assert_eq!(bridge.machine.borrow_mut().r64(raw + 16).unwrap(), 0);
+    bridge.retire_world_objects().unwrap();
+}
+
+/// Use the same three weighted vertices as the original Mono DLL test.
+/// Both calls pass Win64 pointers, including a nested palette pointer
+/// and the fifth argument on the stack.
+fn verify_sprite_skin(bridge: &GuestBridge, vm: &mut Runtime, go: i32, table: u64) {
+    use crate::native::bind::{core, material, props, sprite_data};
+    use glam::Mat4;
+    let e = &bridge.engine;
+    let ty = |name: &str| e.managed_type(vm, name).unwrap();
+    let (mat, sprite, renderer) = (
+        ty("UnityEngine.Material"),
+        ty("UnityEngine.Sprite"),
+        ty("UnityEngine.SpriteRenderer"),
+    );
+    let mat = vm.new_object(&mat).unwrap();
+    let mid = material::new_asset(e, vm, mat, 21, "Sprites-Default", Default::default()).unwrap();
+    e.gfx().unwrap().materials.insert(mid, Default::default());
+    let sprite = vm.new_object(&sprite).unwrap();
+    let sid = material::new_asset(e, vm, sprite, 213, "Skin", sprite_data::test_sprite()).unwrap();
+    let rid = core::add_component(e, vm, go, &renderer).unwrap();
+    props::set_object(e, rid, "m_Sprite", &Value::Object(sprite)).unwrap();
+    let renderer = e.world().unwrap().wrapper(rid).unwrap();
+    let obj = bridge.receiver_to_guest(vm, &renderer).unwrap();
+    let bytes: Vec<_> = [
+        Mat4::from_scale(Vec3::splat(2.)),
+        Mat4::from_translation(Vec3::Y * 4.),
+    ]
+    .into_iter()
+    .flat_map(|m| m.to_cols_array())
+    .flat_map(f32::to_le_bytes)
+    .collect();
+    let (header, p, array, entry) = {
+        let mut m = bridge.machine.borrow_mut();
+        let p = m.alloc(176).unwrap();
+        m.write(p, &bytes).unwrap();
+        m.w64(p + 128, p).unwrap();
+        m.w32(p + 136, 2).unwrap();
+        for i in 0..6 {
+            m.w32(p + 144 + 4 * i, ((i + 1) as f32).to_bits()).unwrap();
+        }
+        let array = bridge.guest.new_array(&mut m, 0x40e1, 1).unwrap();
+        m.w64(array + 32, obj).unwrap();
+        // Tail jump so the call keeps all Win64 arguments in place.
+        let entry = m.region(4096).unwrap();
+        for i in 0..2 {
+            let mut code = vec![0x48, 0xb8];
+            code.extend(m.r64(table + 88 + i * 8).unwrap().to_le_bytes());
+            code.extend([0xff, 0xe0]);
+            m.write(entry + i * 16, &code).unwrap();
+        }
+        m.executable(entry, 4096).unwrap();
+        (m.r64(obj + 16).unwrap(), p, array, entry)
+    };
+    assert!(vm.read_native(p as usize, bytes.len()).is_err());
+    assert_eq!(super::guest_object_id(e, header).unwrap(), Some(rid));
+    assert!(super::guest_object_id(e, p + 128).is_err());
+    {
+        let _park = bridge.runtime_slot.park(vm).unwrap();
+        bridge.drive_guest_call(entry, &[header, p, 2]).unwrap();
+    }
+    {
+        let mut m = bridge.machine.borrow_mut();
+        m.write(p, &bytes[64..]).unwrap();
+        m.write(p + 64, &bytes[..64]).unwrap();
+    }
+    let draw = |vm: &mut Runtime| sprite_data::geometry(e, vm, sid, rid).unwrap().unwrap();
+    assert_eq!(draw(vm).vertices[0].0, Vec3::new(1.25, 3., 0.));
+    {
+        let _park = bridge.runtime_slot.park(vm).unwrap();
+        bridge
+            .drive_guest_call(entry + 16, &[array, p + 128, p + 136, p + 144, 1])
+            .unwrap();
+    }
+    bridge.machine.borrow_mut().dealloc(p);
+    let mesh = draw(vm);
+    assert_eq!(mesh.vertices[0].0, Vec3::new(1.75, 1., 0.));
+    assert_eq!(mesh.triangles, [[0, 1, 2]]);
+    crate::native::lifecycle::destroy_now(e, vm, rid).unwrap();
+    assert!(super::guest_object_id(e, header).is_err());
     bridge.retire_world_objects().unwrap();
 }

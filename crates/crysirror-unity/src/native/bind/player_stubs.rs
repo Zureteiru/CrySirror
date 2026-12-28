@@ -22,6 +22,7 @@ use crate::native::Shared;
 use crysirror_dotnet::clr::{Runtime, Value};
 
 mod rows;
+mod runtime_undo;
 mod unavailable174;
 mod unavailable562;
 mod unavailable_early17;
@@ -81,6 +82,22 @@ fn win64_jni_2019(vm: &Runtime, e: &Shared) -> bool {
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     unavailable_early17::install(vm, e);
+    runtime_undo::install(vm, e);
+    // Nondevelopment Win64 Mono 2019.1.15f1 registers this exact
+    // CoreModule icall at UnityPlayer RVA 94150 (ret 0). In particular
+    // it does *not* call FinalizeSnapshot: the managed pending request
+    // remains installed and a second request takes the cancellation path.
+    // This is not a snapshot writer. Do not infer the same for other ABIs.
+    if e.build_target == Some(19) && e.unity_version == "2019.1.15f1"
+        && vm.assemblies().any(|(_, asm)| {
+            asm.module_name == "UnityEngine.CoreModule.dll"
+                && asm.module_version_id == [0x62, 0xf2, 0x08, 0x93, 0xf0, 0xec, 0x54, 0x43,
+                    0x87, 0x54, 0x99, 0x57, 0x29, 0xae, 0x17, 0x7c]
+        })
+    {
+        on(vm, e, "UnityEngine.Profiling.Memory.Experimental.MemoryProfiler",
+            &["TakeSnapshotInternal"], 2, true, |_, _, _| Ok(None));
+    }
     // Exact standalone Win64 name/function tables. These paths are player
     // constants, not editor capabilities. PreviewCullingLayer getter RVAs
     // in version order: 3267e0, 338a90, 346990, 359440, 391f70.

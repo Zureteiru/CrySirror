@@ -21,7 +21,7 @@ pub(super) fn call(
         return Ok(Some(v));
     }
     if e.name == "Clamp"
-        && key.type_name == "System.Math"
+        && matches!(key.type_name.as_str(), "System.Math" | "System.Single" | "System.Double")
         && let [x, min, max] = args
         && matches!(x, Value::F32(_) | Value::F64(_))
     {

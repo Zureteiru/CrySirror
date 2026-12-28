@@ -492,12 +492,13 @@ fn generate(
         measure::measure(vm, settings, &mut next, Some(&metrics))?;
         let style = Style::read(vm, settings, &metrics)?;
         let size = get_field(vm, settings, "fontSize")?.as_i32()? as f32 / 64.;
-        let id = asset::text_id(e, get_field(vm, settings, "fontAsset")?.as_native_int()?)?;
+        let id = asset::text_id(e, next.selection.handle)?;
         compose(&next, &style, id, |g| face.shaping_metrics(g, size))?
     } else {
         (Generated::default(), Vec::new())
     };
     if borrow
+        && d.selection == next.selection
         && d.breaks.is_some() == next.breaks.is_some()
         && d.links == next.links
         && d.records == next.records

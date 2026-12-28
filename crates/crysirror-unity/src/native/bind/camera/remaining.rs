@@ -28,7 +28,6 @@ struct State {
     stereo_projection: HashMap<i32, [Mat4; 2]>,
     motion: HashMap<i32, Motion>,
     layer_cull: HashMap<i32, Vec<f32>>,
-    scene_mask: HashMap<i32, u64>,
 }
 
 fn state() -> R<std::sync::MutexGuard<'static, State>> {
@@ -122,7 +121,7 @@ fn raycast_try(e: &Engine, vm: &mut Runtime, r: &Value, distance: &Value, mask: 
     Ok(Some(w.wrapper_opt(hit.and_then(|c| w.owner(c).ok()))))
 }
 
-fn stereo_get(e: &Engine, vm: &mut Runtime, id: i32, projection: bool) -> R<[Mat4; 2]> {
+pub(super) fn stereo_get(e: &Engine, vm: &mut Runtime, id: i32, projection: bool) -> R<[Mat4; 2]> {
     let stored = { let s = state()?; if projection { s.stereo_projection.get(&id).copied() } else { s.stereo_view.get(&id).copied() } };
     if let Some(m) = stored {
         return Ok(m);
@@ -383,14 +382,22 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, C, &["get_overrideSceneCullingMask"], 0, false, |e, _, a| {
         let id = camera_id(e, &a[0])?;
-        Ok(Some(Value::I64(*state()?.scene_mask.get(&id).unwrap_or(&0) as i64)))
+        let value = props::with_fields(e, id, |f, _| override_scene_mask(f))?;
+        Ok(Some(Value::I64(value)))
     });
     on(vm, e, C, &["set_overrideSceneCullingMask"], 1, false, |e, _, a| {
         let id = camera_id(e, &a[0])?;
         let v = match &a[1] { Value::I64(v) => *v as u64, v => v.as_i32()? as u32 as u64 };
-        state()?.scene_mask.insert(id, v);
+        props::update_fields(e, id, |f| props::set_field(f, "crysirror.overrideSceneCullingMask", crate::managed::Value::Int(v as i64)))?;
         Ok(None)
     });
+    if e.since(2020, 1) {
+        on(vm, e, C, &["get_sceneCullingMask"], 0, false, |e, _, a| {
+            let id = camera_id(e, &a[0])?;
+            let mask = props::with_fields(e, id, |f, _| scene_mask(e, f))?;
+            Ok(Some(Value::I64(mask as i64)))
+        });
+    }
     // TransparencySortMode.Default with the default axis.
     on(vm, e, C, &["ResetTransparencySortSettings"], 0, false, |e, _, a| {
         let id = camera_id(e, &a[0])?;
@@ -500,8 +507,8 @@ fn install_misc(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[1], v)?;
         Ok(None)
     });
-    // Scripted camera rendering into cubemaps needs device rendering of
-    // the scene, which scripts cannot read back here: unsupported (false).
+    cubemap::install(vm, e);
+    // Older CPU Cubemap targets use a different ABI.
     for (name, arity) in [("Internal_RenderToCubemapRT", 2usize), ("Internal_RenderToCubemapTexture", 2), ("RenderToCubemapImpl", 2), ("RenderToCubemapEyeImpl", 3)] {
         on(vm, e, C, &[name], arity, false, |e, _, _| {
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

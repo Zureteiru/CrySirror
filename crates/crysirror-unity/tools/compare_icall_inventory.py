@@ -41,7 +41,10 @@ def fallback_sources(folder, rows):
             raise ValueError(f"{path}: invalid header")
         for module, mvid, token, kind in reader:
             key = (module, mvid, token)
-            if key not in rows or key in sources or kind not in ("typed-zero", "serialized-state", "constant"):
+            if key not in rows or key in sources or kind not in (
+                "typed-zero", "serialized-state", "constant", "vt-disabled",
+                "vt-request-validation", "primitive-geometry",
+            ):
                 raise ValueError(f"{path}: invalid fallback registration {key} {kind}")
             sources[key] = kind
     return Counter(sources.values())

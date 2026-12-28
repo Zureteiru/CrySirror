@@ -3,6 +3,8 @@
 //! simulation time, tweens' storage and callback targets live on the world.
 use super::*;
 
+mod drawing;
+
 // Player 6000.7 Linux 0x14c1adf counts the calling thread in the limit.
 // The parallel body stage uses at most this many independent chunks.
 pub(super) fn workers(request: i32) -> i32 {
@@ -34,6 +36,10 @@ impl Draw {
     fn update(&mut self, next: Self) -> R<()> {
         for (name, value) in next.0 {
             // Linux 0x14bf870 through 0x14c0950 reject invalid live writes.
+            // 6000.7 Linux 0x14c1510 unsigned comparison excludes negative targets.
+            if name == "m_DrawTarget" && value.as_i32()? as u32 >= 3 {
+                continue;
+            }
             let range = match name.as_str() {
                 "m_DrawThickness" => Some(1.0..=10.0),
                 "m_DrawFillAlpha" => Some(0.0..=1.0),
@@ -279,6 +285,7 @@ impl Api {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
+    drawing::install(vm, e, api);
     api.bind(
         vm,
         e,

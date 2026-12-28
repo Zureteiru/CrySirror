@@ -154,9 +154,9 @@ fn prepare(config: Config, storage: Arc<dyn ClientStorage>, cancel: Cancellation
         None => crate::player_settings::screen_size(&managers)?.unwrap_or([1280, 720]),
     };
     if matches!(config.backend, Backend::Il2cpp) {
+        let image = read(&VfsPath::new(Mount::Asset, "GameAssembly.dll")?, 512 << 20)?;
         #[cfg(feature = "il2cpp-guest")]
-        if crate::player_il2cpp::selected() {
-            let image = read(&VfsPath::new(Mount::Asset, "GameAssembly.dll")?, 512 << 20)?;
+        if crysirror_guest_x64::Machine::supports_image(&image) {
             let mut tree_log = Vec::new();
             let started = std::time::Instant::now();
             let mut samples = Vec::new();
@@ -212,7 +212,6 @@ fn prepare(config: Config, storage: Arc<dyn ClientStorage>, cancel: Cancellation
             &data_path("il2cpp_data/Metadata/global-metadata.dat")?,
             256 << 20,
         )?;
-        let image = read(&VfsPath::new(Mount::Asset, "GameAssembly.dll")?, 512 << 20)?;
         let mut module = LoadedModule::load(metadata, image)?;
         if identity.unity_version=="2021.3.33f1"
             && std::env::var_os("CRYSIRROR_V29_PLAYERLOOP_BRINGUP").is_some_and(|v| v=="1")
@@ -693,10 +692,11 @@ impl Player {
                         crate::native::bind::audio::clip_provider::feed_all(&session.engine, &mut vm)?;
                         crate::native::bind::dsp::mix(&session.engine, &mut vm)?;
                         session.sound.sync(&session.engine, host, self.client, &self.pool)?;
-                        if let Some(batch) = session.present(&mut vm, host, self.client)? {
+                        let batches = session.present(&mut vm, host, self.client)?;
+                        drop(vm);
+                        for batch in batches {
                             // The native session presents its own camera clears.
                             live.display.batch = None;
-                            drop(vm);
                             if std::env::var_os("CRYSIRROR_BATCH_TRACE").is_some() {
                                 let head: String = String::from_utf8_lossy(&batch[..batch.len().min(0)]).into();
                                 let v: serde_json::Value = serde_json::from_slice(&batch).unwrap_or_default();

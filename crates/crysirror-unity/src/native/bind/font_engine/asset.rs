@@ -3,21 +3,26 @@
 //! rasterization face. Unity 6000.7 TryGetGlyphIndex / TryGetGlyphMetrics
 //! (Linux x64 0x1a35bd0, 0x1a35c80) prepare it lazily and clear both out
 //! values even for a missing face. Metrics are 26.6, not atlas rectangles.
-//! Advanced text line layout and style-dependent fallback are separate.
+//! TextLib uses fallback tables. Direct glyph queries target one face.
 use super::*;
 use crate::native::bind::{managed_utf16, register, text};
 use crate::native::math::f32_arg;
 use std::collections::HashMap;
 
+mod fallback;
+pub(crate) use fallback::{Selection, select};
+
 const ASSET: &str = "UnityEngine.TextCore.Text.FontAsset";
 #[derive(Default)]
 pub(crate) struct Faces {
     next: isize,
+    revision: u64,
     live: HashMap<isize, Asset>,
 }
 
 struct Asset {
     text_id: u64,
+    table: fallback::Table,
     source: i32,
     path: String,
     index: i32,
@@ -106,6 +111,7 @@ fn create(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
         }
         _ => return Err(host("invalid FontAsset EntityId")),
     };
+    let table = fallback::Table::read(e, vm, a)?;
     let mut state = faces(e)?;
     state.next = state
         .next
@@ -116,6 +122,7 @@ fn create(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
         id,
         Asset {
             text_id,
+            table,
             source,
             path,
             index,
@@ -129,15 +136,6 @@ fn create(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
 pub(crate) fn text_id(e: &Engine, handle: isize) -> R<u64> {
     faces(e)?.live.get(&handle).map(|asset| asset.text_id)
         .ok_or_else(|| host("unknown TextCore font asset"))
-}
-
-pub(crate) fn shaping_face(e: &Engine, id: isize) -> R<FontFace> {
-    faces(e)?
-        .live
-        .get_mut(&id)
-        .ok_or_else(|| host("unknown FontAsset for shaping"))?
-        .prepare(e)?
-        .ok_or_else(|| host("FontAsset has no readable shaping face"))
 }
 
 fn query(e: &Engine, vm: &mut Runtime, a: &[Value], metrics: bool) -> R<Option<Value>> {
@@ -166,6 +164,7 @@ fn query(e: &Engine, vm: &mut Runtime, a: &[Value], metrics: bool) -> R<Option<V
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    fallback::install(vm, e);
     // Bind the raw signatures. Generated wrappers marshal Font references
     // to native IDs and file paths to UTF-16 spans before entering here.
     for arity in [8, 10, 13, 15] {
@@ -385,6 +384,7 @@ pub(super) fn verify(
         let scaled = get_field(vm, &metrics, "m_HorizontalAdvance")?.as_f32()?;
         assert!((scaled * 2. - width).abs() <= 1. / 64.);
     }
+    fallback::verify(e, vm, asm, &args, &handle)?;
     let mut args = vec![handle.clone()];
     if arity > 8 {
         args.push(Value::NativeInt(0));

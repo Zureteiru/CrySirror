@@ -4,22 +4,28 @@
 //! This is distinct from both UnsafeUtility and NativeOwnedMemory.
 use super::{R, Runtime, Shared, Value, on, props::mono6::verified_linux_core};
 use crate::native::{host, lock};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
+mod core_string;
 use std::sync::{Arc, Mutex};
 
 pub(super) const SPAN: &str = "UnityEngine.Bindings.ManagedSpanWrapper";
 pub(super) const ALLOC: &str = "UnityEngine.Bindings.BindingsAllocator";
 
 #[derive(Clone, Default)]
-pub(in crate::native::bind) struct Allocator(Arc<Mutex<HashSet<usize>>>);
+pub(in crate::native::bind) struct Allocator(Arc<Mutex<BTreeMap<usize, Block>>>);
+
+struct Block {
+    bytes: usize,
+    // Retire only child buffers created by this domain. Caller-writable
+    // pointer fields must never authorize a release.
+    strings: BTreeMap<usize, usize>,
+}
 
 impl Allocator {
     fn allocate(&self, vm: &mut Runtime, bytes: usize) -> R<usize> {
         let mut live = lock(&self.0, "bindings allocations")?;
-        live.try_reserve(1)
-            .map_err(|_| host("bindings allocation table exhausted"))?;
         let address = vm.allocate_domain_storage(bytes, 16)?;
-        live.insert(address);
+        live.insert(address, Block { bytes, strings: BTreeMap::new() });
         Ok(address)
     }
 
@@ -28,8 +34,12 @@ impl Allocator {
             return Ok(());
         }
         let mut live = lock(&self.0, "bindings allocations")?;
-        if !live.contains(&address) {
+        let Some(block) = live.get_mut(&address) else {
             return Err(host("pointer not owned by BindingsAllocator"));
+        };
+        while let Some((&slot, &ptr)) = block.strings.first_key_value() {
+            vm.release_domain_storage(ptr)?;
+            block.strings.remove(&slot);
         }
         vm.release_domain_storage(address)?;
         live.remove(&address);
@@ -97,7 +107,7 @@ impl Allocator {
         {
             let live = lock(&self.0, "bindings allocations")?;
             if span.fields.iter().any(|(_, value)| {
-                matches!(value, Value::NativeInt(p) if live.contains(&(*p as usize)))
+                matches!(value, Value::NativeInt(p) if live.contains_key(&(*p as usize)))
             }) {
                 return Err(host("bindings output still owns a live string"));
             }
@@ -161,5 +171,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Option<Allocator> {
         free.release(vm, a[0].as_native_int()? as usize)?;
         Ok(None)
     });
+    core_string::install(vm, e, &allocator);
     Some(allocator)
 }

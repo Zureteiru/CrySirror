@@ -50,6 +50,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if !e.since(2019, 1) {
         return;
     }
+    parameters::install_shared(vm,e);
     for as_ty in [AS_EXP, AS_STD] {
         install_as(vm, e, as_ty);
     }
@@ -75,6 +76,7 @@ fn install_as(vm: &mut Runtime, e: &Shared, as_ty: &str) {
         if !a[0].is_null() {
             let ptr = vm.get_field(a[0].as_object()?, "m_Ptr")?.as_native_int()?;
             e.device_settings()?.acceleration_structures.remove(&ptr);
+            e.gfx()?.acceleration_bindings.retain(|_,p|*p!=ptr);
         }
         Ok(None)
     });
@@ -125,6 +127,11 @@ fn install_as(vm: &mut Runtime, e: &Shared, as_ty: &str) {
         }
         Ok(None)
     });
+    // The modern AddInstance overloads have real IL with distinct
+    // validation. Do not intercept them via the legacy arity catch-all.
+    if as_ty == AS_STD && unavailable::install(vm, e) {
+        return;
+    }
     on(vm, e, as_ty, &["AddInstance"], 6, false, |e, vm, a| {
         structure(e, vm, &a[0])?;
         object(e, &a[1], "targetRenderer")?;
@@ -201,50 +208,7 @@ fn install_shader(vm: &mut Runtime, e: &Shared, shader_ty: &str) {
         let id = e.world()?.id(&a[0])?;
         Ok(Some(Value::F32(props::get_num(e, id, "m_MaxRecursionDepth", 0.)? as f32)))
     });
-    for (name, arity) in [
-        ("SetFloat", 2),
-        ("SetInt", 2),
-        ("SetBool", 2),
-        ("SetFloatArray", 2),
-        ("SetIntArray", 2),
-        ("SetVectorArray", 2),
-        ("SetMatrixArray", 2),
-        ("SetVector", 2),
-        ("SetVector_Injected", 2),
-        ("SetMatrix", 2),
-        ("SetMatrix_Injected", 2),
-        ("SetTextureFromGlobal", 2),
-        ("SetConstantBuffer", 4),
-    ] {
-        on(vm, e, shader_ty, &[name], arity, false, |e, _, a| {
-            e.world()?.id(&a[0])?;
-            Ok(None)
-        });
-    }
-    for (name, param) in [
-        ("SetTexture", "texture"),
-        ("SetBuffer", "buffer"),
-        ("SetGraphicsBuffer", "buffer"),
-        ("SetAccelerationStructure", "accelerationStrucure"),
-    ] {
-        on(vm, e, shader_ty, &[name], 2, false, move |e, vm, a| {
-            e.world()?.id(&a[0])?;
-            if a[2].is_null() {
-                return Err(argument_null(param));
-            }
-            if name == "SetAccelerationStructure" {
-                structure(e, vm, &a[2])?;
-            }
-            Ok(None)
-        });
-    }
-    on(vm, e, shader_ty, &["SetShaderPass"], 1, false, |e, vm, a| {
-        e.world()?.id(&a[0])?;
-        if !a[1].is_null() {
-            text(vm, &a[1])?;
-        }
-        Ok(None)
-    });
+    parameters::install(vm, e, shader_ty);
     for arity in [5usize, 6] {
         on(vm, e, shader_ty, &["Dispatch"], arity, false, |e, _, a| {
             e.world()?.id(&a[0])?;
@@ -258,3 +222,6 @@ fn install_shader(vm: &mut Runtime, e: &Shared, shader_ty: &str) {
         });
     }
 }
+
+mod parameters;
+mod unavailable;

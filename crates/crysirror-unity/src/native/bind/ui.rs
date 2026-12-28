@@ -345,6 +345,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     // Runtime UI Toolkit panels draw in their own pass, not between canvases.
     on(vm, e, CV, &["SetExternalCanvasEnabled"], 1, true, |_, _, _| Ok(None));
     super::misc_core::bind_sorting(vm, e, CV);
+    canvas_sort_native::install_instance(vm, e);
     on(vm, e, CV, &["get_cachedSortingLayerValue"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         let layer = props::with_fields(e, id, |f, _| super::misc_core::sorting_key(e, f).0)?;
@@ -673,6 +674,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         ("ignoreParentGroups", "m_IgnoreParentGroups", P::Bool(false)),
     ]);
 
+    canvas_group_native::install_instance_alpha(vm, e);
     canvas_group_native::install(vm, e);
 
     const RU: &str = "UnityEngine.RectTransformUtility";

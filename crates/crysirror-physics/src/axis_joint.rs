@@ -209,6 +209,23 @@ impl PhysicsWorld {
         Ok(self.axis_state(self.native_joint(h)?))
     }
 
+    /// Per-axis motor efforts on the second body, excluding limit and lock
+    /// impulses. As in joint_reaction, the solver retains its last substep.
+    pub fn axis_motor_efforts(&self, h: JointHandle) -> Result<[f32; 6]> {
+        let h = self.native_joint(h)?;
+        let data = &self.impulse_joints.get(h).unwrap().data;
+        // Rapier 0.22's one- and two-body rows both *subtract* the
+        // signed impulse from body 2 (Joint*BodyConstraint::solve_generic).
+        let scale = -(self.integration.num_solver_iterations.get() as f32) / self.integration.dt;
+        Ok(std::array::from_fn(|i| {
+            if data.motor_axes.contains(JointAxesMask::from(AXES[i])) {
+                data.motors[i].impulse * scale
+            } else {
+                0.
+            }
+        }))
+    }
+
     /// World force and torque the joint put on its first body in the last step.
     pub fn joint_reaction(&self, h: JointHandle) -> Result<(Vec3, Vec3)> {
         let h = self.native_joint(h)?;

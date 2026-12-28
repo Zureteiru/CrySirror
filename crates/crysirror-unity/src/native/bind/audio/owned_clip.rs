@@ -47,6 +47,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if !direct && !install_owned_handle_marshaller(vm, e) {
         return;
     }
+    super::control_context::install(vm, e);
     super::modern_clip::install(vm, e, asm, &clip, direct);
     super::modern_transport::install(vm, e, asm, &source);
     let slots: &[&str] = match version {

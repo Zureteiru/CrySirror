@@ -30,6 +30,7 @@ pub(crate) const CLASS_ELEM: i32 = 1995898324;
 #[derive(Default)]
 struct SourceContainer {
     container_id: i32,
+    pending: Option<Modulation>,
     next_index: usize,
     recent: VecDeque<usize>,
 }
@@ -45,8 +46,8 @@ fn containers(e: &Engine) -> R<std::sync::MutexGuard<'_, Containers>> {
     crate::native::lock(&e.audio_containers, "audio containers")
 }
 
-/// Resolves enabled `(clip_id, element_volume)` entries from `container_id`.
-fn resolve_elements(e: &Engine, vm: &mut Runtime, container_id: i32) -> R<Vec<(i32, f32)>> {
+/// Resolves enabled `(clip_id, element_id)` entries from `container_id`.
+fn resolve_elements(e: &Engine, vm: &mut Runtime, container_id: i32) -> R<Vec<(i32, Option<i32>)>> {
     let elem_ids: Vec<i32> = {
         let guard = containers(e)?;
         if let Some(list) = guard.elements.get(&container_id) {
@@ -86,20 +87,19 @@ fn resolve_elements(e: &Engine, vm: &mut Runtime, container_id: i32) -> R<Vec<(i
     for elem_id in elem_ids {
         let class = e.world()?.obj(elem_id).map(|o| o.class).unwrap_or(0);
         if class == CLASS_AUDIO_CLIP {
-            clips.push((elem_id, 1.0));
+            clips.push((elem_id, None));
             continue;
         }
-        let (enabled, vol, pptr, file) = props::with_fields(e, elem_id, |f, file| {
+        let (enabled, pptr, file) = props::with_fields(e, elem_id, |f, file| {
             let enabled = f.bool("m_Enabled").unwrap_or(true);
-            let vol = f.float("m_Volume").unwrap_or(1.0) as f32;
-            (enabled, vol, f.pptr("m_AudioClip"), file)
+            (enabled, f.pptr("m_AudioClip"), file)
         })?;
         if !enabled {
             continue;
         }
         let clip_val = props::resolve_pointer(e, vm, file, pptr).unwrap_or(Value::Null);
         if let Some(clip_id) = e.world()?.try_id(&clip_val) {
-            clips.push((clip_id, vol));
+            clips.push((clip_id, Some(elem_id)));
         }
     }
     Ok(clips)
@@ -115,28 +115,29 @@ fn select_next_clip(
 ) -> R<bool> {
     let entries = resolve_elements(e, vm, container_id)?;
     if entries.is_empty() {
+        if let Some(st) = containers(e)?.by_source.get_mut(&source_id) {
+            st.pending = None;
+        }
         props::set_object(e, source_id, "m_audioClip", &Value::Null)?;
         return Ok(false);
     }
-    let (playback_mode, avoid_last, base_vol, vol_rand_on, vol_range, base_pitch, pitch_rand_on, pitch_range) =
+    let (playback_mode, avoid_last, vol_rand_on, vol_range, pitch_rand_on, pitch_range) =
         props::with_fields(e, container_id, |f, _| {
             let mode = f.int("m_PlaybackMode").unwrap_or(0) as i32;
             let avoid = f.int("m_AvoidRepeatingLast").unwrap_or(0).max(0) as usize;
-            let base_vol = f.float("m_Volume").unwrap_or(1.0) as f32;
             let vol_on = f.bool("m_VolumeRandomizationEnabled").unwrap_or(false);
             let vol_r = f
                 .components("m_VolumeRandomizationRange")
                 .filter(|v| v.len() >= 2)
                 .map(|v| (v[0], v[1]))
                 .unwrap_or((0.0, 0.0));
-            let base_pitch = f.float("m_Pitch").unwrap_or(1.0) as f32;
             let pitch_on = f.bool("m_PitchRandomizationEnabled").unwrap_or(false);
             let pitch_r = f
                 .components("m_PitchRandomizationRange")
                 .filter(|v| v.len() >= 2)
                 .map(|v| (v[0], v[1]))
                 .unwrap_or((0.0, 0.0));
-            (mode, avoid, base_vol, vol_on, vol_r, base_pitch, pitch_on, pitch_r)
+            (mode, avoid, vol_on, vol_r, pitch_on, pitch_r)
         })?;
 
     let chosen_idx = {
@@ -178,27 +179,102 @@ fn select_next_clip(
         idx
     };
 
-    let (clip_id, elem_vol) = entries[chosen_idx];
-    // Apply container volume/pitch with optional randomization.
-    let mut vol = base_vol * elem_vol;
-    if vol_rand_on {
+    let (clip_id, element) = entries[chosen_idx];
+    let random_offset = |enabled: bool, (lo, hi): (f32, f32)| -> R<f32> {
+        if !enabled { return Ok(0.); }
         let t = crate::native::bind::runtime::unit(&mut e.settings()?.random);
-        let db = vol_range.0 + (vol_range.1 - vol_range.0) * t;
-        vol = (vol * 10.0f32.powf(db / 20.0)).clamp(0.0, 1.0);
+        Ok(lo + (hi - lo) * t)
+    };
+    let selected = Modulation {
+        element,
+        db: random_offset(vol_rand_on, vol_range)?,
+        cents: random_offset(pitch_rand_on, pitch_range)?,
+        gain: 1.,
+        pitch: 1.,
+    };
+    if let Some(st) = containers(e)?.by_source.get_mut(&source_id) {
+        st.pending = Some(selected);
     }
-    let mut pitch = base_pitch;
-    if pitch_rand_on {
-        let t = crate::native::bind::runtime::unit(&mut e.settings()?.random);
-        let cents = pitch_range.0 + (pitch_range.1 - pitch_range.0) * t;
-        pitch *= 2.0f32.powf(cents / 1200.0);
-    }
-    props::update_fields(e, source_id, |f| {
-        props::set_field(f, "m_Volume", Field::Float(f64::from(vol)));
-        props::set_field(f, "m_Pitch", Field::Float(f64::from(pitch)));
-    })?;
     let clip_val = e.world()?.wrapper_opt(Some(clip_id));
     props::set_object(e, source_id, "m_audioClip", &clip_val)?;
     Ok(true)
+}
+
+// AudioRandomContainerRuntime::GetLinearVolumeForPlayableSettings
+// (2023.2 Linux 10668f0) and GetLinearPitchForPlayableSettings
+// (1066ae0). Keep the per-play random offsets through observer updates.
+// The source's own volume and pitch must remain independent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Modulation {
+    element: Option<i32>,
+    db: f32,
+    cents: f32,
+    pub(super) gain: f32,
+    pub(super) pitch: f32,
+}
+
+impl Modulation {
+    fn volume(&mut self, e: &Engine, cid: i32) -> R<()> {
+        let db = props::get_num(e, cid, "m_Volume", 0.)? as f32 + self.db;
+        let element = match self.element {
+            Some(id) => props::get_num(e, id, "m_Volume", 0.)? as f32,
+            None => 0.,
+        };
+        self.gain = (10f64.powf(f64::from(db + element) / 20.) as f32).clamp(0., 1.);
+        Ok(())
+    }
+    fn pitch(&mut self, e: &Engine, cid: i32) -> R<()> {
+        let cents = props::get_num(e, cid, "m_Pitch", 0.)? as f32 + self.cents;
+        self.pitch = (f64::from(cents) / 1200.).exp2() as f32;
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Modulation>> {
+    let (cid, pending) = {
+        let state = containers(e)?;
+        let Some(s) = state.by_source.get(&id) else { return Ok(None) };
+        (s.container_id, s.pending.is_some())
+    };
+    if !pending && !select_next_clip(e, vm, id, cid)? {
+        return Ok(None);
+    }
+    let Some(mut m) = containers(e)?.by_source.get_mut(&id).and_then(|s| s.pending.take()) else {
+        return Ok(None);
+    };
+    m.volume(e, cid)?;
+    m.pitch(e, cid)?;
+    Ok(Some(m))
+}
+
+// Linux 2023.2 1091400 -> 1069310. Volume and pitch update active
+// playables. List calls AudioSource::Stop(false) then resets selection.
+fn notify(e: &Engine, cid: i32, event: i32) -> R<()> {
+    let ids: Vec<_> = containers(e)?.by_source.iter()
+        .filter_map(|(&id,s)| (s.container_id == cid).then_some(id)).collect();
+    for id in ids {
+        if event == 2 {
+            super::stop(e, id, false)?;
+            if let Some(state) = containers(e)?.by_source.get_mut(&id) {
+                *state = SourceContainer { container_id: cid, ..Default::default() };
+            }
+            props::set_object(e, id, "m_audioClip", &Value::Null)?;
+            continue;
+        }
+        let Some(mut m) = e.audio()?.voices.get(&id).filter(|v| v.playing).and_then(|v| v.container) else {continue};
+        match event {
+            0 => m.volume(e, cid)?,
+            1 => {
+                m.pitch(e, cid)?;
+                super::rebase_cursor(e, id, true)?;
+            }
+            _ => continue,
+        }
+        if let Some(v) = e.audio()?.voices.get_mut(&id) {
+            v.container = Some(m);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn assigned(e: &Engine, id: i32) -> R<Option<i32>> {
@@ -253,8 +329,6 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         e,
         ARC,
         &[
-            ("volume", "m_Volume", P::Float(1.0)),
-            ("pitch", "m_Pitch", P::Float(1.0)),
             ("volumeRandomizationEnabled", "m_VolumeRandomizationEnabled", P::Bool(false)),
             ("pitchRandomizationEnabled", "m_PitchRandomizationEnabled", P::Bool(false)),
             ("volumeRandomizationRange", "m_VolumeRandomizationRange", P::Vec2([0.0, 0.0])),
@@ -286,10 +360,33 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         ELEM,
         &[
             ("audioClip", "m_AudioClip", P::Object),
-            ("volume", "m_Volume", P::Float(1.0)),
             ("enabled", "m_Enabled", P::Bool(true)),
         ],
     );
+    for (ty, property, key, low, high, event) in [
+        (ARC, "volume", "m_Volume", -80., 0., Some(0)),
+        (ARC, "pitch", "m_Pitch", -2400., 2400., Some(1)),
+        (ELEM, "volume", "m_Volume", -80., 0., None),
+    ] {
+        on(vm, e, ty, &[&format!("get_{property}")], 0, false, move |e, _, a| {
+            let id = e.world()?.id(&a[0])?;
+            Ok(Some(Value::F32(props::get_num(e, id, key, 0.)? as f32)))
+        });
+        on(vm, e, ty, &[&format!("set_{property}")], 1, false, move |e, _, a| {
+            let id = e.world()?.id(&a[0])?;
+            let x = super::f32_arg(&a[1])?.clamp(low, high);
+            if props::get_num(e, id, key, 0.)? as f32 != x {
+                props::update_fields(e, id, |f| props::set_field(f, key, Field::Float(f64::from(x))))?;
+                if let Some(event) = event { notify(e, id, event)?; }
+            }
+            Ok(None)
+        });
+    }
+    on(vm, e, ARC, &["NotifyObservers"], 1, false, |e, _, a| {
+        let id = e.world()?.id(&a[0])?;
+        notify(e, id, a[1].as_i32()?)?;
+        Ok(None)
+    });
     on(vm, e, ARC, &["get_elements"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let ids: Vec<i32> = containers(e)?
@@ -317,6 +414,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             }
         }
         containers(e)?.elements.insert(id, ids);
+        notify(e, id, 2)?;
         Ok(None)
     });
 
@@ -395,8 +493,8 @@ fn meter_db(e: &Engine, id: i32) -> R<f32> {
     let Some(clip) = v.clip else { return Ok(FLOOR) };
     if props::get_num(e, id, "Mute", 0.)? != 0. { return Ok(FLOOR); }
     let t = super::cursor(e, id, &v)?;
-    let gain = props::get_num(e, id, "m_Volume", 1.)? as f32 * super::mixer::levels(e, &v)?.0;
-    let n = super::remaining::dsp_buffer_size()? as usize;
+    let gain = props::get_num(e, id, "m_Volume", 1.)? as f32 * v.gain() * super::mixer::levels(e, &v)?.0;
+    let n = e.audio()?.dsp_buffer_size() as usize;
     let (_, frames) = super::output::tap_window(e, clip, t, n)
         .map_err(|err| crate::native::host(format!("AudioSource meter: {err:#}")))?;
     let peak = frames.iter().flatten().fold(0.0_f32, |p, x| p.max(x.abs()));

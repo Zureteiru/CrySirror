@@ -13,6 +13,8 @@ use crate::native::{
 };
 use crysirror_dotnet::clr::{Runtime, Value, value::StructValue};
 
+mod helper;
+
 pub(crate) const CLASS_RENDER_TEXTURE: i32 = 84;
 pub(crate) const CLASS_CUSTOM_RENDER_TEXTURE: i32 = 86;
 
@@ -137,6 +139,7 @@ pub(crate) fn ensure_pixels(e: &Engine, id: i32) -> R<()> {
     if g.textures.get(&id).is_some_and(|p| p.width == w && p.height == h) {
         return Ok(());
     }
+    g.volumes.remove(&id);
     let len = (w * h * 4) as usize;
     let rgba = g.transparent(len)?;
     let revision = g.revision();
@@ -160,19 +163,24 @@ pub(super) fn bind_target(e: &Engine, target: Option<i32>) -> R<()> {
 pub(crate) fn clear_color(e: &Engine, id: i32, color: [f32; 4]) -> R<()> {
     ensure_pixels(e, id)?;
     let rgba = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let clear = super::compute::textures::Level::clear(e,id,color)?;
     let mut g = e.gfx()?;
     let target = g.textures.get(&id).ok_or_else(|| host("missing render texture pixels"))?;
-    // Cameras clear their target every frame. A target that already holds the
-    // colour keeps its revision, so consumers do not upload it again.
-    if is_filled(&target.rgba, rgba) {
-        return Ok(());
+    // A matching display preview can still contain different float or array data.
+    if !is_filled(&target.rgba, rgba) {
+        let revision = g.revision();
+        let target = g.textures.get_mut(&id).ok_or_else(|| host("missing render texture pixels"))?;
+        for texel in std::sync::Arc::make_mut(&mut target.rgba).chunks_exact_mut(4) {
+            texel.copy_from_slice(&rgba);
+        }
+        target.revision = revision;
     }
-    let revision = g.revision();
-    let target = g.textures.get_mut(&id).ok_or_else(|| host("missing render texture pixels"))?;
-    for texel in std::sync::Arc::make_mut(&mut target.rgba).chunks_exact_mut(4) {
-        texel.copy_from_slice(&rgba);
+    if let Some(clear) = clear {
+        let base = clear.with_preview(&g.textures[&id]);
+        g.mip_chains.entry(id).or_default().compute_levels.insert(0,base);
+    } else if let Some(chain) = g.mip_chains.get_mut(&id) {
+        chain.compute_levels.remove(&0);
     }
-    target.revision = revision;
     Ok(())
 }
 
@@ -328,6 +336,7 @@ pub(super) fn generate_mips(e: &Engine, id: i32) -> R<()> {
     // materializes only levels actually consumed by subsequent draws.
     chain.base = Some(base);
     chain.published.clear();
+    chain.compute_levels.retain(|&level,_| level == 0);
     gfx.texture_updated(id);
     Ok(())
 }
@@ -338,6 +347,8 @@ pub(super) fn temporary(e: &Engine, vm: &mut Runtime, values: Vec<(&'static str,
     }).min();
     if let Some(id) = reusable {
         apply(e, id, &values)?;
+        helper::reset_actions(e, id)?;
+        e.gfx()?.volumes.remove(&id);
         ensure_pixels(e, id)?;
         if let Some(t) = e.gfx()?.temporary_textures.get_mut(&id) {
             t.released = None;
@@ -355,6 +366,7 @@ pub(super) fn temporary(e: &Engine, vm: &mut Runtime, values: Vec<(&'static str,
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+    helper::install(vm, e);
     on(vm, e, RT, &["Internal_Create", "Internal_CreateRenderTexture"], 1, true, |e, vm, a| {
         register(e, vm, &a[0])?;
         Ok(None)
@@ -378,8 +390,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     for (names, arity, is_static) in [(&["Release"][..], 0usize, false), (&["INTERNAL_CALL_Release"], 1, true)] {
         on(vm, e, RT, names, arity, is_static, |e, _, a| {
             let id = e.world()?.id(&a[0])?;
+            helper::reset_actions(e, id)?;
             let mut g = e.gfx()?;
             g.textures.remove(&id);
+            g.volumes.remove(&id);
             g.offscreen_depth.remove(&id);
             g.offscreen_stencil.remove(&id);
             g.mip_chains.remove(&id);
@@ -392,7 +406,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    for (property, bit) in [("useMipMap", MIP), ("autoGenerateMips", AUTO), ("sRGB", SRGB)] {
+    for (property, bit) in [("useMipMap", MIP), ("autoGenerateMips", AUTO), ("sRGB", SRGB), ("enableRandomWrite", 16)] {
         on(vm, e, RT, &[&format!("get_{property}")], 0, false, move |e, _, a| {
             let id = e.world()?.id(&a[0])?;
             let flags = props::get_num(e, id, "m_Flags", AUTO as f64)? as i64;
@@ -499,6 +513,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     ] {
         on(vm, e, RT, names, arity, is_static, move |e, vm, a| {
             let id = register(e, vm, &a[0])?;
+            if helper::enabled(e) {
+                ensure_pixels(e, id)?;
+            }
             buffer(e, vm, id, depth, &a[1])?;
             Ok(None)
         });

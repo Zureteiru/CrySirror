@@ -193,6 +193,8 @@ pub(crate) struct World {
     pub joints: BTreeSet<i32>,
     pub physics_colliders: BTreeSet<i32>,
     pub(crate) character_motion: HashMap<i32, CharacterMotion>,
+    pub(crate) managed_references: HashMap<i32, std::collections::BTreeMap<i64, ObjectRef>>,
+    pub(crate) dispatch: super::bind::object_dispatcher::Dispatchers,
     // PhysicsCore2D tracks independent dirty channels, not Transform.hasChanged.
     pub(crate) transform_watchers: BTreeMap<i32, u8>,
     pub(crate) transform_change_mode: i32,
@@ -238,6 +240,7 @@ pub(crate) struct World {
 struct Derived {
     revision: u64,
     world: HashMap<i32, Mat4>,
+    inverse: HashMap<i32, Mat4>,
     rect_size: HashMap<i32, Vec2>,
 }
 
@@ -292,6 +295,8 @@ impl World {
             joints: Default::default(),
             physics_colliders: Default::default(),
             character_motion: Default::default(),
+            managed_references: Default::default(),
+            dispatch: Default::default(),
             transform_watchers: Default::default(),
             // PhysicsCoreSettings2D..ctor and the no-manager path in 6000.7.
             transform_change_mode: 2,
@@ -642,6 +647,7 @@ impl World {
         let mut d = self.derived.borrow_mut();
         if d.revision != self.revision {
             d.world.clear();
+            d.inverse.clear();
             d.rect_size.clear();
             d.revision = self.revision;
         }
@@ -718,8 +724,19 @@ impl World {
         Ok(Mat4::from_scale_rotation_translation(t.scale, t.rotation, self.local_position(tr)?))
     }
     pub fn world_matrix(&self, tr: i32) -> R<Mat4> {
+        self.hierarchy_matrix::<false>(tr)
+    }
+
+    pub fn world_to_local(&self, tr: i32) -> R<Mat4> {
+        self.hierarchy_matrix::<true>(tr)
+    }
+
+    fn hierarchy_matrix<const INVERSE: bool>(&self, tr: i32) -> R<Mat4> {
+        fn cache<const INVERSE: bool>(d: &mut Derived) -> &mut HashMap<i32, Mat4> {
+            if INVERSE { &mut d.inverse } else { &mut d.world }
+        }
         // Walk up to the nearest memoized ancestor, then compose downwards.
-        if let Some(&m) = self.derived().world.get(&tr) {
+        if let Some(&m) = cache::<INVERSE>(&mut self.derived()).get(&tr) {
             return Ok(m);
         }
         let mut chain = vec![tr];
@@ -729,7 +746,7 @@ impl World {
             if chain.len() > 4096 {
                 return Err(host("cyclic transform hierarchy"));
             }
-            if let Some(&m) = self.derived().world.get(&p) {
+            if let Some(&m) = cache::<INVERSE>(&mut self.derived()).get(&p) {
                 base = m;
                 break;
             }
@@ -737,8 +754,21 @@ impl World {
             parent = self.tr(p)?.parent;
         }
         for &t in chain.iter().rev() {
-            base *= self.local_matrix(t)?;
-            self.derived().world.insert(t, base);
+            if INVERSE {
+                // Unity 6000.7 Linux x64, worldToLocalMatrix (0x28cb590) and
+                // InverseTransformPoint (0xe05dfe): mask tiny scale axes
+                // independently at each level. Inverting the combined matrix
+                // poisons every axis when a UI parent collapses to zero.
+                let node = self.tr(t)?;
+                let inv = Vec3::from_array(node.scale.to_array().map(|v| {
+                    if v.abs() < 1e-9 { 0. } else { v.recip() }
+                }));
+                base = Mat4::from_scale(inv) * Mat4::from_quat(node.rotation.inverse())
+                    * Mat4::from_translation(-self.local_position(t)?) * base;
+            } else {
+                base *= self.local_matrix(t)?;
+            }
+            cache::<INVERSE>(&mut self.derived()).insert(t, base);
         }
         Ok(base)
     }
@@ -790,6 +820,7 @@ impl World {
         let world = if reparent { 7 } else { local };
         let mut pending = vec![tr];
         while let Some(t) = pending.pop() {
+            self.dispatch.transform(t, world != 0, t == tr && local != 0, t == tr && reparent);
             if let Some(bits) = self.transform_watchers.get_mut(&t) {
                 *bits |= if t == tr {
                     world | (local << 3) | ((animation as u8) << 6)
@@ -805,7 +836,10 @@ impl World {
     }
 
     pub fn set_world_position(&mut self, tr: i32, p: Vec3) -> R<()> {
-        let local = self.parent_matrix(tr)?.inverse().transform_point3(p);
+        let local = match self.tr(tr)?.parent {
+            Some(parent) => self.world_to_local(parent)?.transform_point3(p),
+            None => p,
+        };
         self.set_local_position(tr, local)
     }
     pub fn set_world_rotation(&mut self, tr: i32, q: Quat) -> R<()> {
@@ -1046,6 +1080,8 @@ impl World {
     pub fn forget(&mut self, vm: &mut Runtime, id: i32) -> R<Option<Obj>> {
         self.revision += 1;
         self.membership += 1;
+        super::bind::object_dispatcher::retire(self, id)?;
+        self.managed_references.remove(&id);
         let Some(obj) = self.objects.remove(&id) else { return Ok(None) };
         if obj.class == super::bind::material::CLASS_SHADER { self.shaders.take(); }
         #[cfg(feature = "il2cpp-guest")]

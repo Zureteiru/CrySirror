@@ -368,6 +368,13 @@ impl Step {
         }
         for (&id, b) in s.bodies.iter_mut().filter(|(_, b)| b.world == world) {
             b.finish(w, self.dt);
+            if s.shapes.retain_proxies && b.enabled && b.kind != STATIC {
+                for key in &b.shapes {
+                    if let Some(shape) = s.shapes.objects.get_mut(key) {
+                        shape.sync_proxy(b, s.settings);
+                    }
+                }
+            }
             if let Some(update) = b.update_event(id) {
                 w.updates.push(update)
             }

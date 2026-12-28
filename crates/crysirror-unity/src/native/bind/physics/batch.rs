@@ -11,13 +11,13 @@ use crate::native::bind::jobs;
 const HIT: &str = "UnityEngine.RaycastHit";
 const HANDLE: &str = "Unity.Jobs.JobHandle";
 
-fn word(s: &[u8], offset: usize) -> i32 {
+pub(super) fn word(s: &[u8], offset: usize) -> i32 {
     i32::from_le_bytes(s[offset..offset + 4].try_into().unwrap())
 }
-fn scalar(s: &[u8], offset: usize) -> f32 {
+pub(super) fn scalar(s: &[u8], offset: usize) -> f32 {
     f32::from_bits(word(s, offset) as u32)
 }
-fn vec(s: &[u8], offset: usize) -> Vec3 {
+pub(super) fn vec(s: &[u8], offset: usize) -> Vec3 {
     Vec3::new(
         scalar(s, offset),
         scalar(s, offset + 4),
@@ -133,7 +133,7 @@ fn volume(kind: Kind, record: &Record, cmd: &[u8]) -> R<ShapeQuery> {
     }
 }
 
-fn length(v: &Value) -> R<usize> {
+pub(super) fn length(v: &Value) -> R<usize> {
     usize::try_from(v.as_i32()?).ok().filter(|&n| n <= 1_048_576).ok_or_else(|| host("invalid physics batch length"))
 }
 

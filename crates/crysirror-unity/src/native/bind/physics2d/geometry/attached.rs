@@ -137,6 +137,19 @@ impl Collider {
             Core::Round(s) => 2. * s.a.distance(s.b) + TAU * s.r,
         }
     }
+    // 6000.7 Linux 0x15d934e..15d94fe: polygon rounding is excluded.
+    // A capsule/segment uses half its axis length, plus any capsule radius.
+    pub fn proxy_margin(&self, limit: f32) -> f32 {
+        let extent = match self.0 {
+            Core::Round(s) => s.a.distance(s.b) * 0.5 + s.r,
+            Core::Polygon(p) => p.v[..p.count].iter()
+                .map(|v| v.distance_squared(p.c))
+                .fold(0.0, f32::max)
+                .sqrt(),
+        };
+        (extent * 0.125).min(limit)
+    }
+
     /// Farthest distance from the local center of mass to the shape surface.
     pub fn outer_extent(&self, center: Vec2) -> f32 {
         match self.0 {

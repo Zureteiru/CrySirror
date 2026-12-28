@@ -159,6 +159,10 @@ impl Info {
 struct Bindings {
     transforms: Vec<f32>,
     clips: Vec<f32>,
+    // 2019.1 uses a structured buffer of world, view and local boxes.
+    early_clips: Vec<f32>,
+    // 2019.2 stores the current view's projected clip on the pass.
+    pixel_clip: Option<Rect>,
     /// Clip entries hold the scale and offset to [-1, 1], from 2021.2.
     unit_clips: bool,
     info: Option<Arc<Info>>,
@@ -180,6 +184,7 @@ impl Bindings {
             let g = e.gfx()?;
             (g.gl.pass_material, g.gl.pass_texture)
         };
+        let pass_id = pass;
         let pass = match pass {
             Some(id) => Some(material::material(e, vm, id)?),
             None => None,
@@ -203,9 +208,34 @@ impl Bindings {
             Some(id) => material::pixels(e, id)?,
             None => None,
         };
+        let mut transforms = array("_Transforms");
+        let mut early_clips = Vec::new();
+        let mut pixel_clip = None;
+        if !e.since(2019, 3) {
+            if let Some(id) = pass_id {
+                let read = |vm: &mut Runtime, name: &str| -> R<Option<Vec<f32>>> {
+                    let Some(buffer) = e.gfx()?.material_buffers.get(&(id, name.into())).copied() else {
+                        return Ok(None);
+                    };
+                    let binding = crate::native::gfx::BufferRange { buffer, offset: 0, size: 0 };
+                    let words = crate::native::bind::compute::words(e, vm, binding)?;
+                    Ok(words.map(|v| v.into_iter().map(f32::from_bits).collect()))
+                };
+                if let Some(rows) = read(vm, "_TransformsBuffer")? {
+                    transforms = rows;
+                }
+                if e.since(2019, 2) {
+                    pixel_clip = pass.and_then(|m| m.colors.get("_PixelClipRect")).map(|r| r.to_array());
+                } else {
+                    early_clips = read(vm, "_ClippingBuffer")?.unwrap_or_default();
+                }
+            }
+        }
         Ok(Self {
             gradients,
-            transforms: array("_Transforms"),
+            transforms,
+            early_clips,
+            pixel_clip,
             clips: array("_ClipRects"),
             unit_clips: e.since(2021, 2),
             info,
@@ -375,14 +405,23 @@ pub(super) fn submit(e: &Engine, vm: &mut Runtime, indices: isize, vertices: isi
     };
     let bindings = Bindings::read(e, vm, &block)?;
     let screen = crate::native::bind::core::screen_size(e);
-    let (mvp, viewport) = {
+    let (view, projection, viewport) = {
         let g = e.gfx()?;
         let v = g.gl.viewport;
-        (g.gl.projection * g.gl.model_view, if v[2] > 0. && v[3] > 0. { v } else { [0., 0., screen.x, screen.y] })
+        (g.gl.model_view, g.gl.projection, if v[2] > 0. && v[3] > 0. { v } else { [0., 0., screen.x, screen.y] })
     };
+    let mvp = projection * view;
     let mut area = [viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3]];
+    if let Some([l, b, r, t]) = bindings.pixel_clip {
+        area = meet(area, [viewport[0] + l, viewport[1] + b, viewport[0] + r, viewport[1] + t]);
+    }
     if let Some([x, y, w, h]) = scissor {
-        let (x, y) = (viewport[0] + x as f32, viewport[1] + y as f32);
+        // 2019.1 ScissorClipRenderer.Draw already adds GetViewport().x/y.
+        let (x, y) = if e.since(2019, 2) {
+            (viewport[0] + x as f32, viewport[1] + y as f32)
+        } else {
+            (x as f32, y as f32)
+        };
         area = meet(area, [x, y, x + w as f32, y + h as f32]);
     }
     let mut settings = HashMap::new();
@@ -395,22 +434,42 @@ pub(super) fn submit(e: &Engine, vm: &mut Runtime, indices: isize, vertices: isi
             let vertex = |i: usize| {
                 let index = usize::from(u16::from_le_bytes([triangle[2 * i], triangle[2 * i + 1]]));
                 let at = index * declaration.stride;
-                vb.get(at..at + declaration.stride).and_then(|v| declaration.decode(v)).ok_or_else(|| host("UIR index outside the vertex buffer"))
+                let bytes = vb.get(at..at + declaration.stride)
+                    .ok_or_else(|| host("UIR index outside the vertex buffer"))?;
+                declaration.decode(bytes).ok_or_else(|| host("unsupported UIR vertex attributes or shader flags"))
             };
             let corners = [vertex(0)?, vertex(1)?, vertex(2)?];
             let first = &corners[0];
             let mask = corners.iter().all(|c| c.mask);
             let (texture, uv_scale, shade) = bindings.surface(e, first, &mut settings)?;
+            let early = first.clip.and_then(|clip| {
+                let start = clip.index() * 12;
+                bindings.early_clips.get(start..start + 12)
+            });
             polygon.clear();
             polygon.extend(corners.iter().map(|v| {
-                let (mut p, opacity) = bindings.place(v);
+                let (mut p, opacity) = if early.is_some() { (v.position, None) } else { bindings.place(v) };
                 p.z = 0.;
                 Corner { p, uv: v.uv * uv_scale, color: bindings.color(v, opacity), arc: v.arc.unwrap_or([0., 0., 2., 0.]).into() }
             }));
-            if let Some(clip) = bindings.clip(first) {
-                cut_rect(&mut polygon, &mut scratch, clip);
+            if let Some(boxes) = early {
+                let rect = |at: usize| boxes[at..at + 4].try_into().unwrap();
+                cut_rect(&mut polygon, &mut scratch, rect(8));
+                for c in &mut polygon {
+                    c.p = bindings.transform(first.transform, c.p);
+                }
+                cut_rect(&mut polygon, &mut scratch, rect(4));
+                for c in &mut polygon {
+                    c.p = view.transform_point3(c.p);
+                }
+                cut_rect(&mut polygon, &mut scratch, rect(0));
+                project(&mut polygon, projection, viewport);
+            } else {
+                if let Some(clip) = bindings.clip(first) {
+                    cut_rect(&mut polygon, &mut scratch, clip);
+                }
+                project(&mut polygon, mvp, viewport);
             }
-            project(&mut polygon, mvp, viewport);
             if mask {
                 draws.mask(&polygon, reference);
                 continue;

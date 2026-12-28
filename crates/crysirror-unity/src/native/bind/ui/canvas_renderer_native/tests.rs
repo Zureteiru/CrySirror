@@ -337,3 +337,77 @@ fn unity_mono_canvas_renderer_real_cil_draw_and_owned_negatives() -> anyhow::Res
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires original 2022.3 Linux Mono UIModule"]
+fn original_direct_canvas_mesh() -> anyhow::Result<()> {
+    let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in [
+        "mscorlib",
+        "netstandard",
+        "UnityEngine.SharedInternalsModule",
+        "UnityEngine.CoreModule",
+        "UnityEngine.UIModule",
+    ] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() {
+            vm.load_assembly(&std::fs::read(file)?)?;
+        }
+    }
+    let engine = crate::native::session::empty_engine_for_target(
+        &std::env::var("UNITY_FRAMEWORK_VERSION")?,
+        [640, 360],
+        Some(24),
+    );
+    crate::native::bind::install(&mut vm, &engine);
+    let ty = engine.managed_type(&vm, OWNER)?;
+    let child = create_game_object(&engine, &mut vm, None, "Panel", false)?;
+    let rend = add_component(&engine, &mut vm, child, &ty)?;
+    let cr = engine.world()?.wrapper(rend)?;
+    let get = vm.find_method(ty.assembly, OWNER, "GetMesh", 0)?;
+    let set = vm.find_method(ty.assembly, OWNER, "SetMesh", 1)?;
+    let clear = vm.find_method(ty.assembly, OWNER, "Clear", 0)?;
+    let read = |vm: &mut Runtime| vm.invoke(get.clone(), std::slice::from_ref(&cr));
+    assert_eq!(read(&mut vm)?, Some(Value::Null));
+    let mt = engine.managed_type(&vm, "UnityEngine.Mesh")?;
+    let src = Value::Object(vm.new_object(&mt)?);
+    let _root = vm.root(src.as_object()?)?;
+    vm.invoke(
+        vm.find_method(mt.assembly, "UnityEngine.Mesh", ".ctor", 0)?,
+        std::slice::from_ref(&src),
+    )?;
+    let mid = engine.world()?.id(&src)?;
+    let authored = MeshData {
+        positions: vec![Vec3::ZERO, Vec3::X * 10., Vec3::Y * 6.],
+        submeshes: vec![SubMesh {
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    engine.gfx()?.store_mesh(mid, authored.clone());
+    let submit = |vm: &mut Runtime| vm.invoke(set.clone(), &[cr.clone(), src.clone()]);
+    submit(&mut vm)?;
+    engine.gfx()?.store_mesh(mid, MeshData::default());
+    let view = read(&mut vm)?.context("GetMesh returned no result")?;
+    assert_ne!(view, src);
+    assert_eq!(read(&mut vm)?, Some(view.clone()));
+    let id = engine.world()?.id(&view)?;
+    let count = vm.find_method(mt.assembly, "UnityEngine.Mesh", "get_vertexCount", 0)?;
+    assert_eq!(vm.invoke(count, &[view])?, Some(Value::I32(3)));
+    let half = Vec3::new(5., 3., 0.);
+    assert_eq!(engine.gfx()?.meshes[&id].bounds, (half, half));
+    engine.gfx()?.store_mesh(mid, authored);
+    submit(&mut vm)?;
+    assert!(engine.world()?.obj(id).is_err());
+    assert!(!engine.gfx()?.meshes.contains_key(&id));
+    let second = read(&mut vm)?.unwrap();
+    let next = engine.world()?.id(&second)?;
+    assert_ne!(next, id);
+    vm.invoke(clear, std::slice::from_ref(&cr))?;
+    assert!(engine.world()?.obj(next).is_err());
+    assert_eq!(read(&mut vm)?, Some(Value::Null));
+    assert_eq!(engine.gfx()?.meshes[&mid].positions.len(), 3);
+    Ok(())
+}

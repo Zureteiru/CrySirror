@@ -40,7 +40,8 @@ pub(super) struct Reads {
     collecting: bool,
 }
 
-fn open(e: &Engine, name: &str) -> R<Arc<dyn AssetReader>> {
+pub(super) fn open(e: &Engine, name: &str) -> R<Arc<dyn AssetReader>> {
+    if name.starts_with("ns:/") { return super::content::mounted(e, name); }
     let (mount, relative) = crate::player_paths::scope_read(&*e.storage, name)?;
     let path = crysirror_core::path::VfsPath::new(mount, &relative).map_err(|err| host(err.to_string()))?;
     e.storage.open_read(&path).map_err(|err| host(err.to_string()))

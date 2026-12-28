@@ -11,7 +11,10 @@ mod director;
 mod info;
 mod commands_mono;
 mod evaluation_mono;
-pub(super) use info::install_modern_queries;
+pub(super) fn install_modern_queries(vm: &mut Runtime, e: &Shared, spans: super::binding_spans::Allocator) {
+    legacy::install_event_info(vm, e, spans.clone());
+    info::install_modern_queries(vm, e, spans);
+}
 mod layers;
 mod legacy;
 pub(super) use legacy::play_clip;
@@ -23,7 +26,7 @@ mod pose;
 pub(crate) use pose::verify_raycast_target;
 mod runtime_state;
 mod slots;
-pub(crate) use slots::ObjectTable;
+pub(crate) use slots::{ObjectTable, generic::BoundProperties};
 /// Resolved bindings by animated root GameObject.
 pub(crate) type BoundRoots = HashMap<i32, slots::Bound>;
 pub(crate) mod stream;
@@ -530,6 +533,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     overrides::install(vm, e);
     runtime_state::install(vm, e);
     stream::install(vm, e);
+    slots::generic::install(vm, e);
     props::table(
         vm,
         e,

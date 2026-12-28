@@ -35,6 +35,44 @@ fn guest_code_returns_the_same_result_with_and_without_the_jit() {
 }
 
 #[test]
+fn repeated_x64_instructions_preserve_memory_flags_and_relative_targets() {
+    let body = [
+        0x48, 0x8b, 0x05, 0x19, 0, 0, 0, // mov rax,[rip+25]
+        0x48, 0x01, 0xc8, // add rax,rcx
+        0x48, 0x83, 0x12, 0x00, // adc qword ptr [rdx],0
+        0x48, 0x01, 0xc8, // add rax,rcx
+        0x48, 0x83, 0x12, 0x00, // adc qword ptr [rdx],0
+        0xc3,
+    ];
+    let mut code = vec![0; 128];
+    for (base, value) in [(0, u64::MAX), (64, 14)] {
+        code[base..base + body.len()].copy_from_slice(&body);
+        code[base + 32..base + 40].copy_from_slice(&value.to_le_bytes());
+    }
+    // Hit the same instruction shapes at two PCs. The first add carries
+    // only at the first PC. Both the IR and observable results must match.
+    let mut reference = Vec::new();
+    for jit in [false, true] {
+        let (mut m, at) = machine(jit, &code);
+        let p = m.alloc(8).unwrap();
+        m.w64(p, 0).unwrap();
+        for (i, (entry, expected)) in [(at, 1), (at + 64, 16)].into_iter().enumerate() {
+            let group = m.vm.lift(entry).unwrap();
+            let ir = group
+                .to_string(&m.vm.code.blocks, &m.vm.cpu.arch.sleigh, false)
+                .unwrap();
+            if jit {
+                assert_eq!(ir, reference[i]);
+            } else {
+                reference.push(ir);
+            }
+            assert_eq!(m.call(entry, &[1, p]).unwrap(), expected);
+            assert_eq!(m.r64(p).unwrap(), 1);
+        }
+    }
+}
+
+#[test]
 fn provided_imports_receive_arguments_and_may_call_back() {
     // sub rsp,0x28; call [rip+7]; add rsp,0x28; ret
     let mut code = vec![
@@ -986,7 +1024,7 @@ fn guest_processor_times_are_durations_and_include_idle_in_kernel() {
         let kernel = m.r64(p + 8).unwrap();
         let user = m.r64(p + 16).unwrap();
         assert!(kernel >= idle && user > 0);
-        assert!(kernel + user <= (m.boot_time.elapsed().as_nanos() / 100) as u64);
+        assert!(kernel + user <= (m.boot_time.elapsed().as_nanos() * u128::from(m.cpu_count()) / 100) as u64);
         assert_eq!(m.call(system, &[0, 0, 0]).unwrap(), 1);
         assert_eq!(
             m.call(process, &[u64::MAX, p, p + 8, p + 16, p + 24])
@@ -1139,5 +1177,247 @@ fn compiled_blocks_survive_page_reuse_and_reselection() {
     }
     for i in (0..240u64).rev() {
         assert_eq!(m.call(at + i * 16, &[]).unwrap(), i);
+    }
+}
+
+#[test]
+fn guest_threads_compute_in_parallel_and_join_on_owner() {
+    // mov eax,[rcx]; mov r8d,4000000; inc eax; dec r8d; jnz; mov [rcx],eax; ret
+    let code = [
+        0x8b, 1, 0x41, 0xb8, 0x00, 0x09, 0x3d, 0, 0xff, 0xc0, 0x41, 0xff, 0xc8, 0x75, 0xf9, 0x89,
+        1, 0xc3,
+    ];
+    let (mut m, at) = machine(true, &code);
+    let n = m.cpu_count();
+    // Also exercise parallel execution on single-core CI hosts.
+    m.test_cpus(n.max(2) as usize);
+    let mut cells = Vec::new();
+    for i in 0..m.cpu_count() {
+        let p = m.region(4096).unwrap();
+        m.w32(p, 50 + i).unwrap();
+        if i != 0 {
+            m.spawn(at, p, 0, false).unwrap();
+        }
+        cells.push(p);
+    }
+    let wait = m.stub("WaitForSingleObjectEx");
+    assert_eq!(m.call(at, &[cells[0]]).unwrap(), 4_000_050);
+    for (i, p) in cells.into_iter().enumerate() {
+        if i != 0 {
+            let h = m.threads[i].handle;
+            assert_eq!(m.call(wait, &[h, 0xffffffff, 0]).unwrap(), 0);
+            assert_eq!(m.threads[i].done, Some(4_000_050 + i as u64));
+        }
+        assert_eq!(m.r32(p).unwrap(), 4_000_050 + i as u32);
+    }
+    let s = m.cpu_stats();
+    eprintln!("{s:?}");
+    assert!(
+        s.committed >= u64::from(m.cpu_count() - 1)
+            && s.instructions >= 1_000_000
+            && s.conflicts == 0,
+        "{s:?}"
+    );
+}
+
+#[test]
+fn shared_locked_increment_does_not_lose_or_duplicate_writes() {
+    // mov r8d,1000000; lock inc dword ptr [rcx]; dec r8d; jnz; ret
+    let code = [
+        0x41, 0xb8, 0x40, 0x42, 0x0f, 0, 0xf0, 0xff, 1, 0x41, 0xff, 0xc8, 0x75, 0xf8, 0xc3,
+    ];
+    let (mut m, at) = machine(true, &code);
+    m.test_cpus(2);
+    let p = m.region(4096).unwrap();
+    m.w32(p, 0).unwrap();
+    let i = m.spawn(at, p, 0, false).unwrap();
+    let wait = m.stub("WaitForSingleObjectEx");
+    let h = m.threads[i].handle;
+    m.call(at, &[p]).unwrap();
+    assert_eq!(m.call(wait, &[h, 0xffffffff, 0]).unwrap(), 0);
+    assert_eq!(m.r32(p).unwrap(), 2_000_000);
+    assert!(m.cpu_stats().conflicts > 0, "{:?}", m.cpu_stats());
+}
+
+#[test]
+fn process_affinity_and_processor_groups_match_guest_capacity() {
+    let (mut m, _) = machine(true, &[0xc3]);
+    let info = m.stub("GetNativeSystemInfo");
+    let active = m.stub("GetActiveProcessorCount");
+    let max = m.stub("GetMaximumProcessorCount");
+    let groups = m.stub("GetActiveProcessorGroupCount");
+    let affinity = m.stub("GetProcessAffinityMask");
+    let p = m.alloc(64).unwrap();
+    for count in [1, 16, 64, 65, 129] {
+        m.test_cpus(count);
+        let group = count.min(64);
+        let mask = u64::MAX >> (64 - group);
+        m.call(info, &[p]).unwrap();
+        assert_eq!(m.r64(p + 24).unwrap(), mask);
+        assert_eq!(m.r32(p + 32).unwrap(), group as u32);
+        assert_eq!(m.call(affinity, &[u64::MAX, p, p + 8]).unwrap(), 1);
+        assert_eq!(m.r64(p).unwrap(), mask);
+        assert_eq!(m.r64(p + 8).unwrap(), mask);
+        let n = count.div_ceil(64) as u64;
+        assert_eq!(m.call(groups, &[]).unwrap(), n);
+        for query in [active, max] {
+            assert_eq!(m.call(query, &[65535]).unwrap(), count as u64);
+            assert_eq!(
+                m.call(query, &[n - 1]).unwrap(),
+                count as u64 - (n - 1) * 64
+            );
+            assert_eq!(m.call(query, &[n]).unwrap(), 0);
+            assert_eq!(m.threads[0].error, 87);
+        }
+    }
+}
+
+#[test]
+fn worker_import_is_delivered_once_and_consumes_event_once() {
+    // A short secondary calls SetEvent while the primary is still in a loop.
+    // The worker can return the PC of the import, never the action itself.
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 6, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3, 0xcc,
+    ];
+    code.extend([0; 8]);
+    code.extend([0x48, 0xff, 0xc9, 0x75, 0xfb, 0xc3]);
+    let (mut m, at) = machine(true, &code);
+    m.test_cpus(2);
+    let set = m.stub("SetEvent");
+    let index = m.names.iter().position(|v| v == "SetEvent").unwrap();
+    m.w64(at + 16, set).unwrap();
+    let event = m.handle(Object::Event {
+        manual: false,
+        set: false,
+    });
+    m.spawn(at, event, 0, false).unwrap();
+    m.call(at + 24, &[2_000_000]).unwrap();
+    let wait = m.stub("WaitForSingleObjectEx");
+    assert_eq!(m.call(wait, &[event, 0, 0]).unwrap(), 0);
+    assert_eq!(m.call(wait, &[event, 0, 0]).unwrap(), 0x102);
+    assert_eq!(m.calls[index], 1);
+    // After switching to SetEvent the original caller may also retire a
+    // loop slice in parallel. Only the kernel action is exactly once.
+    assert!(m.cpu_stats().committed >= 1, "{:?}", m.cpu_stats());
+}
+
+#[test]
+fn worker_missing_page_discards_earlier_writes_and_resumes_on_owner() {
+    // inc [rcx]; mov rdx,[rcx+8]; inc [rdx]; ret
+    let code = [
+        0xff, 1, 0x48, 0x8b, 0x51, 8, 0xff, 2, 0xc3, 0x48, 0xff, 0xc9, 0x75, 0xfb, 0xc3,
+    ];
+    let (mut m, at) = machine(true, &code);
+    m.test_cpus(2);
+    let a = m.region(4096).unwrap();
+    let b = m.region(4096).unwrap();
+    m.w32(a, 10).unwrap();
+    m.w64(a + 8, b).unwrap();
+    m.w32(b, 20).unwrap();
+    m.spawn(at, a, 0, false).unwrap();
+    m.call(at + 9, &[2_000_000]).unwrap();
+    assert_eq!(m.r32(a).unwrap(), 11);
+    assert_eq!(m.r32(b).unwrap(), 21);
+    assert_eq!(m.cpu_stats().aborted, 1);
+}
+
+#[test]
+fn event_can_wake_a_cpu_during_many_short_guest_calls() {
+    // A timeout-free waiter is signalled without an intervening host wait.
+    // Short calls must share one scheduler budget, or it can never run.
+    let (mut m, at) = machine(
+        true,
+        &[
+            0x89, 1, 0xc3, // mov [rcx],eax; ret
+            0x48, 0xff, 0xc9, 0x75, 0xfb, 0xc3, // dec rcx; jnz; ret
+        ],
+    );
+    m.test_cpus(2);
+    let cell = m.region(4096).unwrap();
+    m.w32(cell, 42).unwrap();
+    let event = m.handle(Object::Event {
+        manual: false,
+        set: false,
+    });
+    let worker = m.spawn(at, cell, 0, false).unwrap();
+    m.threads[worker].waiting = Some((
+        Wait::Handles {
+            handles: vec![event],
+            all: false,
+        },
+        None,
+    ));
+    let signal = m.stub("SetEvent");
+    m.call(signal, &[event]).unwrap();
+    for _ in 0..24 {
+        m.call(at + 3, &[2000]).unwrap();
+    }
+    assert_eq!(m.r32(cell).unwrap(), 0);
+    assert_eq!(m.cpu_stats().woken, 1);
+    assert_eq!(m.cpu_stats().committed, 1);
+    let wait = m.stub("WaitForSingleObjectEx");
+    assert_eq!(m.call(wait, &[event, 0, 0]).unwrap(), 0x102);
+}
+
+#[test]
+#[ignore = "manual scaling comparison with a fixed x64 workload"]
+fn x64_guest_compute_scaling() {
+    // Identical thread and instruction counts across configurations.
+    let width = std::thread::available_parallelism().unwrap().get();
+    let loops = 32_000_000u32;
+    let mut code = [
+        0x8b, 1, 0x41, 0xb8, 0, 0, 0, 0, 0xff, 0xc0, 0x41, 0xff, 0xc8, 0x75, 0xf9, 0x89, 1, 0xc3,
+    ];
+    code[4..8].copy_from_slice(&loops.to_le_bytes());
+    let (mut m, at) = machine(true, &code);
+    let wait = m.stub("WaitForSingleObjectEx");
+    for run in 0..3 {
+        let mut tasks = Vec::new();
+        for i in 0..width {
+            let cell = m.region(4096).unwrap();
+            m.w32(cell, i as u32).unwrap();
+            let handle = if i == 0 {
+                0
+            } else {
+                let id = m.spawn(at, cell, 0, false).unwrap();
+                m.threads[id].handle
+            };
+            tasks.push((cell, handle));
+        }
+        let start = std::time::Instant::now();
+        m.call(at, &[tasks[0].0]).unwrap();
+        for (i, (cell, handle)) in tasks.into_iter().enumerate() {
+            if handle != 0 {
+                assert_eq!(m.call(wait, &[handle, 0xffffffff, 0]).unwrap(), 0);
+            }
+            assert_eq!(m.r32(cell).unwrap(), loops + i as u32);
+        }
+        eprintln!(
+            "run={run} cpus={} tasks={width} ms={:.2} {:?}",
+            m.cpu_count(),
+            start.elapsed().as_secs_f64() * 1000.0,
+            m.cpu_stats()
+        );
+    }
+}
+
+#[test]
+fn guest_auto_selection_requires_an_amd64_pe32_plus_image() {
+    let image = build_mock_pe64(&["il2cpp_init"]);
+    assert!(Machine::supports_image(&image));
+    for n in 0..0x9a {
+        assert!(!Machine::supports_image(&image[..n]));
+    }
+    for (at, bytes) in [
+        (0, &b"XX"[..]),
+        (0x3c, &[0xff; 4][..]),
+        (0x80, &b"bad!"[..]),
+        (0x84, &[0x64, 0xaa][..]), // ARM64 also has a PE32+ header.
+        (0x84, &[0x4c, 1][..]), // i386
+        (0x98, &[0x0b, 1][..]), // PE32
+    ] {
+        let mut other = image.clone();
+        other[at..at + bytes.len()].copy_from_slice(bytes);
+        assert!(!Machine::supports_image(&other));
     }
 }

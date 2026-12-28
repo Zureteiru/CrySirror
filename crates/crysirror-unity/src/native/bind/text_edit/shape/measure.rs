@@ -32,7 +32,13 @@ struct Options {
 }
 
 impl Options {
-    fn read(vm: &mut Runtime, settings: &Value, metrics: &FaceMetrics) -> R<Self> {
+    fn read(
+        vm: &mut Runtime,
+        settings: &Value,
+        metrics: &FaceMetrics,
+        selection: asset::Selection,
+    ) -> R<Self> {
+        let supported_style = if selection.alternate { 3 } else { 0 };
         let int = |name: &str| get_field(vm, settings, name)?.as_i32();
         if get_field(vm, settings, "bestFit")
             .ok()
@@ -41,10 +47,10 @@ impl Options {
             .unwrap_or(0)
             != 0
             || int("overflow")? != 0
-            || int("fontStyle")? != 0
+            || int("fontStyle")? & !supported_style != 0
         {
             return Err(host(
-                "TextCore auto-sizing, ellipsis and styled measurement are not supported",
+                "TextCore auto-sizing, ellipsis or unsupported synthetic text style",
             ));
         }
         let width = int("screenWidth")?;
@@ -62,7 +68,9 @@ impl Options {
         let gap = |value: i32| ((i64::from(size) * i64::from(value) / 64) as f32 * 0.01) as i64;
         Ok(Self {
             width: (wrap && width != -1).then_some(width.into()),
-            tracking: spacing(int("characterSpacing")?),
+            // Linux 6000.7 0x1a063c6: normalSpacingOffset uses the same
+            // fontSize / 64 * offset * 0.01 fixed-point conversion.
+            tracking: spacing(int("characterSpacing")?) + spacing(selection.spacing),
             word: spacing(int("wordSpacing")?),
             paragraph: gap(int("paragraphSpacing")?),
             leading: gap(get_field(vm, settings, "lineSpacing")
@@ -72,7 +80,8 @@ impl Options {
                 .unwrap_or(0)),
             first: (metrics.ascent * scale) as i64 - (metrics.descent * scale) as i64,
             stride: (metrics.line_height * scale) as i64,
-            tab: (metrics.tab_width * scale) as i64,
+            // 0x1a10ad1..0x1a10afa: scale tabWidth by tabMultiple.
+            tab: (metrics.tab_width * scale * f32::from(selection.tab.unwrap_or(1))) as i64,
         })
     }
 
@@ -195,7 +204,7 @@ pub(super) fn measure(
     let Some(metrics) = metrics else {
         return Ok(Vec2::ZERO);
     };
-    let mut opts = Options::read(vm, settings, metrics)?;
+    let mut opts = Options::read(vm, settings, metrics, display.selection)?;
     let minimum = get_field(vm, settings, "minContentMeasure")
         .ok()
         .map(|v| v.as_i32())

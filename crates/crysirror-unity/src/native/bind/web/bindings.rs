@@ -184,6 +184,28 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         r.url = url;
         integer(OK)
     });
+    if let Ok(ty) = e.managed_type(vm, REQUEST) {
+        // Linux 6000.7, 0x20a6950 / 0x20a6980. The native setter has its
+        // own state check, in addition to the public setter's exception.
+        if vm.find_method(ty.assembly, REQUEST, "GetHttpForcedVersion_Injected", 1).is_ok() {
+            instance(vm, e, "GetHttpForcedVersion", 0, |_, _, r, _| integer(r.forced_version));
+            instance(vm, e, "SetHttpForcedVersion", 1, |_, _, r, a| {
+                if !matches!(r.phase, Phase::Configuring) {
+                    return integer(31);
+                }
+                r.forced_version = a[0].as_i32()?;
+                integer(OK)
+            });
+        }
+        // 0x20a4f00 / 0x20a4f30: independent byte, writable after send.
+        if vm.find_method(ty.assembly, REQUEST, "get_profilerSource_Injected", 1).is_ok() {
+            instance(vm, e, "get_profilerSource", 0, |_, _, r, _| integer(r.profiler_source.into()));
+            instance(vm, e, "set_profilerSource", 1, |_, _, r, a| {
+                r.profiler_source = a[0].as_i32()? as u8;
+                Ok(None)
+            });
+        }
+    }
     instance(vm, e, "SetMethod", 1, |_, _, r, a| {
         r.method = match a[0].as_i32()? {
             0 => "GET",

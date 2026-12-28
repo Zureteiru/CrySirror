@@ -24,13 +24,9 @@ mod installed;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use engine_calls::{ActiveGuard, refresh_culling, yoga, run_registered_loop, expire_guest_temp, guest_memory, restored_fields, publish_restore, restore_targets};
+pub(crate) use engine_calls::{ActiveGuard, refresh_culling, yoga, run_registered_loop, expire_guest_temp, guest_memory, guest_object_id, guest_buffer_serial, invoke_value_action, restored_fields, publish_restore, restore_targets};
 use engine_calls::GuestBridge;
 use player_loop::PlayerLoop;
-
-pub(crate) fn selected() -> bool {
-    std::env::var_os("CRYSIRROR_IL2CPP_GUEST").is_some_and(|v| v == "1")
-}
 
 /// Worker-prepared, `Send` state for booting an IL2CPP player on the guest x64 JIT.
 pub(crate) struct PreparedGuest {
@@ -212,6 +208,9 @@ impl GuestLive {
 
     /// Managed delegates now run at their declared position inside Session::update.
     pub(crate) fn frame(&self, vm: &mut Runtime) -> Result<()> {
+        // Native guest calls allocate CLR proxies without executing CIL
+        // backedges. Reclaim temporary arguments before pruning guest roots.
+        vm.host_gc_safepoint()?;
         self.bridge.retire_managed(vm).map_err(|e| anyhow!("IL2CPP references: {e}"))
     }
 

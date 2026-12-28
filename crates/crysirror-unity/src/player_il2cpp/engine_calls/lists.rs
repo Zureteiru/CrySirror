@@ -41,7 +41,15 @@ pub(super) fn parameter(signature: &str, name: &str, index: usize) -> Option<Sha
         return None;
     }
     match signature {
-        "UnityEngine.Screen::GetDisplayLayoutImpl(System.Collections.Generic.List`1<UnityEngine.DisplayInfo>)"
+        "UnityEngine.ParticleSystemExtensionsImpl::GetCollisionEvents(UnityEngine.ParticleSystem,UnityEngine.GameObject,System.Collections.Generic.List`1<UnityEngine.ParticleCollisionEvent>)"
+        | "UnityEngine.Mesh::GetVertexAttributesList(System.Collections.Generic.List`1<UnityEngine.Rendering.VertexAttributeDescriptor>)"
+        | "UnityEngine.VFX.VisualEffect::GetSystemNames(System.Collections.Generic.List`1<System.String>)"
+        | "UnityEngine.VFX.VisualEffect::GetSpawnSystemNames(System.Collections.Generic.List`1<System.String>)"
+        | "UnityEngine.VFX.VisualEffect::GetParticleSystemNames(System.Collections.Generic.List`1<System.String>)"
+        | "UnityEngine.VFX.VisualEffect::GetOutputEventNames(System.Collections.Generic.List`1<System.String>)"
+        | "UnityEngine.VFX.VisualEffectAsset::GetEvents(System.Collections.Generic.List`1<System.String>)"
+        | "UnityEngine.VFX.VisualEffectAsset::GetExposedProperties(System.Collections.Generic.List`1<UnityEngine.VFX.VFXExposedProperty>)"
+        | "UnityEngine.Screen::GetDisplayLayoutImpl(System.Collections.Generic.List`1<UnityEngine.DisplayInfo>)"
         | "UnityEngine.Sprite::GetPhysicsShapeImpl(UnityEngine.Sprite,System.Int32,System.Collections.Generic.List`1<UnityEngine.Vector2>)"
         | "UnityEngine.PhysicsScene2D::RaycastList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,System.Collections.Generic.List`1<UnityEngine.RaycastHit2D>)"
         | "UnityEngine.ParticleSystem::GetCustomParticleData(System.Collections.Generic.List`1<UnityEngine.Vector4>,UnityEngine.ParticleSystemCustomData)"
@@ -81,9 +89,38 @@ pub(super) struct Layout {
     element: u64,
 }
 
+// Closed generic classes have domain lifetime. Cache only their field
+// offsets and element class. Never retain the list, backing array or
+// _size between calls: a guest can replace all three independently.
+#[derive(Clone, Copy)]
+pub(super) struct Offsets {
+    items: u32,
+    size: u32,
+    version: u32,
+    element: u64,
+}
+
+impl Offsets {
+    fn at(self, object: u64) -> Res<Layout> {
+        let addr = |off: u32| object.checked_add(u64::from(off))
+            .ok_or_else(|| Stop::Error("List<T> address overflow".into()));
+        Ok(Layout {
+            object,
+            items: addr(self.items)?,
+            size: addr(self.size)?,
+            version: addr(self.version)?,
+            element: self.element,
+        })
+    }
+}
+
 impl Layout {
-    fn load(g: &Il2Cpp, m: &mut Machine, object: u64) -> Res<Self> {
+    fn load(bridge: &GuestBridge, m: &mut Machine, object: u64) -> Res<Self> {
+        let g = &bridge.guest;
         let class = g.class_of(m, object)?;
+        if let Some(offsets) = bridge.list_layouts.borrow().get(&class) {
+            return offsets.at(object);
+        }
         if g.class_full_name(m, class)? != "System.Collections.Generic.List`1" {
             return Err(Stop::Error("expected a managed List<T>".into()));
         }
@@ -96,13 +133,15 @@ impl Layout {
         };
         let data = field("_items")?;
         let array_class = g.class_from_type(m, data.ty)?;
-        Ok(Self {
-            object,
-            items: object + u64::from(data.offset),
-            size: object + u64::from(field("_size")?.offset),
-            version: object + u64::from(field("_version")?.offset),
+        let offsets = Offsets {
+            items: data.offset,
+            size: field("_size")?.offset,
+            version: field("_version")?.offset,
             element: g.class_element_class(m, array_class)?,
-        })
+        };
+        let layout = offsets.at(object)?;
+        bridge.list_layouts.borrow_mut().insert(class, offsets);
+        Ok(layout)
     }
 
     // UnityPlayer 2021.3 x64 RVAs 0x8ad20 and 0x8b060. No reallocation,
@@ -188,9 +227,11 @@ impl Layout {
             None
         };
         let written = (|| {
-            if clr(vm.type_name(elem))? == "UnityEngine.DisplayInfo" {
+            let name = clr(vm.type_name(elem))?;
+            if matches!(name.as_str(), "UnityEngine.DisplayInfo" | "UnityEngine.VFX.VFXExposedProperty") {
+                // Even an empty result must clear old reference slots via the guest GC.
                 let layout = records::Record::inspect(vm, &b.guest, m, &b.metadata, elem)
-                    .ok_or_else(|| Stop::Error("unrecognized DisplayInfo layout".into()))?;
+                    .ok_or_else(|| Stop::Error(format!("unrecognized {name} layout")))?;
                 layout.replace(b, m, vm, array, &values, old)?;
             } else {
                 b.write_array_elements(m, vm, array, elem, &values, old)?;
@@ -224,7 +265,7 @@ impl GuestBridge {
         let class = self.guest.class_from_type(m, field_ty)?;
         let list = self.guest.new_object(m, class)?;
         self.remember_managed(m, object, list)?;
-        let layout = Layout::load(&self.guest, m, list)?;
+        let layout = Layout::load(self, m, list)?;
         layout.publish(self, m, vm, object, elem)?;
         self.guest.set_reference(m, owner, slot, list)
     }
@@ -235,7 +276,7 @@ impl GuestBridge {
         if object == 0 {
             return Ok(Out::Ret(0));
         }
-        let layout = Layout::load(&self.guest, &mut m, object)?;
+        let layout = Layout::load(self, &mut m, object)?;
         Ok(Out::Ret(m.r64(layout.items)?))
     }
 
@@ -243,7 +284,7 @@ impl GuestBridge {
         let mut m = self.machine.borrow_mut();
         let object = m.arg(0)?;
         let count = m.arg(1)? as i32;
-        Layout::load(&self.guest, &mut m, object)?.resize(&self.guest, &mut m, count)?;
+        Layout::load(self, &mut m, object)?.resize(&self.guest, &mut m, count)?;
         Ok(Out::Ret(0))
     }
 
@@ -255,7 +296,7 @@ impl GuestBridge {
         input: bool,
         after: &mut Vec<After>,
     ) -> Res<Value> {
-        let layout = Layout::load(&self.guest, m, object)?;
+        let layout = Layout::load(self, m, object)?;
         let elem = self
             .metadata
             .type_for_class(vm, &self.guest, m, layout.element)?

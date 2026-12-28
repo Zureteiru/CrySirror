@@ -195,6 +195,22 @@ pub(crate) fn renderer_mesh(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<Op
 pub(crate) const CLASS_MESH_FILTER: i32 = 33;
 pub(crate) const CLASS_SKINNED_MESH_RENDERER: i32 = 137;
 
+// Older players and IL2CPP allocate directly in Engine::natives. The
+// managed renderer keeps its own snapshot after the source is released.
+// Modern Mono has a separate heap-checked destroy binding.
+pub(crate) fn release_block(e: &Engine, ptr: isize) -> R<()> {
+    if ptr == 0 {
+        return Ok(());
+    }
+    let mut values = e.natives.lock().map_err(|_| host("native value lock"))?;
+    match values.0.get(&ptr) {
+        Some(NativeValue::Block(_)) => { values.0.remove(&ptr); }
+        None => {}
+        Some(_) => return Err(host("MaterialPropertyBlock native type mismatch")),
+    }
+    Ok(())
+}
+
 pub(crate) fn block_ptr(vm: &mut Runtime, this: &Value) -> R<isize> {
     match vm.get_field(this.as_object()?, "m_Ptr")? {
         Value::NativeInt(p) => Ok(p),
@@ -320,9 +336,23 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let ids = if instance { instanced(e, vm, id)? } else { shared_materials(e, vm, id)? };
             let values = {
                 let w = e.world()?;
-                ids.iter().map(|&m| w.wrapper_opt(m)).collect()
+                ids.iter().map(|&m| w.wrapper_opt(m)).collect::<Vec<_>>()
             };
-            vm.list_assign(a[1].as_object()?, values)?;
+            let output = a[1].as_object()?;
+            if matches!(vm.heap.get(output)?, crysirror_dotnet::clr::value::ObjectData::Array { .. }) {
+                let material = e.managed_type(vm, "UnityEngine.Material")?;
+                if vm.runtime_type(&a[1])? != vm.sz_array_type(&material)? {
+                    return Err(host("expected Material[] output"));
+                }
+                let crysirror_dotnet::clr::value::ObjectData::Array { elements, .. } =
+                    vm.heap.get_mut(output)? else { unreachable!() };
+                if ids.len() > elements.len() {
+                    return Err(host("Renderer material output has insufficient capacity"));
+                }
+                elements.write_range(0, &values)?;
+            } else {
+                vm.list_assign(output, values)?;
+            }
             Ok(None)
         });
     }
@@ -640,7 +670,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     if !owned_block {
-        on(vm, e, PB, &["DestroyImpl"], 1, true, |_, _, _| Ok(None));
+        on(vm, e, PB, &["DestroyImpl"], 1, true, |e, _, a| {
+            let Value::NativeInt(ptr) = a[0] else {
+                return Err(host("MaterialPropertyBlock.DestroyImpl expects IntPtr"));
+            };
+            release_block(e, ptr)?;
+            Ok(None)
+        });
     }
     on(vm, e, PB, &["DestroyBlock"], 0, false, move |e, vm, a| {
         if legacy_block {
@@ -1083,4 +1119,52 @@ fn install_arrays(vm: &mut Runtime, e: &Shared, ty: &'static str, owner: ArrayOw
             Ok(None)
         });
     }
+}
+
+#[test]
+#[ignore = "UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION for Linux Mono 2020 to 2022"]
+fn original_renderer_copy_material_destinations() -> anyhow::Result<()> {
+    const RE: &str = "UnityEngine.Renderer";
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    let core = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = crate::native::session::empty_engine_for_target(&version, [64, 64], Some(24));
+    crate::native::bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Materials", "Materials.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = super::core::create_game_object(&e, &mut vm, None, "Mesh", false)?;
+    let ty = vm.find_type(core, "UnityEngine.MeshRenderer")?;
+    let id = super::core::add_component(&e, &mut vm, go, &ty)?;
+    let renderer = e.world()?.wrapper(id)?;
+    let material = vm.find_type(core, "UnityEngine.Material")?;
+    let mut make = |name| -> anyhow::Result<_> {
+        let obj = vm.new_object(&material)?;
+        let key = material::new_asset(&e, &mut vm, obj, CLASS_MATERIAL, name, Fields::default())?;
+        e.gfx()?.materials.insert(key, MaterialData::default().into());
+        Ok((key, Value::Object(obj)))
+    };
+    let (a, left) = make("first")?;
+    let (b, right) = make("last")?;
+    set_shared(&e, id, &[Some(a), None, Some(b)])?;
+    let shared = vm.find_method(core, RE, "CopySharedMaterialArray", 1)?;
+    let copy = vm.find_method(core, RE, "CopyMaterialArray", 1)?;
+    let short = Value::Object(vm.new_array(material.clone(), vec![right.clone()])?);
+    assert!(vm.invoke(shared.clone(), &[renderer.clone(), short.clone()]).is_err());
+    assert_eq!(vm.array_values(&short)?, [right.clone()]);
+    let out = Value::Object(vm.new_array(material, vec![left.clone(); 4])?);
+    let args = [renderer, out.clone()];
+    vm.invoke(shared, &args)?;
+    assert_eq!(vm.array_values(&out)?, [left.clone(), Value::Null, right.clone(), left.clone()]);
+    vm.invoke(copy.clone(), &args)?;
+    let cloned = vm.array_values(&out)?;
+    assert_ne!(cloned[0], left);
+    assert!(!cloned[0].is_null());
+    assert_eq!(cloned[1], Value::Null);
+    assert_ne!(cloned[2], right);
+    assert!(!cloned[2].is_null());
+    assert_eq!(cloned[3], left);
+    vm.invoke(copy, &args)?;
+    assert_eq!(vm.array_values(&out)?, cloned);
+    Ok(())
 }

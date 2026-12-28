@@ -12,6 +12,8 @@ use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, value::ManagedByRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(super) mod generic;
+
 const BLEND_SHAPE: u8 = 20;
 const MATERIAL_SLOT: u8 = 21;
 const MATERIAL_PROPERTY: u8 = 22;
@@ -173,8 +175,12 @@ impl<'a> Root<'a> {
 
     /// The live value of a property, before an animation writes it.
     pub(super) fn read(&mut self, vm: &mut Runtime, go: i32, b: &Binding, script: Option<&str>) -> R<Option<f32>> {
-        let e = self.e;
-        Ok(match self.slot(vm, go, b, script)? {
+        let slot = self.slot(vm, go, b, script)?;
+        Self::read_slot(self.e, vm, slot, b.pptr)
+    }
+
+    fn read_slot(e: &Engine, vm: &mut Runtime, slot: Slot, pptr: bool) -> R<Option<f32>> {
+        Ok(match slot {
             Slot::Missing => None,
             Slot::Active(go) => Some(f32::from(u8::from(e.world()?.go(go)?.active_self))),
             Slot::Enabled(id) => {
@@ -194,7 +200,7 @@ impl<'a> Root<'a> {
                     None => w.local_position(transform)?.z,
                 })
             }
-            Slot::Field { id, path } if b.pptr => {
+            Slot::Field { id, path } if pptr => {
                 let (v, file) = props::with_fields(e, id, |f, file| (props::field(f, &path).cloned(), file))?;
                 let Some(managed::Value::PPtr(p)) = v else { return Ok(None) };
                 Some(e.files()?.animated.intern(file, p))
@@ -203,7 +209,7 @@ impl<'a> Root<'a> {
             Slot::Script { id, steps, .. } => {
                 let Some(at) = place(e, vm, id, &steps)? else { return Ok(None) };
                 let v = vm.read_byref(&at)?;
-                if b.pptr {
+                if pptr {
                     let target = e.world()?.try_id(&v);
                     return Ok(Some(target.map_or(Ok(-1.), |id| reference(e, id))?));
                 }
@@ -230,13 +236,17 @@ impl<'a> Root<'a> {
 
     /// Write one sampled value. Returns the script whose field changed.
     pub(super) fn write(&mut self, vm: &mut Runtime, go: i32, b: &Binding, script: Option<&str>, value: f32) -> R<Option<i32>> {
-        let e = self.e;
-        match self.slot(vm, go, b, script)? {
+        let slot = self.slot(vm, go, b, script)?;
+        Self::write_slot(self.e, vm, slot, b.pptr, value)
+    }
+
+    fn write_slot(e: &Engine, vm: &mut Runtime, slot: Slot, pptr: bool, value: f32) -> R<Option<i32>> {
+        match slot {
             Slot::Missing => {}
             Slot::Active(go) => crate::native::bind::core::set_active(e, vm, go, value > 0.5)?,
             Slot::Enabled(id) => {
                 let enabled = value > 0.5;
-                if self.read(vm, go, b, script)? != Some(f32::from(u8::from(enabled))) {
+                if Self::read_slot(e, vm, Slot::Enabled(id), false)? != Some(f32::from(u8::from(enabled))) {
                     crate::native::bind::core::set_behaviour_enabled(e, vm, id, enabled, true)?;
                 }
             }
@@ -259,7 +269,7 @@ impl<'a> Root<'a> {
                 w.mark_animated(transform, 1);
             }
             Slot::Field { id, path } => {
-                let object = if b.pptr { Some(object(e, vm, value)?) } else { None };
+                let object = if pptr { Some(object(e, vm, value)?) } else { None };
                 let target = object.as_ref().map(|v| e.world().map(|w| w.try_id(v))).transpose()?;
                 props::update_fields(e, id, |f| {
                     let slot = match leaf(f, &path) {
@@ -279,7 +289,7 @@ impl<'a> Root<'a> {
             Slot::Script { id, steps, boolean } => {
                 let Some(at) = place(e, vm, id, &steps)? else { return Ok(None) };
                 let old = vm.read_byref(&at)?;
-                let new = if b.pptr {
+                let new = if pptr {
                     object(e, vm, value)?
                 } else {
                     match old {
@@ -341,7 +351,7 @@ fn reference(e: &Engine, id: i32) -> R<f32> {
 }
 
 /// The object a sampled reference designates.
-fn object(e: &Engine, vm: &mut Runtime, value: f32) -> R<Value> {
+pub(super) fn object(e: &Engine, vm: &mut Runtime, value: f32) -> R<Value> {
     if !(value >= 0.) {
         return Ok(Value::Null);
     }
@@ -479,7 +489,7 @@ fn find_field(f: &Fields, want: u32) -> Option<String> {
 
 /// A component added by a script starts without serialized fields: give the
 /// animated one its default.
-fn materialize(e: &Engine, vm: &mut Runtime, id: i32, class: i32, want: u32) -> R<Option<String>> {
+fn properties(e: &Engine, vm: &mut Runtime, id: i32, class: i32) -> R<Vec<(&'static str, props::P)>> {
     use props::P;
     let mut rows: Vec<(&'static str, P)> = crate::native::bind::defaults::properties(class).copied().collect();
     let ty = e.world()?.obj(id)?.ty.clone();
@@ -493,7 +503,11 @@ fn materialize(e: &Engine, vm: &mut Runtime, id: i32, class: i32, want: u32) -> 
             rows.extend(more);
         }
     }
-    for (path, kind) in rows {
+    Ok(rows)
+}
+
+fn materialize(e: &Engine, vm: &mut Runtime, id: i32, class: i32, want: u32) -> R<Option<String>> {
+    for (path, kind) in properties(e, vm, id, class)? {
         let mut f = Fields::default();
         props::set_field(&mut f, path, kind.initial());
         if let Some(found) = find_field(&f, want) {

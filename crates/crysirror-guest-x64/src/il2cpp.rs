@@ -671,6 +671,12 @@ impl Il2Cpp {
         {
             return Ok(None);
         }
+        self.reflected_arguments(m, class).map(Some)
+    }
+
+    /// System.Type.GetGenericArguments returns the parameter types in
+    /// declaration order on a definition and concrete arguments on an instance.
+    pub fn reflected_arguments(&self, m: &mut Machine, class: u64) -> Res<Vec<u64>> {
         let obj = self.type_object(m, class)?;
         if obj == 0 {
             return bad("IL2CPP generic class lacks a reflection type");
@@ -696,7 +702,7 @@ impl Il2Cpp {
                 };
                 types.push(self.class_type(m,arg)?);
             }
-            Ok(Some(types))
+            Ok(types)
         })();
         self.release(m,root)?;
         result
@@ -1096,7 +1102,10 @@ impl Il2Cpp {
 }
 
 fn export(m: &mut Machine, name: &str, args: &[u64]) -> Res<u64> {
-    m.call(Il2Cpp::export_addr(m, name)?, args)
+    m.call(Il2Cpp::export_addr(m, name)?, args).map_err(|err| match err {
+        crate::Stop::Error(detail) => crate::Stop::Error(format!("{name}({args:x?}): {detail}")),
+        crate::Stop::Jumped => crate::Stop::Jumped,
+    })
 }
 
 fn param_type_matches(actual: &str, expected: &str) -> bool {

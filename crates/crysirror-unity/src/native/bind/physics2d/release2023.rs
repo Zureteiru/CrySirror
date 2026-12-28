@@ -81,6 +81,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 fn casts(vm: &mut Runtime, e: &Shared) {
+    // 2023.2 Linux has list overloads without the later ignore-collision
+    // switch. Resolve each short overload from its managed signature. In
+    // particular, the ContactFilter2D immediately follows distance.
+    if e.unity_version.starts_with("2023.2.") {
+        short_list_casts(vm, e);
+    }
     // (name, at a given pose, with a contact filter, output) after the
     // receiver: [position, angle], direction, distance, then flags and the
     // filter, results last.
@@ -132,6 +138,43 @@ fn casts(vm: &mut Runtime, e: &Shared) {
     }
     on(vm, e, S2, &["LinecastList_Internal"], 5, true, |e, vm, a| run_query(e, vm, Shape::Line, Out::List, &a[1..]));
 }
+
+fn short_list_casts(vm: &mut Runtime, e: &Shared) {
+    for (owner, name, posed_form, filtered) in [
+        (RB, "CastFrom_Internal", true, false),
+        (RB, "CastFromFiltered_Internal", true, true),
+        (C2, "CastList_Internal", false, false),
+        (C2, "CastListFiltered_Internal", false, true),
+        (C2, "CastFrom_Internal", true, false),
+        (C2, "CastFromFiltered_Internal", true, true),
+    ] {
+        let body = owner == RB;
+        let lead = if posed_form { 2 } else { 0 };
+        let arity = lead + 3 + usize::from(filtered) + usize::from(!body);
+        let Ok(ty) = e.managed_type(vm, owner) else { continue };
+        if vm.find_method(ty.assembly, owner, name, arity).is_err() {
+            continue;
+        }
+        on(vm, e, owner, &[name], arity, false, move |e, vm, a| {
+            let (mine, now) = subject(e, &a[0], body)?;
+            let mut cols = colliders(e)?;
+            if posed_form {
+                cols = posed(cols, &mine, now, pose(e, vm, &a[1..])?);
+            }
+            let a = &a[1 + lead..];
+            let dir = e.layouts.vec2(vm, &a[0])?;
+            let distance = f32_arg(&a[1])?;
+            let f = if filtered { filter(e, vm, &a[2])? } else { default_filter(e)? };
+            let siblings = body || bool_arg(&a[2 + usize::from(filtered)])?;
+            let hits = self_cast(&cols, &mine, &f, dir, distance, siblings);
+            hits_out(e, vm, Out::List, hits, a.last())
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "release2023/cast_tests.rs"]
+mod cast_tests;
 
 fn overlaps(vm: &mut Runtime, e: &Shared) {
     // (owner, name, at a given pose, filtered, output); PhysicsScene2D

@@ -264,7 +264,9 @@ fn simulate(e: &Engine, vm: &mut Runtime, dt: f32) -> R<()> {
     }
     constant_forces(e, sim)?;
     wheels::step(e, vm, sim, dt)?;
+    let before = articulation::velocities(sim)?;
     let motion = sim.step(dt)?;
+    articulation::publish_step(sim, before, dt)?;
     let mut w = e.world()?;
     let mut poses = Vec::new();
     for b in sim

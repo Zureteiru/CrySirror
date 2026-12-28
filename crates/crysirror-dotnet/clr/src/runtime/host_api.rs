@@ -4,6 +4,35 @@
 //! Each operation keeps the runtime's own validation of the guest values.
 use super::*;
 
+// Packed arrays and CIL codecs have separate layout policies. Check the
+// whole tree, including offsets. Padding must still be zeroed on export.
+fn dense_image(native: &crate::heap::NativeValueLayout, packed: &PackedLayout) -> bool {
+    use crate::heap::NativeValueKind;
+    use crate::value::PackedKind;
+    if native.size != packed.size {
+        return false;
+    }
+    match (&native.kind, &packed.kind) {
+        // Both layouts originate from the same closed element/field type.
+        (NativeValueKind::Scalar(_), PackedKind::Scalar(_)) => true,
+        (NativeValueKind::Fields(a), PackedKind::Fields(b)) if a.len() == b.len() => {
+            let mut at = 0;
+            for ((field, offset, image), (other, pos, item)) in a.iter().zip(b) {
+                // Explicit layouts can alias fields (e.g. Color32's rgba
+                // word and four bytes). The same bytes must be covered on
+                // both sides. Never copy uncovered gaps or trailing padding.
+                if field != other || offset != pos || *offset > at || !dense_image(image, item) {
+                    return false;
+                }
+                let Some(end) = offset.checked_add(image.size) else { return false };
+                at = at.max(end);
+            }
+            at == native.size
+        }
+        _ => false,
+    }
+}
+
 /// An internal call identified by owner, name, parameter count and staticness.
 /// Engine profiles rename parameter types of the same native entry between
 /// releases (for example `ref Vector3` versus `out Vector3`); arity does not.
@@ -16,6 +45,14 @@ pub struct NamedKey {
 }
 
 impl Runtime {
+    /// Poll the normal allocation and pressure thresholds at a host boundary.
+    /// A native guest can allocate through bindings without entering the CIL
+    /// interpreter. Call only after temporary host borrows have ended and
+    /// all objects needed by the next callback have been rooted.
+    pub fn host_gc_safepoint(&mut self) -> Result<()> {
+        self.gc_safepoint()
+    }
+
     /// Pin `object` under a new pinned GC handle: the handle and the native
     /// address of the object's data (first element of an array).
     pub fn pin_gc_object(&mut self, object: ObjectRef) -> Result<(isize, isize)> {
@@ -67,7 +104,7 @@ impl Runtime {
         if self.type_contains_references(&field.owner, &mut HashSet::default())? {
             return Ok(None);
         }
-        let layout = self.reference_free_value_layout(&field.owner)?;
+        let layout = self.cil_layout(&field.owner)?;
         let crate::heap::NativeValueKind::Fields(fields) = &layout.kind else { return Ok(None) };
         Ok(fields.iter().find(|(f, _, _)| f.assembly == field.assembly && f.token == field.token).map(|(_, offset, _)| *offset))
     }
@@ -75,7 +112,10 @@ impl Runtime {
     /// Native image (CIL layout bytes) of a reference-free value of `ty`,
     /// including fixed-size buffers between its declared fields.
     pub fn native_value_image(&mut self, ty: &TypeHandle, value: &Value) -> Result<Vec<u8>> {
-        let layout = self.reference_free_value_layout(ty)?;
+        // Native calls use the same closed, reference-free CIL layout as
+        // ldobj/stobj. Share its bounded per-runtime cache across both
+        // directions. The bytes and decoded values always belong to this call.
+        let layout = self.cil_layout(ty)?;
         let mut bytes = vec![0; layout.size];
         crate::heap::encode_native_value(&layout, value, &mut bytes)?;
         Ok(bytes)
@@ -83,10 +123,71 @@ impl Runtime {
 
     /// The reference-free value of `ty` whose native image is `bytes`.
     pub fn native_value_from_image(&mut self, ty: &TypeHandle, bytes: &[u8]) -> Result<Value> {
-        let layout = self.reference_free_value_layout(ty)?;
+        let layout = self.cil_layout(ty)?;
         let mut value = self.default_value(ty)?;
         crate::heap::decode_native_value(&layout, bytes, &mut value)?;
         Ok(value)
+    }
+
+    /// Build a zero-based row-major array from reference-free CIL images.
+    /// Move dense storage directly into the managed heap. Fixed buffers,
+    /// explicit overlays and padded records still use the scalar codec.
+    pub fn array_from_native_image(
+        &mut self,
+        ty: &TypeHandle,
+        lengths: &[usize],
+        bytes: Vec<u8>,
+    ) -> Result<ObjectRef> {
+        let layout = self.cil_layout(ty)?;
+        let count = lengths.iter().try_fold(1usize, |n, l| n.checked_mul(*l))
+            .ok_or_else(|| Error::ResourceLimit("native array count overflow".into()))?;
+        if lengths.is_empty() || layout.size == 0 || count.checked_mul(layout.size) != Some(bytes.len()) {
+            return Err(invalid("invalid native array dimensions"));
+        }
+        self.note_array_elements(ty)?;
+        self.heap.check_array_allocation_for_type(ty, count, lengths.len(), &Value::I32(0))?;
+        if let Some(packed) = self.heap.packed_layout(ty)
+            && dense_image(&layout, &packed)
+        {
+            return self.heap.allocate(ObjectData::Array {
+                element_type: ty.clone(),
+                lengths: lengths.to_vec(),
+                lower_bounds: vec![0; lengths.len()],
+                elements: crate::value::Elements::from_bytes(packed, bytes)?,
+            });
+        }
+        let values = bytes.chunks_exact(layout.size)
+            .map(|item| self.native_value_from_image(ty, item))
+            .collect::<Result<Vec<_>>>()?;
+        self.new_md_array(ty.clone(), lengths, values)
+    }
+
+    /// Borrow the current array storage when it matches the CIL image.
+    /// The borrow ends before the next managed call or collection.
+    pub fn native_array_image(
+        &mut self,
+        array: &Value,
+        ty: &TypeHandle,
+    ) -> Result<(&[usize], std::borrow::Cow<'_, [u8]>)> {
+        let layout = self.cil_layout(ty)?;
+        let ObjectData::Array { element_type, lengths, elements, .. } = self.heap.get(array.as_object()?)? else {
+            return Err(invalid("expected a native array"));
+        };
+        if element_type != ty || layout.size == 0 {
+            return Err(invalid("native array element type mismatch"));
+        }
+        if let Some(packed) = elements.packed()
+            && dense_image(&layout, packed.layout())
+        {
+            return Ok((lengths, std::borrow::Cow::Borrowed(packed.bytes())));
+        }
+        let len = elements.len().checked_mul(layout.size)
+            .ok_or_else(|| Error::ResourceLimit("native array size overflow".into()))?;
+        let mut bytes = vec![0; len];
+        for (value, dst) in elements.iter().zip(bytes.chunks_exact_mut(layout.size)) {
+            crate::heap::encode_native_value(&layout, &value, dst)?;
+        }
+        Ok((lengths, std::borrow::Cow::Owned(bytes)))
     }
 
     /// Bind every overload of `type_name::name` with `arity` parameters that

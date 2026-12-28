@@ -350,12 +350,6 @@ fn textures(vm: &mut Runtime, e: &Shared) {
     // The other shapes take (…, mipCount, format, colour space, flags, …).
     const T3: &str = "UnityEngine.Texture3D";
     const CREATE: &str = "Internal_CreateImpl";
-    alias(vm, e, (T3, CREATE, 8, STATIC), (T3, CREATE, 7, STATIC), |a| {
-        if a[7].as_native_int()? != 0 {
-            return Err(host("Texture3D over an external native texture"));
-        }
-        Ok(a[..7].to_vec())
-    });
     for (ty, new, space, known) in [
         ("UnityEngine.Cubemap", 7usize, 4usize, 6usize),
         ("UnityEngine.CubemapArray", 7, 5, 6),

@@ -14,6 +14,7 @@ use crate::native::{
 use std::collections::BTreeMap;
 
 mod body;
+mod composer;
 mod definition;
 mod phases;
 mod safety;
@@ -112,6 +113,7 @@ pub(super) struct State {
     api: Option<Api>,
     settings: settings::Settings,
     safety_enabled: bool,
+    composers: composer::Store,
     pool: body::pool::Pool,
     project_definitions: BTreeMap<String, Value>,
     worlds: BTreeMap<u32, World>,
@@ -130,6 +132,7 @@ impl Default for State {
             api: None,
             settings: Default::default(),
             safety_enabled: true,
+            composers: Default::default(),
             pool: Default::default(),
             project_definitions: BTreeMap::new(),
             worlds: BTreeMap::from([(DEFAULT_WORLD, World::default())]),
@@ -231,6 +234,8 @@ impl State {
 }
 #[derive(Default, Clone)]
 struct Slots {
+    // Per-generation visual selection; independent of owner/user data.
+    draw_selected: bool,
     data: [Option<std::sync::Arc<[u8]>>; 2],
     owner_key: i32,
     owner_id: i32,
@@ -616,6 +621,16 @@ pub(super) fn install(
     {
         w.bounce_iterations = 2;
     }
+    api.bind(vm, e, "PolygonGeometry_CreatePolygons_Injected", 7, move |e, vm, a| {
+        match super::super::geometry::compose(e, vm, a)? {
+            Some(bytes) => api.buffer(e, vm, &a[5], &a[6], &bytes, 144),
+            None => {
+                e.warn("Invalid PolygonGeometry.CreatePolygons input");
+                api.buffer(e, vm, &Value::I32(1), &a[6], &[], 144)
+            }
+        }
+    });
+    composer::install(vm, e, api);
     body::install(vm, e, api);
     phases::install(vm, e, api);
     definition::install(vm, e, api);

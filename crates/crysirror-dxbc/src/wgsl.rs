@@ -518,10 +518,11 @@ impl Emitter<'_> {
         let t = format!("t{slot}");
         let call = match dim {
             TextureDim::Buffer => format!("textureLoad({t}, {a}.x)"),
-            TextureDim::D1 => format!("textureLoad({t}, {a}.x, {a}.y)"),
-            TextureDim::D2 => format!("textureLoad({t}, {a}.xy, {a}.z)"),
+            // SM4 ld takes the mip in the post-swizzle w lane, regardless of dimension.
+            TextureDim::D1 => format!("textureLoad({t}, {a}.x, {a}.w)"),
+            TextureDim::D2 => format!("textureLoad({t}, {a}.xy, {a}.w)"),
             TextureDim::D3 => format!("textureLoad({t}, {a}.xyz, {a}.w)"),
-            TextureDim::D1Array => format!("textureLoad({t}, {a}.x, {a}.y, {a}.z)"),
+            TextureDim::D1Array => format!("textureLoad({t}, {a}.x, {a}.y, {a}.w)"),
             TextureDim::D2Array => format!("textureLoad({t}, {a}.xy, {a}.z, {a}.w)"),
             TextureDim::D2Ms => {
                 let sample_index = self.scalar(i.operands.get(3).context("ld_ms sample")?, Ty::I)?;

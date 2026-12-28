@@ -158,7 +158,6 @@ fn draws(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     // SceneCullingMasks.DefaultSceneCullingMask.
-    constant(vm, e, "UnityEngine.Camera", "get_sceneCullingMask", 0, false, Some(Value::I64(0xE000_0000_0000_0000u64 as i64)));
     constant(vm, e, "UnityEngine.Camera", "GetFilterMode", 0, false, Some(Value::I32(0)));
     for (name, block) in [("GetBufferImpl_Injected", false), ("GetConstantBufferImpl_Injected", true)] {
         on(vm, e, "UnityEngine.Material", &[name], 2, false, move |e, vm, a| {
@@ -239,7 +238,7 @@ fn services(vm: &mut Runtime, e: &Shared) {
 /// Modules of other platforms, development tools and disabled features:
 /// every internal call answers with the zero of its type.
 fn inert(vm: &mut Runtime, e: &Shared) {
-    const TYPES: [&str; 26] = [
+    const TYPES: [&str; 24] = [
         "UnityEngine.AndroidJNI",
         "UnityEngine.AndroidJNIHelper",
         "UnityEngine.Android.AndroidApp",
@@ -262,8 +261,6 @@ fn inert(vm: &mut Runtime, e: &Shared) {
         "UnityEngine.Rendering.VirtualTexturing.Debugging",
         "UnityEngine.Rendering.VirtualTexturing.EditorHelpers",
         "UnityEngine.Rendering.VirtualTexturing.Streaming",
-        "UnityEngineInternal.GraphicsDeviceDebug",
-        "UnityEngineInternal.MemorylessManager",
         "Unity.Rendering.HybridV2.HybridV2ShaderReflection",
         "Unity.Audio.AudioOutputHookManager",
     ];

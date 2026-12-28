@@ -13,7 +13,6 @@ mod integral_math;
 mod reflection_intrinsics;
 mod scalar_intrinsics;
 mod string_intrinsics;
-use std::cmp::Ordering;
 
 const DATA: u32 = 0xff00_0001;
 const VERSION: u32 = 0xff00_0002;
@@ -216,27 +215,6 @@ impl Runtime {
             (Value::Null, Value::Null) => Ok(true),
             (Value::Null, _) | (_, Value::Null) => Ok(false),
             _ => Ok(self.string_value(a)? == self.string_value(b)?),
-        }
-    }
-    fn ordinal_compare(&self, a: &Value, b: &Value) -> Result<i32> {
-        match (a, b) {
-            (Value::Null, Value::Null) => Ok(0),
-            (Value::Null, _) => Ok(-1),
-            (_, Value::Null) => Ok(1),
-            _ => {
-                let a = self.string_value(a)?;
-                let b = self.string_value(b)?;
-                for (x, y) in a.iter().zip(&b) {
-                    if x != y {
-                        return Ok(i32::from(*x) - i32::from(*y));
-                    }
-                }
-                Ok(match a.len().cmp(&b.len()) {
-                    Ordering::Less => -1,
-                    Ordering::Equal => 0,
-                    Ordering::Greater => 1,
-                })
-            }
         }
     }
 

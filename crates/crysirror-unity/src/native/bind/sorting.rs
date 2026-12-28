@@ -10,7 +10,7 @@ use crysirror_dotnet::clr::{Runtime, Value};
 use glam::{Mat4, Vec3};
 const CLASS: i32 = 210;
 const INVALID: i32 = 0xfffff;
-const SG: &str = "UnityEngine.Rendering.SortingGroup";
+pub(super) const SG: &str = "UnityEngine.Rendering.SortingGroup";
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Key(pub i32, pub i32, pub f32, pub i32);
 pub(crate) fn compare(a: &[Key], b: &[Key]) -> std::cmp::Ordering {
@@ -156,7 +156,44 @@ pub(super) fn refresh(e: &Engine) -> R<()> {
     }
     Ok(())
 }
+// Player stores two signed shorts. Normalize their sign bits so that
+// unsigned comparisons sort both fields in signed order.
+fn packed_key(layer: i32, order: i32) -> u32 {
+    ((layer as u32) << 16 | u32::from(order as u16)) ^ 0x8000_8000
+}
+
+#[cfg(test)]
+mod tests;
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    if e.since(2022, 3) {
+        on(vm, e, SG, &["set_sortingOrder"], 1, false, |e, _, a| {
+            let id = e.world()?.id(&a[0])?;
+            let order = a[1].as_i32()? as i16;
+            props::update_fields(e, id, |f| {
+                props::set_field(f, "m_SortingOrder", crate::managed::Value::Int(order.into()))
+            })?;
+            Ok(None)
+        });
+        for (member, packed) in [("get_sortingOrder", false), ("get_sortingKey", true)] {
+            on(vm, e, SG, &[member], 0, false, move |e, _, a| {
+                let id = e.world()?.id(&a[0])?;
+                let (layer, order) = props::with_fields(e, id, |f, _| misc_core::sorting_key(e, f))?;
+                Ok(Some(Value::I32(if packed {
+                    packed_key(layer, order) as i32
+                } else {
+                    order as i16 as i32
+                })))
+            });
+        }
+    }
+    if e.since(6000, 3) {
+        on(vm, e, SG, &["get_sort3DAs2D"], 0, false, |e, _, a| {
+            let id = e.world()?.id(&a[0])?;
+            let flag = props::with_fields(e, id, |f, _| f.bool("m_Sort3DAs2D").unwrap_or(false))?;
+            Ok(Some(Value::I32(i32::from(flag))))
+        });
+    }
     for (member, what) in [
         ("get_index", 0),
         ("get_sortingGroupID", 1),

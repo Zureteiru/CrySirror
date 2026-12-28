@@ -54,6 +54,10 @@ mod clock;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Clock {
     pub frame: i32,
+    pub rendered_frames: i32,
+    pub smooth_delta: f32,
+    pub smooth_weight: f32,
+    pub reset_smoothing: bool,
     pub time: f64,
     pub delta: f32,
     pub unscaled_time: f64,
@@ -63,6 +67,7 @@ pub(crate) struct Clock {
     pub fixed_delta: f32,
     pub realtime: f64,
     pub maximum_delta: f32,
+    pub maximum_particle_delta: Option<f32>,
     pub capture_rate: i32,
     /// `Time.captureDeltaTime`; a fixed step that need not be 1/n seconds.
     pub capture_delta: f32,
@@ -137,6 +142,7 @@ pub(crate) struct Engine {
     pub command_buffers: Mutex<bind::commandbuffer::Buffers>,
     pub animators: Mutex<bind::animation::Animators>,
     pub animated: Mutex<bind::animation::BoundRoots>,
+    pub bound_properties: Mutex<bind::animation::BoundProperties>,
     /// Serialized paths and defaults of the bound properties by class.
     pub property_defaults: Mutex<std::collections::BTreeMap<&'static str, Vec<(&'static str, bind::props::P)>>>,
     pub particles: Mutex<bind::particles::Particles>,

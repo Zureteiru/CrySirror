@@ -34,12 +34,12 @@ fn of(kind: Kind, s: &Substitution) -> bool {
     }
 }
 
-fn array(e: &Engine, vm: &mut Runtime, ty: &str, values: Vec<Value>) -> R<Value> {
+pub(super) fn array(e: &Engine, vm: &mut Runtime, ty: &str, values: Vec<Value>) -> R<Value> {
     let ty = e.managed_type(vm, ty)?;
     Ok(Value::Object(vm.new_array(ty, values)?))
 }
 
-fn ids(vm: &mut Runtime, glyphs: &[u16]) -> R<Value> {
+pub(super) fn ids(vm: &mut Runtime, glyphs: &[u16]) -> R<Value> {
     let ty = vm.builtin("System.UInt32");
     let values = glyphs.iter().map(|&g| Value::I32(i32::from(g))).collect();
     Ok(Value::Object(vm.new_array(ty, values)?))

@@ -62,11 +62,10 @@ fn services(vm: &mut Runtime, e: &Shared) {
     on(vm, e, SNAPSHOT, &["StartOperation"], 4, STATIC, |_, _, _| Ok(None));
     on(vm, e, SNAPSHOT, &["RequestEditorTakeSnapshotOfPlayer"], 2, STATIC, |_, _, _| Ok(None));
     on(vm, e, "UnityEngine.Profiling.Profiler", &["InternalGetTotalFragmentationInfo"], 2, STATIC, |_, vm, a| {
-        let count = usize::try_from(a[1].as_i32()?).ok().filter(|n| *n <= 4096).ok_or_else(|| host("fragmentation bucket count"))?;
-        if count > 0 {
-            vm.write_native(a[0].as_native_int()? as usize, &vec![0; count * 4])?;
-        }
-        Ok(Some(Value::I64(0)))
+        let count = usize::try_from(a[1].as_i32()?).map_err(|_| host("negative fragmentation bucket count"))?;
+        let address = a[0].as_native_int()? as usize;
+        let total = super::instrument::fragmentation(vm, address, count)?;
+        Ok(Some(Value::I64(total)))
     });
     const API: &str = "UnityEngine.ApiRestrictions";
     on(vm, e, API, &["PushDisableApiInternal", "PopDisableApiInternal"], 3, STATIC, |_, _, _| Ok(None));
@@ -281,13 +280,4 @@ fn fonts(vm: &mut Runtime, e: &Shared) {
         let ty = vm.builtin("System.String");
         Ok(Some(Value::Object(vm.new_array(ty, Vec::new())?)))
     });
-    // Contextual lookups are read by the shaper only.
-    const ENGINE: &str = "UnityEngine.TextCore.LowLevel.FontEngine";
-    for kind in ["ContextualSubstitutionRecord", "ChainingContextualSubstitutionRecord"] {
-        let element = format!("UnityEngine.TextCore.LowLevel.{kind}");
-        on(vm, e, ENGINE, &[&format!("GetAll{kind}s")], 0, STATIC, move |e, vm, _| {
-            let ty = e.managed_type(vm, &element)?;
-            Ok(Some(Value::Object(vm.new_array(ty, Vec::new())?)))
-        });
-    }
 }

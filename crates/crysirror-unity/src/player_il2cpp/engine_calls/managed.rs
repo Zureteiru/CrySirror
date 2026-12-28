@@ -119,6 +119,29 @@ impl GuestBridge {
     }
 
     #[cfg(test)]
+    pub(in crate::player_il2cpp) fn verify_boxed_return(
+        &self, vm: &mut Runtime, class: u64, owner: u64,
+    ) {
+        let ty = &self.metadata.class_to_type[&class];
+        assert_eq!(vm.unmanaged_size(ty).unwrap(), None);
+        let mut m = self.machine.borrow_mut();
+        let raw = self.guest.new_object(&mut m, class).unwrap();
+        m.w64(raw + 16, owner).unwrap();
+        let value = self.unbox_guest_return(&mut m, vm, raw, ty).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(self.managed.borrow().handle(object).is_some());
+        assert_eq!(self.clr_object_to_guest(&mut m, vm, &value).unwrap(), raw);
+        assert_eq!(
+            self.forwarded_payload(&mut m, vm, &value, ty).unwrap(),
+            Some(owner.to_le_bytes().to_vec())
+        );
+        drop(m);
+        vm.heap.collect(&[]).unwrap();
+        self.retire_managed(vm).unwrap();
+        assert!(self.managed.borrow().handle(object).is_none());
+    }
+
+    #[cfg(test)]
     pub(in crate::player_il2cpp) fn verify_message_argument(&self, vm: &mut Runtime, class: u64) {
         let mut m = self.machine.borrow_mut();
         let raw = self.guest.new_object(&mut m, class).unwrap();

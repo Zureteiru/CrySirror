@@ -132,7 +132,7 @@ pub(crate) fn handle(e: &Engine, obj: &Value) -> R<Value> {
     let id = e.world()?.id(obj)?;
     Ok(Value::NativeInt(e.gfx()?.pages.handle(id)?))
 }
-pub(super) fn resolve(e: &Engine, id: i32) -> R<i32> {
+pub(crate) fn resolve(e: &Engine, id: i32) -> R<i32> {
     Ok(e.gfx()?.pages.resolve(id))
 }
 pub(super) fn sparse(e: &Engine, id: i32, mip: i32) -> R<Option<Pixels>> {
@@ -147,13 +147,23 @@ pub(super) fn sparse(e: &Engine, id: i32, mip: i32) -> R<Option<Pixels>> {
     }
     Ok(Some(p))
 }
+pub(super) fn source_for(e: &Engine, key: isize) -> R<i32> {
+    e.gfx()?.pages.handles.get(&key).copied()
+        .ok_or_else(|| host("unrecognized external texture token"))
+}
 fn external(e: &Engine, vm: &mut Runtime, id: i32, key: isize) -> R<()> {
-    let source = *e
-        .gfx()?
-        .pages
-        .handles
-        .get(&key)
-        .ok_or_else(|| host("unrecognized external texture token"))?;
+    let source = source_for(e, key)?;
+    let class = e.world()?.obj(id)?.class;
+    if class != e.world()?.obj(source)?.class {
+        return Err(host("external texture dimension mismatch"));
+    }
+    if class == volume::CLASS {
+        for key in ["m_Depth", "m_MipCount"] {
+            if props::get_num(e, id, key, -1.)? != props::get_num(e, source, key, -1.)? {
+                return Err(host(format!("incompatible external volume {key}")));
+            }
+        }
+    }
     if texture_size(e, id)? != texture_size(e, source)?
         || props::get_num(e, id, "m_TextureFormat", 4.)?
             != props::get_num(e, source, "m_TextureFormat", 4.)?
@@ -171,6 +181,13 @@ fn external(e: &Engine, vm: &mut Runtime, id: i32, key: isize) -> R<()> {
     g.textures.remove(&id);
     g.mip_chains.remove(&id);
     g.texture_edits.remove(&id);
+    // A wrapper no longer owns its former storage. Any other wrappers
+    // pointing to it follow the current storage, never a chain of aliases.
+    for backing in g.pages.aliases.values_mut() {
+        if *backing == id { *backing = source; }
+    }
+    g.pages.handles.retain(|_, backing| *backing != id);
+    g.volumes.remove(&id);
     g.pages.aliases.insert(id, source);
     Ok(())
 }
@@ -262,7 +279,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         ("UnityEngine.Cubemap", "GetWritableImageData", 1),
     ] {
         on(vm, e, owner, &[name], arity, false, |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
+            let id = resolve(e, e.world()?.id(&a[0])?)?;
             if !e.gfx()?.volumes.contains_key(&id) {
                 return Err(host("pixel data of a texture without a CPU pixel copy"));
             }
@@ -319,12 +336,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         create(e, vm, &a[0], [a[1].as_i32()?, a[2].as_i32()?], format, a[4].as_i32()?, !srgb)?;
         Ok(None)
     });
-    // 2019.4 923A60: a live cubemap adopts an external handle like Texture2D.
-    on(vm, e, "UnityEngine.Cubemap", &["UpdateExternalTexture"], 1, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        external(e, vm, id, a[1].as_native_int()?)?;
-        Ok(None)
-    });
+    for ty in ["UnityEngine.Cubemap", "UnityEngine.Texture3D"] {
+        on(vm, e, ty, &["UpdateExternalTexture"], 1, false, |e, vm, a| {
+            let id = e.world()?.id(&a[0])?;
+            external(e, vm, id, a[1].as_native_int()?)?;
+            Ok(None)
+        });
+    }
     on(vm, e, SPARSE, &["get_isCreated"], 0, false, |e, _, a| {
         let id = e.world()?.try_id(&a[0]);
         Ok(boolean(id.is_some_and(|id| {

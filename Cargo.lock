@@ -1601,6 +1601,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clipper2-rust"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2051deceb1032218f832cefd81bcfb63522641251ab1a9bdf96ff2f43767e6f"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "cmac"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2911,6 +2920,7 @@ name = "crysirror-dxbc"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "half",
  "naga",
 ]
 
@@ -3056,6 +3066,7 @@ dependencies = [
  "getrandom 0.3.4",
  "icicle-vm",
  "libc",
+ "lz4_flex",
  "pcode",
  "ring",
  "serde_json",
@@ -4543,6 +4554,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "clipper2-rust",
  "crc32fast",
  "crysirror-asset",
  "crysirror-audio",

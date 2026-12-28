@@ -3,6 +3,8 @@
 //! Only active vertices and normals move. 161f1e0 clears a bad entry,
 //! independently of the rest of the span.
 use super::*;
+mod compose;
+pub(in crate::native::bind::physics2d) use compose::{compose, partition_paths};
 
 const WIDTH: usize = 144;
 fn span(vm: &Runtime, arg: &Value, stride: usize) -> R<(usize, usize)> {

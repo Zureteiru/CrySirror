@@ -7,8 +7,6 @@
 //! - Players strip static editor flags, so no object is static-batchable
 //!   (as `isStatic`); a GameObject's scene culling mask is the default
 //!   `1 << 63`.
-//! - Coroutine and AsyncOperation finalizers release native state the
-//!   CrySirror objects do not hold.
 //! - `Application.Unload` ends the player like `Quit` (a standalone player
 //!   is not embedded); `ForceCrash` fails visibly; user authorization
 //!   requests complete at once, as `HasUserAuthorization` grants; the
@@ -35,11 +33,25 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, GO, &["get_isStaticBatchable"], 0, false, |_, _, _| Ok(boolean(false)));
     on(vm, e, GO, &["get_sceneCullingMask"], 0, false, |_, _, _| Ok(Some(Value::I64(i64::MIN))));
 
-    for ty in ["UnityEngine.Coroutine", "UnityEngine.AsyncOperation"] {
-        let name = if ty.ends_with("Coroutine") { "ReleaseCoroutine" } else { "InternalDestroy" };
-        // 2017.4 instance form and 2018.2+ static IntPtr form.
-        on(vm, e, ty, &[name], 0, false, |_, _, _| Ok(None));
-        on(vm, e, ty, &[name], 1, true, |_, _, _| Ok(None));
+    // The static AsyncOperation finalizer belongs to scenes::install.
+    on(vm, e, "UnityEngine.Coroutine", &["ReleaseCoroutine"], 1, true, |e, _, a| {
+        let Value::NativeInt(ptr) = a[0] else { return Err(host("Coroutine handle")); };
+        crate::native::lifecycle::release_coroutine_handle(e, ptr)?;
+        Ok(None)
+    });
+    for (ty, method) in [("UnityEngine.Coroutine", "ReleaseCoroutine"), ("UnityEngine.AsyncOperation", "InternalDestroy")] {
+        on(vm, e, ty, &[method], 0, false, move |e, vm, a| {
+            let obj = a[0].as_object()?;
+            let field = if ty == "UnityEngine.Coroutine" { "m_Ptr" } else { super::scenes::operation_pointer_field(e, vm) };
+            let Value::NativeInt(ptr) = vm.get_field(obj, field)? else { return Err(host("Unity wrapper handle")); };
+            if ty == "UnityEngine.Coroutine" {
+                crate::native::lifecycle::release_coroutine_handle(e, ptr)?;
+            } else {
+                crate::native::bind::scenes::release_operation_handle(e, ptr)?;
+            }
+            vm.set_field(obj, field, Value::NativeInt(0))?;
+            Ok(None)
+        });
     }
 
     const A: &str = "UnityEngine.Application";

@@ -16,7 +16,7 @@ pub use cranelift_codegen::incremental_cache::CacheKvStore;
 pub use incremental::build_cached_module;
 mod memory;
 
-pub use crate::backend::{JITBuilder, JITModule};
+pub use crate::backend::{BackgroundCompiler, JITBuilder, JITModule};
 pub use crate::memory::{
     ArenaMemoryProvider, BranchProtection, JITMemoryProvider, SystemMemoryProvider, build_exclusive_module,
 };

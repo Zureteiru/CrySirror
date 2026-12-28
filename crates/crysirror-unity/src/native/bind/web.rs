@@ -2,10 +2,12 @@
 //! Standalone UnityWebRequest. Guest file URLs use player storage; HTTP jobs
 //! are admitted and polled by the owning client at the host frame boundary.
 mod bindings;
+mod curl;
 pub(crate) mod buffers;
 mod bundle_cache5;
 mod cloud5;
 mod handlers;
+mod streams;
 #[cfg(test)]
 mod bundle_tests;
 mod legacy_www;
@@ -48,6 +50,7 @@ pub(crate) struct Requests {
     callbacks: Vec<isize>,
     cache: bundle_cache5::Cache,
     cloud: cloud5::Cloud,
+    curl: curl::Handles,
 }
 impl Requests {
     fn allocate(&mut self) -> R<isize> {
@@ -81,6 +84,8 @@ fn ptr(vm: &mut Runtime, v: &Value) -> R<isize> {
 enum Sink {
     #[default]
     Buffer,
+    StreamUpload { pending: Vec<u8>, closed: bool },
+    StreamDownload { receiver: Option<crysirror_dotnet::clr::heap::RootedObject>, offset: usize, closed: bool },
     /// DownloadHandlerTexture: decoded on request.
     Texture { readable: bool },
     /// DownloadHandlerAudioClip: decoded on request.
@@ -118,6 +123,8 @@ struct Handler {
 struct Request {
     url: String,
     method: String,
+    forced_version: i32,
+    profiler_source: u8,
     headers: Vec<(String, String)>,
     response_headers: Vec<(String, String)>,
     status: i64,
@@ -161,6 +168,8 @@ impl Default for Request {
         Self {
             url: String::new(),
             method: "GET".into(),
+            forced_version: 0,
+            profiler_source: 0,
             headers: vec![],
             response_headers: vec![],
             status: 0,
@@ -242,7 +251,7 @@ fn prepare_bundle(
 fn submit(
     e: &Engine,
     r: &mut Request,
-    upload: Option<&Handler>,
+    upload: Option<&mut Handler>,
     bundle_crc: Option<u32>,
     begin: &mut BeginHttp<'_>,
     pool: &TaskPool,
@@ -302,6 +311,11 @@ fn submit(
             Ok(Phase::File(job))
         }
         "https" | "http" => {
+            // The scoped HTTP backend currently speaks HTTP/1.1. Do not
+            // silently downgrade an explicit HTTP/2 or HTTP/1.0 request.
+            if !matches!(r.forced_version, 0 | 2) {
+                return Err(BAD_PROTOCOL);
+            }
             let method = match r.method.as_str() {
                 "GET" => HttpMethod::Get,
                 "PUT" => HttpMethod::Put,
@@ -311,12 +325,15 @@ fn submit(
                 _ => return Err(BAD_PROTOCOL),
             };
             let mut headers = r.headers.clone();
-            if let Some(content_type) = upload.and_then(|u| u.content_type.as_ref())
+            if let Some(content_type) = upload.as_ref().and_then(|u| u.content_type.as_ref())
                 && header(&headers, "Content-Type").is_none()
             {
                 headers.push(("Content-Type".into(), content_type.clone()))
             }
-            let body = upload.map_or_else(Vec::new, |u| u.bytes.to_vec());
+            let body = upload.map_or_else(Vec::new, |u| match &mut u.sink {
+                Sink::StreamUpload { pending, .. } => std::mem::take(pending),
+                _ => u.bytes.to_vec(),
+            });
             let count = body.len() as u64;
             let job = begin(HttpRequest {
                 url: r.url.clone(),
@@ -345,6 +362,7 @@ pub(crate) fn poll(
     pool: &TaskPool,
 ) -> R<()> {
     if cloud5::supported(e) {cloud5::poll(e,vm,begin)?;}
+    curl::poll(e, vm, begin, pool)?;
     let mut ready_bundles = Vec::new();
     let mut finished: Vec<(isize, bool)> = Vec::new();
     let mut store = state(e)?;
@@ -371,14 +389,17 @@ pub(crate) fn poll(
                     }
                     continue;
                 }
-                match submit(
-                    e,
-                    r,
-                    r.upload.and_then(|id| handlers.get(&id)),
-                    bundle_crc,
-                    begin,
-                    pool,
-                ) {
+                let upload = r.upload.and_then(|id| handlers.get_mut(&id));
+                // The host accepts an owned HTTP body. Keep the request queued
+                // while managed code supplies more chunks, without blocking the VM.
+                let next = match upload {
+                    Some(Handler { sink: Sink::StreamUpload { closed: false, .. }, released, .. }) => {
+                        if !*released { continue; }
+                        Err(ABORTED)
+                    }
+                    other => submit(e, r, other, bundle_crc, begin, pool),
+                };
+                match next {
                     Ok(phase) => {
                         r.phase = phase;
                         continue;
@@ -542,9 +563,11 @@ pub(super) fn install_cache5(vm: &mut Runtime, e: &Shared) -> bool {
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+    curl::install(vm,e);
     cloud5::install(vm,e);
     bindings::install(vm, e);
     handlers::install(vm, e);
+    streams::install(vm, e);
     handlers::install_kinds(vm, e);
     handlers::install_request_settings(vm, e);
     legacy_www::install(vm, e);

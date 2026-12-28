@@ -23,6 +23,7 @@ mod texture_bake;
 mod sub_emitters;
 pub(crate) mod trails;
 mod manual;
+pub(crate) mod collision;
 use super::{on, props};
 use crate::managed::{self, Fields};
 use crate::native::{Engine, R, Shared, host, math::{bool_arg, f32_arg, put}};
@@ -73,6 +74,8 @@ pub(crate) struct Particles {
     force_curves: HashMap<i32, HashMap<(&'static str, &'static str), isize>>,
     published: HashMap<i32, Published>,
     mirrors: HashMap<i32, Mirror>,
+    contacts: HashMap<i32, collision::Frame>,
+    explicit_time: HashMap<i32, f64>,
     custom: HashMap<i32, custom::Channels>,
     trails: HashMap<i32, trails::History>,
     scripted: HashMap<i32, script::Simulation>,
@@ -116,6 +119,8 @@ impl Particles {
         self.scripted.remove(&id);
         self.published.remove(&id);
         self.mirrors.remove(&id);
+        self.contacts.remove(&id);
+        self.explicit_time.remove(&id);
         self.custom.remove(&id);
         self.trails.remove(&id);
         self.explicit.remove(&id);
@@ -149,6 +154,8 @@ fn set_playback(e: &Engine, id: i32, f: impl FnOnce(&mut Playback)) -> R<()> {
     let mut state = e.particles()?;
     if p.restarts != old_epoch {
         state.custom.remove(&id);
+        state.contacts.remove(&id);
+        state.explicit_time.remove(&id);
         state.trails.remove(&id);
         if state.scripted.remove(&id).is_some() {
             state.published.remove(&id);
@@ -261,6 +268,13 @@ fn serialized_path(module: &str, prop: &str) -> (String, bool) {
         ("ShapeModule", "shapeType") => "type",
         ("ShapeModule", "position") => "m_Position",
         ("ShapeModule", "rotation") => "m_Rotation",
+        ("CollisionModule", "mode") => "collisionMode",
+        ("CollisionModule", "dampen") => "m_Dampen",
+        ("CollisionModule", "bounce") => "m_Bounce",
+        ("CollisionModule", "lifetimeLoss") => "m_EnergyLossOnCollision",
+        ("CollisionModule", "sendCollisionMessages") => "collisionMessages",
+        ("CollisionModule", "enableDynamicColliders") => "collidesWithDynamic",
+        ("CollisionModule", "enableInteriorCollisions") => "interiorCollisions",
         ("ShapeModule", "scale") => "m_Scale",
         ("ShapeModule", "mesh") => "m_Mesh",
         ("LimitVelocityOverLifetimeModule", "limit") => "magnitude",
@@ -682,13 +696,15 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                 }
             })?;
             if t > 0.0 {
+                collision::advance(e, vm, s)?;
                 trails::history::sample(e, vm, s)?;
             }
         }
         Ok(None)
     });
-    on(vm, e, PS, &["get_particleCount"], 0, false, |e, _, a| {
+    on(vm, e, PS, &["get_particleCount"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
+        collision::advance(e, vm, id)?;
         Ok(Some(Value::I32(live(e, id)?.len() as i32)))
     });
     for arity in [1usize, 2, 3] {
@@ -702,6 +718,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             // A negative size (2019 wrappers pass -1) means the whole array.
             let size = match arity { 1 => capacity, _ => usize::try_from(a[2].as_i32()?).map_or(capacity, |n| n.min(capacity)) };
             let offset = if arity == 3 { a[3].as_i32()?.max(0) as usize } else { 0 };
+            collision::advance(e, vm, id)?;
             let particles = live(e, id)?;
             let ty = particle_layout(e, vm)?;
             if size == 0 || offset >= particles.len() {
@@ -733,7 +750,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                 }
             }
             let restarts = playback(e, id)?.restarts;
+            let now = elapsed(e, id)?;
             let mut s = e.particles()?;
+            s.explicit_time.insert(id, now);
             s.explicit_revision += 1;
             let revision = s.explicit_revision;
             s.explicit.insert(id, (restarts, revision, list));
@@ -773,25 +792,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         }
         Ok(None)
     });
-    // Without simulated particles there are no collision events.
-    const EXT: &str = "UnityEngine.ParticleSystemExtensionsImpl";
-    on(vm, e, EXT, &["GetCollisionEvents"], 3, true, |_, vm, a| {
-        if let Value::Object(list) = &a[2] {
-            vm.list_assign(*list, Vec::new())?;
-        }
-        Ok(Some(Value::I32(0)))
-    });
-    on(vm, e, "UnityEngine.ParticleCollisionEvent", &["InstanceIDToCollider"], 1, true, |e, _, a| {
-        let id = a[0].as_i32()?;
-        let w = e.world()?;
-        let collider = w.objects.get(&id).filter(|o| super::physics::geometry::collider_class(o.class));
-        Ok(Some(w.wrapper_opt(collider.map(|_| id))))
-    });
-    on(vm, e, "UnityEngine.ParticleCollisionEvent", &["InstanceIDToColliderComponent"], 1, true, |e, _, a| {
-        let id = a[0].as_i32()?;
-        let w = e.world()?;
-        Ok(Some(w.wrapper_opt(w.objects.contains_key(&id).then_some(id))))
-    });
+    collision::install(vm, e);
     custom::install(vm, e);
     on(vm, e, PS, &["EnableMeshNonUniformScaleFix", "ResetPreMappedBufferMemory"], 1, true, |_, _, _| Ok(None));
     on(vm, e, PS, &["ResetPreMappedBufferMemory"], 0, true, |_, _, _| Ok(None));
@@ -956,6 +957,12 @@ pub(crate) fn publish(e: &Engine, ps: i32, system: &crysirror_vfx::SystemSpec, e
 pub(crate) fn apply_manual(e: &Engine, ps: i32, system: &mut crysirror_vfx::SystemSpec) -> R<()> {
     let Some(main) = system.emitters.first_mut() else { return Ok(()) };
     let mut state = e.particles()?;
+    if let Some(frame) = state.contacts.get(&ps) {
+        main.target = crysirror_vfx::SimulationTarget::Cpu;
+        main.capacity = main.capacity.max(frame.rows.len() as u32);
+        main.explicit = Some(frame.rows.clone());
+        return Ok(());
+    }
     if main.explicit.is_none() && let Some(sim) = state.scripted.get_mut(&ps).filter(|s| s.manual) {
         // manual_visible advanced the child to this frame before culling.
         let rows = sim.draw();
@@ -970,7 +977,7 @@ pub(crate) fn manual_visible(e: &Engine, ps: i32) -> R<bool> {
     let now = elapsed(e, ps)?;
     let mut state = e.particles()?;
     if let Some(sim) = state.scripted.get_mut(&ps).filter(|s| s.manual) {
-        sim.step(now)?;
+        sim.step(now, e.clock()?.particle_delta())?;
         return Ok(!sim.empty());
     }
     Ok(false)
@@ -1003,12 +1010,20 @@ fn elapsed(e: &Engine, id: i32) -> R<f64> {
 /// Live particles of `id` in the engine frame: the script-set ones, else the
 /// main emitter of the mirror advanced to the elapsed time.
 fn live(e: &Engine, id: i32) -> R<Vec<crysirror_vfx::Particle>> {
+    simulate(e, id, None)
+}
+
+fn simulate(e: &Engine, id: i32, mut contacts: Option<&mut collision::Step>) -> R<Vec<crysirror_vfx::Particle>> {
     if let Some((_, list)) = explicit(e, id)? {
         return Ok(list);
     }
     let elapsed = elapsed(e, id)?;
     if let Some(sim) = e.particles()?.scripted.get_mut(&id) {
-        return sim.snapshot(elapsed);
+        if let Some(step) = contacts {
+            sim.step_contacts(elapsed, e.clock()?.particle_delta(), Some(step))?;
+            return Ok(sim.draw());
+        }
+        return sim.snapshot(elapsed, e.clock()?.particle_delta());
     }
     let restarts = playback(e, id)?.restarts;
     let emitted_total = emitted(e, id)?;
@@ -1052,7 +1067,15 @@ fn live(e: &Engine, id: i32) -> R<Vec<crysirror_vfx::Particle>> {
     if remaining > 1e-9 || fresh {
         loop {
             let delta = remaining.min(step);
-            snapshot = mirror.world.advance_seconds(std::slice::from_ref(&instance), delta).map_err(|err| host(format!("particle mirror: {err:#}")))?;
+            let inputs = std::slice::from_ref(&instance);
+            snapshot = if let Some(step) = contacts.as_deref_mut() {
+                let main = instance.spec.emitters.first().map(|m| m.id.as_str());
+                mirror.world.advance_seconds_with_contacts(inputs, delta, Some(&mut |_, name, particle| {
+                    if Some(name) == main { step.resolve(particle) } else { Ok(false) }
+                }))
+            } else {
+                mirror.world.advance_seconds(inputs, delta)
+            }.map_err(|err| host(format!("particle mirror: {err:#}")))?;
             remaining -= delta;
             if remaining <= 1e-9 {
                 break;
@@ -1075,7 +1098,7 @@ fn published_frame(e: &Engine, id: i32) -> R<Option<Published>> {
 
 fn particle_io_frame(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Published>> {
     let already_published = published_frame(e, id)?;
-    if already_published.is_some() || !playback55::verified(vm, e) {
+    if already_published.is_some() || (!playback55::verified(vm, e) && !collision::enabled(e,id)?) {
         return Ok(already_published);
     }
     Ok(Some(unpublished_frame(e, vm, id)?))

@@ -2,6 +2,7 @@
 //! Publish Unity AudioSources through the client's mixer. Archive/codec
 //! preparation runs on workers; scene destruction cancels unpublished voices.
 pub(super) mod capture;
+mod playables;
 use super::{Engine, Voice, props};
 use anyhow::{Context, Result, ensure};
 use crysirror_audio::fsb5;
@@ -37,6 +38,7 @@ enum Stage {
     Live,
 }
 struct Channel {
+    playable: Option<(isize, u64)>,
     id: u32,
     owner: i32,
     revision: u64,
@@ -48,6 +50,7 @@ struct Channel {
 }
 #[derive(Default)]
 pub(crate) struct Output {
+    playables: HashMap<isize, playables::Track>,
     next: u32,
     channels: Vec<Channel>,
     primary: HashMap<i32, u64>,
@@ -275,10 +278,11 @@ impl Controls {
         let (f, _) = props::component_fields(e, id)?;
         let n = |key: &str, d: f32| f.float(key).map_or(d, |v| v as f32);
         let a = e.audio()?;
-        let gain = if f.bool("Mute") == Some(true) {
+        let gain = if a.config.disabled || f.bool("Mute") == Some(true) {
             0.
         } else {
             n("m_Volume", 1.)
+                * if shot { 1. } else { v.gain() }
                 * level
                 * if listener_override(&f, "crysirror.ignoreListenerVolume") {
                     1.
@@ -287,6 +291,7 @@ impl Controls {
                 }
         };
         let rate = n("m_Pitch", 1.);
+        let rate = if shot { rate } else { v.rate(rate) };
         ensure!(
             rate >= 0.,
             "reverse AudioSource playback requires reverse sample transport"
@@ -458,6 +463,10 @@ impl Output {
                 Err(crysirror_core::Error::Unsupported(_)) => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
+            if let Some((id, serial)) = channel.playable {
+                playables::observe(id, serial, status.map(|s| (s.position_frames, s.source_rate, s.source_playing && !s.paused)))?;
+                continue;
+            }
             if let Some(voice) = e.audio()?.voices.get_mut(&channel.owner)
                 .filter(|v| v.playing && v.revision == channel.revision)
             {
@@ -491,6 +500,7 @@ impl Output {
             .checked_add(1)
             .context("Unity audio channel space exhausted")?;
         self.channels.push(Channel {
+            playable: None,
             id: self.next,
             owner,
             revision,
@@ -506,7 +516,32 @@ impl Output {
     /// Stream each AudioSource-registered provider (clip_provider) as a
     /// ring voice at the provider's rate, consuming its queue in real time.
     fn sync_providers(&mut self, e: &Engine, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
-        let registered: Vec<(i32, i32)> = e.audio()?.provider_sources.iter().map(|(&p, &s)| (p, s)).collect();
+        let mut registered: Vec<(i32, Option<i32>)> = {
+            let audio = e.audio()?;
+            if audio.config.disabled {
+                Vec::new()
+            } else {
+                audio.provider_sources.iter().map(|(&p, &s)| (p, s)).collect()
+            }
+        };
+        // A clip may outlive its output GameObject. Stop its old ring on
+        // the same sync as a disconnect, never reroute a deleted source
+        // to the direct (None) output. Do not nest World and Audio locks.
+        if registered.iter().any(|(_, source)| source.is_some()) {
+            let mut retired = Vec::new();
+            {
+                let w = e.world()?;
+                registered.retain(|&(id, source)| {
+                    let alive = source.is_none_or(|s| w.objects.contains_key(&s));
+                    if !alive { retired.push(id); }
+                    alive
+                });
+            }
+            if !retired.is_empty() {
+                let mut audio = e.audio()?;
+                for id in retired { audio.provider_sources.remove(&id); }
+            }
+        }
         let stale: Vec<i32> = self.provider_rings.keys().copied().filter(|p| !registered.iter().any(|r| r.0 == *p)).collect();
         for p in stale {
             if let Some((channel, ..)) = self.provider_rings.remove(&p) {
@@ -520,9 +555,15 @@ impl Output {
                 Some(&r) => r,
                 None => {
                     self.next = self.next.checked_add(1).context("Unity audio channel space exhausted")?;
-                    let volume = props::get_num(e, source, "m_Volume", 1.0)? as f32;
-                    let mute = props::component_fields(e, source).map(|(f, _)| f.bool("Mute") == Some(true)).unwrap_or(false);
-                    let parameters = AudioParameters { gain: if mute { 0. } else { volume }, rate: 1., pan: 0.5, looping: true, ..Default::default() };
+                    let gain = match source {
+                        None => 1.,
+                        Some(source) => {
+                            let muted = props::component_fields(e, source)
+                                .is_ok_and(|(f, _)| f.bool("Mute") == Some(true));
+                            if muted { 0. } else { props::get_num(e, source, "m_Volume", 1.0)? as f32 }
+                        }
+                    };
+                    let parameters = AudioParameters { gain, rate: 1., pan: 0.5, looping: true, ..Default::default() };
                     host.submit_audio(client, AudioRequest::PlayPcmRing { channel: self.next, rate, frames: vec![[0.; 2]; HOOK_RING as usize], start_frame: 0, parameters })?;
                     (self.next, 0, now)
                 }
@@ -533,9 +574,10 @@ impl Output {
             // An underrun plays silence rather than stale ring frames.
             frames.resize(due.min(HOOK_RING as usize), [0.; 2]);
             if !frames.is_empty() {
-                host.submit_audio(client, AudioRequest::PcmRingWrite { channel, offset: cursor, frames: frames.clone() })?;
+                host.submit_audio(client, AudioRequest::PcmRingWrite { channel, offset: cursor, frames })?;
             }
-            self.provider_rings.insert(p, (channel, (cursor + frames.len() as u32) % HOOK_RING, from + due as f64 / f64::from(rate)));
+            let written = due.min(HOOK_RING as usize) as u32;
+            self.provider_rings.insert(p, (channel, (cursor + written) % HOOK_RING, from + due as f64 / f64::from(rate)));
         }
         Ok(())
     }
@@ -548,7 +590,11 @@ impl Output {
         pool: &TaskPool,
     ) -> Result<()> {
         let hook_pcm = std::mem::take(&mut e.dsp.lock().map_err(|_| anyhow::anyhow!("DSPGraph lock"))?.pcm);
-        if !hook_pcm.is_empty() {
+        if e.audio()?.config.disabled {
+            if let Some((channel, _)) = self.hook_ring.take() {
+                host.submit_audio(client, AudioRequest::Stop { channel, fade_ms: 0. })?;
+            }
+        } else if !hook_pcm.is_empty() {
             let (channel, cursor) = match self.hook_ring {
                 Some(r) => r,
                 None => {
@@ -578,6 +624,9 @@ impl Output {
                 (id, (v.clone(), shots))
             })
             .collect();
+        if e.since(2023, 2) {
+            self.sync_playables(e, now)?;
+        }
         self.primary.retain(|id, _| voices.contains_key(id));
         for (&owner, (v, shots)) in &voices {
             if v.playing
@@ -595,7 +644,12 @@ impl Output {
         let mut i = 0;
         while i < self.channels.len() {
             let c = &mut self.channels[i];
-            let current = voices.get(&c.owner).map(|x| &x.0).filter(|v| {
+            let track = c.playable.and_then(|(id, _)| self.playables.get(&id));
+            let current = if c.playable.is_some() {
+                track.map(|t| &t.voice)
+            } else {
+                voices.get(&c.owner).map(|x| &x.0)
+            }.filter(|v| {
                 if c.one_shot {
                     c.revision == v.stop_shots
                 } else {
@@ -620,6 +674,9 @@ impl Output {
                 continue;
             };
             let mut settings = Controls::read(e, c.owner, c.level, c.one_shot, v)?;
+            if let Some(track) = track {
+                track.controls(&mut settings)?;
+            }
             if e.audio()?.capture.is_some() {
                 settings.gain = 0.;
             }
@@ -770,6 +827,9 @@ impl Output {
                         c.update_legacy3_cursor(e, host, client, v)?;
                     }
                     if !settings.paused && !playing {
+                        if let Some((id, serial)) = c.playable {
+                            playables::observe(id, serial, None)?;
+                        }
                         c.release_legacy3_seek(host, client)?;
                         if !c.one_shot && v.legacy3_start_frame.is_some()
                             && let Some(state) = e.audio()?.voices.get_mut(&c.owner)

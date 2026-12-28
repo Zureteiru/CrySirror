@@ -62,6 +62,7 @@ impl Tree {
         let target = self.edit(parent);
         let at = index.min(target.children.len());
         target.children.splice(at..at, ordered);
+        target.note_growth();
         target.children_dirty = true;
         self.changed();
         Ok(())

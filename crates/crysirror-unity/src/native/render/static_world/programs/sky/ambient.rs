@@ -330,10 +330,13 @@ fn lookup(pixels: &[Vec3], side: usize, d: Vec3) -> Vec3 {
 /// Draw the sky from the camera orientation, even for a reflected view with
 /// an oblique near plane. Translation and depth clipping do not affect rays.
 pub(crate) fn background(e: &Engine, vm: &mut Runtime, cam: i32, target: i32) -> Result<()> {
+    background_view(e, vm, cam, target, &camera::view(e, cam)?)
+}
+
+pub(crate) fn background_view(e: &Engine, vm: &mut Runtime, cam: i32, target: i32, view: &camera::View) -> Result<()> {
     let Some(id) = crate::native::render::skybox::camera_material(e, vm, cam)? else {
         return Ok(());
     };
-    let view = camera::view(e, cam)?;
     let linear = e.settings()?.quality.color_space == 1;
     let srgb = linear && props::get_num(e, target, "m_Flags", 0.)? as i64 & 4 != 0;
     let (width, height) = {

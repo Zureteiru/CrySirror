@@ -388,6 +388,13 @@ fn hits_out(e: &Engine, vm: &mut Runtime, out: Out, hits: Vec<Hit2>, target: Opt
 /// The values in memory of `allocator`, which the caller disposes.
 fn buffer(e: &Engine, vm: &mut Runtime, allocator: &Value, element: &str, values: Vec<Value>) -> R<Option<Value>> {
     let ty = e.managed_type(vm, element)?;
+    // The 6000.4 ABI used the low-level nested type before the buffer
+    // moved to PhysicsScripting2D. Both have pointer, size and allocator.
+    let output = if e.managed_type_if_loaded(vm, "UnityEngine.PhysicsScripting2D+PhysicsBuffer2D")?.is_some() {
+        "UnityEngine.PhysicsScripting2D+PhysicsBuffer2D"
+    } else {
+        "UnityEngine.LowLevelPhysics2D.PhysicsLowLevelScripting2D+PhysicsBuffer"
+    };
     let size = vm.unmanaged_size(&ty)?.ok_or_else(|| host("Physics2D buffer element"))?;
     let mut address = Value::NativeInt(0);
     if !values.is_empty() {
@@ -400,7 +407,7 @@ fn buffer(e: &Engine, vm: &mut Runtime, allocator: &Value, element: &str, values
             .ok_or_else(|| host("Physics2D results need a valid allocator"))?;
         vm.write_native(address.as_native_int()? as usize, &bytes)?;
     }
-    crate::native::bind::physics::named(e, vm, "UnityEngine.PhysicsScripting2D+PhysicsBuffer2D", &[
+    crate::native::bind::physics::named(e, vm, output, &[
         ("m_Buffer", address),
         ("m_Size", Value::I32(values.len() as i32)),
         ("m_Allocator", allocator.clone()),
@@ -496,6 +503,8 @@ fn body_colliders(e: &Engine, body: i32) -> R<Vec<i32>> {
 
 #[path = "modern_space.rs"]
 mod modern_space;
+#[path = "composited.rs"]
+mod composited;
 #[path = "release2023.rs"]
 mod release2023;
 
@@ -889,6 +898,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     install_components(vm, e);
     release2023::install(vm, e);
+    composited::install(vm, e);
 }
 
 /// Sweep every primitive of `mine` along `dir`, skipping `mine` (and, with

@@ -8,6 +8,23 @@ use crysirror_dotnet::clr::{metadata::TypeSig, runtime::MethodKey};
 
 const OWNER: &str = "UnityEngine.SkinnedMeshRenderer";
 
+fn managed_buffer(
+    e: &crate::native::Engine,
+    vm: &mut Runtime,
+    buffer: &crysirror_dotnet::clr::TypeHandle,
+    id: i32,
+    previous: bool,
+) -> crate::native::R<Option<Value>> {
+    let obj = vm.new_object(buffer)?;
+    let root = vm.root(obj)?;
+    let p = acquire(e, vm, id, previous)?;
+    if p == 0 {
+        return Ok(Some(Value::Null));
+    }
+    vm.set_field(root.object(), "m_Ptr", Value::NativeInt(p))?;
+    Ok(Some(Value::Object(root.object())))
+}
+
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     let Some((asm, verified)) = vm
         .assemblies()
@@ -47,14 +64,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let buffer = buffer.clone();
             super::on(vm, e, OWNER, &[name], 0, false, move |engine, vm, args| {
                 let id = engine.world()?.id(&args[0])?;
-                let obj = vm.new_object(&buffer)?;
-                let _root = vm.root(obj)?;
-                let p = acquire(engine, vm, id, previous)?;
-                if p == 0 {
-                    return Ok(Some(Value::Null));
-                }
-                vm.set_field(obj, "m_Ptr", Value::NativeInt(p))?;
-                Ok(Some(Value::Object(obj)))
+                managed_buffer(engine, vm, &buffer, id, previous)
             });
         }
         if !found {
@@ -85,15 +95,28 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         ("GetVertexBufferImpl_Injected", false),
         ("GetPreviousVertexBufferImpl_Injected", true),
     ] {
-        if !vm
+        // The 2023.1 injected ABI takes a native receiver but still returns
+        // the managed wrapper. Inspect the actual return type for each call.
+        let Ok(d) = vm
             .find_method(asm, OWNER, name, 1)
             .and_then(|m| vm.assembly(asm)?.method(m.token))
-            .is_ok_and(|d| {
-                d.owner == ty.token && mono6::matches_call(d, &[TypeSig::I], &TypeSig::I)
-            })
-        {
+        else {
+            continue;
+        };
+        if d.owner != ty.token {
             continue;
         }
+        let wrapper = if mono6::matches_call(d, &[TypeSig::I], &TypeSig::I) {
+            None
+        } else {
+            let Ok(buffer) = vm.find_type(asm, "UnityEngine.GraphicsBuffer") else {
+                continue;
+            };
+            if !mono6::matches_call(d, &[TypeSig::I], &TypeSig::Class(buffer.token)) {
+                continue;
+            }
+            Some(buffer)
+        };
         if let Ok(mut gfx) = e.gfx() {
             gfx.track_skin_buffers = true;
         }
@@ -109,6 +132,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                     &args[0],
                 )?;
                 let id = engine.world()?.id(&r)?;
+                if let Some(buffer) = &wrapper {
+                    return managed_buffer(&engine, vm, buffer, id, previous);
+                }
                 Ok(Some(Value::NativeInt(acquire(&engine, vm, id, previous)?)))
             },
         );
@@ -149,12 +175,17 @@ fn properties(vm: &mut Runtime, e: &Shared, asm: usize) {
             } else {
                 (vec![TypeSig::I], vec!["System.IntPtr"], sig.clone())
             };
-            if !vm
+            let Ok(d) = vm
                 .find_method(asm, OWNER, &call, params.len())
                 .and_then(|m| vm.assembly(asm)?.method(m.token))
-                .is_ok_and(|d| {
-                    d.owner == renderer.token && mono6::matches_call(d, &params, &result)
-                })
+            else {
+                continue;
+            };
+            let managed_mesh = !set
+                && field == "m_Mesh"
+                && mono6::matches_call(d, &params, &TypeSig::Class(mesh.token));
+            if d.owner != renderer.token
+                || !(managed_mesh || mono6::matches_call(d, &params, &result))
             {
                 continue;
             }
@@ -172,7 +203,14 @@ fn properties(vm: &mut Runtime, e: &Shared, asm: usize) {
                     let id = e.world()?.id(&obj)?;
                     if !set {
                         if field == "m_Mesh" {
-                            let h = match props::object_id(&e, vm, id, field)? {
+                            let mesh_id = props::object_id(&e, vm, id, field)?;
+                            if managed_mesh {
+                                return Ok(Some(match mesh_id {
+                                    Some(mid) => e.world()?.wrapper(mid)?,
+                                    None => Value::Null,
+                                }));
+                            }
+                            let h = match mesh_id {
                                 Some(mid) => e.world()?.marshal_handle(vm, mid)?,
                                 None => 0,
                             };

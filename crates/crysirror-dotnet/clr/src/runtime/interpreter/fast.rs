@@ -55,8 +55,8 @@ pub(crate) enum FastOp {
     LdElemA { site: u32, steps: u8, next: u32 },
     LdInd { op: u16, next: u32 },
     StInd { op: u16, next: u32 },
-    LdObj { next: u32 },
-    StObj { next: u32 },
+    LdObj { site: u32, next: u32 },
+    StObj { site: u32, next: u32 },
     InitObj { site: u32, next: u32 },
     Box { site: u32, next: u32 },
     /// `constrained.` before the `callvirt` at `next`.
@@ -227,13 +227,15 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
                     FastOp::Conv { op, next: next(0)? }
                 }
                 0xfe01..=0xfe05 => FastOp::Cmp { op, next: next(0)? },
-                0x28 | 0x6f | 0x73 | 0x74 | 0x75 | 0x7b | 0x7c | 0x7d | 0x7e | 0x80 | 0x8c | 0x8f | 0xa3 | 0xfe15 | 0xfe16 => {
+                0x28 | 0x6f | 0x71 | 0x81 | 0x73 | 0x74 | 0x75 | 0x7b | 0x7c | 0x7d | 0x7e | 0x80 | 0x8c | 0x8f | 0xa3 | 0xfe15 | 0xfe16 => {
                     let token = u32::from_le_bytes(read(code, at0)?);
                     let next = next(4)?;
                     let site = u32::try_from(tokens.len()).ok()?;
                     tokens.push(token);
                     match op {
                         0x28 | 0x6f => FastOp::Call { site, virt: op == 0x6f, next },
+                        0x71 => FastOp::LdObj { site, next },
+                        0x81 => FastOp::StObj { site, next },
                         0x73 => FastOp::New { site, next },
                         0x74 | 0x75 => FastOp::Cast { site, soft: op == 0x75, next },
                         0x7b => FastOp::LdFld { site, next },
@@ -262,8 +264,6 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
                 0xfe0d => FastOp::LdLocA { index: u16::from_le_bytes(read(code, at0)?), next: next(2)? },
                 0x46..=0x50 => FastOp::LdInd { op, next: next(0)? },
                 0x51..=0x57 | 0xdf => FastOp::StInd { op, next: next(0)? },
-                0x71 => FastOp::LdObj { next: next(4)? },
-                0x81 => FastOp::StObj { next: next(4)? },
                 0x8e => FastOp::LdLen { next: next(0)? },
                 0x90..=0x9a => FastOp::LdElem { op, next: next(0)? },
                 0x9c..=0xa2 => FastOp::StElem { op, next: next(0)? },
@@ -309,8 +309,8 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
                 | FastOp::LdElemA { next, .. }
                 | FastOp::LdInd { next, .. }
                 | FastOp::StInd { next, .. }
-                | FastOp::LdObj { next }
-                | FastOp::StObj { next }
+                | FastOp::LdObj { next, .. }
+                | FastOp::StObj { next, .. }
                 | FastOp::InitObj { next, .. }
                 | FastOp::Box { next, .. }
                 | FastOp::Constrained { next, .. } => Some(next as usize),
@@ -1497,6 +1497,21 @@ impl Runtime {
         }
     }
 
+    fn typed_object_site(&mut self, site: u32, address: ManagedByRef) -> Result<ManagedByRef> {
+        let frame = self.frames.last().expect("running frame");
+        let slot = frame.code.site_base + site as usize;
+        let ty = if let Site::Type(ty) = &self.sites[slot] {
+            ty.clone()
+        } else {
+            let token = frame.code.site_tokens[site as usize];
+            let method = frame.method.clone();
+            let ty = self.site_type(frame.code.serial, &method, token)?;
+            self.sites[slot] = Site::Type(ty.clone());
+            ty
+        };
+        self.object_address(address, &ty)
+    }
+
     /// Instructions that form, read or write managed addresses, and boxing.
     /// `false` leaves the operands for the slow path.
     fn address_op(&mut self, op: FastOp) -> VmResult<bool> {
@@ -1547,6 +1562,10 @@ impl Runtime {
             FastOp::LdInd { .. } | FastOp::LdObj { .. } => {
                 let Some(Value::ByRef(address)) = f.stack.last() else { return Ok(false) };
                 let address = address.clone();
+                let address = match op {
+                    FastOp::LdObj { site, .. } => self.typed_object_site(site, address)?,
+                    _ => address,
+                };
                 let value = self.read_byref(&address)?;
                 let value = match op {
                     FastOp::LdInd { op: 0x46, .. } => narrow(value, 0x67)?,
@@ -1570,7 +1589,11 @@ impl Runtime {
                 let Some(Value::ByRef(address)) = f.stack.pop() else { unreachable!("checked address") };
                 match op {
                     FastOp::StInd { op, .. } => self.store_indirect(&address, store_operand(op, value)?)?,
-                    _ => self.write_byref(&address, value)?,
+                    FastOp::StObj { site, .. } => {
+                        let address = self.typed_object_site(site, address)?;
+                        self.write_byref(&address, value)?;
+                    }
+                    _ => unreachable!(),
                 }
             }
             FastOp::InitObj { site, .. } => {
@@ -1664,8 +1687,8 @@ impl Runtime {
                 FastOp::LdFldA { next, .. }
                 | FastOp::LdInd { next, .. }
                 | FastOp::StInd { next, .. }
-                | FastOp::LdObj { next }
-                | FastOp::StObj { next }
+                | FastOp::LdObj { next, .. }
+                | FastOp::StObj { next, .. }
                 | FastOp::InitObj { next, .. }
                 | FastOp::Box { next, .. }
                 | FastOp::Constrained { next, .. } => Some((1, next)),

@@ -1,3 +1,4 @@
+mod background;
 mod debug;
 pub mod runtime;
 mod translate;
@@ -87,6 +88,7 @@ pub struct JIT {
     pub jit_hit: u64,
 
     // Host dispatch samples only. Disabled unless an embedding VM opts in.
+    background: Option<background::Pool>,
     next_sample: u64,
     dispatch_samples: Vec<u64>,
 
@@ -143,6 +145,7 @@ impl JIT {
             functions,
             il_dump: None,
             jit_hit: 0,
+            background: None,
             next_sample: u64::MAX,
             dispatch_samples: Vec::new(),
             jit_miss: 0,
@@ -164,6 +167,7 @@ impl JIT {
         tracing::debug!("clearing JIT");
 
         self.code_ctx.clear();
+        self.background = None;
         self.active.fill(INITIAL_LOOKUP_TABLE_VALUE);
         self.compiled.clear();
         self.dispatch_samples.clear();
@@ -263,21 +267,23 @@ impl JIT {
         let (func, _size) = self.translate_and_define(target, false)?;
         self.module.finalize_definitions()?;
 
-        for addr in target.entry_points() {
-            let jit_fn = self.get_jit_func(func);
+        self.publish(func, target.entry_points().collect(), target.targets);
+        Ok(())
+    }
+
+    fn publish(&mut self, func: FuncId, entries: Vec<u64>, ids: &[usize]) {
+        let jit_fn = self.get_jit_func(func);
+        for &addr in &entries {
             if self.entry_points.insert(addr, jit_fn).is_some() {
                 self.dead += 1;
             }
             self.active[Self::lookup_key(addr)] = (addr, jit_fn);
         }
         let group_id = self.compiled.len();
-        self.compiled.push(target.entry_points().collect());
-
-        for &block_id in target.targets {
+        self.compiled.push(entries);
+        for &block_id in ids {
             self.block_mapping.insert(block_id, group_id);
         }
-
-        Ok(())
     }
 
     pub fn compile_debug(
@@ -312,6 +318,12 @@ impl JIT {
         target: &CompilationTarget,
         want_disasm: bool,
     ) -> ModuleResult<(FuncId, u32)> {
+        let func = self.prepare_function(target, want_disasm)?;
+        let result = self.module.define_function(func, &mut self.code_ctx);
+        self.record_function(target, func, result)
+    }
+
+    fn prepare_function(&mut self, target: &CompilationTarget, want_disasm: bool) -> ModuleResult<FuncId> {
         self.module.clear_context(&mut self.code_ctx);
         self.code_ctx.want_disasm = want_disasm;
         self.code_ctx.func.signature.call_conv = self.module.isa().default_call_conv();
@@ -336,8 +348,11 @@ impl JIT {
             *out = debug::debug_il(&self.code_ctx, target);
         }
 
-        let func = self.module.declare_anonymous_function(&self.code_ctx.func.signature)?;
-        self.module.define_function(func, &mut self.code_ctx).map_err(|err| {
+        self.module.declare_anonymous_function(&self.code_ctx.func.signature)
+    }
+
+    fn record_function(&mut self, target: &CompilationTarget, func: FuncId, result: ModuleResult<()>) -> ModuleResult<(FuncId, u32)> {
+        result.map_err(|err| {
             let entry = target.iter().find_map(|(_, block)| block.entry).unwrap_or(0x0);
             std::fs::write(
                 format!("failed_function_{entry:#0x}.clif"),

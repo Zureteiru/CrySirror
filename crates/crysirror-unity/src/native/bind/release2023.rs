@@ -246,6 +246,8 @@ fn mesh_lods(vm: &mut Runtime, e: &Shared) {
     });
 }
 
+mod graphics_texture;
+
 fn blits(vm: &mut Runtime, e: &Shared) {
     const G: &str = "UnityEngine.Graphics";
     const GT: &str = "UnityEngine.Rendering.GraphicsTexture";
@@ -257,16 +259,16 @@ fn blits(vm: &mut Runtime, e: &Shared) {
         let id = i32::try_from(id).map_err(|_| crate::native::host("released GraphicsTexture"))?;
         e.world()?.wrapper(id)
     }
-    on(vm, e, "UnityEngine.Texture", &["get_graphicsTexture"], 0, INSTANCE, |e, vm, a| {
+    let owners = graphics_texture::install(vm, e);
+    let views = owners.clone();
+    on(vm, e, "UnityEngine.Texture", &["get_graphicsTexture"], 0, INSTANCE, move |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let ty = e.managed_type(vm, GT)?;
         let object = vm.new_object(&ty)?;
         vm.set_field(object, "m_Ptr", Value::NativeInt(id as isize))?;
+        views.retain(id)?;
         Ok(Some(Value::Object(object)))
     });
-    // Contents and storage are created together.
-    on(vm, e, GT, &["get_state"], 0, INSTANCE, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, GT, &["ReleaseBuffer", "ReleaseBufferOnMain"], 0, INSTANCE, |_, _, _| Ok(None));
     // (new name, the texture form it repeats, arity, GraphicsTexture operands)
     for (name, base, arity, operands) in [
         ("BlitGfx2", "Blit2", 2usize, &[1usize][..]),
@@ -299,11 +301,12 @@ fn blits(vm: &mut Runtime, e: &Shared) {
         super::rendertexture::bind_target(e, target)?;
         Ok(None)
     });
-    on(vm, e, GT, &["GetActive"], 0, STATIC, |e, vm, _| {
+    on(vm, e, GT, &["GetActive"], 0, STATIC, move |e, vm, _| {
         let Some(id) = e.gfx()?.active_render_texture else { return Ok(Some(Value::Null)) };
         let ty = e.managed_type(vm, GT)?;
         let object = vm.new_object(&ty)?;
         vm.set_field(object, "m_Ptr", Value::NativeInt(id as isize))?;
+        owners.retain(id)?;
         Ok(Some(Value::Object(object)))
     });
     on(vm, e, GT, &["SetActive"], 1, STATIC, |e, vm, a| {

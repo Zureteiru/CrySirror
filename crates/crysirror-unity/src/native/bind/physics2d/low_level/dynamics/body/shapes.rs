@@ -10,6 +10,8 @@ mod definition;
 mod events;
 mod groups;
 mod motion;
+mod proxy;
+mod selection;
 mod query;
 mod user_data;
 mod wind;
@@ -19,6 +21,7 @@ const GEOMETRIES: [&str; 5] = ["Circle", "Capsule", "Segment", "Polygon", "Chain
 struct Attached {
     body: u64,
     collider: Collider,
+    proxy: Option<proxy::Proxy>,
     geometry: Vec<u8>,
     def: Definition,
     visitors: Vec<u64>,
@@ -38,6 +41,7 @@ impl Attached {
 }
 #[derive(Default)]
 pub(in super::super) struct Shapes {
+    retain_proxies: bool,
     objects: BTreeMap<u64, Attached>,
     journals: BTreeMap<u16, events::Journal>,
     serial: u64,
@@ -98,6 +102,9 @@ impl State {
     pub(in super::super) fn invalidate_body(&mut self, key: u64) {
         if let Some(body) = self.bodies.get(&key) {
             for id in &body.shapes {
+                if self.shapes.retain_proxies && let Some(shape) = self.shapes.objects.get_mut(id) {
+                    shape.sync_proxy(body, self.settings);
+                }
                 self.shapes.invalidate(*id);
             }
         }
@@ -174,6 +181,7 @@ impl State {
         let update = item.def.start_mass;
         self.body(key)?;
         let id = self.shapes.add(item)?;
+        self.rebuild_proxy(id);
         self.body(key)?.shapes.push(id);
         if update {
             self.refresh_mass(key)?;
@@ -254,6 +262,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
     definition::install(vm, e, api);
     groups::install(vm, e, api);
     user_data::install(vm, e, api);
+    selection::install(vm, e, api);
+    proxy::install(vm, e, api);
     chain::install(vm, e, api);
     contact::install(vm, e, api);
     events::install(vm, e, api);
@@ -333,6 +343,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
                 let geometry = image(vm, &a[1])?;
                 let def = Definition::read(vm, &a[2])?;
                 let key = store(e)?.dynamics.attach(Attached {
+                    proxy: None,
                     body,
                     collider,
                     geometry,
@@ -390,6 +401,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
                         item.geometry
                             .extend_from_slice(&rows[index * stride..][..stride]);
                         g.dynamics.shapes.invalidate(id);
+                        g.dynamics.rebuild_proxy(id);
                         failed -= 1;
                     }
                     Ok(Some(Value::I32(failed)))
@@ -411,6 +423,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
                         let c = Collider::read(kind, e, vm, &a[1])?;
                         shape.geometry = image(vm, &a[1])?;
                         shape.collider = c;
+                        g.dynamics.rebuild_proxy(id);
                         g.dynamics.shapes.invalidate(id);
                         Ok(None)
                     } else {
@@ -487,6 +500,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
                     let mut g = store(e)?;
                     for (collider, row) in parsed.into_iter().zip(rows.chunks_exact(stride)) {
                         let id = g.dynamics.shapes.add(Attached {
+                            proxy: None,
                             body,
                             collider,
                             geometry: row.to_vec(),
@@ -496,6 +510,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, api: Api) {
                             chain: 0,
                             slots: Slots::default(),
                         })?;
+                        g.dynamics.rebuild_proxy(id);
                         ids.push(id);
                         g.dynamics.body(body)?.shapes.push(id);
                     }

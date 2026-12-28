@@ -15,19 +15,54 @@
 //!   slot so arbitrarily nested `Host -> Guest -> Host -> Guest` calls run
 //!   synchronously without `unsafe` code or lock contention.
 mod arrays;
+mod byref;
+mod callback_arrays;
+mod text;
+#[cfg(test)]
+mod installed_buffers;
+#[cfg(test)]
+mod installed_devices;
 mod culling;
 pub(crate) mod yoga;
 pub(crate) use culling::refresh_culling;
 mod class_record;
 mod script_fields;
 mod collections;
-pub(crate) use collections::expire_guest_temp;
+pub(crate) use collections::{expire_guest_temp,guest_buffer_serial};
 mod lists;
 mod records;
 mod managed;
 mod json;
 mod jobs;
 mod runtime_slot;
+
+type NativeRelease = fn(&crate::native::Engine, isize) -> crate::native::R<()>;
+
+fn native_release(signature: &str) -> Option<NativeRelease> {
+    use crate::native::{bind, lifecycle};
+    Some(match signature {
+        "UnityEngine.RectOffset::InternalDestroy(System.IntPtr)"
+        | "UnityEngine.AnimationCurve::Internal_Destroy(System.IntPtr)" => |e, ptr| {
+            e.native_drop(ptr);
+            Ok(())
+        },
+        "UnityEngine.GUIStyle::Internal_Destroy(System.IntPtr)" => bind::imgui::destroy_style,
+        "UnityEngine.Event::Internal_Destroy(System.IntPtr)" => bind::imgui::destroy_event,
+        "UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)" => bind::text::release_generator,
+        "UnityEngine.MaterialPropertyBlock::DestroyImpl(System.IntPtr)" => bind::renderer::release_block,
+        "UnityEngine.Coroutine::ReleaseCoroutine(System.IntPtr)" => lifecycle::release_coroutine_handle,
+        "UnityEngine.AsyncOperation::InternalDestroy(System.IntPtr)" => bind::scenes::release_operation_handle,
+        "UnityEngine.VFX.VFXEventAttribute::Internal_Destroy(System.IntPtr)"
+        | "UnityEngine.Experimental.VFX.VFXEventAttribute::Internal_Destroy(System.IntPtr)" => bind::vfx::destroy_attribute,
+        "UnityEngine.VFX.VFXSpawnerState::Internal_Destroy(System.IntPtr)"
+        | "UnityEngine.Experimental.VFX.VFXSpawnerState::Internal_Destroy(System.IntPtr)" => bind::vfx::spawner::destroy_state,
+        _ => return None,
+    })
+}
+
+fn map_stop(err: Stop) -> ClrError {
+    ClrError::Host(format!("IL2CPP guest: {err}"))
+}
 
 use super::metadata::{MetadataMap, guest_class_by_name};
 use crate::native::Shared;
@@ -64,6 +99,75 @@ pub(crate) fn guest_memory<T>(
     let mut machine = bridge.machine.try_borrow_mut()
         .map_err(|_| crate::native::host("IL2CPP guest memory already borrowed"))?;
     copy(&mut machine).map(Some).map_err(|err| crate::native::host(format!("IL2CPP buffer: {err:?}")))
+}
+
+/// A generated _Injected method passes Object.m_CachedPtr, i.e. our
+/// guest header, not the CLR mirror's integer world key. Only resolve a
+/// header still owned by the current bridge. Never trust its ID alone.
+pub(crate) fn guest_object_id(
+    engine: &crate::native::Engine,
+    header: u64,
+) -> crate::native::R<Option<i32>> {
+    use crate::native::world::destroyed;
+    let Some(bridge) = ACTIVE_BRIDGE.with(|slot| slot.borrow().clone()) else {
+        return Ok(None);
+    };
+    if !std::ptr::eq(engine, bridge.engine.as_ref()) {
+        return Ok(None);
+    }
+    if header == 0 {
+        return Ok(Some(0));
+    }
+    let address = header.checked_add(12).ok_or_else(destroyed)?;
+    let mut m = bridge.machine.try_borrow_mut()
+        .map_err(|_| crate::native::host("IL2CPP object header already borrowed"))?;
+    let id = m.r32(address).map_err(|_| destroyed())? as i32;
+    let known = bridge.wrappers.borrow().get(&id).copied().ok_or_else(destroyed)?;
+    if !known.world_owned || known.header != header {
+        return Err(destroyed());
+    }
+    let object = bridge.guest.target(&mut m, known.handle).map_err(|_| destroyed())?;
+    if object == 0 || m.r64(object + bridge.cached_ptr).map_err(|_| destroyed())? != header {
+        return Err(destroyed());
+    }
+    engine.world()?.obj(id)?;
+    Ok(Some(id))
+}
+
+/// Action<T> lives in the guest, including its multicast list. Invoke the
+/// closed method on the original object, never an open Action definition
+/// or a CLR delegate synthesized from the mirror's unpopulated fields.
+pub(crate) fn invoke_value_action(
+    e: &crate::native::Engine, vm: &mut Runtime, cb: &Value, ty: &TypeHandle, value: &Value,
+) -> crate::native::R<bool> {
+    let Some(b) = ACTIVE_BRIDGE.with(|slot| slot.borrow().clone()) else { return Ok(false) };
+    if !std::ptr::eq(e, b.engine.as_ref()) { return Ok(false); }
+    let bytes = vm.native_value_image(ty, value)?;
+    let (receiver, invoke) = {
+        let mut m = b.machine.borrow_mut();
+        let receiver = b.clr_object_to_guest(&mut m, vm, cb).map_err(map_stop)?;
+        let class = b.guest.class_of(&mut m, receiver).map_err(map_stop)?;
+        let arg = b.metadata.class_for_type(vm, &b.guest, &mut m, ty).map_err(map_stop)?
+            .ok_or_else(|| crate::native::host("missing IL2CPP callback argument type"))?;
+        let params = b.guest.generic_arguments(&mut m, class).map_err(map_stop)?.unwrap_or_default();
+        if params.len() != 1 || b.guest.class_from_type(&mut m, params[0]).map_err(map_stop)? != arg {
+            return Err(crate::native::host("IL2CPP Action argument type mismatch"));
+        }
+        let (size, _) = b.guest.class_value_size(&mut m, arg).map_err(map_stop)?;
+        if size as usize != bytes.len() {
+            return Err(crate::native::host("IL2CPP callback argument layout mismatch"));
+        }
+        let invoke = b.guest.method_in_hierarchy(&mut m, class, "Invoke", 1).map_err(map_stop)?
+            .ok_or_else(|| crate::native::host("missing IL2CPP Action<T>.Invoke"))?;
+        (receiver, invoke)
+    };
+    let _swap = b.runtime_slot.park(vm).ok_or_else(|| crate::native::host("guest CLR already parked"))?;
+    match b.invoke_guest_reentrant(invoke, receiver, &[InvokeArg::Value(&bytes)]).map_err(map_stop)? {
+        Outcome::Returned(_) => Ok(true),
+        Outcome::Threw {class, message} => Err(ClrError::Managed {
+            type_name: class, message, stack_trace: Vec::new(),
+        }),
+    }
 }
 
 pub(crate) fn run_registered_loop(e: &crate::native::Engine, vm: &mut Runtime) -> crate::native::R<bool> {
@@ -268,7 +372,9 @@ pub(super) struct GuestBridge {
     pub(super) player_loop: Option<Rc<super::PlayerLoop>>,
     managed: RefCell<managed::Mirrors>,
     buffers: RefCell<collections::Buffers>,
+    list_layouts: RefCell<HashMap<u64, lists::Offsets>>,
     jobs: RefCell<jobs::Scheduler>,
+    pub(super) burst: super::burst::State,
     pub(super) trace_calls: bool,
     wrappers: RefCell<HashMap<i32, EngineHandle>>,
     // Bundle wrappers live in Engine::bundles rather than the scene. Their
@@ -345,6 +451,31 @@ fn find(vm: &Runtime, name: &str) -> Option<TypeHandle> {
     ids.into_iter().find_map(|id| vm.find_type(id, &name).ok())
 }
 
+// Unity's generated resolver can print either the compact type-name form
+// or the zero-based bounds form. Keep the exact resolver key for dispatch.
+fn rectangular_type(name: &str) -> Option<(&str, usize)> {
+    let (element, dims) = name.strip_suffix(']')?.rsplit_once('[')?;
+    let rank = dims.split(',').count();
+    if !(2..=32).contains(&rank) || element.is_empty()
+        || !(dims.split(',').all(str::is_empty) || dims.split(',').all(|dim| dim == "0..."))
+    {
+        return None;
+    }
+    Some((element, rank))
+}
+
+#[test]
+fn rectangular_signatures_preserve_rank_and_argument_boundaries() {
+    for (name, rank) in [("System.Single[,]", 2), ("System.Single[0...,0...]", 2),
+                         ("System.Single[,,]", 3), ("System.Single[0...,0...,0...]", 3)] {
+        assert_eq!(rectangular_type(name), Some(("System.Single", rank)));
+        assert_eq!(split(&format!("System.Int32,{name},System.Boolean")), ["System.Int32", name, "System.Boolean"]);
+    }
+    for name in ["System.Int32[]", "T[0...]", "T[-1...,0...]", "T[0...,]", "T[0...1,0...2]", "[,]"] {
+        assert_eq!(rectangular_type(name), None);
+    }
+}
+
 fn shape(
     vm: &mut Runtime,
     guest: &Il2Cpp,
@@ -372,6 +503,15 @@ fn shape(
         }
         Some((ty, size))
     };
+    if let Some((element, rank)) = rectangular_type(name) {
+        let (ty, size) = plain(vm, element)?;
+        if size == 0 || !["il2cpp_array_new_full", "il2cpp_array_class_get",
+            "il2cpp_class_get_rank", "il2cpp_offset_of_array_bounds_in_array_object_header"]
+            .iter().all(|s| m.has_export(s)) {
+            return None;
+        }
+        return Some(Shape::RectArray(ty, size, rank));
+    }
     Some(match name {
         "System.Void" => Shape::Void,
         "System.Boolean" | "System.Byte" => Shape::Integer(1, false),
@@ -439,16 +579,6 @@ fn shape(
                     }
                 }
             }
-        }
-        _ if name.ends_with("[,]") || name.ends_with("[,,]") => {
-            let (element, suffix) = name.rsplit_once('[')?;
-            let (ty, size) = plain(vm, element)?;
-            if size == 0 || !["il2cpp_array_new_full", "il2cpp_array_class_get",
-                "il2cpp_class_get_rank", "il2cpp_offset_of_array_bounds_in_array_object_header"]
-                .iter().all(|s| m.has_export(s)) {
-                return None;
-            }
-            Shape::RectArray(ty, size, suffix.len())
         }
         _ if name.ends_with("[]") => {
             let elem = name.trim_end_matches("[]");
@@ -535,6 +665,20 @@ fn native_ptr_field(vm: &mut Runtime, ty: &TypeHandle) -> Option<String> {
     for f in fields {
         let name = vm.assembly(f.assembly).ok()?.field(f.token).ok()?.name.clone();
         if name == "m_Ptr" {
+            return Some(name);
+        }
+        // Win64 2020.3: capture resources use m_NativePtr, unlike the
+        // ordinary m_Ptr wrappers. A similarly named field on a script is
+        // not a native handle. Never use the cached frame properties as one.
+        if name == "m_NativePtr"
+            && matches!(
+                vm.type_name(ty).ok()?.as_str(),
+                "UnityEngine.Windows.WebCam.PhotoCapture"
+                    | "UnityEngine.Windows.WebCam.VideoCapture"
+                    | "UnityEngine.Windows.WebCam.PhotoCaptureFrame"
+            )
+            && vm.field_type(&f).ok()? == vm.builtin("System.IntPtr")
+        {
             return Some(name);
         }
     }
@@ -649,11 +793,16 @@ enum After {
         from: ManagedByRef,
         to: u64,
     },
+    References {
+        array: Value,
+        before: Vec<Value>,
+        to: u64,
+    },
     Elements {
         array: Value,
         ty: TypeHandle,
         to: u64,
-        size: usize,
+        byte_len: usize,
     },
     AdoptEngine {
         object: Value,
@@ -697,10 +846,12 @@ impl GuestBridge {
 
         let link_methods = std::mem::take(&mut metadata.link_methods);
         // Stripped players often return no managed stack trace. Only collect
-        // approximate symbol names when tracing. These addresses must never
+        // approximate symbol names when tracing or sampling. These addresses must never
         // enter the PE resolver or select a method for execution.
         let trace_calls = std::env::var_os("CRYSIRROR_IL2CPP_TRACE_CALLS").is_some();
-        if trace_calls {
+        if trace_calls || (cfg!(target_os = "macos")
+            && std::env::var_os("CRYSIRROR_GUEST_JIT_MAP").is_some())
+        {
             let (base,len)=machine.image;
             for (class, methods) in &link_methods {
                 let Some(owner)=metadata.class_names.get(class) else {continue};
@@ -753,8 +904,12 @@ impl GuestBridge {
                     if machine.has_export("il2cpp_format_exception") => Some(Rc::new(GuestBridge::log_exception)),
                 (_, true, ret) if call.owner.ends_with(".LowLevel.PlayerLoop") =>
                     player_loop.as_ref().and_then(|p| p.handler(&call.owner, &call.name, &call.parameters, ret)),
+                ("UnityEngine.SystemInfo::GetProcessorCount()" | "UnityEngine.SystemInfo::get_processorCount()", true, "System.Int32") =>
+                    Some(Rc::new(|b| Ok(Out::Ret(u64::from(b.machine.borrow().cpu_count()))))),
                 (json::FROM, true, "System.Object") => Some(Rc::new(GuestBridge::read_json)),
                 (json::TO, true, "System.String") => Some(Rc::new(GuestBridge::write_json)),
+                (sig, true, result) if call.owner == "Unity.Burst.LowLevel.BurstCompilerService" =>
+                    super::burst::handler(sig, result),
                 (sig, true, _) if call.owner == "Unity.Collections.LowLevel.Unsafe.UnsafeUtility" =>
                     collections::handler(sig),
                 (sig, true, _) if call.owner == "Unity.Jobs.LowLevel.Unsafe.JobsUtility" => jobs::handler(sig),
@@ -805,6 +960,18 @@ impl GuestBridge {
                         // A strong CLR mirror would prevent the YogaNode finalizer
                         // from ever freeing the owning native node.
                         Some(Shape::Pointer)
+                    } else if name == "System.Action`1<UnityEngine.Rendering.AsyncGPUReadbackRequest>"
+                        && ((call.owner == "UnityEngine.Rendering.AsyncGPUReadbackRequest" && call.name == "SetScriptingCallback_Injected")
+                            || (call.owner == "UnityEngine.Rendering.CommandBuffer" && call.name.starts_with("Internal_RequestAsyncReadback_")))
+                    {
+                        Some(Shape::ManagedReference)
+                    } else if is_static && index == 1 && matches!(
+                        (call.signature.as_str(), result_name.as_str()),
+                        ("UnityEngine.Windows.WebCam.PhotoCapture::Instantiate_Internal(System.Boolean,UnityEngine.Windows.WebCam.PhotoCapture/OnCaptureResourceCreatedCallback)", "System.IntPtr")
+                        | ("UnityEngine.Windows.WebCam.VideoCapture::Instantiate_Internal(System.Boolean,UnityEngine.Windows.WebCam.VideoCapture/OnVideoCaptureResourceCreatedCallback)", "System.Void")
+                    ) {
+                        // Return the actual callback to the managed creation relay.
+                        Some(Shape::ManagedReference)
                     } else if call.owner == "UnityEngine.GUI"
                         && matches!(call.name.as_str(), "Internal_DoWindow_Injected" | "Internal_DoModalWindow_Injected")
                         && matches!((index, name.as_str()), (3, "UnityEngine.GUI/WindowFunction") | (6, "System.Object"))
@@ -866,6 +1033,25 @@ impl GuestBridge {
                 continue;
             };
 
+            // An IL2CPP allocation inside a direct export (e.g. array_new)
+            // can run finalizers while the bridge already borrows the VM.
+            // Give Machine::call the same native-only teardown as the normal
+            // intercepted path. Do not borrow the CLR or re-enter the guest.
+            if is_static && result_name == "System.Void"
+                && let Some(destroy) = native_release(&call.signature)
+            {
+                let owner = Arc::downgrade(&engine);
+                let release = Arc::new(move |m: &mut Machine| {
+                    let e = owner.upgrade().ok_or_else(|| Stop::Error("Unity engine dropped during finalization".into()))?;
+                    let handle = m.arg(0)? as isize;
+                    clr(destroy(&e, handle))?;
+                    Ok(Out::Ret(0))
+                });
+                machine.provide(&call.signature, release.clone());
+                if short_counts.get(&call.short) == Some(&1) {
+                    machine.provide(&call.short, release);
+                }
+            }
             guest.intercept(&mut machine, &call.signature)?;
             bound.insert(
                 call.signature.clone(),
@@ -903,6 +1089,7 @@ impl GuestBridge {
             player_loop,
             managed: RefCell::default(),
             buffers: RefCell::default(),
+            list_layouts: RefCell::default(),
             trace_calls,
             wrappers: RefCell::new(HashMap::new()),
             bundle_handles: RefCell::new(HashMap::new()),
@@ -913,6 +1100,7 @@ impl GuestBridge {
             handlers: RefCell::new(bound),
             custom_handlers: RefCell::new(custom),
             jobs: RefCell::default(),
+            burst: Default::default(),
         });
         Ok((bridge, coverage))
     }
@@ -975,7 +1163,7 @@ impl GuestBridge {
     }
 
     /// Drives a raw guest function call using `begin_call` / `resume_call`.
-    fn drive_guest_call(&self, entry: u64, args: &[u64]) -> Res<u64> {
+    pub(super) fn drive_guest_call(&self, entry: u64, args: &[u64]) -> Res<u64> {
         self.retire_world_objects()?;
         let mut frame = self.machine.borrow_mut().begin_call(entry, args)?;
         loop {
@@ -1154,7 +1342,6 @@ impl GuestBridge {
         method: &MethodHandle,
         args: &[Value],
     ) -> crysirror_dotnet::clr::Result<Option<Value>> {
-        let map_stop = |e: Stop| ClrError::Host(format!("IL2CPP guest: {e}"));
         let (method_name, is_static, param_sigs, ret_sig, owner_ty) = {
             let asm = vm.assembly(method.assembly)?;
             let def = asm.method(method.token)?;
@@ -1248,15 +1435,54 @@ impl GuestBridge {
         // Marshal CLR arguments into guest values/objects while `vm` is live.
         let mut owned_buffers: Vec<Vec<u8>> = Vec::with_capacity(param_values.len());
         let mut arg_kinds: Vec<Option<u64>> = Vec::with_capacity(param_values.len());
+        let mut refs = Vec::new();
+        let mut arrays = Vec::new();
         {
             let mut m = self.machine.borrow_mut();
             for (val, sig) in param_values.iter().zip(&param_sigs) {
+                if let crysirror_dotnet::clr::metadata::TypeSig::ByRef(inner) = sig {
+                    let Value::ByRef(slot) = val else {
+                        return Err(ClrError::Host(format!("{method_name}: expected managed reference")));
+                    };
+                    let ty = vm.signature_type(method.assembly, inner, &method.type_args, &method.method_args)?;
+                    if !vm.value_type_handle(&ty)? {
+                        return Err(ClrError::Host(format!("{method_name}: managed object ref unsupported")));
+                    }
+                    let Some(size) = vm.unmanaged_size(&ty)? else {
+                        return Err(ClrError::Host(format!("{method_name}: ref contains managed references")));
+                    };
+                    let value = vm.read_byref(slot)?;
+                    let bytes = vm.native_value_image(&ty, &value)?;
+                    if bytes.len() != size || self.metadata.type_to_class.get(&ty)
+                        .and_then(|class| self.metadata.value_sizes.get(class))
+                        .is_some_and(|n| *n != size)
+                    {
+                        return Err(ClrError::Host(format!("{method_name}: incompatible ref layout")));
+                    }
+                    refs.push(byref::Slot::new(arg_kinds.len(), slot.clone(), ty, size));
+                    arg_kinds.push(None);
+                    owned_buffers.push(bytes);
+                    continue;
+                }
                 let ty = vm.signature_type(
                     method.assembly,
                     sig,
                     &method.type_args,
                     &method.method_args,
                 )?;
+                if !val.is_null()
+                    && matches!(sig, crysirror_dotnet::clr::metadata::TypeSig::SzArray(_))
+                    && let Some(elem) = vm.array_element_type(&ty)
+                    && vm.value_type_handle(&elem)?
+                    && let Some(size) = vm.unmanaged_size(&elem)?
+                {
+                    let (ptr, buffer) = callback_arrays::Buffer::send(self, &mut m, vm, val, elem, size)
+                        .map_err(map_stop)?;
+                    arrays.push(buffer);
+                    arg_kinds.push(Some(ptr));
+                    owned_buffers.push(Vec::new());
+                    continue;
+                }
                 if vm.value_type_handle(&ty)? {
                     let bytes = match self.forwarded_payload(&mut m, vm, val, &ty).map_err(map_stop)? {
                         Some(payload) => payload,
@@ -1286,9 +1512,16 @@ impl GuestBridge {
         // then run `il2cpp_runtime_invoke` reentrantly.
         let outcome = {
             let _swap = self.runtime_slot.park(vm).ok_or_else(|| ClrError::Host("guest CLR already parked".into()))?;
-            self.invoke_guest_reentrant(resolved_method, guest_this, &invoke_args)
+            self.invoke_with_refs(resolved_method, guest_this, &invoke_args, &mut refs)
                 .map_err(map_stop)?
         };
+        // Managed side effects precede even a managed exception.
+        for slot in refs {
+            slot.write_back(vm)?;
+        }
+        for array in arrays {
+            array.publish(&mut self.machine.borrow_mut(), vm).map_err(map_stop)?;
+        }
 
         match outcome {
             Outcome::Threw { class, message } => Err(ClrError::Managed {
@@ -1320,11 +1553,7 @@ impl GuestBridge {
                 }
                 let mut m = self.machine.borrow_mut();
                 if vm.value_type_handle(&ret_ty)? {
-                    // `il2cpp_runtime_invoke` boxes value-type return values.
-                    let payload_ptr = self.guest.unbox(&mut m, raw).map_err(map_stop)?;
-                    let size = vm.unmanaged_size(&ret_ty)?.unwrap_or(0);
-                    let bytes = m.read(payload_ptr, size).map_err(map_stop)?;
-                    Ok(Some(vm.native_value_from_image(&ret_ty, &bytes)?))
+                    Ok(Some(self.unbox_guest_return(&mut m, vm, raw, &ret_ty)?))
                 } else {
                     let val = self
                         .guest_object_to_clr(&mut m, vm, raw, &ret_ty)
@@ -1333,6 +1562,28 @@ impl GuestBridge {
                 }
             }
         }
+    }
+
+    // il2cpp_runtime_invoke boxes value returns. A struct containing managed
+    // references (e.g. an async result with a source) has no native CLR byte
+    // image. Keep its guest box rooted just like a boxed message argument.
+    // forwarded_payload will unbox it in the guest when it is passed back.
+    fn unbox_guest_return(
+        &self,
+        m: &mut Machine,
+        vm: &mut Runtime,
+        raw: u64,
+        ty: &TypeHandle,
+    ) -> crysirror_dotnet::clr::Result<Value> {
+        let Some(size) = vm.unmanaged_size(ty)? else {
+            if self.trace_calls {
+                eprintln!("unity guest boxed return {}", vm.type_name(ty)?);
+            }
+            return self.managed_reference(m, vm, raw).map_err(map_stop);
+        };
+        let payload = self.guest.unbox(m, raw).map_err(map_stop)?;
+        let bytes = m.read(payload, size).map_err(map_stop)?;
+        vm.native_value_from_image(ty, &bytes)
     }
 
     /// Converts a CLR reference `Value` into a guest `Il2CppObject*`.
@@ -1406,9 +1657,7 @@ impl GuestBridge {
         let name = clr(vm.type_name(&ty))?;
         if name == "System.String" {
             let units = clr(vm.string_value(value))?;
-            return self
-                .guest
-                .new_string(m, &String::from_utf16_lossy(&units));
+            return text::new(m, &units);
         }
         if name == "System.Type" || name == "System.RuntimeType" {
             if let Some(target_ty) = clr(vm.type_of_object(value))?
@@ -1450,8 +1699,7 @@ impl GuestBridge {
         }
         let name = clr(vm.type_name(ty))?;
         if name == "System.String" {
-            let text = self.guest.string(m, raw)?;
-            return Ok(Value::Object(clr(vm.string(&text))?));
+            return text::read(m, vm, raw);
         }
         if name == "System.Type" {
             if let Some(class) = self.guest.class_from_system_type(m, raw)?
@@ -1670,10 +1918,7 @@ impl GuestBridge {
                 after.push(After::StoreText { from: from.clone(), to: raw });
                 Value::ByRef(from)
             }
-            Shape::Text => {
-                let text = self.guest.string(m, raw)?;
-                Value::Object(clr(vm.string(&text))?)
-            }
+            Shape::Text => text::read(m, vm, raw)?,
             Shape::SystemType => {
                 let Some(class) = self.guest.class_from_system_type(m, raw)? else {
                     return Ok(Value::Null);
@@ -1843,20 +2088,19 @@ impl GuestBridge {
                         "guest array elements have {stride} bytes, not {size}"
                     )));
                 }
-                let bytes = m.read(data, *size * length as usize)?;
-                let mut values = Vec::with_capacity(length as usize);
-                for element in bytes.chunks_exact((*size).max(1)) {
-                    values.push(clr(vm.native_value_from_image(ty, element))?);
-                }
-                let array = Value::Object(clr(match dims {
-                    Some(dims) => vm.new_md_array(ty.clone(), &dims, values),
-                    None => vm.new_array(ty.clone(), values),
-                })?);
+                let byte_len = size.checked_mul(length as usize)
+                    .ok_or_else(|| Stop::Error("guest array length overflow".into()))?;
+                let lengths = [length as usize];
+                let array = Value::Object(clr(vm.array_from_native_image(
+                    ty,
+                    dims.as_deref().unwrap_or(&lengths),
+                    m.read(data, byte_len)?,
+                ))?);
                 after.push(After::Elements {
                     array: array.clone(),
                     ty: ty.clone(),
                     to: data,
-                    size: *size,
+                    byte_len,
                 });
                 array
             }
@@ -1868,8 +2112,7 @@ impl GuestBridge {
                     if elem == 0 {
                         values.push(Value::Null);
                     } else {
-                        let s = self.guest.string(m, elem)?;
-                        values.push(Value::Object(clr(vm.string(&s))?));
+                        values.push(text::read(m, vm, elem)?);
                     }
                 }
                 let str_ty = vm.builtin("System.String");
@@ -1897,6 +2140,9 @@ impl GuestBridge {
             }
             Shape::EngineArray(ty) => {
                 let (data, length, stride) = self.guest.array(m, raw)?;
+                if stride != 8 {
+                    return Err(Stop::Error("invalid engine array element stride".into()));
+                }
                 let mut values = Vec::with_capacity(length as usize);
                 for idx in 0..length {
                     let elem = m.r64(data + stride * idx)?;
@@ -1906,13 +2152,22 @@ impl GuestBridge {
                         values.push(self.engine_object(m, vm, elem, ty, after)?);
                     }
                 }
-                Value::Object(clr(vm.new_array(ty.clone(), values))?)
+                let array = Value::Object(clr(vm.new_array(ty.clone(), values.clone()))?);
+                after.push(After::References { array: array.clone(), before: values, to: raw });
+                array
             }
             Shape::NativePtr {
                 ty,
                 ptr_field,
                 guest_offset,
             } => {
+                if ptr_field == "m_NativePtr" {
+                    let expected = self.class_for(m, vm, ty)?;
+                    let actual = self.guest.class_of(m, raw)?;
+                    if actual != expected && !self.guest.class_is_assignable_from(m, expected, actual)? {
+                        return Err(Stop::Error("invalid capture receiver type".into()));
+                    }
+                }
                 let ptr = m.r64(raw + *guest_offset)?;
                 // An attachment is removed by its managed identity. Creating a
                 // new CLR mirror per call breaks RemoveCommandBuffer.
@@ -2296,18 +2551,19 @@ impl GuestBridge {
                     } else {
                         self.engine_value_to_guest(m, vm, &value)?
                     };
-                    m.w64(to, ptr)?;
+                    self.guest.set_reference(m, 0, to, ptr)?;
+                }
+                After::References { array, before, to } => {
+                    self.publish_engine_elements(m, vm, to, &array, &before)?;
                 }
                 After::List(layout, list, elem) => layout.publish(self, m, vm, list, &elem)?,
-                After::Elements {
-                    array,
-                    ty,
-                    to,
-                    size,
-                } => {
-                    for (i, value) in clr(vm.array_values(&array))?.iter().enumerate() {
-                        let bytes = clr(vm.native_value_image(&ty, value))?;
-                        m.write(to + (i * size) as u64, &bytes)?;
+                After::Elements { array, ty, to, byte_len } => {
+                    let (_, bytes) = clr(vm.native_array_image(&array, &ty))?;
+                    if bytes.len() != byte_len {
+                        return Err(Stop::Error("guest array storage changed during call".into()));
+                    }
+                    if byte_len != 0 {
+                        m.write(to, &bytes)?;
                     }
                 }
                 After::AdoptEngine { object, guest } => {
@@ -2378,8 +2634,7 @@ impl GuestBridge {
             Shape::ManagedReference => self.clr_object_to_guest(m, vm, &value)?,
             Shape::Text => {
                 let units = clr(vm.string_value(&value))?;
-                self.guest
-                    .new_string(m, &String::from_utf16_lossy(&units))?
+                text::new(m, &units)?
             }
             Shape::SystemType => {
                 let Some(ty) = clr(vm.type_of_object(&value))? else {
@@ -2449,18 +2704,10 @@ impl GuestBridge {
                 };
                 let array = self.guest.new_array(m, class, values.len() as u64)?;
                 let held = self.guest.retain(m, array)?;
-                let (data, _, stride) = self.guest.array(m, array)?;
-                for (i, item) in values.iter().enumerate() {
-                    if !item.is_null() {
-                        let units = clr(vm.string_value(item))?;
-                        let s = self
-                            .guest
-                            .new_string(m, &String::from_utf16_lossy(&units))?;
-                        self.guest
-                            .set_reference(m, array, data + stride * i as u64, s)?;
-                    }
-                }
+                let elem = vm.builtin("System.String");
+                let written = self.write_array_elements(m, vm, array, &elem, &values, 0);
                 self.guest.release(m, held)?;
+                written?;
                 array
             }
             Shape::Engine(_) => self.engine_value_to_guest(m, vm, &value)?,

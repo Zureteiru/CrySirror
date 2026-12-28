@@ -212,6 +212,31 @@ fn deliver(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
     result
 }
 
+fn install_queue(vm: &mut Runtime, e: &Shared) {
+    // Domain-local opaque identity. Export only guest addresses while a
+    // delivery is in progress, never expose a host event queue or callback.
+    on(
+        vm,
+        e,
+        "UnityEngine.UnityEventQueueSystem",
+        &["GetGlobalEventQueue"],
+        0,
+        true,
+        |e, vm, _| {
+            let mut input = e.input()?;
+            let ptr = match input.events.global {
+                Some(p) => p,
+                None => {
+                    let p = vm.allocate_domain_storage(16, 8)?;
+                    input.events.global = Some(p);
+                    p
+                }
+            };
+            Ok(Some(Value::NativeInt(ptr as isize)))
+        },
+    );
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if legacy17::enabled(e) {
         legacy17::install(vm, e);
@@ -224,6 +249,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if legacy19::enabled(e) {
         legacy19::install(vm, e);
         return;
+    }
+    // CoreModule's queue getter already returns IntPtr directly in 2018.1.
+    // Do not assume its separate InputModule has the 2018.2 packet ABI.
+    if e.unity_version.starts_with("2018.1.") || e.unity_version.starts_with("2018.2.") {
+        install_queue(vm, e);
     }
     if !e.unity_version.starts_with("2018.2.") {
         return;
@@ -264,28 +294,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         input.events.active = true;
         Ok(None)
     });
-    // Domain-local opaque identity. Export only guest addresses while a
-    // delivery is in progress, never expose a host event queue or callback.
-    on(
-        vm,
-        e,
-        "UnityEngine.UnityEventQueueSystem",
-        &["GetGlobalEventQueue"],
-        0,
-        true,
-        |e, vm, _| {
-            let mut input = e.input()?;
-            let ptr = match input.events.global {
-                Some(p) => p,
-                None => {
-                    let p = vm.allocate_domain_storage(16, 8)?;
-                    input.events.global = Some(p);
-                    p
-                }
-            };
-            Ok(Some(Value::NativeInt(ptr as isize)))
-        },
-    );
     on(vm, e, TY, &["SetPollingFrequency"], 1, true, |e, _, a| {
         let hz = f32_arg(&a[0])?;
         if !hz.is_finite() || hz <= 0. {

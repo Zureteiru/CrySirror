@@ -75,6 +75,7 @@ pub(super) fn tag_manager(managers: &SerializedFile) -> (Vec<String>, Vec<String
     (tags, layers, sorting, rendering)
 }
 
+mod layer_batch;
 mod quit;
 mod quit_early_linux;
 
@@ -83,8 +84,6 @@ pub(crate) struct Session {
     pub engine: Shared,
     started: u64,
     previous: u64,
-    /// Layer ids submitted by the previous presentation.
-    presented: Vec<u32>,
     /// Serialized `put` last sent for each presented layer id. The host
     /// retains a layer until it is removed, so an identical put is skipped.
     sent: std::collections::HashMap<u32, Vec<u8>>,
@@ -133,6 +132,7 @@ struct Managers {
     resource_file: Option<usize>,
     clock: Clock,
     quality: bind::quality::Quality,
+    audio: Option<bind::audio::Audio>,
     nav_settings: bind::nav_settings::Settings,
     input: bind::runtime::InputState,
     vfx: bind::vfx::spawner::Manager,
@@ -141,7 +141,7 @@ struct Managers {
 impl Managers {
     fn into_engine(self, setup: Setup, files: Files) -> Shared {
         let Self { tags, layers, sorting_layers, rendering_layers, resources, resource_file, build_target,
-            clock, quality, nav_settings, input, vfx } = self;
+            clock, audio, quality, nav_settings, input, vfx } = self;
         Arc::new(Engine {
             world: Mutex::new(World::new()),
             files: Mutex::new(files),
@@ -197,6 +197,7 @@ impl Managers {
             command_buffers: Default::default(),
             animators: Default::default(),
             animated: Default::default(),
+            bound_properties: Default::default(),
             property_defaults: Default::default(),
             nav_settings: Mutex::new(nav_settings),
             vfx: Mutex::new(vfx),
@@ -221,7 +222,7 @@ impl Managers {
             web: Default::default(),
             particles: Default::default(),
             attachments: Default::default(),
-            audio: Mutex::new(bind::audio::Audio::new()),
+            audio: Mutex::new(audio.unwrap_or_else(bind::audio::Audio::new)),
             video: Default::default(),
         })
     }
@@ -375,9 +376,11 @@ impl Session {
             managers.platform
         };
         let host_font = setup.host_font.take();
+        let mut audio = bind::audio::Audio::new();
+        audio.load_settings(&files, managers_index)?;
         let engine = Managers {
             tags, layers, sorting_layers, rendering_layers, resources, resource_file: Some(managers_index),
-            build_target: Some(target), clock, quality, nav_settings, input, vfx,
+            build_target: Some(target), audio: Some(audio), clock, quality, nav_settings, input, vfx,
         }.into_engine(setup, files);
         // Texts are laid out once while the first scene starts.
         engine.fonts()?.set_host(host_font);
@@ -409,7 +412,7 @@ impl Session {
         for c in callbacks.iter().filter(|c| c.phase == 0) {
             initialize(vm, c).with_context(|| format!("Unity startup {}!{}.{}::{}", c.assembly, c.namespace, c.class, c.method))?;
         }
-        Ok(Self { quit_profile, engine, started: now, previous: now, presented: Vec::new(), sent: Default::default(), sent_epoch: 0, static_world: Default::default(), keyboard: Default::default(), sound: Default::default() })
+        Ok(Self { quit_profile, engine, started: now, previous: now, sent: Default::default(), sent_epoch: 0, static_world: Default::default(), keyboard: Default::default(), sound: Default::default() })
     }
 
     pub(crate) fn quit_pending(&self) -> R<bool> {
@@ -431,7 +434,7 @@ impl Session {
             let elapsed = now.saturating_sub(self.previous);
             let step = if c.frame == 0 && elapsed == 0 { 16 } else { elapsed };
             let realtime = now.saturating_sub(self.started).max(if c.frame == 0 { step } else { 0 });
-            c.advance_frame(step, realtime);
+            c.player_update(step, realtime, !e.since(7000, 0));
         }
         bind::camera::sorting_2017::frame_boundary(e)?;
         if e.clock()?.frame > 1 {
@@ -459,19 +462,17 @@ impl Session {
         Ok(())
     }
 
-    /// The frame as an engine layer batch, uploading texture revisions that
+    /// The frame as ordered engine layer batches, uploading texture revisions that
     /// changed since they were last presented.
-    pub fn present(&mut self, vm: &mut Runtime, host: &mut dyn crysirror_core::service::HostServices, client: crysirror_core::state::ClientId) -> Result<Option<Vec<u8>>> {
+    pub fn present(&mut self, vm: &mut Runtime, host: &mut dyn crysirror_core::service::HostServices, client: crysirror_core::state::ClientId) -> Result<Vec<Vec<u8>>> {
         let e = &*self.engine;
         bind::rendertexture::prune(e, vm)?;
         let mut frame = super::render::frame(e, vm)?;
         super::render::alpha_pages::prepare(e, host, client, &mut frame.groups)?;
-        let mut ops = Vec::new();
-        let mut ids = Vec::new();
+        let mut layers = layer_batch::Layers::default();
         for (i, (order, rect, color)) in frame.clears.iter().enumerate() {
             let id = 1 + i as u32;
-            ids.push(id);
-            ops.push(serde_json::json!({"op":"put","layer":{"id":id,"order":[-10000,2 * order],"rect":rect,"paint":{"kind":"solid","color":color}}}));
+            layers.put(id, serde_json::json!({"op":"put","layer":{"id":id,"order":[-10000,2 * order],"rect":rect,"paint":{"kind":"solid","color":color}}}))?;
         }
         let mut report = String::new();
         if super::render::draw_report().is_some() {
@@ -496,9 +497,8 @@ impl Session {
         e.gfx()?.draw_queue.clear();
         if let Some(view) = synced? {
             const WORLD_VIEW: u32 = 0x7100_0000;
-            ids.push(WORLD_VIEW);
-            ops.push(serde_json::json!({"op":"put","layer":{"id":WORLD_VIEW,
-                "order":[-10000,2 * view.order + 1],"rect":view.rect,"paint":{"kind":"world_view"}}}));
+            layers.put(WORLD_VIEW, serde_json::json!({"op":"put","layer":{"id":WORLD_VIEW,
+                "order":[-10000,2 * view.order + 1],"rect":view.rect,"paint":{"kind":"world_view"}}}))?;
             if super::render::draw_report().is_some() {
                 report.push_str(&format!("WorldView camera={} static_mesh_renderers={} skinned_mesh_renderers={} sky_passes={}\n", view.camera, view.renderers-view.skins, view.skins, view.sky_passes));
                 report.push_str(&self.static_world.lighting_report);
@@ -536,12 +536,11 @@ impl Session {
             let Some(asset) = texture_path(e, host, client, plane.texture)? else { continue };
             let rect = bind::video::fit([x, frame.size.y - y - height, width, height], plane.size, plane.aspect);
             let id = 0x7200_0000 + i as u32;
-            ids.push(id);
             let order = 2 * order as i32 + i32::from(plane.near);
             let alpha = (plane.alpha * 255.).round() as u8;
-            ops.push(serde_json::json!({"op":"put","layer":{"id":id,"order":[-10000,order],"rect":rect,"paint":{"kind":"image","asset":asset,"tint":[255,255,255,alpha]}}}));
+            layers.put(id, serde_json::json!({"op":"put","layer":{"id":id,"order":[-10000,order],"rect":rect,"paint":{"kind":"image","asset":asset,"tint":[255,255,255,alpha]}}}))?;
         }
-        for (i, group) in frame.groups.into_iter().enumerate() {
+        for group in frame.groups {
             let mut parts = Vec::with_capacity(group.parts.len());
             for mut dp in group.parts {
                 if let Some(l) = &dp.label {
@@ -558,11 +557,7 @@ impl Session {
                 }
                 parts.push(dp.part);
             }
-            let id = 1000 + i as u32;
-            ids.push(id);
-            ops.push(serde_json::json!({"op":"put","layer":{
-                "id": id, "order": [0, id], "rect": [0.0, 0.0, frame.size.x, frame.size.y],
-                "paint": {"kind":"projected_mesh","frame":{"size":[frame.size.x, frame.size.y],"parts":parts}}}}));
+            layers.canvas(frame.size.to_array(), &parts)?;
         }
         if let Some(path) = super::render::draw_report() {
             let _ = std::fs::write(path, &report);
@@ -570,25 +565,8 @@ impl Session {
         // Send only puts that differ from what the host already holds; a
         // texture upload may reuse a path, so resend everything after one.
         let epoch = self.engine.gfx()?.upload_epoch;
-        if epoch != self.sent_epoch {
-            self.sent.clear();
-            self.sent_epoch = epoch;
-        }
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(ops.len());
-        for (id, op) in ids.iter().zip(&ops) {
-            let bytes = serde_json::to_vec(op)?;
-            if self.sent.get(id) != Some(&bytes) {
-                out.push(bytes.clone());
-                self.sent.insert(*id, bytes);
-            }
-        }
-        for old in std::mem::take(&mut self.presented) {
-            if !ids.contains(&old) {
-                self.sent.remove(&old);
-                out.push(serde_json::to_vec(&serde_json::json!({"op":"remove","id":old}))?);
-            }
-        }
-        self.presented = ids;
+        let batches = layers.encode(&mut self.sent, epoch != self.sent_epoch)?;
+        self.sent_epoch = epoch;
         let mut retire = std::mem::take(&mut self.engine.gfx()?.retired_uploads).into_iter();
         while let Some(path) = retire.next() {
             if let Err(error) = host.release_image_resource(client, &path) {
@@ -596,19 +574,10 @@ impl Session {
                 return Err(error.into());
             }
         }
-        if out.is_empty() {
-            return Ok(None);
+        if e.since(7000, 0) {
+            e.clock.lock().map_err(|_| super::host("clock"))?.mark_rendered();
         }
-        let mut batch = Vec::with_capacity(16 + out.iter().map(|o| o.len() + 1).sum::<usize>());
-        batch.extend_from_slice(b"{\"layers\":[");
-        for (i, op) in out.iter().enumerate() {
-            if i > 0 {
-                batch.push(b',');
-            }
-            batch.extend_from_slice(op);
-        }
-        batch.extend_from_slice(b"]}");
-        Ok(Some(batch))
+        Ok(batches)
     }
 
     fn texture_path(&self, vm: &mut Runtime, host: &mut dyn crysirror_core::service::HostServices, client: crysirror_core::state::ClientId, id: i32) -> Result<Option<String>> {

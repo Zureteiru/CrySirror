@@ -6,18 +6,20 @@ use crysirror_dotnet::clr::value::ManagedByRef;
 #[test]
 fn readback_borrow_cannot_write_reused_or_short_storage() -> anyhow::Result<()> {
     let mut vm = Runtime::with_game_config(Default::default());
+    let e = session::empty_engine("2019.4.9f1", [48, 48]);
     let dest = vm.allocate_domain_storage(12, 8)?;
     let desc = vm.allocate_domain_storage(16, 8)?;
     let descriptor = Value::NativeInt(desc as isize);
     vm.write_native(desc, &(dest as u64).to_le_bytes())?;
     let make = |vm: &mut Runtime| {
+        let target = Destination::read(&e, vm, &descriptor)?;
         stage(
             vm,
             Some(Source::Texture(
                 vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]],
                 [1, 1, 2],
             )),
-            Some(&descriptor),
+            target,
         )
     };
     vm.write_native(desc + 8, &7_i64.to_le_bytes())?;
@@ -25,19 +27,19 @@ fn readback_borrow_cannot_write_reused_or_short_storage() -> anyhow::Result<()> 
     vm.write_native(desc + 8, &12_i64.to_le_bytes())?;
     let mut ok = make(&mut vm)?;
     let mut dropped = make(&mut vm)?;
-    assert!(ok.address(&vm, 0).is_err());
+    assert!(ok.address(&e, &mut vm, 0).is_err());
     assert_eq!(vm.read_native(dest, 12)?, [0; 12]);
-    ok.publish(&mut vm, 1)?;
+    ok.publish(&e, &mut vm, 1)?;
     assert_eq!(
         vm.read_native(dest, 12)?,
         [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]
     );
-    assert_eq!(ok.address(&vm, 1)?, dest + 4);
-    assert!(ok.address(&vm, 2).is_err());
+    assert_eq!(ok.address(&e, &mut vm, 1)?, dest + 4);
+    assert!(ok.address(&e, &mut vm, 2).is_err());
     vm.release_domain_storage(dest)?;
     let replacement = vm.allocate_domain_storage(12, 8)?;
-    dropped.publish(&mut vm, 2)?;
-    assert!(dropped.error && ok.address(&vm, 0).is_err());
+    dropped.publish(&e, &mut vm, 2)?;
+    assert!(dropped.error && ok.address(&e, &mut vm, 0).is_err());
     assert_eq!(vm.read_native(replacement, 12)?, [0; 12]);
     for addr in [desc, replacement, ok.base.unwrap(), dropped.base.unwrap()] {
         vm.release_domain_storage(addr)?;
@@ -161,5 +163,78 @@ fn original_readback_buffer_slice_lifetime() -> anyhow::Result<()> {
         vm.release_domain_storage(out)?;
     }
     assert_eq!(query(&mut vm, &req, "HasError")?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires matching UnityEngine.CoreModule.dll and ReadbackCommands.dll"]
+fn original_command_readback_callbacks() -> anyhow::Result<()> {
+    let path = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let v = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    let core = vm.load_assembly(&std::fs::read(path.join("UnityEngine.CoreModule.dll"))?)?;
+    let harness = vm.load_assembly(&std::fs::read(std::env::var("UNITY_READBACK_HARNESS")?)?)?;
+    let e = session::empty_engine(&v, [48, 48]);
+    bind::install(&mut vm, &e);
+    let new = |vm: &mut Runtime, ty: &str, args: &[Value]| -> anyhow::Result<_> {
+        let v = Value::Object(vm.new_object(&vm.find_type(core, ty)?)?);
+        let r = vm.root(v.as_object()?)?;
+        let init = vm.find_method(core, ty, ".ctor", args.len())?;
+        vm.invoke(init, &[&[v.clone()][..], args].concat())?;
+        Ok((r, v))
+    };
+    let (_buffer, b) = new(
+        &mut vm,
+        "UnityEngine.ComputeBuffer",
+        &[Value::I32(3), Value::I32(4)],
+    )?;
+    let cb = "UnityEngine.Rendering.CommandBuffer";
+    let (_cmd, c) = new(&mut vm, cb, &[])?;
+    let call = |vm: &mut Runtime, n: &str, a: &[Value]| {
+        vm.invoke_static(harness, "ReadbackCommands", n, a)
+    };
+    let counts = |vm: &mut Runtime| -> anyhow::Result<_> {
+        Ok((
+            call(vm, "Calls", &[])?.unwrap().as_i32()?,
+            call(vm, "Result", &[])?.unwrap().as_i32()?,
+        ))
+    };
+    call(&mut vm, "Immediate", std::slice::from_ref(&b))?;
+    assert_eq!(counts(&mut vm)?, (0, 0));
+    frame(&e, &mut vm)?;
+    assert_eq!(counts(&mut vm)?, (1, 12));
+    call(&mut vm, "Record", &[c.clone(), b.clone()])?;
+    frame(&e, &mut vm)?;
+    assert_eq!(counts(&mut vm)?, (1, 12));
+    let (base, _) = super::super::compute::readback_range(&e, &mut vm, &b, None)?.unwrap();
+    vm.write_native(base + 4, &[1, 2, 3, 4])?;
+    super::super::commandbuffer::execute(&e, &mut vm, &c)?;
+    vm.write_native(base + 4, &[5, 6, 7, 8])?;
+    assert_eq!(counts(&mut vm)?, (1, 12));
+    frame(&e, &mut vm)?;
+    assert_eq!(counts(&mut vm)?, (2, 4));
+    let snapshot = |vm: &mut Runtime| -> R<_> {
+        let address = requests(&e)?
+            .live
+            .iter_mut()
+            .next_back()
+            .unwrap()
+            .1
+            .address(&e, vm, 0)?;
+        vm.read_native(address, 4)
+    };
+    assert_eq!(snapshot(&mut vm)?, [1, 2, 3, 4]);
+    if let Ok(wait) = vm.find_method(core, cb, "WaitAllAsyncReadbackRequests", 0) {
+        vm.invoke(wait, std::slice::from_ref(&c))?;
+        super::super::commandbuffer::execute(&e, &mut vm, &c)?;
+        assert_eq!(counts(&mut vm)?, (3, 4));
+        assert_eq!(snapshot(&mut vm)?, [5, 6, 7, 8]);
+    }
+    let before = counts(&mut vm)?;
+    let clear = vm.find_method(core, cb, "Clear", 0)?;
+    vm.invoke(clear, std::slice::from_ref(&c))?;
+    super::super::commandbuffer::execute(&e, &mut vm, &c)?;
+    frame(&e, &mut vm)?;
+    assert_eq!(counts(&mut vm)?, before);
     Ok(())
 }

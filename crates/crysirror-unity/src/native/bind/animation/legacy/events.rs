@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+pub(in crate::native::bind::animation) mod info;
 use crate::managed::Fields;
 use crysirror_dotnet::clr::{MethodHandle, metadata::TypeSig};
 
@@ -187,6 +188,11 @@ pub(super) fn send(e: &Engine, vm: &mut Runtime, go: i32, s: &State, event: &Eve
     };
     let mut delivered = false;
     for (mut ty, owner) in targets {
+        // A prior callback may have destroyed another receiver. Keeping the
+        // managed object rooted for this iteration does not keep it attached.
+        if e.world()?.try_id(&Value::Object(owner.object())).is_none() {
+            continue;
+        }
         while !ty.is_builtin() {
             let a = vm.assembly(ty.assembly)?;
             let d = a.type_def(ty.token)?;
@@ -205,12 +211,22 @@ pub(super) fn send(e: &Engine, vm: &mut Runtime, go: i32, s: &State, event: &Eve
                 h.type_args = (ty.generic_args.clone()).into();
                 let sig = m.signature.params.first().cloned();
                 let mut lent = None;
+                let mut view = None;
                 let mut args = vec![Value::Object(owner.object())];
                 if let Some(p) = sig {
                     args.push(match p {
                         TypeSig::R4 => Value::F32(event.float),
                         TypeSig::I4 | TypeSig::U4 => Value::I32(event.int),
                         TypeSig::String => Value::Object(vm.string(&event.string)?),
+                        TypeSig::ValueType(token) => {
+                            let target = vm.resolve_type(ty.assembly, token, &ty.generic_args, &[])?;
+                            if vm.type_name(&target)? != info::TYPE || !info::available(e, vm) {
+                                return Err(host("unsupported AnimationEvent value parameter"));
+                            }
+                            let (arg, lease) = info::lend(e, vm, s, event)?;
+                            view = Some(lease);
+                            arg
+                        }
                         TypeSig::Class(token) => {
                             let target =
                                 vm.resolve_type(ty.assembly, token, &ty.generic_args, &[])?;
@@ -228,6 +244,7 @@ pub(super) fn send(e: &Engine, vm: &mut Runtime, go: i32, s: &State, event: &Eve
                     });
                 }
                 let result = vm.invoke(h, &args);
+                drop(view);
                 if let Some(id) = lent {
                     native_event::release(id)?;
                 }

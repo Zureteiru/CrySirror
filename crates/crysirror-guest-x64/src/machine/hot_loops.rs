@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Collapse hot, directly connected loops at a VM exit. Guest x64 runs in
 //! one ISA mode. No guest calls are replaced and no instructions skipped.
-use icicle_vm::Vm;
 use icicle_vm::cpu::{
     BlockKey,
     lifter::{BlockExit, Target},
 };
+use icicle_vm::{Vm, VmExit};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_ENTRIES: usize = 384;
@@ -14,6 +14,7 @@ type Edges = BTreeMap<u64, Vec<u64>>;
 #[derive(Default)]
 pub(super) struct HotLoops {
     joined: BTreeSet<u64>,
+    workers: usize,
 }
 
 fn reachable(edges: &Edges, start: u64) -> BTreeSet<u64> {
@@ -30,6 +31,48 @@ fn reachable(edges: &Edges, start: u64) -> BTreeSet<u64> {
 }
 
 impl HotLoops {
+    pub(super) fn new(enabled: bool) -> Self {
+        let workers = if enabled && cfg!(any(target_os = "macos", target_os = "linux")) {
+            // The foreground CPU already occupies one logical processor.
+            let available = std::thread::available_parallelism().map_or(1, usize::from);
+            std::env::var("CRYSIRROR_GUEST_JIT_WORKERS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(available - 1)
+                .min(available)
+        } else {
+            0
+        };
+        Self {
+            workers,
+            ..Self::default()
+        }
+    }
+
+    // Poll at a multiple of Icicle's own interrupt interval. A long-running
+    // guest loop need not make an OS call to benefit from tier two. Respect
+    // any tighter limit set by the caller. This is not a guest thread yield.
+    pub(super) fn run(&mut self, vm: &mut Vm) -> VmExit {
+        const QUANTUM: u64 = 4 << 20;
+        loop {
+            let split =
+                self.workers != 0 && vm.icount_limit.saturating_sub(vm.cpu.icount()) > QUANTUM;
+            let exit = if split { vm.step(QUANTUM) } else { vm.run() };
+            if vm.jit.join_stats().1 != 0 {
+                if let Err(error) = vm.jit.publish_joins() {
+                    eprintln!("guest JIT background join failed: {error}");
+                    vm.jit.sample_dispatches(false);
+                }
+            }
+            if vm.jit.dispatch_samples().len() >= 512 {
+                self.update(vm);
+            }
+            if !split || !matches!(exit, VmExit::InstructionLimit) {
+                return exit;
+            }
+        }
+    }
+
     pub(super) fn entries(&self) -> usize {
         self.joined.len()
     }
@@ -111,12 +154,20 @@ impl HotLoops {
                 continue;
             }
             // The original entries remain installed until finalization succeeds.
-            if let Err(error) = vm.jit.join_entries(&vm.code.blocks, &ids) {
-                eprintln!("guest JIT loop join failed: {error}");
-                vm.jit.sample_dispatches(false);
-                return;
+            let submission = if self.workers != 0 {
+                vm.jit.queue_join(&vm.code.blocks, &ids, self.workers)
+            } else {
+                vm.jit.join_entries(&vm.code.blocks, &ids).map(|_| true)
+            };
+            match submission {
+                Ok(true) => self.joined.extend(cycle),
+                Ok(false) => break,
+                Err(error) => {
+                    eprintln!("guest JIT loop join failed: {error}");
+                    vm.jit.sample_dispatches(false);
+                    return;
+                }
             }
-            self.joined.extend(cycle);
         }
         if self.entries() >= MAX_ENTRIES {
             vm.jit.sample_dispatches(false);

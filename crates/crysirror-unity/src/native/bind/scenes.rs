@@ -27,6 +27,13 @@ use crate::native::{
 };
 use crysirror_dotnet::clr::{ObjectRef, Runtime, Value, heap::RootedObject};
 
+pub(crate) fn release_operation_handle(e: &Engine, ptr: isize) -> R<()> {
+    if ptr != 0 {
+        e.ops.lock().map_err(|_| host("operation lock"))?.0.remove(&ptr);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct Operation {
     pub done: bool,
@@ -164,7 +171,7 @@ impl Engine {
     }
 }
 
-fn operation_pointer_field(e: &Engine, vm: &Runtime) -> &'static str {
+pub(super) fn operation_pointer_field(e: &Engine, vm: &Runtime) -> &'static str {
     use crate::player::legacy3::{UNITY_32, UNITY_33, UNITY_34, UNITY_35, original_main_data_engine};
     let version = e.unity_version.as_str();
     if matches!(version, "3.0.0f5" | "3.1.0f4" | UNITY_32 | UNITY_33 | UNITY_34 | UNITY_35)
@@ -276,6 +283,7 @@ fn load_file_into(
     {
         let mut clock = e.clock.lock().map_err(|_| host("clock"))?;
         clock.level_load_time = clock.time;
+        clock.reset_smoothing = true;
     }
     let scripts = lifecycle::scripts_of(e, &gos)?;
     lifecycle::activate(e, vm, &scripts)?;
@@ -314,6 +322,7 @@ fn unload_scene(e: &Engine, vm: &mut Runtime, handle: i32, legacy_single: bool) 
     };
     e.world()?.scenes.retain(|s| s.handle != handle);
     super::auto::release_scene(e, handle)?;
+    super::runtime_services::content::retire_content_scene(e, vm, handle)?;
     notified
 }
 
@@ -371,10 +380,33 @@ fn request_unload(e: &Engine, vm: &mut Runtime, h: i32, immediately: bool) -> R<
     Ok(Some(Value::Object(obj)))
 }
 
+/// ContentLoadInterface supplies its own serialized file and scene name,
+/// but shares activation, lifecycle, teardown and notification ordering.
+pub(super) fn queue_content_scene(e: &Engine, name: &str, file: usize, additive: bool) -> R<i32> {
+    let source = SceneSource::Bundle { path: name.to_owned(), file };
+    let mut world = e.world()?;
+    let mut queue = e.scene_requests.lock().map_err(|_| host("scene requests"))?;
+    let handle = world.new_scene(name, name, -1);
+    queue.push_back(SceneRequest {
+        action: SceneAction::Load { source, additive, handle },
+        must_complete_next_frame: false, op: None,
+    });
+    Ok(handle)
+}
+
+pub(super) fn queue_content_unload(e: &Engine, handle: i32) -> R<bool> {
+    if !unload_ready(e, handle)? { return Ok(false); }
+    e.scene_requests.lock().map_err(|_| host("scene requests"))?.push_back(SceneRequest {
+        action: SceneAction::Unload(handle), must_complete_next_frame: false, op: None,
+    });
+    Ok(true)
+}
+
 /// Advance scene operations from the previous frame. Leave the unprocessed
 /// queue visible during callbacks: a queued unload already affects public
 /// Scene.isLoaded, although its hierarchy remains active until teardown.
 pub(crate) fn process_requests(e: &Engine, vm: &mut Runtime) -> R<()> {
+    super::runtime_services::content::integrate_content(e, vm)?;
     let (count, forced) = {
         let queue = e.scene_requests.lock().map_err(|_| host("scene requests"))?;
         (queue.len(), queue.iter().rposition(|r| r.must_complete_next_frame))
@@ -872,10 +904,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
         Ok(None)
     });
     on(vm, e, AO, &["InternalDestroy"], 1, true, |e, _, a| {
-        if let Value::NativeInt(p) = a[0]
-            && let Ok(mut t) = e.ops.lock()
-        {
-            t.0.remove(&p);
+        if let Value::NativeInt(p) = a[0] {
+            release_operation_handle(e, p)?;
         }
         Ok(None)
     });

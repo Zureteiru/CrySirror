@@ -113,16 +113,19 @@ impl MeshData {
     }
 
     pub fn recalculate_bounds(&mut self) {
+        self.bounds = self.geometry_bounds();
+    }
+
+    pub(crate) fn geometry_bounds(&self) -> (Vec3, Vec3) {
         if self.positions.is_empty() {
-            self.bounds = (Vec3::ZERO, Vec3::ZERO);
-            return;
+            return (Vec3::ZERO, Vec3::ZERO);
         }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for p in &self.positions {
             lo = lo.min(*p);
             hi = hi.max(*p);
         }
-        self.bounds = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+        ((lo + hi) * 0.5, (hi - lo) * 0.5)
     }
 }
 
@@ -155,8 +158,37 @@ pub(crate) struct LegacyMaterial55Transient {
     pub null_uv: Option<(Vec2, Vec2)>,
 }
 
+/// Render-node data retained by the pre-2022 hybrid renderer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BatchNode {
+    pub flags: u8,
+    pub metadata: Option<[Option<std::sync::Arc<[u8]>>; 3]>,
+}
+
+impl BatchNode {
+    // Shader::SRPBatcherInfoSetup, Linux 2020.3 (1681aab, 1681abd,
+    // 1681b6f) and 2021.3 (15ed3ef, 15ed401, 15ed4b8).
+    pub fn uniform(&self, name: &str, dst: &mut [u32]) -> bool {
+        let Some(slots) = &self.metadata else { return false };
+        let index = match name {
+            "UnityDOTSInstancing_BuiltinPropertyMetadata" => 0,
+            "UnityDOTSInstancing_MaterialPropertyMetadata" => 1,
+            "UnityDOTSInstancing_UserPropertyMetadata" => 2,
+            _ => return false,
+        };
+        dst.fill(0);
+        if let Some(bytes) = &slots[index] {
+            for (d, b) in dst.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *d = u32::from_le_bytes(*b);
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MaterialData {
+    pub batch_node: Option<std::sync::Arc<BatchNode>>,
     /// Constant buffers by name.
     pub constant_buffers: HashMap<String, BufferRange>,
     pub shader: Option<i32>,
@@ -331,6 +363,9 @@ pub(crate) struct Gfx {
     pub global_buffers: HashMap<String, isize>,
     pub material_constants: HashMap<(i32, String), BufferRange>,
     pub global_constants: HashMap<String, BufferRange>,
+    // Weak bindings. Asset unload and acceleration structure disposal
+    // each remove the references they own. None is the global scope.
+    pub acceleration_bindings: HashMap<(Option<(i32, i32)>, i32), isize>,
     pub temporary_render_texture_depth: i32,
     /// Display id and client origin relative to that display in the virtual player.
     pub main_window: (isize, [i32; 2]),
@@ -348,6 +383,9 @@ pub(crate) struct Gfx {
     pub keyword_names: super::bind::shader_keywords::Globals,
     /// Keywords enabled on ComputeShader objects.
     pub compute_keywords: HashMap<i32, Vec<String>>,
+    pub compute_textures: HashMap<(i32, i32, i32), crate::native::bind::compute::textures::Binding>,
+    pub compute_params: HashMap<i32, HashMap<String, crate::managed::Value>>,
+    pub compute_constants: HashMap<(i32, i32), BufferRange>,
     pub local_keywords_2019: HashMap<i32, std::sync::Arc<Vec<String>>>,
     pub keyword_registry_2019: super::bind::shader_variants::keywords2019::Registry,
     pub next_revision: u64,
@@ -445,6 +483,13 @@ impl Gfx {
     }
     /// Object.Destroy and AssetBundle.Unload(true) retire the same backing.
     pub(crate) fn forget_asset(&mut self, id: i32, class: i32) {
+        if matches!(class, 72 | super::classes::RAY_TRACING_SHADER) {
+            self.acceleration_bindings.retain(|(scope,_),_| !matches!(scope, Some((owner,_)) if *owner == id));
+            self.compute_params.remove(&id);
+            self.compute_textures.retain(|(shader,_,_),_| *shader != id);
+            self.compute_keywords.remove(&id);
+            self.compute_constants.retain(|(shader,_),_| *shader != id);
+        }
         if class == 21 {
             self.material_changes.remove(&id);
             self.material_buffers.retain(|(owner,_),_| *owner != id);
@@ -500,6 +545,7 @@ impl Gfx {
         self.textures.remove(&id);
         self.temporary_textures.remove(&id);
         self.global_textures.retain(|_, bound| *bound != id);
+        self.compute_textures.retain(|_, binding| !binding.references(id));
         if self.active_render_texture == Some(id) {
             self.set_active_render_texture(None);
         }

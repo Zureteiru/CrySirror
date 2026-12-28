@@ -6,6 +6,8 @@
 //! Tracks shader-variant keys and associated graphics-state blobs per asset on
 //! the CPU, persists/loads JSON through the client storage capability, and
 //! answers warmup/trace queries synchronously.
+mod variants;
+mod states;
 use super::{material, on};
 use crate::managed::Fields;
 use crate::native::{
@@ -379,6 +381,11 @@ fn install_for(vm: &mut Runtime, e: &Shared, owner: &str) {
         }
         Ok(None)
     });
+    // Leave the real managed overloads intact on verified player modules.
+    states::install(vm, e, owner);
+    if variants::install(vm, e, owner) {
+        return;
+    }
     on(vm, e, owner, &["AddVariant", "AddVariant_Injected"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let key = read_variant_key(e, vm, &a[1])?;

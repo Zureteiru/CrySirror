@@ -10,6 +10,8 @@
 //! Optimize* keep the data order, which is a valid result of those calls.
 use super::*;
 mod plugin;
+mod blend;
+mod managed_views;
 pub(crate) mod device;
 pub(crate) mod weights;
 mod staged;
@@ -826,6 +828,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     staged::install(vm, e);
     device::install(vm, e);
     weights::install(vm, e);
+    blend::install(vm, e);
+    managed_views::install(vm,e);
     const M: &str = "UnityEngine.Mesh";
     fn me(e: &Engine, a: &[Value]) -> R<i32> { e.world()?.id(&a[0]) }
     on(vm, e, M, &["FromInstanceID"], 1, true, |e, _, a| {

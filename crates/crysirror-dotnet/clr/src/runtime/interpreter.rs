@@ -225,6 +225,18 @@ impl Runtime {
             .ok_or_else(|| invalid("invalid local store"))? = value;
         Ok(())
     }
+    // A managed address can cross a void* parameter without conv.u. In
+    // that case the operand of ldobj/stobj determines the access width,
+    // including when the pointer starts at a field of a larger record.
+    // Retain the enclosing allocation and its bounds in the byte view.
+    fn object_address(&mut self, address: ManagedByRef, ty: &TypeHandle) -> Result<ManagedByRef> {
+        let source = self.address_element_type(&address)?;
+        if source == *ty || !self.is_value_type(ty)? || !self.is_value_type(&source)? {
+            return Ok(address);
+        }
+        self.address_view(address, &source, ty, 0, false)
+    }
+
     fn pop(&mut self, id: u64) -> Result<Value> {
         self.frame_mut(id)?
             .stack
@@ -1316,7 +1328,10 @@ impl Runtime {
                 let address = self.pop(id)?;
                 let v = match address {
                     Value::NativeInt(address) => self.native_typed_read(address as usize, &ty)?,
-                    _ => self.read_byref(&as_byref(address)?)?,
+                    _ => {
+                        let address = self.object_address(as_byref(address)?, &ty)?;
+                        self.read_byref(&address)?
+                    }
                 };
                 self.push(id, v)?;
             }
@@ -1514,7 +1529,10 @@ impl Runtime {
                 let address = self.pop(id)?;
                 match address {
                     Value::NativeInt(address) => self.native_typed_write(address as usize, &ty, &value)?,
-                    _ => self.write_byref(&as_byref(address)?, value)?,
+                    _ => {
+                        let address = self.object_address(as_byref(address)?, &ty)?;
+                        self.write_byref(&address, value)?;
+                    }
                 }
             }
             0x8c => {
@@ -1881,7 +1899,29 @@ impl Runtime {
         };
         self.write_byref(address, value)
     }
+    fn mono_string_field(&self, receiver: &Value, field: &FieldHandle) -> Result<Option<(ObjectRef, bool)>> {
+        if field.owner != TypeHandle::builtin(14) || self.corlib_il != Some(field.assembly) {
+            return Ok(None);
+        }
+        let def = self.assembly(field.assembly)?.field(field.token)?;
+        let first = match (def.name.as_str(), &def.ty) {
+            ("m_firstChar", TypeSig::Char) => true,
+            ("m_stringLength", TypeSig::I4) => false,
+            _ => return Ok(None),
+        };
+        let string = self.deref(receiver)?.as_object()?;
+        self.text_units(string)?;
+        Ok(Some((string, first)))
+    }
     pub(crate) fn read_instance_field_value(&mut self, receiver: &Value, field: &FieldHandle) -> Result<Value> {
+        if let Some((string, first)) = self.mono_string_field(receiver, field)? {
+            let units = self.text_units(string)?;
+            return Ok(Value::I32(if first {
+                i32::from(units.first().copied().unwrap_or(0))
+            } else {
+                units.len() as i32
+            }));
+        }
         if let Value::ByRef(address) = receiver
             && let Some(Value::Struct(s)) = self.byref_slot(address)?
             && let Some(value) = s.fields.get(field)
@@ -1956,6 +1996,12 @@ impl Runtime {
         Ok((*offset, layout.size, element))
     }
     pub(crate) fn field_address_value(&mut self, receiver: &Value, field: FieldHandle) -> Result<ManagedByRef> {
+        if let Some((string, first)) = self.mono_string_field(receiver, &field)? {
+            if !first {
+                return Err(invalid("string length has no writable address"));
+            }
+            return Ok(ManagedByRef::StringElement { string, index: 0 });
+        }
         if let Value::NativeInt(base) = *receiver {
             if base == 0 {
                 return Err(managed("System.NullReferenceException", "null native field receiver"));

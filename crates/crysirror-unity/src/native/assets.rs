@@ -324,6 +324,37 @@ impl Files {
         i
     }
 
+    /// ContentLoadInterface has a private ordered external table. A null
+    /// entry is GlobalTableDependency and follows the player resolver.
+    /// Neither a bare filename nor an archive alias becomes a global CAB.
+    pub(super) fn register_content(
+        &mut self, name: String, file: SerializedFile, externals: Vec<Option<usize>>,
+        streams: HashMap<String, Arc<dyn AssetReader>>,
+    ) -> usize {
+        let index = self.files.len();
+        self.files.push(LoadedFile { name, file: Arc::new(file), externals, bundle: None, streams });
+        index
+    }
+
+    /// Keep file indices stable for all other sources, but release the
+    /// readers, metadata and trees of a retired content file.
+    pub(super) fn release_content(&mut self, index: usize) {
+        let slot = &mut self.files[index];
+        slot.streams = HashMap::new();
+        slot.externals = Vec::new();
+        slot.name = String::new();
+        self.fallback_shader_names.remove(&index);
+        if let Some(file) = Arc::get_mut(&mut slot.file) {
+            file.source = Arc::new(crysirror_core::service::MemoryAssetReader(Arc::from([])));
+            file.objects = Vec::new();
+            file.types = Vec::new();
+            file.ref_types = Vec::new();
+            file.externals = Vec::new();
+            file.external_guids = Vec::new();
+            file.by_path = HashMap::new();
+        }
+    }
+
     /// Allocate a fresh source namespace only while earlier scene objects are
     /// still live. Immutable serialized data and stream readers remain shared.
     pub fn scene_instance(&mut self, file: usize, busy: &std::collections::HashSet<usize>) -> usize {

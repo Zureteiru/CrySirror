@@ -7,6 +7,8 @@ pub(crate) mod body;
 mod planes;
 pub(super) mod geometry;
 mod primitive_mono;
+mod holder;
+mod immediate;
 
 /// A local post-processing volume uses the closest enabled 3D collider
 /// on its owner, including trigger shapes. Distances are in world units.
@@ -203,6 +205,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     }
     bounds::install(vm, e);
     primitive_mono::install(vm, e);
+    holder::install(vm, e);
+    immediate::install(vm, e);
     body::install(vm, e);
     planes::install(vm, e);
     batch::install(vm,e);
