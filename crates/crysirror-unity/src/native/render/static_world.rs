@@ -1034,7 +1034,19 @@ impl Presentation {
         let mut lightmaps = atlas::List::default();
         let overrides = std::env::var_os("CRYSIRROR_UNITY_PROGRAMS");
         let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
-        let program_mode = overrides.as_ref().map_or(desktop && programs::forward_profile(&e.unity_version), |v| v != "0");
+        let hd_material_view = e.gfx()?.srp.hd_material_view;
+        if hd_material_view && chosen.is_some() {
+            self.warn_once(e, "HDRP requires general compute and submitted no scene draws; rendering mesh materials with the shared PBR path".into());
+        }
+        if report {
+            use std::fmt::Write;
+            let gfx = e.gfx()?;
+            let _ = writeln!(self.lighting_report,
+                "WorldInput camera={:?} candidates={} srp={} submitted_cameras={} hd_material_view={}",
+                chosen.as_ref().map(|(_,_,v)| v.camera), renderers.len(), gfx.srp.active,
+                gfx.srp.submitted.order.len(), hd_material_view);
+        }
+        let program_mode = !hd_material_view && overrides.as_ref().map_or(desktop && programs::forward_profile(&e.unity_version), |v| v != "0");
         // Billboards are selected by executable shader and stream layout.
         let particle_programs = overrides.as_ref().map_or(desktop, |v| v != "0");
         self.programs.begin_frame();
@@ -1120,7 +1132,7 @@ impl Presentation {
                 let clip = props::with_fields(e,view.camera,|f,_|camera::culling(f,&camera_view))?;
                 {
                     let gfx=e.gfx()?;
-                    if gfx.srp.active {
+                    if gfx.srp.active && !hd_material_view {
                         let ids=gfx.srp.submitted.order.get(&view.camera);
                         let rank=ids.into_iter().flatten().enumerate().map(|(n,&id)|(id,n)).collect::<std::collections::HashMap<_,_>>();
                         renderers.retain(|(id,_)|rank.contains_key(id));

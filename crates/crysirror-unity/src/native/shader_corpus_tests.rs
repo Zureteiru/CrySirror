@@ -337,3 +337,29 @@ fn installed_shader_name_index_matches_full_decoding() -> Result<()> {
     ensure!(total > 0, "no original shader objects with type trees");
     Ok(())
 }
+
+#[test]
+#[ignore = "set UNITY_DATA to a player with Hidden/SoftMask and UNITY_QA_STATE"]
+fn installed_soft_mask_program_and_pass_state() -> Result<()> {
+    let data = PathBuf::from(std::env::var_os("UNITY_DATA").context("UNITY_DATA")?);
+    let qa = PathBuf::from(std::env::var_os("UNITY_QA_STATE").context("UNITY_QA_STATE")?);
+    let mut vfs = crysirror_runtime::vfs::DiskVfs::new(data.parent().context("game root")?, &qa)?;
+    let client = ClientId(1);
+    vfs.register(client, "unity", "soft-mask")?;
+    let storage = vfs.storage(client)?;
+    let data_dir = data.file_name().and_then(|n| n.to_str()).context("data directory")?;
+    let registry = super::trees::build(&*storage, data_dir, &|| Ok(()), &mut Vec::new())?;
+    let mut files = Files::new(storage, data_dir, registry);
+    let file = files.player_file("resources.assets")?;
+    let path_id = files.fallback_shader(file, "Hidden/SoftMask").context("mask shader")?;
+    let fields = files.decode(Source { file, path_id })?;
+    assert!(super::shader_program::matches_pair(&fields, (420, 0x2e2427f5), (216, 0x7022587a)));
+    let shader = crate::shader::ShaderInfo::decode(&fields)?;
+    let state = &shader.sub_shaders[0].passes[0].state;
+    let blend = &state.blend[0];
+    assert_eq!((blend.src.value, blend.dst.value, blend.op.value), (5., 1., 0.));
+    assert_eq!((blend.src_alpha.value, blend.dst_alpha.value, blend.op_alpha.value), (5., 1., 0.));
+    assert_eq!(blend.mask.property.as_deref(), Some("_ColorMask"));
+    assert_eq!((state.cull.value, state.z_test.value, state.z_write.value), (0., 4., 0.));
+    Ok(())
+}

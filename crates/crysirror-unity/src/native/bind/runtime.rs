@@ -126,7 +126,7 @@ impl Default for Settings {
 }
 
 /// Unity's Random: xorshift128 seeded like Mersenne Twister's init.
-fn seed(s: u32) -> [u32; 4] {
+pub(super) fn seed(s: u32) -> [u32; 4] {
     let mut st = [s, 0, 0, 0];
     for i in 1..4 {
         st[i] = 1_812_433_253u32.wrapping_mul(st[i - 1] ^ (st[i - 1] >> 30)).wrapping_add(i as u32);
@@ -531,7 +531,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     }
     // The bounded DXBC path lacks sampling and other operations required by general compute.
     for name in ["SupportsComputeShaders", "get_supportsComputeShaders"] {
-        on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(false)));
+        on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(super::compute::GENERAL_COMPUTE)));
     }
     on(vm, e, SI, &["HasRenderTextureNative", "SupportsRenderTextureFormat", "SupportsTextureFormatNative", "SupportsTextureFormat"], 1, true, |_, _, _| Ok(boolean(true)));
     on(vm, e, SI, &["IsFormatSupported"], 2, true, |_, _, _| Ok(boolean(true)));

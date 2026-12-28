@@ -160,6 +160,9 @@ pub enum TexUse {
     /// Unity metallic (R) / smoothness (A) at `smoothness` ×1000, as glTF
     /// roughness (G) / metalness (B).
     MetallicGloss { smoothness_milli: u16 },
+    /// HDRP mask (metal/occlusion/detail/smoothness) to glTF ORM. Preserve
+    /// the exact per-material remap endpoints in the texture cache key.
+    HdMask { ranges: [[u32; 2]; 3] },
     /// Occlusion in G (Unity) as R.
     Occlusion,
     /// Linear diffuse light, stored as RGB without color-space conversion.
@@ -206,7 +209,15 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
     }
     let mut out = PbrMaterial { specular_factor: 0.5, ..Default::default() };
     let mut support = ShaderSupport::Mapped;
-    let base_slot = ["_BaseMap", "_MainTex", "_BaseColorMap", "_AlbedoMap"].into_iter().find(|n| m.texture(n).is_some());
+    // HDRP Lit keeps legacy _MainTex and _Cutoff for the GI baker.
+    let hd = lower.starts_with("hdrp/") || (m.float("_SurfaceType").is_some()
+        && (m.float("_AlphaCutoffEnable").is_some() || m.texture("_BaseColorMap").is_some()));
+    let slots = if hd {
+        ["_BaseColorMap", "_BaseMap", "_MainTex", "_AlbedoMap"]
+    } else {
+        ["_BaseMap", "_MainTex", "_BaseColorMap", "_AlbedoMap"]
+    };
+    let base_slot = slots.into_iter().find(|n| m.texture(n).is_some());
     let color = m.color("_BaseColor").or_else(|| m.color("_Color")).unwrap_or([1.; 4]);
     out.base_color_factor = linear_color(color);
     if let Some(slot) = base_slot {
@@ -221,28 +232,57 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
     let float = |n: &str| m.float(n);
     // Surface type / alpha clipping (URP: _Surface 1 transparent,
     // _AlphaClip 1 cutout; legacy: _Mode 1 cutout, 2/3 fade/transparent).
-    let transparent = float("_Surface") == Some(1.) || matches!(float("_Mode"), Some(m) if m >= 2.);
-    let clip = float("_AlphaClip") == Some(1.) || float("_Mode") == Some(1.) || m.keyword("_ALPHATEST_ON");
-    out.alpha_cutoff = float("_Cutoff").or_else(|| float("_AlphaCutoff")).unwrap_or(0.5).clamp(0., 1.);
+    let transparent = if hd {
+        float("_SurfaceType") == Some(1.) || m.keyword("_SURFACE_TYPE_TRANSPARENT")
+    } else {
+        float("_Surface") == Some(1.) || matches!(float("_Mode"), Some(m) if m >= 2.)
+    };
+    let clip = m.keyword("_ALPHATEST_ON") || if hd {
+        float("_AlphaCutoffEnable") == Some(1.)
+    } else {
+        float("_AlphaClip") == Some(1.) || float("_Mode") == Some(1.)
+    };
+    out.alpha_cutoff = if hd { float("_AlphaCutoff") } else {
+        float("_Cutoff").or_else(|| float("_AlphaCutoff"))
+    }.unwrap_or(0.5).clamp(0., 1.);
     out.alpha_mode = if transparent {
-        if float("_Blend") == Some(2.) { AlphaMode::Additive } else { AlphaMode::Blend }
+        let additive = if hd { float("_BlendMode") == Some(1.) } else { float("_Blend") == Some(2.) };
+        if additive { AlphaMode::Additive } else { AlphaMode::Blend }
     } else if clip {
         AlphaMode::Mask
     } else {
         AlphaMode::Opaque
     };
-    out.double_sided = float("_Cull").or_else(|| float("_CullMode")) == Some(0.) || float("_TwoSided").is_some_and(|t| t != 2.);
+    out.double_sided = (hd && float("_DoubleSidedEnable") == Some(1.)) || float("_Cull").or_else(|| float("_CullMode")) == Some(0.) || float("_TwoSided").is_some_and(|t| t != 2.);
     let smoothness = float("_Smoothness").or_else(|| float("_Glossiness")).unwrap_or(0.5).clamp(0., 1.);
     out.metallic_factor = float("_Metallic").unwrap_or(0.).clamp(0., 1.);
     out.roughness_factor = 1. - smoothness;
-    if let Some(t) = m.texture("_BumpMap").or_else(|| m.texture("_NormalMap")).or_else(|| m.texture("_Normal_map")).cloned() {
+    let normal = if hd { m.texture("_NormalMap") } else {
+        m.texture("_BumpMap").or_else(|| m.texture("_NormalMap")).or_else(|| m.texture("_Normal_map"))
+    };
+    if let Some(t) = normal.cloned() {
         if let Some(i) = image(&t, TexUse::Normal)? {
             out.normal_texture = Some(i);
             out.normal_encoding = NormalEncoding::Rgb;
-            out.normal_scale = float("_BumpScale").unwrap_or(1.).clamp(-4., 4.);
+            out.normal_scale = if hd { float("_NormalScale").unwrap_or(1.).clamp(0., 8.) }
+                else { float("_BumpScale").unwrap_or(1.).clamp(-4., 4.) };
         }
     }
-    if let Some(t) = m.texture("_MetallicGlossMap").cloned() {
+    if hd && let Some(mask) = m.texture("_MaskMap") {
+        let range = |lo, hi| [float(lo).unwrap_or(0.).to_bits(), float(hi).unwrap_or(1.).to_bits()];
+        let ranges = [
+            range("_AORemapMin", "_AORemapMax"),
+            range("_SmoothnessRemapMin", "_SmoothnessRemapMax"),
+            range("_MetallicRemapMin", "_MetallicRemapMax"),
+        ];
+        if let Some(i) = image(mask, TexUse::HdMask { ranges })? {
+            out.occlusion_texture = Some(i);
+            out.occlusion_strength = 1.;
+            out.metallic_roughness_texture = Some(i);
+            out.metallic_factor = 1.;
+            out.roughness_factor = 1.;
+        }
+    } else if let Some(t) = m.texture("_MetallicGlossMap").cloned() {
         let scale = float("_GlossMapScale").unwrap_or(smoothness).clamp(0., 1.);
         if let Some(i) = image(&t, TexUse::MetallicGloss { smoothness_milli: (scale * 1000.) as u16 })? {
             out.metallic_roughness_texture = Some(i);
@@ -250,13 +290,18 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
             out.roughness_factor = 1.;
         }
     }
-    if let Some(t) = m.texture("_OcclusionMap").cloned() {
+    if out.occlusion_texture.is_none() && let Some(t) = m.texture("_OcclusionMap").cloned() {
         if let Some(i) = image(&t, TexUse::Occlusion)? {
             out.occlusion_texture = Some(i);
             out.occlusion_strength = float("_OcclusionStrength").unwrap_or(1.).clamp(0., 1.);
         }
     }
-    if m.keyword("_EMISSION") {
+    if hd && let Some(c) = m.color("_EmissiveColor") {
+        out.emissive_factor = [c[0].max(0.), c[1].max(0.), c[2].max(0.)];
+        if out.emissive_factor != [0.; 3] && let Some(t) = m.texture("_EmissiveColorMap") {
+            out.emissive_texture = image(t, TexUse::Color)?;
+        }
+    } else if m.keyword("_EMISSION") {
         let e = m.color("_EmissionColor").unwrap_or([0.; 4]);
         out.emissive_factor = [e[0].max(0.), e[1].max(0.), e[2].max(0.)];
         if let Some(t) = m.texture("_EmissionMap").cloned() {
@@ -513,6 +558,22 @@ pub fn convert_texels(img: &mut ImageSurface, usage: TexUse) {
                 px[0] = 255;
                 px[1] = rough.clamp(0., 255.) as u8;
                 px[2] = metal;
+                px[3] = 255;
+            }
+        }
+        TexUse::HdMask { ranges } => {
+            let remap = ranges.map(|[a, b]| {
+                let lo = f32::from_bits(a);
+                (lo, f32::from_bits(b) - lo)
+            });
+            for px in img.rgba.chunks_exact_mut(4) {
+                let [metal, ao, _, smooth] = [px[0], px[1], px[2], px[3]];
+                for (i, value) in [ao, smooth, metal].into_iter().enumerate() {
+                    let (lo, scale) = remap[i];
+                    let v = lo + (value as f32 / 255.) * scale;
+                    let v = if i == 1 { 1. - v } else { v };
+                    px[i] = (255. * v.clamp(0., 1.)).round() as u8;
+                }
                 px[3] = 255;
             }
         }
@@ -1342,6 +1403,42 @@ mod tests {
         assert_eq!((fit["a"], fit["b"], fit["c"]), (512, 512, 64));
         let all = fit_textures(&sizes, 1024, usize::MAX);
         assert_eq!((all["a"], all["b"]), (1024, 512));
+    }
+
+    #[test]
+    fn hd_lit_uses_surface_properties_over_baking_aliases() {
+        let mut m = UnityMaterial { shader: "HDRP/Lit".into(), ..Default::default() };
+        for (name, path_id) in [("_MainTex", 1), ("_BaseColorMap", 2), ("_MaskMap", 3),
+            ("_NormalMap", 4), ("_EmissiveColorMap", 5)] {
+            m.textures.insert(name.into(), TexEnv {
+                texture: PPtr { file_id: 0, path_id }, offset: [0.; 2], scale: [1.; 2],
+            });
+        }
+        for (name, v) in [("_Cutoff", 0.), ("_AlphaCutoff", 0.75), ("_AlphaCutoffEnable", 1.),
+            ("_DoubleSidedEnable", 1.), ("_NormalScale", 2.), ("_AORemapMin", 0.2),
+            ("_MetallicRemapMax", 0.8), ("_SmoothnessRemapMax", 0.6)] {
+            m.floats.insert(name.into(), v);
+        }
+        m.colors.insert("_EmissiveColor".into(), [2., 1., 0., 1.]);
+        let mut texel = ImageSurface { width: 1, height: 1, rgba: vec![255, 0, 129, 255] };
+        let (pbr, support) = engine_material(&m, &mut |t, usage| {
+            if t.texture.path_id == 3 {
+                convert_texels(&mut texel, usage);
+            }
+            Ok(Some(t.texture.path_id as usize))
+        }).unwrap();
+        assert_eq!(support, ShaderSupport::Approximated);
+        assert_eq!(pbr.base_color_texture, Some(2));
+        assert_eq!((pbr.alpha_mode, pbr.alpha_cutoff), (AlphaMode::Mask, 0.75));
+        assert!(pbr.double_sided);
+        assert_eq!(texel.rgba, [51, 102, 204, 255]);
+        assert_eq!(pbr.occlusion_texture, Some(3));
+        assert_eq!(pbr.metallic_roughness_texture, Some(3));
+        assert_eq!((pbr.normal_texture, pbr.normal_scale), (Some(4), 2.));
+        assert_eq!(pbr.emissive_factor, [2., 1., 0.]);
+        assert_eq!(pbr.emissive_texture, Some(5));
+        m.floats.insert("_SurfaceType".into(), 1.);
+        assert_eq!(engine_material(&m, &mut |_,_| Ok(None)).unwrap().0.alpha_mode, AlphaMode::Blend);
     }
 
     #[test]

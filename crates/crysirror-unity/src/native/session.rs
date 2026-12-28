@@ -495,7 +495,11 @@ impl Session {
         let synced = self.static_world.sync(e, vm, host, client, frame.size, &frame.skyboxes);
         // Immediate mesh draws last one frame.
         e.gfx()?.draw_queue.clear();
-        if let Some(view) = synced? {
+        let synced = synced?;
+        if synced.is_none() && super::render::draw_report().is_some() {
+            report.push_str(&self.static_world.lighting_report);
+        }
+        if let Some(view) = synced {
             const WORLD_VIEW: u32 = 0x7100_0000;
             layers.put(WORLD_VIEW, serde_json::json!({"op":"put","layer":{"id":WORLD_VIEW,
                 "order":[-10000,3 * view.order + 1],"rect":view.rect,"paint":{"kind":"world_view"}}}))?;

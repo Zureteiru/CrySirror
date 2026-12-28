@@ -6,6 +6,7 @@ use super::*;
 const KERNEL: u64 = 0x7ffe_0000_0000;
 const NTDLL: u64 = 0x7ffc_0000_0000;
 const BCRYPT: u64 = 0x7ffd_0000_0000;
+const USER32: u64 = 0x7ffb_0000_0000;
 const INVALID: u64 = (-100i64) as u64;
 
 pub(super) fn module(m: &mut Machine, path: &str, load: bool) -> Option<u64> {
@@ -14,6 +15,7 @@ pub(super) fn module(m: &mut Machine, path: &str, load: bool) -> Option<u64> {
         .strip_prefix("c:\\windows\\system32\\")
         .unwrap_or(&lower);
     match name {
+        "user32" | "user32.dll" if !m.user32.is_empty() => Some(USER32),
         "ntdll" | "ntdll.dll" => Some(NTDLL),
         "kernel32" | "kernel32.dll" => Some(KERNEL),
         "gameassembly" | "gameassembly.dll" | "c:\\game\\gameassembly.dll" if m.image.0 != 0 => {
@@ -35,6 +37,7 @@ pub(super) fn close(m: &mut Machine, handle: u64) -> bool {
             m.bcrypt_refs -= 1;
             true
         }
+        USER32 if !m.user32.is_empty() => true,
         KERNEL | NTDLL => true, // process lifetime
         h => h != 0 && h == m.image.0,
     }
@@ -45,6 +48,7 @@ pub(super) fn resolve(m: &mut Machine, handle: u64, name: &str) -> Option<u64> {
         return m.exports.get(name).copied();
     }
     let known = match handle {
+        USER32 => return m.user32.get(name).copied(),
         NTDLL => matches!(name, "NtQueryDirectoryFile" | "NtCreateFile" | "RtlNtStatusToDosError"),
         KERNEL => matches!(
             name,

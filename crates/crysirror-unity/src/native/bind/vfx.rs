@@ -285,6 +285,33 @@ fn event(e: &Engine, p: isize) -> R<Attributes> {
 
 // Only accept an unambiguous single-record event layout. A graph may
 // contain unrelated CPU buffers. Never treat GPU particle data as events.
+// Multiple output slots can carry the same event payload. Their slot indices
+// differ, but an event can be built once when both schema and defaults agree.
+fn event_layout(buffers: &[Fields]) -> R<&Fields> {
+    let (first, rest) = buffers.split_first().ok_or_else(|| host("missing VFX event CPU layout"))?;
+    if rest.iter().any(|b| b.get("layout") != first.get("layout")
+        || b.get("initialData") != first.get("initialData")) {
+        return Err(host("ambiguous VFX event CPU layouts"));
+    }
+    Ok(first)
+}
+
+#[test]
+fn same_event_slots_require_identical_defaults_and_layouts() {
+    let first = Fields(vec![
+        ("layout".into(), Field::Array(vec![Field::Int(1)])),
+        ("initialData".into(), Field::Array(vec![Field::Int(0)])),
+    ]);
+    let mut other = first.clone();
+    assert!(event_layout(&[first.clone(), other.clone()]).is_ok());
+    props::set_field(&mut other, "initialData", Field::Array(vec![Field::Int(1)]));
+    assert!(event_layout(&[first.clone(), other]).is_err());
+    let mut other = first.clone();
+    props::set_field(&mut other, "layout", Field::Array(vec![]));
+    assert!(event_layout(&[first, other]).is_err());
+    assert!(event_layout(&[]).is_err());
+}
+
 fn from_asset(e: &Engine, asset: i32) -> R<Attributes> {
     let buffers = props::with_fields(e, asset, |f, _| {
         let infos = f
@@ -297,9 +324,10 @@ fn from_asset(e: &Engine, asset: i32) -> R<Attributes> {
                 .collect::<Vec<_>>(),
         )
     })??;
-    let [buffer] = buffers.as_slice() else {
-        return Err(host("expected one VFX event CPU layout with spawnCount"));
-    };
+    read_event(e, asset, event_layout(&buffers)?)
+}
+
+fn read_event(e: &Engine, asset: i32, buffer: &Fields) -> R<Attributes> {
     let words = buffer
         .fields("initialData")
         .and_then(|f| f.array("data"))
@@ -319,13 +347,21 @@ fn from_asset(e: &Engine, asset: i32) -> R<Attributes> {
         let offset = entry
             .fields("offset")
             .ok_or_else(|| host("VFX layout missing offset"))?;
-        if offset.int("bucket") != Some(0) || offset.int("structure") != Some(0) {
+        // Event attributes read record zero. "structure" is its stride in
+        // words, not an absolute offset; flat legacy records use zero.
+        if offset.int("bucket") != Some(0) {
             return Err(host("non-flat VFX CPU buffer layout"));
         }
+        let stride = offset.int("structure")
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| host("invalid VFX event stride"))?;
         let start = offset
             .int("element")
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| host("invalid event offset"))?;
+        if stride != 0 && (stride > words.len() || start.saturating_add(ty.words()) > stride) {
+            return Err(host("VFX event attribute exceeds record stride"));
+        }
         let mut data = [0u32; 16];
         for (i, word) in data[..ty.words()].iter_mut().enumerate() {
             let Some(Field::Int(bits)) = start.checked_add(i).and_then(|i| words.get(i)) else {

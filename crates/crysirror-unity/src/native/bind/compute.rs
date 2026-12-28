@@ -10,6 +10,9 @@ use crysirror_dotnet::clr::{Runtime, Value, value::{ManagedByRef, ObjectData}};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
+/// CPU kernels cover a subset of SM5, insufficient for general render pipelines.
+pub(super) const GENERAL_COMPUTE: bool = false;
+
 const CB: &str = "UnityEngine.ComputeBuffer";
 const GB: &str = "UnityEngine.GraphicsBuffer";
 const CS: &str = "UnityEngine.ComputeShader";

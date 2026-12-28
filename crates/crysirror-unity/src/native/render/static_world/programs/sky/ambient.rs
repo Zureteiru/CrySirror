@@ -151,6 +151,32 @@ fn srgb(e: &Engine, id: i32, linear: bool) -> Result<bool> {
     Ok(linear && props::get_num(e, id, "m_ColorSpace", 1.)? == 1.)
 }
 
+/// Project the unexposed HDRI once per source revision and rotation.
+/// The camera and sky exposures are applied separately by the caller.
+#[derive(Default)]
+pub(crate) struct CubeProbe {
+    last: Option<((i32, u64, u32, u32, bool), [f32; 27])>,
+}
+
+impl CubeProbe {
+    pub(crate) fn read(&mut self, e: &Engine, id: i32, rotation: f32) -> Result<[f32; 27]> {
+        let linear = e.settings()?.quality.color_space == 1;
+        let key = {
+            let g = e.gfx()?;
+            (id, g.textures.get(&id).map_or(0, |p| p.revision),
+             g.texture_updates.get(&id).copied().unwrap_or_default(), rotation.to_bits(), linear)
+        };
+        if let Some((old, coeff)) = self.last && old == key {
+            return Ok(coeff);
+        }
+        let pixels = cube_pixels(e, id, srgb(e, id, linear)?, SIDE)?;
+        let coeff = project(|face, x, y| pixels[(face * SIDE + y) * SIDE + x],
+                            rotation, Vec3::ONE)?;
+        self.last = Some((key, coeff));
+        Ok(coeff)
+    }
+}
+
 pub(crate) fn update(e: &Engine, vm: &mut Runtime) -> Result<[f32; 27]> {
     let (f, file) = auto::static_fields(e, "UnityEngine.RenderSettings")?;
     let linear = e.settings()?.quality.color_space == 1;

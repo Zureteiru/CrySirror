@@ -16,6 +16,7 @@ pub(super) struct Particle {
     pub(super) index: usize,
     pub(super) capacity: u32,
     pub(super) sources: Vec<usize>,
+    pub(super) gpu_count: bool,
     bounds: Option<(i64, i64)>,
     readback: bool,
     per_camera: bool,
@@ -56,9 +57,9 @@ pub(super) fn compile(systems: &[Field]) -> R<Vec<Particle>> {
         if sys.int("type") != Some(1) {
             continue;
         }
-        if sys.int("flags").unwrap_or_default() & 5 != 0 {
-            return Err(host("VFX live count requires GPU kill/event readback"));
-        }
+        // Kill and GPU-event systems still run CPU spawners and bounds updates.
+        // Their current population is only observable from a GPU counter.
+        let flags = sys.int("flags").unwrap_or_default();
         let capacity = sys
             .int("capacity")
             .and_then(|n| u32::try_from(n).ok())
@@ -71,7 +72,7 @@ pub(super) fn compile(systems: &[Field]) -> R<Vec<Particle>> {
                 .ok_or_else(|| host("unresolved VFX particle spawner input"))?;
             sources.push(*source);
         }
-        if sources.is_empty() {
+        if sources.is_empty() && flags & 4 == 0 {
             return Err(host("unsupported VFX particle source"));
         }
         let bounds =
@@ -80,6 +81,7 @@ pub(super) fn compile(systems: &[Field]) -> R<Vec<Particle>> {
             index,
             capacity,
             sources,
+            gpu_count: flags & 5 != 0,
             bounds,
             readback: sys.int("flags").unwrap_or_default() & 0x10 != 0,
             per_camera: records(sys,"tasks").any(|t|matches!(t.int("type"),Some(0x30000002 | 0x30000003))),
@@ -201,6 +203,13 @@ fn process(e: &Engine, vm: &mut Runtime, cam: i32) -> R<()> {
     Ok(())
 }
 
+fn live_count(instance: &Instance) -> R<u32> {
+    if instance.graph.as_ref().is_some_and(|g| g.particles.iter().any(|p| p.gpu_count)) {
+        return Err(host("VFX live count requires GPU kill/event readback"));
+    }
+    Ok(instance.counts.values().copied().fold(0u32, u32::wrapping_add))
+}
+
 pub(in crate::native::bind::vfx) fn install(vm: &mut Runtime, e: &Shared) {
     standalone::install(vm,e);
     on(
@@ -218,9 +227,7 @@ pub(in crate::native::bind::vfx) fn install(vm: &mut Runtime, e: &Shared) {
                 .instances
                 .get(&id)
                 .filter(|i| Some(i.asset) == asset)
-                .map_or(0, |i| {
-                    i.counts.values().copied().fold(0u32, u32::wrapping_add)
-                });
+                .map_or(Ok(0), live_count)?;
             Ok(Some(Value::I32(count as i32)))
         },
     );
@@ -383,6 +390,112 @@ mod tests {
     }
 
     #[test]
+    fn gpu_population_keeps_cpu_events_and_rejects_unavailable_readback() {
+        let system = |kind, flags, name: &str| {
+            Field::Struct(Fields(vec![
+                ("type".into(), Field::Int(kind)),
+                ("flags".into(), Field::Int(flags)),
+                ("capacity".into(), Field::Int(7)),
+                ("buffers".into(), Field::Array(vec![Field::Struct(Fields(vec![
+                    ("nameId".into(), Field::String(name.into())),
+                    ("index".into(), Field::Int(3)),
+                ]))])),
+            ]))
+        };
+        let particles = compile(&[
+            system(0, 0, "spawner_output"),
+            system(1, 1, "spawner_input"),
+            system(1, 4, "eventList"),
+            system(1, 0, "spawner_input"),
+        ]).unwrap();
+        assert!(compile(&[system(1, 1, "spawner_input")]).is_err());
+        let mut graph = Graph {
+            file: None,
+            initial: "Start".into(),
+            events: HashMap::from([
+                ("Start".into(), (vec![0], vec![])),
+                ("End".into(), (vec![], vec![0])),
+            ]),
+            particles,
+            systems: vec![vec![], vec![], vec![], vec![]],
+        };
+        let mut inst = Instance { started: true, ..Default::default() };
+        let mut vm = Runtime::with_game_config(Default::default());
+        let e = session::empty_engine("2021.3.1f1", [1280, 720]);
+        inst.queue.push_back(("Start".into(), Some(Attributes::default())));
+        step(&e, &mut vm, 0, &graph, &mut inst, 0.25).unwrap();
+        assert_eq!(inst.lanes[&0].state.total, 0.25);
+        assert_eq!(inst.counts, HashMap::from([(3, 0)]));
+        inst.queue.push_back(("End".into(), None));
+        step(&e, &mut vm, 0, &graph, &mut inst, 0.25).unwrap();
+        assert!(inst.lanes.is_empty());
+        inst.counts.insert(3, 6);
+        inst.graph = Some(graph);
+        assert!(live_count(&inst).unwrap_err().to_string().contains("GPU kill/event"));
+        graph = inst.graph.take().unwrap();
+        graph.particles.retain(|p| !p.gpu_count);
+        inst.graph = Some(graph);
+        assert_eq!(live_count(&inst).unwrap(), 6);
+    }
+
+    #[test]
+    #[ignore = "set UNITY_DATA, UNITY_QA_STATE and UNITY_BUNDLES with VisualEffectAsset graphs"]
+    fn installed_vfx_population_sources() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use crysirror_core::{path::{Mount, VfsPath}, state::ClientId};
+        use std::path::PathBuf;
+        let data = PathBuf::from(std::env::var("UNITY_DATA")?);
+        let qa = PathBuf::from(std::env::var("UNITY_QA_STATE")?);
+        let mut vfs = crysirror_runtime::vfs::DiskVfs::new(data.parent().context("game root")?, &qa)?;
+        let client = ClientId(1);
+        vfs.register(client, "unity", "vfx-graphs")?;
+        let storage = vfs.storage(client)?;
+        let dir = data.file_name().and_then(|n| n.to_str()).context("data dir")?;
+        let trees = crate::native::trees::build(&*storage, dir, &|| Ok(()), &mut Vec::new())?;
+        let mut files = Files::new(storage.clone(), dir, trees);
+        let mut checked = 0;
+        for name in std::env::var("UNITY_BUNDLES")?.split(',') {
+            let path = VfsPath::new(Mount::Asset, name)?;
+            let bundle = crate::bundle::Bundle::open(storage.open_asset(&path)?)?;
+            let id = files.open_bundle(&path, bundle)?;
+            for &file in &files.bundles[id].files {
+                for obj in &files.files[file].file.objects {
+                    if obj.class_id != 2058629509 {
+                        continue;
+                    }
+                    let fields = files.decode(Source { file, path_id: obj.path_id })?;
+                    let info = fields.fields("m_Infos").context("VFX infos")?;
+                    let buffers = records(info, "m_CPUBuffers")
+                        .filter(|b| records(b, "layout").any(|l| l.string("name") == Some("spawnCount")))
+                        .cloned().collect::<Vec<_>>();
+                    let engine = session::empty_engine("2020.3.33f1", [1280, 720]);
+                    let event = read_event(&engine, 1, event_layout(&buffers)?)?;
+                    assert!(event.values.contains_key(&engine.gfx()?.property_id("spawnCount")));
+                    let systems = fields.array("m_Systems").context("VFX systems")?;
+                    let particles = compile(systems)?;
+                    for p in &particles {
+                        assert!(p.sources.iter().all(|&s| matches!(
+                            &systems[s], Field::Struct(f) if f.int("type") == Some(0)
+                        )));
+                        assert!(p.gpu_count || !p.sources.is_empty());
+                    }
+                    let tasks: Vec<_> = records(&fields, "m_Systems")
+                        .filter(|s| s.int("type") == Some(0))
+                        .flat_map(|s| records(s, "tasks"))
+                        .filter_map(|t| t.int("type"))
+                        .collect();
+                    eprintln!("{name} {}: {} systems, {} GPU counters, spawner tasks {tasks:x?}",
+                        obj.path_id, particles.len(), particles.iter().filter(|p| p.gpu_count).count());
+                    checked += particles.len();
+                }
+            }
+            files.unload_bundle(id);
+        }
+        anyhow::ensure!(checked > 0, "no particle systems found");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Unity 2019.1 or 2019.2 Mono framework DLLs"]
     fn original_experimental_population() -> anyhow::Result<()> {
         population_check(true,false)
@@ -487,7 +600,9 @@ mod tests {
             ])
         };
         for flags in [1, 4, 5] {
-            assert!(compile(&[sp.clone(), particle(flags)]).is_err());
+            let particles = compile(&[sp.clone(), particle(flags)]).unwrap();
+            assert!(particles[0].gpu_count);
+            assert_eq!(particles[0].sources, [0]);
         }
         props::set_field(&mut f, "m_Systems", Field::Array(vec![sp, particle(0)]));
         let vector = |index, v| {

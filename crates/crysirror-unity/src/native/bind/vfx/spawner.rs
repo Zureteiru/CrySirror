@@ -17,6 +17,7 @@ pub(crate) fn destroy_state(e: &Engine, ptr: isize) -> R<()> {
 
 pub(super) mod population;
 mod batches;
+mod burst;
 const CUSTOM: i64 = 0x10000004;
 const CLASS: i32 = 2083052967;
 
@@ -89,6 +90,8 @@ pub(crate) struct Expressions {
     bindings: HashMap<i32, i64>,
 }
 struct Lane {
+    bursts: HashMap<usize, burst::Timer>,
+    random: [u32; 4],
     state: State,
     event: Attributes,
 }
@@ -327,6 +330,7 @@ fn expression_methods(vm: &mut Runtime, e: &Shared) {
 }
 
 enum Task {
+    Burst(burst::Burst),
     Rate(i64),
     Callback {
         processor: crate::PPtr,
@@ -411,6 +415,10 @@ fn graph(e: &Engine, asset: i32) -> R<Graph> {
                 tasks.push(Task::Rate(index));
                 continue;
             }
+            if matches!(task.int("type"), Some(0x10000001 | 0x10000002)) {
+                tasks.push(Task::Burst(burst::Burst::compile(task)?));
+                continue;
+            }
             if task.int("type") != Some(CUSTOM) {
                 return Err(host(format!(
                     "unsupported VFX spawner task {:?}",
@@ -444,6 +452,9 @@ fn graph(e: &Engine, asset: i32) -> R<Graph> {
         {
             return Err(host("invalid VFX event spawner index"));
         }
+    }
+    if particles.iter().any(|p| p.gpu_count) {
+        e.warn(format!("VFX asset {asset}: GPU particle population readback unavailable"));
     }
     Ok(Graph {
         file,
@@ -483,8 +494,14 @@ fn dispatch(
     lane: &mut Lane,
     method: &str,
 ) -> R<()> {
-    for task in &g.systems[system] {
+    for (index, task) in g.systems[system].iter().enumerate() {
         let (processor, inputs) = match task {
+            Task::Burst(burst) => {
+                if method == "OnUpdate" {
+                    burst.update(e, vm, id, lane, index)?;
+                }
+                continue;
+            }
             Task::Rate(index) => {
                 if method == "OnUpdate" && lane.state.phase == 2 {
                     let asset = lane
@@ -641,7 +658,14 @@ fn step(
                 Some(ev) => ev.clone(),
                 None => from_asset(e, instance.asset)?,
             };
+            let seed = if g.systems[sys].iter().any(|t| matches!(t, Task::Burst(_))) {
+                props::with_fields(e, id, |f, _| f.int("m_StartSeed").unwrap_or(0) as u32)?
+            } else {
+                0
+            };
             let mut lane = Lane {
+                bursts: HashMap::new(),
+                random: crate::native::bind::runtime::seed(seed),
                 event,
                 state: State {
                     phase: 2,
@@ -667,6 +691,10 @@ fn step(
     }
     for p in &g.particles {
         p.sample_padding(e, vm, id, instance)?;
+        if p.gpu_count {
+            // Never report accumulated CPU births as survivors of GPU kills.
+            continue;
+        }
         let n = instance.counts.entry(p.index).or_default();
         for source in &p.sources {
             if let Some(lane) = instance.lanes.get(source) {

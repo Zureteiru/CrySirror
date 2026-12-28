@@ -1767,7 +1767,8 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             // Match Transform::set_local_position. Invalid tween samples must
             // not poison the parent reference or notify descendants of a resize.
             if !v.is_finite() {
-                log::warn!("Unity RectTransform {tr}: rejected non-finite {} {v:?}", setter[1]);
+                log::warn!("Unity RectTransform {tr} ({}): rejected non-finite {} {v:?}",
+                    w.path(w.owner(tr)?), setter[1]);
                 return Ok(None);
             }
             // Anchored position alone moves the rect in its parent's space.

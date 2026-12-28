@@ -386,9 +386,13 @@ fn decode_mesh(f: &Fields, resolve: StreamResolver, major: u32, runtime_uv: Opti
     }
     m.weights = take4(read(12)?, 0.);
     m.joints = read(13)?.into_iter().map(|c| [0, 1, 2, 3].map(|i| c.get(i).copied().unwrap_or(0.) as u16)).collect();
-    // Unity stores only the weights of the used influences: the remainder
-    // belongs to the first bone when fewer than four weights are stored.
-    if channels.get(12).is_some_and(|c| c.3 > 0 && c.3 < 4) {
+    // One influence per vertex has an implicit unit weight. Its joint
+    // index still varies between vertices, even with several bind poses.
+    if m.weights.is_empty() && channels.get(13).is_some_and(|c| c.3 == 1)
+        && !array(f.get("m_BindPose")).is_empty() && array(f.get("m_Skin")).is_empty()
+    {
+        m.weights.resize(m.joints.len(), [1., 0., 0., 0.]);
+    } else if channels.get(12).is_some_and(|c| c.3 > 0 && c.3 < 4) {
         for w in &mut m.weights {
             let used: f32 = w.iter().sum();
             if used < 1. {
@@ -516,6 +520,33 @@ pub fn sprite_render(sprite: &Fields, atlas: &dyn Fn(crate::PPtr) -> Option<Fiel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_influence_preserves_each_vertex_joint() {
+        let mut channels = vec![Value::Struct(Fields::default()); 14];
+        channels[0] = Value::Struct(Fields(vec![("dimension".into(), Value::Int(3))]));
+        channels[13] = Value::Struct(Fields(vec![
+            ("offset".into(), Value::Int(12)),
+            ("format".into(), Value::Int(10)),
+            ("dimension".into(), Value::Int(1)),
+        ]));
+        let mut data = vec![0; 32];
+        data[12] = 1;
+        let fields = Fields(vec![
+            ("m_BindPose".into(), Value::Array(vec![Value::Struct(Fields::default()); 2])),
+            ("m_VertexData".into(), Value::Struct(Fields(vec![
+                ("m_VertexCount".into(), Value::Int(2)),
+                ("m_Channels".into(), Value::Array(channels)),
+                ("m_DataSize".into(), Value::Bytes(data)),
+            ]))),
+        ]);
+        let (m, _) = mesh_for_version(&fields, &|_| None, "2020.3.33f1").unwrap();
+        assert_eq!(m.joints, [[1, 0, 0, 0], [0; 4]]);
+        assert_eq!(m.weights, [[1., 0., 0., 0.]; 2]);
+        let mut rigid = fields;
+        rigid.0.remove(0);
+        assert!(mesh(&rigid, &|_| None).unwrap().weights.is_empty());
+    }
 
     #[test]
     fn texture_array_slices() {

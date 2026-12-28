@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Synchronous Camera.Render and command-buffer passes. Use shared clipping, depth and sampling
-//! for unlit meshes, built-in UI and the two recognized moon programs.
+//! for unlit meshes, built-in UI, soft masks and the two recognized moon programs.
 pub(super) mod composite;
 mod ui_default;
 use crate::native::{
@@ -24,6 +24,7 @@ use std::sync::Arc;
 pub(crate) enum Program {
     SunDirection,
     Phase,
+    SoftMask,
 }
 
 fn program(e: &Engine, m: &MaterialData) -> R<Option<Program>> {
@@ -34,6 +35,7 @@ fn program(e: &Engine, m: &MaterialData) -> R<Option<Program>> {
     let w = e.world()?;
     let obj = w.obj(s)?;
     let signature = match obj.name.as_str() {
+        "Hidden/SoftMask" => Some((Program::SoftMask, (420, 0x2e2427f5), (216, 0x7022587a))),
         "Enviro/MoonShader" => Some((Program::SunDirection, (648, 0x62d68927), (632, 0x0c2aa8d8))),
         "Enviro/MoonShaderPhased" => Some((Program::Phase, (1048, 0x9954364f), (1180, 0x3c24b1de))),
         _ => None,
@@ -96,6 +98,26 @@ fn sampling(e: &Engine, id: i32) -> R<([Wrap; 2], Filter, f32, bool)> {
     })?
 }
 
+// The decoded-image limit applies to each surface. Validate the base and
+// stop at 1x1 so additional levels form a bounded geometric series, even
+// when a 4096² base occupies the entire single-image budget.
+fn validate_mips(w: u32, h: u32, count: i64) -> R<()> {
+    crysirror_image::rgba_len(w, h).map_err(anyhow_err)?;
+    if !(1..=i64::from(32 - w.max(h).leading_zeros())).contains(&count) {
+        return Err(host("invalid offscreen mip count"));
+    }
+    Ok(())
+}
+
+#[test]
+fn full_4k_mip_chain_keeps_per_surface_limits() {
+    assert!(validate_mips(4096, 4096, 13).is_ok());
+    assert!(validate_mips(4096, 4096, 14).is_err());
+    assert!(validate_mips(4096, 4097, 1).is_err());
+    assert!(validate_mips(0, 4096, 1).is_err());
+    assert!(validate_mips(1, 8192, 14).is_ok());
+}
+
 fn texture(e: &Engine, id: Option<i32>) -> R<Texture> {
     let Some(id) = id else {
         return Ok(Texture {
@@ -126,16 +148,10 @@ fn texture(e: &Engine, id: Option<i32>) -> R<Texture> {
     let changed = e.gfx()?.mip_chains.contains_key(&id);
     let bottom_up = bottom_up && !changed;
     let levels = if count > 1 && !bottom_up {
-        let mut levels = Vec::new();
-        let mut used = 0usize;
-        for level in 0..i32::try_from(count).map_err(|_| host("offscreen mip count"))? {
-            let (w, h) = material::mips::size(e, id, level)?;
-            used = used
-                .checked_add(crysirror_image::rgba_len(w as u32, h as u32).map_err(anyhow_err)?)
-                .ok_or_else(|| host("offscreen mip chain size"))?;
-            if used > crysirror_image::MAX_DECODED_BYTES {
-                return Err(host("offscreen mip chain exceeds image budget"));
-            }
+        let (w, h) = material::texture_size(e, id)?;
+        validate_mips(w as u32, h as u32, count)?;
+        let mut levels = Vec::with_capacity(count as usize);
+        for level in 0..count as i32 {
             let p = material::mips::published(e, id, level)?;
             levels.push(ImageSurface {
                 width: p.width,
@@ -156,30 +172,12 @@ fn texture(e: &Engine, id: Option<i32>) -> R<Texture> {
         } else {
             let mut width = u32::try_from(f.int("m_Width").unwrap_or(0)).unwrap_or(0);
             let mut height = u32::try_from(f.int("m_Height").unwrap_or(0)).unwrap_or(0);
-            if width == 0
-                || height == 0
-                || count > i64::from(32 - width.max(height).leading_zeros())
-            {
-                return Err(host("invalid offscreen mip dimensions"));
-            }
-            let mut total = 0usize;
-            let mut sizes = Vec::new();
+            validate_mips(width, height, count)?;
+            let mut sizes = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                let len = block.level_bytes(width, height);
-                total = total
-                    .checked_add(
-                        (width as usize)
-                            .checked_mul(height as usize)
-                            .and_then(|v| v.checked_mul(4))
-                            .ok_or_else(|| host("offscreen mip size"))?,
-                    )
-                    .ok_or_else(|| host("offscreen mip size"))?;
-                sizes.push((width, height, len));
+                sizes.push((width, height, block.level_bytes(width, height)));
                 width = (width / 2).max(1);
                 height = (height / 2).max(1);
-            }
-            if total > crysirror_image::MAX_DECODED_BYTES as usize {
-                return Err(host("offscreen mip chain exceeds image budget"));
             }
             let bytes = if let Some(s) = f
                 .fields("m_StreamData")
@@ -343,9 +341,40 @@ pub(super) fn resample(
 
 enum Shading {
     Ui(ui_default::Ui),
+    SoftMask(SoftMask),
     Surface { tint: Vec4, cutoff: f32 },
     SunDirection { light: Vec3, tint: Vec3 },
     Phase(f32),
+}
+
+// Hidden/SoftMask: the vertex stage passes UV0 through unchanged. The
+// pixel stage reads _Softness and _Alpha at $Globals offsets 32 and 36.
+#[derive(Clone, Copy)]
+struct SoftMask {
+    softness: f32,
+    alpha: f32,
+    channels: u8,
+}
+
+impl SoftMask {
+    fn shade(self, texture_alpha: f32, pixel: &mut [u8], srgb: bool) {
+        use crysirror_image::color::{linear_to_srgb8, srgb8_to_linear};
+        let src = (texture_alpha / self.softness.max(0.0001)).clamp(0., 1.) * self.alpha;
+        // Blend SrcAlpha One, including the destination alpha channel.
+        for (i, channel) in pixel.iter_mut().enumerate() {
+            if self.channels & (8 >> i) == 0 {
+                continue;
+            }
+            let nonlinear = srgb && i < 3;
+            let dst = if nonlinear { srgb8_to_linear(*channel) } else { *channel as f32 / 255. };
+            let out = dst + src * src.clamp(0., 1.);
+            *channel = if nonlinear {
+                linear_to_srgb8(out)
+            } else {
+                (out.clamp(0., 1.) * 255.).round() as u8
+            };
+        }
+    }
 }
 
 fn phase_mask(uv: Vec2, phase: f32) -> f32 {
@@ -446,7 +475,7 @@ impl Draw {
             }
             let normal = mesh.normals.get(i).copied().unwrap_or_default();
             let (normal, light) = match self.shading {
-                Shading::Ui(_) | Shading::Surface { .. } => (Vec3::ZERO, Vec3::ZERO),
+                Shading::Ui(_) | Shading::SoftMask(_) | Shading::Surface { .. } => (Vec3::ZERO, Vec3::ZERO),
                 Shading::SunDirection { light, .. } => {
                     (self.model.transform_vector3(normal), light)
                 }
@@ -510,6 +539,10 @@ impl Draw {
                         ui.shade(a, texel, pixel, srgb, stencil.get_mut(i));
                         return;
                     }
+                    if let Shading::SoftMask(mask) = self.shading {
+                        mask.shade(texel[3], pixel, srgb);
+                        return;
+                    }
                     if let Shading::Surface { tint, cutoff } = self.shading {
                         let color = Vec4::from_array(texel) * tint;
                         if color.w < cutoff {
@@ -537,7 +570,7 @@ impl Draw {
                         pixel[3] as f32,
                     ) / 255.;
                     let blended = match self.shading {
-                        Shading::Ui(_) | Shading::Surface { .. } => unreachable!(),
+                        Shading::Ui(_) | Shading::SoftMask(_) | Shading::Surface { .. } => unreachable!(),
                         Shading::SunDirection { tint, .. } => {
                             let intensity =
                                 (2. * normal.normalize_or_zero().dot(light)).clamp(0., 1.);
@@ -875,6 +908,14 @@ fn prepare(
                 },
             }
         }
+        Some(Program::SoftMask) => {
+            let prop = |k: &str| float(k).or_else(|| g.global_floats.get(k).copied());
+            Shading::SoftMask(SoftMask {
+                softness: prop("_Softness").unwrap_or(0.),
+                alpha: prop("_Alpha").unwrap_or(0.),
+                channels: prop("_ColorMask").unwrap_or(0.) as u8,
+            })
+        }
         Some(Program::SunDirection) => Shading::SunDirection { light, tint },
         Some(Program::Phase) => Shading::Phase(
             m.floats
@@ -884,7 +925,8 @@ fn prepare(
                 .unwrap_or(0.),
         ),
     };
-    let name = if shader != "UI/Default" && m.textures.contains_key("_BaseMap") {
+    let soft_mask = program == Some(Program::SoftMask);
+    let name = if !soft_mask && shader != "UI/Default" && m.textures.contains_key("_BaseMap") {
         "_BaseMap"
     } else {
         "_MainTex"
@@ -902,11 +944,13 @@ fn prepare(
         e.warn("offscreen draw: cannot sample own color attachment");
         return Ok(None);
     }
+    // This mask vertex program uses UV0 directly, without _MainTex_ST.
+    let transform = tex.filter(|_| !soft_mask);
     Ok(Some(Draw {
         viewport: state.viewport,
         scissor: state.scissor,
         mesh: mesh.clone(),
-        cull: if matches!(shading, Shading::Ui(_)) {
+        cull: if matches!(shading, Shading::Ui(_) | Shading::SoftMask(_)) {
             Cull::None
         } else {
             cull
@@ -916,8 +960,8 @@ fn prepare(
         shading,
         brightness,
         texture: tid,
-        scale: tex.map_or(Vec2::ONE, |t| t.scale),
-        offset: tex.map_or(Vec2::ZERO, |t| t.offset),
+        scale: transform.map_or(Vec2::ONE, |t| t.scale),
+        offset: transform.map_or(Vec2::ZERO, |t| t.offset),
     }))
 }
 
@@ -1185,4 +1229,23 @@ fn centered_mip_matches_filtered_blit_for_every_channel_value() {
             }
         }
     }
+}
+
+#[test]
+fn soft_mask_blends_coverage_only_into_selected_channels() {
+    let mut pixel = [8, 10, 15, 34];
+    let mask = SoftMask { softness: 0.5, alpha: 0.5, channels: 0b1010 };
+    mask.shade(0.25, &mut pixel, false);
+    // src = .5 * .5, Blend SrcAlpha One adds .0625.
+    assert_eq!(pixel, [24, 10, 31, 34]);
+    mask.shade(1., &mut pixel, false);
+    assert_eq!(pixel, [88, 10, 95, 34]);
+    let mask = SoftMask { softness: 0., alpha: 1., channels: 0b0001 };
+    mask.shade(0., &mut pixel, true);
+    assert_eq!(pixel, [88, 10, 95, 34]);
+    mask.shade(0.00005, &mut pixel, true);
+    assert_eq!(pixel, [88, 10, 95, 98]);
+    let mut pixel = [0; 4];
+    SoftMask { channels: 15, ..mask }.shade(0.00005, &mut pixel, true);
+    assert_eq!(pixel, [137, 137, 137, 64]);
 }

@@ -490,6 +490,17 @@ impl Gfx {
             self.compute_keywords.remove(&id);
             self.compute_constants.retain(|(shader,_),_| *shader != id);
         }
+        if matches!(class, 21 | 185) {
+            // CanvasRenderer holds non-owning material references. Preserve
+            // indices and counts when a mask or transient UI material dies.
+            for canvas in self.renderers.values_mut() {
+                for slot in canvas.materials.iter_mut().chain(&mut canvas.pop_materials) {
+                    if *slot == Some(id) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
         if class == 21 {
             self.material_changes.remove(&id);
             self.material_buffers.retain(|(owner,_),_| *owner != id);
@@ -672,6 +683,22 @@ fn retiring_textures_unlinks_only_their_own_storage() {
         assert!(g.retired_uploads.contains(&format!("image{id}")));
     }
     assert_eq!(std::sync::Arc::strong_count(&live),1);
+}
+
+#[test]
+fn retired_material_clears_only_matching_canvas_slots() {
+    let mut gfx = Gfx::default();
+    gfx.renderers.insert(5, CanvasRendererState {
+        materials: vec![Some(100), Some(200), Some(100)],
+        pop_materials: vec![Some(200), Some(100)],
+        ..Default::default()
+    });
+    gfx.forget_asset(100, super::bind::material::CLASS_MATERIAL);
+    assert_eq!(gfx.renderers[&5].materials, [None, Some(200), None]);
+    assert_eq!(gfx.renderers[&5].pop_materials, [Some(200), None]);
+    gfx.forget_asset(200, 185);
+    assert_eq!(gfx.renderers[&5].materials, [None; 3]);
+    assert_eq!(gfx.renderers[&5].pop_materials, [None; 2]);
 }
 
 #[test]

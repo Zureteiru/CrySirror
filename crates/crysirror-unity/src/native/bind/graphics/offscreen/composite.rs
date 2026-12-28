@@ -82,8 +82,12 @@ impl Dest {
 #[derive(Clone, Copy)]
 enum Op {
     Add,
+    And,
     Div,
     Dot2,
+    Dot3,
+    GreaterEqual,
+    Min,
     Less,
     Mad,
     Max,
@@ -121,10 +125,14 @@ fn compile(pixel: &Shader, ps: &SubProgram, constants: &[Vec4]) -> Option<Vec<St
         let (op, n) = match i.opcode {
             88..=90 | 98 | 101 | 104 | 106 => continue,
             0 => (Op::Add, 2),
+            1 => (Op::And, 2),
             14 => (Op::Div, 2),
             15 => (Op::Dot2, 2),
+            16 => (Op::Dot3, 2),
+            29 => (Op::GreaterEqual, 2),
             49 => (Op::Less, 2),
             50 => (Op::Mad, 3),
+            51 => (Op::Min, 2),
             52 => (Op::Max, 2),
             54 => (Op::Mov, 1),
             55 => (Op::Select, 3),
@@ -204,6 +212,19 @@ fn quad(steps: &[Step], images: &[Input<'_>], uv: Vec2, delta: Vec2) -> [Vec4; 4
             let x = a.read(r);
             let v = match op {
                 Op::Add => x + b.read(r),
+                Op::And => {
+                    let y = b.read(r);
+                    Vec4::from_array(std::array::from_fn(|k| {
+                        f32::from_bits(x[k].to_bits() & y[k].to_bits())
+                    }))
+                }
+                Op::Dot3 => Vec4::splat(x.truncate().dot(b.read(r).truncate())),
+                Op::GreaterEqual => Vec4::select(
+                    x.cmpge(b.read(r)),
+                    Vec4::splat(f32::from_bits(u32::MAX)),
+                    Vec4::ZERO,
+                ),
+                Op::Min => x.min(b.read(r)),
                 Op::Div => x / b.read(r),
                 Op::Dot2 => {
                     Vec4::splat(x.truncate().truncate().dot(b.read(r).truncate().truncate()))
@@ -301,32 +322,43 @@ fn uniforms(
 // unmodified TEXCOORD0 is compatible with the screen-space raster below.
 fn passthrough(v: &Shader) -> bool {
     let ins = &v.program.instructions;
-    if !ins.iter().map(|i| i.opcode).eq([
-        89, 89, 95, 95, 103, 101, 104, 56, 50, 50, 0, 56, 50, 50, 50, 54, 62,
-    ]) {
+    // Additional COLOR declarations can shift the TEXCOORD input. Match
+    // the signature, and allow only extra MOVs that leave o1.xy untouched.
+    let Some(start) = ins.iter().position(|i| i.opcode == 104) else { return false };
+    if !ins[..start].iter().all(|i| matches!(i.opcode, 89 | 95 | 101 | 103))
+        || !ins[start..].iter().take(9).map(|i| i.opcode)
+            .eq([104, 56, 50, 50, 0, 56, 50, 50, 50])
+        || ins.last().is_none_or(|i| i.opcode != 62)
+        || ins.len() < start + 11
+    {
         return false;
     }
-    let [dst, src] = ins[15].operands.as_slice() else {
+    let uv = &ins[start + 9];
+    if uv.opcode != 54 || uv.saturate || !ins[start+10..ins.len()-1].iter().all(|i| {
+        i.opcode == 54 && i.operands.first().is_some_and(|o| {
+            o.ty == RegType::Output && (o.reg() > 1 || (o.reg() == 1 && o.mask() & 3 == 0))
+        })
+    }) {
         return false;
-    };
+    }
+    let [dst, src] = uv.operands.as_slice() else { return false };
     v.inputs
         .iter()
-        .any(|i| i.register == 1 && i.semantic == "TEXCOORD" && i.index == 0)
+        .any(|i| i.register == src.reg() && i.semantic == "TEXCOORD" && i.index == 0)
         && dst.ty == RegType::Output
         && dst.reg() == 1
         && dst.mask() == 3
         && src.ty == RegType::Input
-        && src.reg() == 1
         && src.swizzle()[..2] == [0, 1]
         && !src.abs
         && !src.neg
 }
 
 fn prepare_pass(
-    e: &Engine,
-    sid: i32,
     info: &ShaderInfo,
     m: &MaterialData,
+    linear: bool,
+    load: impl FnOnce() -> Option<shader::ProgramBlob>,
 ) -> Option<(SubProgram, Vec<Step>, bool)> {
     let [pass] = info.sub_shaders.first()?.passes.as_slice() else {
         return None;
@@ -350,9 +382,7 @@ fn prepare_pass(
     {
         return None;
     }
-    let blob = props::with_fields(e, sid, |f, _| shader::d3d11_blob(f))
-        .ok()?
-        .ok()?;
+    let blob = load()?;
     let keys = m.keywords.iter().cloned().collect();
     let vs = shader::select(&pass.vertex, &keys)?.resolved(&blob).ok()?;
     let vertex = Shader::parse(shader::program(&blob, vs.blob_index).ok()?).ok()?;
@@ -370,14 +400,21 @@ fn prepare_pass(
         return None;
     }
     let pixel = Shader::parse(shader::program(&blob, ps.blob_index).ok()?).ok()?;
-    if !pixel
-        .inputs
-        .iter()
-        .any(|i| i.semantic == "TEXCOORD" && i.index == 0 && i.register == 1 && i.used == 3)
+    // The inter-stage semantic index can differ from the quad's input UV0.
+    // Match the actual VS output carrying that UV to the sole live PS input.
+    let mut live = pixel.inputs.iter().filter(|i| i.used != 0);
+    let uv = live.next()?;
+    if live.next().is_some()
+        || uv.register != 1
+        || uv.semantic != "TEXCOORD"
+        || uv.used != 3
+        || !vertex.outputs.iter().any(|o| {
+            o.register == 1 && o.semantic == uv.semantic && o.index == uv.index && o.mask & 3 == 3
+        })
     {
         return None;
     }
-    let constants = uniforms(info, &ps, m, e.settings().ok()?.quality.color_space == 1)?;
+    let constants = uniforms(info, &ps, m, linear)?;
     let ops = compile(&pixel, &ps, &constants)?;
     Some((ps, ops, blend))
 }
@@ -433,6 +470,44 @@ fn paint(
     })
 }
 
+// Quad rasterization has exact UV gradients for power-of-two targets.
+// A transformed lookup or two-level interpolation still needs the chain.
+fn fixed_level(src: [u32; 2], dst: [u32; 2], count: i32, bias: f32, filter: Filter) -> Option<i32> {
+    if count <= 1 || !bias.is_finite() || !dst.iter().all(|n| n.is_power_of_two()) {
+        return None;
+    }
+    let dx = src[0] as f32 / dst[0] as f32;
+    let dy = src[1] as f32 / dst[1] as f32;
+    let lod = (0.5 * (dx * dx).max(dy * dy).log2() + bias).clamp(0., (count - 1) as f32);
+    (filter != Filter::Trilinear || lod.fract() == 0.).then_some(lod.round() as i32)
+}
+
+fn blit_texture(e: &Engine, id: i32, dst: [u32; 2], steps: &[Step], slot: usize) -> R<Texture> {
+    let direct = steps.iter().all(|s| {
+        !matches!(s.op, Op::Sample(i) if i == slot)
+            || matches!(s.args[0], Arg::Reg(UV, [0, 1, _, _], false))
+    });
+    let count = material::mips::count(e, id)?;
+    if direct && count > 1 {
+        let (sw, sh) = material::texture_size(e, id)?;
+        validate_mips(sw as u32, sh as u32, count.into())?;
+        let (wrap, filter, bias, srgb) = sampling(e, id)?;
+        if let Some(level) = fixed_level([sw as u32, sh as u32], dst, count, bias, filter) {
+            let p = material::mips::published(e, id, level)?;
+            return Ok(Texture {
+                levels: Arc::new(vec![ImageSurface {
+                    width: p.width,
+                    height: p.height,
+                    rgba: p.rgba.to_vec(),
+                }]),
+                wrap, filter, bias: 0., srgb, bottom_up: false,
+                border: e.gfx()?.texture_borders.get(&id).copied(),
+            });
+        }
+    }
+    texture(e, Some(id))
+}
+
 pub(in crate::native::bind::graphics) fn try_blit(
     e: &Engine,
     vm: &mut Runtime,
@@ -451,7 +526,10 @@ pub(in crate::native::bind::graphics) fn try_blit(
     let Ok(info) = material::shader_info(e, sid) else {
         return Ok(false);
     };
-    let Some((ps, steps, blend)) = prepare_pass(e, sid, &info, &m) else {
+    let linear = e.settings()?.quality.color_space == 1;
+    let Some((ps, steps, blend)) = prepare_pass(&info, &m, linear, || {
+        props::with_fields(e, sid, |f, _| shader::d3d11_blob(f)).ok()?.ok()
+    }) else {
         return Ok(false);
     };
     rendertexture::ensure_pixels(e, dst)?;
@@ -466,11 +544,11 @@ pub(in crate::native::bind::graphics) fn try_blit(
         return Ok(false);
     }
     let mut textures = Vec::new();
-    for t in &ps.textures {
+    for (slot, t) in ps.textures.iter().enumerate() {
         let source = src
             .filter(|_| t.name == "_MainTex")
             .or_else(|| m.textures.get(&t.name)?.texture);
-        textures.push(source.map(|id| texture(e, Some(id))).transpose()?);
+        textures.push(source.map(|id| blit_texture(e, id, [w, h], &steps, slot)).transpose()?);
     }
     let mut inputs = vec![];
     for (binding, t) in ps.textures.iter().zip(&textures) {
@@ -528,6 +606,75 @@ pub(in crate::native::bind::graphics) fn try_blit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blit_fixed_level_respects_bias_and_trilinear_pairs() {
+        let lod = |w, bias, filter| fixed_level([4096, 2048], [w, 1024], 13, bias, filter);
+        assert_eq!(lod(1024, 0., Filter::Trilinear), Some(2));
+        assert_eq!(lod(1024, -0.25, Filter::Trilinear), None);
+        assert_eq!(lod(1024, -0.25, Filter::Bilinear), Some(2));
+        assert_eq!(lod(1024, -5., Filter::Point), Some(0));
+        assert_eq!(lod(1023, 0., Filter::Point), None);
+    }
+
+    #[test]
+    fn blit_predicate_masks_and_three_channel_dot() {
+        let val = Arg::Literal;
+        let reg = Arg::Reg(0, [0, 1, 2, 3], false);
+        let step = |op, dst, a, b| Step {
+            op, dst, args: [a, b, val(Vec4::ZERO)], sat: false,
+        };
+        let steps = [
+            step(Op::GreaterEqual, Dest(0, 15), val(Vec4::new(2., 1., 0., f32::NAN)), val(Vec4::ONE)),
+            step(Op::And, Dest(0, 15), reg, val(Vec4::new(0.25, 0.75, 1., 1.))),
+            step(Op::Min, Dest(OUT, 15), reg, val(Vec4::splat(0.5))),
+            step(Op::Dot3, Dest(OUT, 8), reg, val(Vec4::new(1., 0.5, 1., 1.))),
+        ];
+        for p in quad(&steps, &[], Vec2::ZERO, Vec2::ONE) {
+            assert_eq!(p, Vec4::new(0.25, 0.5, 0., 0.625));
+        }
+    }
+
+    #[test]
+    #[ignore = "set UNITY_DATA, UNITY_QA_STATE, UNITY_BLIT_SHADERS"]
+    fn installed_material_blit_programs() -> anyhow::Result<()> {
+        use crate::native::assets::{Files, Source};
+        use anyhow::Context;
+        use crysirror_core::state::ClientId;
+        let data = std::path::PathBuf::from(std::env::var("UNITY_DATA")?);
+        let qa = std::path::PathBuf::from(std::env::var("UNITY_QA_STATE")?);
+        let mut vfs = crysirror_runtime::vfs::DiskVfs::new(data.parent().context("game root")?, &qa)?;
+        let client = ClientId(1);
+        vfs.register(client, "unity", "material-blit")?;
+        let storage = vfs.storage(client)?;
+        let dir = data.file_name().and_then(|n| n.to_str()).context("data dir")?;
+        let trees = crate::native::trees::build(&*storage, dir, &|| Ok(()), &mut Vec::new())?;
+        let mut files = Files::new(storage.clone(), dir, trees);
+        let mut sources = vec![files.player_file("globalgamemanagers.assets")?];
+        if let Ok(bundles) = std::env::var("UNITY_BUNDLES") {
+            for path in bundles.split(',') {
+                use crysirror_core::path::{Mount, VfsPath};
+                let path = VfsPath::new(Mount::Asset, path)?;
+                let bundle = crate::bundle::Bundle::open(storage.open_asset(&path)?)?;
+                let index = files.open_bundle(&path, bundle)?;
+                sources.extend_from_slice(&files.bundles[index].files);
+            }
+        }
+        for name in std::env::var("UNITY_BLIT_SHADERS")?.split(',') {
+            let source = sources.iter().find_map(|&file| {
+                files.fallback_shader(file, name).map(|path_id| Source { file, path_id })
+            }).with_context(|| format!("shader not found: {name}"))?;
+            let fields = files.decode(source)?;
+            let info = ShaderInfo::decode(&fields)?;
+            let (ps, steps, _) = prepare_pass(&info, &MaterialData::default(), true,
+                || shader::d3d11_blob(&fields).ok()).with_context(|| format!("unsupported {name}"))?;
+            let images: Vec<_> = ps.textures.iter().map(|_| Input::Solid(Vec4::splat(0.5))).collect();
+            for pixel in quad(&steps, &images, Vec2::splat(0.5), Vec2::splat(0.01)) {
+                assert!(pixel.is_finite(), "{name}: {pixel:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn mask_blit_tints_rgb_preserves_alpha_and_odd_edges() {

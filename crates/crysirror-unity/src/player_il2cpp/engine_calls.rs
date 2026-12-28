@@ -827,6 +827,7 @@ impl GuestBridge {
         vm: &mut Runtime,
         image: &[u8],
     ) -> Res<(Rc<Self>, Coverage)> {
+        crate::native::bind::win32::guest::install(&mut machine, &engine);
         let Some(object) = guest.class(&mut machine, "UnityEngine", "Object")? else {
             return Err(Stop::Error("the player has no UnityEngine.Object".into()));
         };

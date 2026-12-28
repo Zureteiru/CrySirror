@@ -2298,3 +2298,60 @@ fn verify_sprite_skin(bridge: &GuestBridge, vm: &mut Runtime, go: i32, table: u6
     assert!(super::guest_object_id(e, header).is_err());
     bridge.retire_world_objects().unwrap();
 }
+
+#[test]
+fn guest_user32_virtual_view_roundtrips_points_rects_and_buttons() {
+    for jit in [false, true] {
+        let mut m = Machine::new(Box::new(NoFiles), jit).unwrap();
+        m.start().unwrap();
+        let load = m.stub("LoadLibraryW");
+        let proc = m.stub("GetProcAddress");
+        let dll = m.new_wstr("USER32.dll").unwrap();
+        assert_eq!(m.call(load, &[dll]).unwrap(), 0);
+        let e = empty_engine("2021.3.1f1", [1280, 720]);
+        crate::native::bind::win32::guest::install(&mut m, &e);
+        let handle = m.call(load, &[dll]).unwrap();
+        assert_ne!(handle, 0);
+        let resolve = |m: &mut Machine, name: &str| {
+            let symbol = m.new_cstr(name).unwrap();
+            m.call(proc, &[handle, symbol]).unwrap()
+        };
+        assert_eq!(resolve(&mut m, "GetTickCount64"), 0);
+        assert_eq!(resolve(&mut m, "SendInput"), 0);
+        let foreground = resolve(&mut m, "GetForegroundWindow");
+        let window = m.call(foreground, &[]).unwrap();
+        assert_ne!(window, 0);
+        let find = resolve(&mut m, "FindWindowW");
+        let class = m.new_wstr("UnityWndClass").unwrap();
+        assert_eq!(m.call(find, &[class, 0]).unwrap(), window);
+        let rect = resolve(&mut m, "GetWindowRect");
+        let buffer = m.alloc(20).unwrap();
+        m.write(buffer, &[0xa5; 20]).unwrap();
+        assert_eq!(m.call(rect, &[0, buffer]).unwrap(), 0);
+        assert_eq!(m.read(buffer, 20).unwrap(), [0xa5; 20]);
+        assert_eq!(m.call(rect, &[window, buffer]).unwrap(), 1);
+        assert_eq!(m.r64(buffer).unwrap(), 0);
+        assert_eq!(m.r32(buffer + 8).unwrap(), 1280);
+        assert_eq!(m.r32(buffer + 12).unwrap(), 720);
+        assert_eq!(m.r32(buffer + 16).unwrap(), 0xa5a5a5a5);
+        let set = resolve(&mut m, "SetCursorPos");
+        let get = resolve(&mut m, "GetCursorPos");
+        assert_eq!(m.call(set, &[(-13i32) as u64, 101]).unwrap(), 1);
+        assert_eq!(e.input().unwrap().mouse, glam::Vec2::new(-13., 619.));
+        assert_eq!(m.call(get, &[0]).unwrap(), 0);
+        assert_eq!(m.call(get, &[buffer]).unwrap(), 1);
+        for name in ["ClientToScreen", "ScreenToClient"] {
+            let convert = resolve(&mut m, name);
+            assert_eq!(m.call(convert, &[window, buffer]).unwrap(), 1);
+            assert_eq!(m.r32(buffer).unwrap() as i32, -13);
+            assert_eq!(m.r32(buffer + 4).unwrap(), 101);
+        }
+        assert_eq!(m.r32(buffer + 8).unwrap(), 1280);
+        let event = resolve(&mut m, "mouse_event");
+        m.call(event, &[0x02, 0, 0, 0, 0]).unwrap();
+        assert!(e.input().unwrap().pressed[0]);
+        m.call(event, &[0x04, 0, 0, 0, 0]).unwrap();
+        assert!(e.input().unwrap().released[0]);
+        assert!(!e.input().unwrap().buttons[0]);
+    }
+}

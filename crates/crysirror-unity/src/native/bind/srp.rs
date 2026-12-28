@@ -35,6 +35,10 @@ const MAN_2019: &str = "UnityEngine.Rendering.RenderPipelineManager";
 pub(crate) struct Pipeline {
     epoch: isize,
     pub(crate) active: bool,
+    /// The managed loop still owns camera callbacks. Only screen geometry
+    /// may use the shared material renderer when HDRP cannot initialize.
+    pub(crate) hd_material_view: bool,
+    pub(crate) hd_perfect_lens: bool,
     running: bool,
     serial: isize,
     shadow: Option<(isize, usize, Mat4, Vec4)>,
@@ -205,6 +209,7 @@ pub(crate) fn run(e: &Engine, vm: &mut Runtime) -> R<()> {
         let mut g = e.gfx()?;
         if g.srp.active {
             g.srp.active = false;
+            g.srp.hd_material_view = false;
             g.srp.submitted = Default::default();
             g.srp.culls.clear();
             if legacy56 {
@@ -222,7 +227,43 @@ pub(crate) fn run(e: &Engine, vm: &mut Runtime) -> R<()> {
     if legacy56 {
         return legacy2017::run_automatic(e,vm,pipe);
     }
-    invoke_pipeline(e, vm, pipe, camera::cameras(e)?, modern)
+    let ty = vm.runtime_type(&pipe)?;
+    let name = vm.type_name(&ty)?;
+    let perfect_lens = name == HD_ASSET && vm.get_field(pipe.as_object()?, "m_LensAttenuation")
+        .and_then(|v| v.as_i32()).is_ok_and(|mode| mode == 1);
+    let serial = e.gfx()?.srp.serial;
+    invoke_pipeline(e, vm, pipe, camera::cameras(e)?, modern)?;
+    let mut g = e.gfx()?;
+    let p = &mut g.srp;
+    p.hd_perfect_lens = perfect_lens;
+    p.hd_material_view = needs_hd_material_view(&name, compute::GENERAL_COMPUTE, serial, p);
+    Ok(())
+}
+
+const HD_ASSET: &str = "UnityEngine.Rendering.HighDefinition.HDRenderPipelineAsset";
+
+fn needs_hd_material_view(name: &str, compute: bool, before: isize, p: &Pipeline) -> bool {
+    // An intentionally empty custom pipeline, or a cull returning no objects,
+    // must stay empty. Never mix the material path with actual SRP draws.
+    !compute && name == HD_ASSET && p.active && p.serial == before
+        && p.submitted.order.is_empty() && p.submitted.sky.is_empty()
+        && p.submitted.post.is_empty() && p.submitted.modes.is_empty()
+        && p.submitted.lights.is_empty()
+}
+
+#[test]
+fn unsupported_hd_only_admits_geometry_without_pipeline_work() {
+    let mut p = Pipeline { active: true, ..Default::default() };
+    assert!(needs_hd_material_view(HD_ASSET, false, 0, &p));
+    assert!(!needs_hd_material_view("CustomPipeline", false, 0, &p));
+    assert!(!needs_hd_material_view(HD_ASSET, true, 0, &p));
+    p.serial = 1;
+    assert!(!needs_hd_material_view(HD_ASSET, false, 0, &p));
+    p.submitted.sky.insert(2);
+    assert!(!needs_hd_material_view(HD_ASSET, false, 1, &p));
+    p.submitted.sky.clear();
+    p.submitted.order.insert(2, vec![9]);
+    assert!(!needs_hd_material_view(HD_ASSET, false, 1, &p));
 }
 
 #[cfg(test)]

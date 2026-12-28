@@ -190,6 +190,7 @@ pub struct Machine {
     pub pdata: (u64, u64),
     tls_dir: Option<(u64, u64, u64, u64)>,
     pub files: Box<dyn Files>,
+    pub(crate) user32: HashMap<String, u64>,
     provided: HashMap<String, Import>,
     intercepted: HashSet<String>,
     pub address_wakes: HashMap<u64, u32>,
@@ -371,6 +372,7 @@ impl Machine {
             pdata: (0, 0),
             tls_dir: None,
             files,
+            user32: HashMap::new(),
             provided: HashMap::new(),
             intercepted: HashSet::new(),
             address_wakes: HashMap::new(),
@@ -403,6 +405,12 @@ impl Machine {
     pub fn provide(&mut self, name: &str, f: Import) -> u64 {
         self.provided.insert(name.into(), f);
         self.stub(name)
+    }
+    /// Register one export of the guest's virtual window. Dynamic lookup must
+    /// never expose unrelated host callbacks or fall back to an OS library.
+    pub fn provide_user32(&mut self, name: &str, f: Import) {
+        let address = self.provide(&format!("user32.dll!{name}"), f);
+        self.user32.insert(name.into(), address);
     }
     /// Marks an import to yield [`Pause::Import`] during [`Self::resume_call`]
     /// without storing a closure inside the machine (avoiding reference cycles
