@@ -120,8 +120,23 @@ mod vita {
         (SCE_CTRL_DOWN, 15),
     ];
 
+    fn log_memory(stage: &str) {
+        // Free kernel domains exclude the pre-reserved newlib arena.
+        let mut info: SceKernelFreeMemorySizeInfo = unsafe { std::mem::zeroed() };
+        info.size = std::mem::size_of_val(&info) as i32;
+        let rc = unsafe { sceKernelGetFreeMemorySize(&mut info) };
+        if rc < 0 {
+            log(&format!("memory {stage}: query failed {rc:#x}"));
+            return;
+        }
+        let heap = unsafe { mallinfo() };
+        log(&format!("memory {stage}: free user={} cdram={} phycont={} heap used={} free={}",
+            info.size_user, info.size_cdram, info.size_phycont, heap.uordblks, heap.fordblks));
+    }
+
     fn run() -> Result<(), String> {
         log("player start");
+        log_memory("boot");
         let root = Path::new(ROOT);
         if root.join("selftest-gxm").exists() {
             log(&crysirror_console_player::selftest::gxm(root));
@@ -129,6 +144,7 @@ mod vita {
         }
         let mut opened = session::open(root, (WIDTH, HEIGHT)).map_err(|e| format!("{e:#}"))?;
         log(&format!("open: {} ({}) {}", opened.game.id, opened.engine, opened.session.diagnostics()));
+        log_memory("open");
         // Marker file: keep the audio port closed (emulator diagnosis); the
         // mixer still advances by being pulled every frame.
         let silent = root.join("disable-audio").exists();
@@ -207,6 +223,9 @@ mod vita {
                 break;
             }
             frame += 1;
+            if frame == 60 {
+                log_memory("frame 60");
+            }
             if frame % 60 == 0 {
                 let secs = period.elapsed().as_secs_f64().max(0.001);
                 let heap = unsafe { mallinfo() };
@@ -220,6 +239,8 @@ mod vita {
                 period = std::time::Instant::now();
             }
         }
+        drop(_audio);
+        opened.session.finish().map_err(|e| format!("close session: {e:#}"))?;
         log("player exit");
         Ok(())
     }

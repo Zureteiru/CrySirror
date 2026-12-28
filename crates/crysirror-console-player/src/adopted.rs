@@ -78,14 +78,11 @@ impl Adopted {
         let window = VirtualWindow::new(rt.project.canvas);
         window.publish(&mut rt);
         player::load_fonts(&mut rt, font.as_deref())?;
-        // Detected disc games never pass through open_project's launcher-font
-        // setup. Uncharted's autosave message is the first layer requesting
-        // this alias; install the already registered Switch font on both
-        // the layout and frame-resource sides before starting the adapter.
+        // Detected games skip open_project's font setup. Supply the Switch
+        // font to both layout and frame resources before the VM's first tick.
         #[cfg(target_os = "horizon")]
         if font.is_none()
             && !rt.project.fonts.contains_key("default")
-            && rt.project.clients.iter().any(|client| client.adapter == "naughty-dog")
             && let Some(bytes) = crate::session::system_font()
         {
             rt.host.text.add_font("default", bytes.to_vec())?;

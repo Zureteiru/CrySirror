@@ -12,6 +12,8 @@ mod controller;
 #[cfg(any(target_os = "horizon", test))]
 mod switch_pad;
 pub mod games;
+#[cfg(any(console_launcher, console_runner, test))]
+mod images;
 pub mod launcher;
 pub mod script;
 pub mod selftest;

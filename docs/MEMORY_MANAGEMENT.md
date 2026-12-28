@@ -160,6 +160,8 @@ subtree captures present from the compositing history textures.
 - [Switch characteristics](../platform/switch/PLATFORM.md): shared process
   backing, deko3d blocks/layouts, descriptors, cache visibility and fences.
 - [Native packaging](NATIVE_PACKAGING.md): session/view and device lifetime.
+- [Console engine modules](adr/0107-console-engine-modules.md) covers executable
+  segments, loading peaks and safe retirement when switching engines.
 
 Compare the same profile/build/environment at boot, after load/scene change,
 after retirement and after repeated replacement/close when relevant. Record
