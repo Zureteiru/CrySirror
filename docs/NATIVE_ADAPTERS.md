@@ -42,6 +42,11 @@ CrySirror checkpoints restore pending input. Permanent unlocks survive
 slot loads and restarts. CG, Scene and Music link to one another.
 Movie playback requires the corresponding assets.
 
+The [Fuyukuru 1.01 profile](../crates/crysirror-silky/FUYUKURU.md) uses the same
+MES interpreter for the opening and first choice. Its checkpoints replay
+validated movie and selection inputs in a separate store. They cannot import
+the original game's saves.
+
 ## KiriKiri
 
 KiriKiri 2, KiriKiri Z and KAG3 games use their original TJS scripts and XP3
