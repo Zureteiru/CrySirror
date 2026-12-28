@@ -54,6 +54,7 @@ adapter, not that every release, feature or platform has been tested.
 | [CatSystem2](engines/catsystem2.md) | `catsystem2` |
 | [Circus](engines/circus.md) | `circus` |
 | [CMVS / CVNS](engines/cmvs.md) | `cmvs` |
+| [EntisGLS](engines/entisgls.md) | `entisgls`, `entisgds` |
 | [ExHibit](engines/exhibit.md) | `exhibit` |
 | [KID](engines/kid.md) | `kid` |
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |

@@ -23,6 +23,7 @@ fn profile<'a, 'b>(
         .filter_map(|id| match id {
             "crysirror-script-v1" => None,
             "com3d2" => Some("cm3d2"),
+            "entisgds" => Some("entisgls"),
             id => Some(id),
         })
         .collect();
@@ -181,7 +182,7 @@ mod tests {
 
     #[test]
     fn exact_client_set_or_visible_failure() {
-        let catalog = "kid,leaf,kid+leaf,cm3d2";
+        let catalog = "kid,leaf,kid+leaf,cm3d2,entisgls";
         let find = |ids: &[&str]| profile(ids.iter().copied(), catalog);
         assert_eq!(find(&["crysirror-script-v1"]).unwrap(), None);
         assert_eq!(
@@ -189,6 +190,7 @@ mod tests {
             Some("kid+leaf")
         );
         assert_eq!(find(&["com3d2"]).unwrap(), Some("cm3d2"));
+        assert_eq!(find(&["entisgds", "entisgls"]).unwrap(), Some("entisgls"));
         for ids in [
             &["../kid"][..],
             &["kid+leaf"],

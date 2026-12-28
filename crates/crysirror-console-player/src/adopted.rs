@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 pub struct Adopted {
     core: player::Core,
+    pub(crate) audio: crate::adopted_pcm::Output,
     renderer: Renderer,
     gpu: Arc<crysirror_wgpu_deko3d::Gpu>,
     window: VirtualWindow,
@@ -187,7 +188,7 @@ impl Adopted {
         let window = VirtualWindow::new(canvas);
         #[cfg(target_os = "horizon")]
         let switch_nd = core.rt().project.clients.iter().any(|client| client.adapter == "naughty-dog");
-        Ok(Self { core, renderer, gpu, window, canvas, held: 0,
+        Ok(Self { core, audio: Default::default(), renderer, gpu, window, canvas, held: 0,
             physical_pad, pad: None,
             #[cfg(target_os = "horizon")] switch_nd,
             touch: None, touch_down: false, engine, dump: None, tier: if cfg!(target_os = "vita") { crysirror_render_tier::Tier::Vita } else { crysirror_render_tier::Tier::SwitchHandheld }, tier_report: Vec::new() })
@@ -269,8 +270,16 @@ impl Adopted {
         };
         rt.host.publish_input_sources(sources)?;
         match &mut self.core {
-            player::Core::Plain(rt) => rt.tick(u64::from(dt_ms), input)?,
-            player::Core::Scripted(engine) => engine.frame(u64::from(dt_ms), input)?,
+            player::Core::Plain(rt) => {
+                rt.tick(u64::from(dt_ms), input)?;
+                self.audio.submit(rt.restored, &rt.host.take_pcm_output());
+            }
+            player::Core::Scripted(engine) => {
+                engine.frame(u64::from(dt_ms), input)?;
+                // Scripted frames already include the runtime's native channels.
+                let frames = engine.context().state()?.mixer_audio.take_output();
+                self.audio.submit(engine.runtime()?.restored, &frames);
+            }
         }
         player::materialize_canvases(&mut self.renderer, self.core.rt())?;
         self.present()?;

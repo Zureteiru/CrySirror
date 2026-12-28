@@ -214,7 +214,8 @@ python3 tools/console_images.py switch kid leaf luca
 
 Each argument selects a separately linked player image. For a project that
 uses both KID and Leaf clients, also request `kid+leaf`. The built-in
-`crysirror-script-v1` client needs no image. `cm3d2` includes `com3d2`.
+`crysirror-script-v1` client needs no image. `cm3d2` includes `com3d2` and
+`entisgls` includes `entisgds`.
 The list describes selectable factories. Device support still depends on
 the adapter and its required platform services and shaders.
 

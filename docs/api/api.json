@@ -86,6 +86,36 @@
       ]
     },
     {
+      "adapter": "entisgds",
+      "config": [
+        {
+          "doc": "Asset-relative GDE file containing CLW scenario resources.",
+          "name": "script",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Asset-relative copy of the original EGLD1 image from the installation.",
+          "name": "codec",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
+      "adapter": "entisgls",
+      "config": [
+        {
+          "doc": "Asset-relative path to the CSX program, preserving the installed spelling.",
+          "name": "script",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Initial, separately mounted asset namespaces in search order.",
+          "name": "archives",
+          "rust_type": "Vec<String>"
+        }
+      ]
+    },
+    {
       "adapter": "flash",
       "config": [
         {
@@ -32204,7 +32234,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "bb3104d9c703d58d",
+  "fingerprint": "7270a90469ea3b02",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

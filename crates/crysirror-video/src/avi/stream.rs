@@ -87,6 +87,19 @@ fn avix(
     while pos < len {
         *budget += 1;
         ensure!(*budget <= 4096, "AVI header chunk budget");
+        // Some legacy AVI writers flush the last partial 512-byte sector
+        // after the declared RIFF end. Its unused bytes can be nonzero.
+        // Keep parsing real continuation and padding chunks, including
+        // malformed headers that must still report truncation.
+        if len.is_multiple_of(512) && len - pos < 512 {
+            let mut tag = [0; 4];
+            let n = (len - pos).min(4) as usize;
+            r.seek(SeekFrom::Start(pos))?;
+            r.read_exact(&mut tag[..n])?;
+            if !b"RIFF".starts_with(&tag[..n]) && !b"JUNK".starts_with(&tag[..n]) {
+                break;
+            }
+        }
         let segment = Chunk::read(r, pos, len)?;
         pos = segment.next;
         if segment.kind == *b"JUNK" {
@@ -954,5 +967,29 @@ impl<R: Read + Seek> Movie<R> {
             decoder.finish(&mut emit)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sector_tests {
+    use super::avix;
+    use std::io::Cursor;
+
+    #[test]
+    fn padding_is_limited_to_the_final_partial_sector() {
+        let mut file = Cursor::new(vec![0xab; 1024]);
+        assert!(avix(&mut file, 524, 1024, &mut 0).unwrap().is_empty());
+        assert!(avix(&mut file, 524, 1023, &mut 0).is_err());
+        assert!(avix(&mut file, 512, 1024, &mut 0).is_err());
+        file.get_mut()[524..528].copy_from_slice(b"RIFF");
+        assert!(avix(&mut file, 524, 1024, &mut 0).is_err());
+    }
+
+    #[test]
+    fn real_avix_inside_the_last_sector_still_contributes_a_list() {
+        let mut file = Cursor::new(vec![0; 512]);
+        file.get_mut()[128..152]
+            .copy_from_slice(b"RIFF\x10\0\0\0AVIXLIST\x04\0\0\0movi");
+        assert_eq!(avix(&mut file, 128, 512, &mut 0).unwrap(), [(152, 152)]);
     }
 }

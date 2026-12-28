@@ -142,7 +142,7 @@ fn set_pull(pull: fn(&mut [i16])) {
 fn current_pull(out: &mut [i16]) {
     let raw = PULL.load(std::sync::atomic::Ordering::Acquire);
     if raw == 0 {
-        return out.fill(0);
+        return silence(out);
     }
     // SAFETY: PULL only ever holds values stored by `set_pull` from a
     // `fn(&mut [i16])`.
@@ -271,7 +271,10 @@ impl Session {
             #[cfg(target_os = "vita")]
             #[cfg(any(console_engine = "all", console_engine = "bgi"))]
             Self::Bgi(s) => s.step(dt_ms),
-            Self::Adopted(a, prev) => a.step(dt_ms, prev),
+            Self::Adopted(a, prev) => {
+                let elapsed = a.audio.elapsed(std::time::Instant::now(), dt_ms);
+                a.step(elapsed, prev)
+            }
         }
     }
     pub fn button(&mut self, button: u8, down: bool) {
@@ -332,7 +335,7 @@ impl Session {
             #[cfg(target_os = "vita")]
             #[cfg(any(console_engine = "all", console_engine = "bgi"))]
             Self::Bgi(s) => s.render_pcm(out),
-            Self::Adopted(..) => out.fill(0),
+            Self::Adopted(a, _) => a.audio.pull(out),
         }
     }
     /// Thread-safe PCM pull for hosts whose audio device runs on its own
@@ -349,7 +352,7 @@ impl Session {
             #[cfg(target_os = "vita")]
             #[cfg(any(console_engine = "all", console_engine = "bgi"))]
             Self::Bgi(_) => crysirror_bgi_integrated::console::pull_pcm,
-            Self::Adopted(..) => silence,
+            Self::Adopted(a, _) => a.audio.bind(),
         }
     }
     /// Engine/renderer diagnostics for the host's periodic log.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CPU-only image surfaces and decoder dispatch. No GPU, window or VM policy.
 #![forbid(unsafe_code)]
+#[cfg(feature = "svrac")]
+pub mod svrac;
 pub mod block_compressed;
 pub mod canvas2d;
 pub mod css_color;

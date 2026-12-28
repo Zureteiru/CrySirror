@@ -117,9 +117,13 @@ for loop/start/intro policy, cancellation and remaining synchronous paths.
 
 Live MIDI output is a shared channel capability. AudioRequest::PlayMidiStream
 opens a General MIDI synthesizer on a channel through the same worker
-preparation (it loads the client's GM SoundFont, mounted as
-`__midi/GeneralMidi.sf2`; desktop hosts select it with
-`CRYSIRROR_MIDI_SOUNDFONT`). AudioRequest::MidiMessages submits raw messages
+preparation as `.mid` and `.midi` assets. Each audio service caches the
+decoded bank by client until reset. An absent `__midi/GeneralMidi.sf2`
+selects a shared, build-generated bank with 128 synthesized instruments
+and the standard percussion keys 35–81. An unreadable or invalid override
+fails preparation. Desktop RGSS, RPG Maker 2000/2003 and Entis GDS 1 accept
+a local SF2 path in `CRYSIRROR_MIDI_SOUNDFONT`.
+AudioRequest::MidiMessages submits raw messages
 (channel voice messages with running status, GM/GS/XG reset and master-volume
 system exclusive); the channel's queue (at most 65,536 undelivered messages)
 is drained before each rendered block, so messages sent while the font loads
