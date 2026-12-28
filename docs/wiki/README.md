@@ -39,8 +39,10 @@ adapter, not that every release, feature or platform has been tested.
 | [Custom Order Maid 3D 2](engines/com3d2.md) | `com3d2` |
 | [AmanatsuLocation](engines/amanatsu.md) | `amanatsu` |
 | [Cocos2d](engines/cocos2d.md) | `cocos2d` |
+| [ILLUSION (AI2)](engines/illusion.md) | `illusion` |
 
-[ILLUSION legacy 3D games](engines/illusion.md) have installation recognition only.
+The ILLUSION adapter supports the title screen, character editor and 3D
+scenes in *Jinkou Shoujo 2*. Other legacy ILLUSION games are detected only.
 
 ### Visual novels and adventure engines
 
