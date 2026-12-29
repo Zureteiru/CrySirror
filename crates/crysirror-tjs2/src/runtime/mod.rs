@@ -329,6 +329,9 @@ pub struct Runtime<H: TjsHost = NoHost> {
     /// `@set` values shared by every script this instance compiles.
     pub pp_values: crate::frontend::diagnostic::PreprocessorValues,
     pub(crate) heap: Vec<Object>,
+    // Initial symbols are local to this runtime's native handles and extensions.
+    // None disables reuse when installing an extension can change the elements.
+    array_templates: Option<Vec<Option<symbol_table::SymbolTable>>>,
     pub(crate) array_extensions: BTreeMap<String, Variant>,
     /// Built-in instance methods (Array/Dictionary), allocated once and shared
     /// by every instance instead of one native object per instance.
@@ -411,6 +414,7 @@ impl<H: TjsHost + 'static> Runtime<H> {
                 crate::frontend::diagnostic::initial_preprocessor_values(),
             )),
             heap: vec![Object::default()],
+            array_templates: Some(Vec::new()),
             array_extensions: BTreeMap::new(),
             shared_natives: BTreeMap::new(),
             this_proxies: BTreeMap::new(),
@@ -583,6 +587,13 @@ impl<H: TjsHost + 'static> Runtime<H> {
     /// Keeps VM allocation paths (literals, split, host results) equivalent to
     /// constructor-created instances when a plugin extends the native class.
     pub fn register_array_extension(&mut self, name: &str, value: Variant) {
+        // An extension named like an index or length mutates the item list
+        // during installation. Such arrays always need the full setter path.
+        if matches!(name, "count" | "length") || object::parse_array_index_name(name).is_some() {
+            self.array_templates = None;
+        } else if let Some(templates) = &mut self.array_templates {
+            templates.clear();
+        }
         self.array_extensions.insert(name.to_owned(), value.clone());
         for object in &mut self.heap {
             if object.array_elements().is_some() {
@@ -592,9 +603,31 @@ impl<H: TjsHost + 'static> Runtime<H> {
     }
 
     pub fn alloc_array_object(&mut self, elements: Vec<Variant>) -> ObjectHandle {
+        // Structured scene data can contain hundreds of thousands of short
+        // arrays. Share only their initial symbols, never their elements.
+        const TEMPLATE_COUNT: usize = 32;
+        let len = elements.len();
+        if let Some(template) = self.array_template(len) {
+            let mut object = Object::new(ObjectKind::Array { elements });
+            object.members = template.fresh_array_members();
+            // Like a new Dictionary, a template array starts with just
+            // its native class. Keep per-instance capacity proportional.
+            object.class_infos = vec!["Array".to_owned()];
+            return self.alloc_object(object);
+        }
         let handle = self.alloc_object(Object::array(elements));
         builtins::install_array_methods(self, handle);
+        if len < TEMPLATE_COUNT
+            && let Some(templates) = &mut self.array_templates
+        {
+            templates.resize_with(TEMPLATE_COUNT, || None);
+            templates[len] = Some(self.heap[handle.0].members.array_template());
+        }
         handle
+    }
+
+    fn array_template(&self, len: usize) -> Option<&symbol_table::SymbolTable> {
+        self.array_templates.as_ref()?.get(len)?.as_ref()
     }
 
     /// Allocates a TJS Dictionary: an ordinary object carrying the `Dictionary`
@@ -1214,6 +1247,15 @@ impl<H: TjsHost + 'static> Runtime<H> {
         let object = self.heap.get(object.0)?;
         (object.valid && matches!(object.kind, ObjectKind::Ordinary))
             .then(|| object.members.content_revision())
+    }
+
+    /// Revision of a live ordinary object's ordered member list. Pair this
+    /// with the object handle. Unlike the content revision alone this also
+    /// detects rehashing and a read moving a member to the head of its chain.
+    pub fn object_enumeration_revision(&self, object: ObjectHandle) -> Option<(u64, u64)> {
+        let object = self.heap.get(object.0)?;
+        (object.valid && matches!(object.kind, ObjectKind::Ordinary))
+            .then(|| object.members.enumeration_revision())
     }
 
     pub(crate) fn enumerable_entries(&mut self, object: ObjectHandle) -> Result<Vec<(String, Variant)>> {

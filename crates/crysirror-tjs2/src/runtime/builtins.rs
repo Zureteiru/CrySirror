@@ -2124,7 +2124,7 @@ pub(crate) fn regexp_regex<H: TjsHost>(
         .get("flags")
         .to_tjs_string()
         .unwrap_or_default();
-    RegexBuilder::new(&pattern)
+    RegexBuilder::new(&regexp::class_angles(&pattern))
         .case_insensitive(flags.contains('i'))
         .multi_line(flags.contains('m'))
         .dot_matches_new_line(flags.contains('s'))

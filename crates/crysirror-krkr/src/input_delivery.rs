@@ -125,7 +125,44 @@ impl Delivery {
         [x, y, button, self.flags].map(Variant::Integer).to_vec()
     }
 }
+
+fn ctrl_only(
+    sample: &crysirror_core::input_buffer::InputSample,
+    pointer: [i32; 2],
+    host: &crate::host::KrkrHost,
+) -> bool {
+    let frame = sample.frame;
+    (frame.buttons_pressed | sample.released) == buttons::CTRL
+        && frame.buttons_down & !buttons::CTRL == 0
+        && [frame.pointer_x, frame.pointer_y] == pointer
+        && !host.event_disabled
+        && !host.exit_requested
+        && host.input_prompt.is_none()
+        && host.dialog_pending.is_none()
+        && host.modal_windows.is_empty()
+        && host.modal_layers.is_empty()
+        && host.extra.posted.is_empty()
+        && host.pads.closes.is_empty()
+}
+
 impl KrkrVm {
+    // A parked callback still owns the front sample until acknowledgement.
+    // Its pointer may already have been updated by a preceding mouse action.
+    pub(super) fn front_ctrl_edge(&self) -> Result<bool> {
+        if self.last_focus == Some(false)
+            || self
+                .input_delivery
+                .as_ref()
+                .is_some_and(|d| d.posted || d.pointer_active)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .inbox
+            .peek(self.client.0)?
+            .is_some_and(|s| ctrl_only(s, self.last_pointer, self.rt.as_ref().unwrap().host())))
+    }
+
     /// Returns None only while a shared image dependency is pending. The cursor
     /// and input receipt remain owned here until the entire delivery completes.
     pub(super) fn deliver_input(
@@ -586,4 +623,39 @@ impl KrkrVm {
         delivery.hit_candidates = None;
         Ok(Some(None))
     }
+}
+
+#[test]
+fn ctrl_bursts_stop_at_motion_other_keys_and_dialogs() {
+    use crysirror_core::input_buffer::InputSample;
+    let mut host = crate::host::KrkrHost::new([32, 32], String::new());
+    let mut edge = InputSample {
+        sequence: 3,
+        time_ms: 12,
+        frame: InputFrame {
+            buttons_down: buttons::CTRL,
+            buttons_pressed: buttons::CTRL,
+            pointer_x: 3,
+            pointer_y: 7,
+        },
+        released: 0,
+    };
+    assert!(ctrl_only(&edge, [3, 7], &host));
+    assert!(!ctrl_only(&edge, [4, 7], &host));
+    edge.frame.buttons_down |= buttons::SHIFT;
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    edge.frame.buttons_down = 0;
+    edge.frame.buttons_pressed = 0;
+    edge.released = buttons::CTRL | buttons::MOUSE_LEFT;
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    edge.released = buttons::CTRL;
+    assert!(ctrl_only(&edge, [3, 7], &host));
+    host.dialog_pending = Some(1);
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    host.dialog_pending = None;
+    host.modal_layers.push(1);
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    host.modal_layers.clear();
+    host.event_disabled = true;
+    assert!(!ctrl_only(&edge, [3, 7], &host));
 }

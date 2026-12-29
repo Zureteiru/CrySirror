@@ -85,6 +85,22 @@ active map and use the existing texture budget. Combined renderer and
 compositor admission drops optional entries before rejecting work at that
 budget. Explicit readback and active presentation retain their own leases.
 
+Snapshot definitions use a separate thread-local CPU cache with weak page
+keys. Its estimated byte limit is the size of 128 hash states. Each entry is
+charged 256 bytes for the digest and bookkeeping. Pages with text also
+retain a hash state and font names, charged separately so a font change can
+still affect the result. A compositor encoder can hold at most 16 compatible
+tiles of up to 16,384 pixels each. They must share a client, size and source
+image, or use solid fills. Independent draws and errors flush earlier tiles
+in order. Existing texture and working set limits apply to every tile.
+
+A TJS2 runtime can share initial array member tables for lengths 0 through
+31. Each array owns its elements, class state and member revisions. A write
+or reordering lookup detaches the buckets. Extensions invalidate the templates.
+Garbage collection always follows the elements and follows detached members
+normally. The adapter keeps the collection threshold unchanged if a script
+call prevents a sweep.
+
 ## Diagnostics and allocation failure
 
 Record what the source can actually expose: allocation purpose/format, requested
@@ -126,6 +142,12 @@ derives dimensions, verified opacity and the encoded content fingerprint from
 the same decode. The RGBA surface uses the existing prepared cache budget, and
 the worker uses the shared image scratch budget. A mount refresh invalidates
 the ticket and its metadata together.
+
+The WebP allocation hint reads the first chunk header. A single lossless
+VP8L chunk can decode into the final RGBA surface within the standard
+8,192-pixel edge and 64 MiB byte limits. The worker checks the decoded size
+before publication. Other containers and unsupported reads use the existing
+decoder.
 
 Image workers can reuse prepared TLG and WebP pixels after verifying the encoded bytes
 through the job's scoped reader. The lookup is nonblocking and checks the

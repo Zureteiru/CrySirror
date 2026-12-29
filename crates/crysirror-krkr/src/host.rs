@@ -1300,6 +1300,7 @@ impl TjsHost for KrkrHost {
         // Keep the cached macro table alive until the parser observes a replacement;
         // the VM may reuse a reclaimed object's numeric handle.
         out.extend(self.parsers.values().filter_map(|parser| parser.macro_table_root()));
+        out.extend(self.parsers.values().filter_map(|parser| parser.parameter_table_root()));
         out.extend(self.directory_picker.as_ref().map(|p| p.params));
         self.extra.roots(out);
         self.wave_data.roots(out);

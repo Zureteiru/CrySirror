@@ -68,6 +68,9 @@ the backing font through `(Layer incontextof layer).font`. Native measurement
 and drawing use the backing font properties even when a script's getter
 returns the alias it displays in settings. This also applies to faces
 registered from the game's own archives.
+For a zero height the script property and `getTextHeight` stay zero. Outline
+measurement and drawing use the adapter's default em size (24 pixels), the
+portable equivalent of requesting a default height from the font mapper.
 Pre-rendered bitmap fonts retain their stored metrics.
 
 `PSBFile` accepts a storage name or octet at construction and on `load`.
@@ -119,6 +122,13 @@ window key-up can then clear the held state. Ctrl auto-repeat notifications
 do not create new presses. Games still own the policy for ending skip at
 a dialogue wait or at a later scenario label.
 
+When a key callback or bitmap wait resumes, the adapter finishes that
+delivery and acknowledges it before advancing the input queue. Consecutive
+Ctrl edges at a stationary pointer can complete before the next continuous
+handler. Pointer activity, other keys, posted work and modal UI keep their
+usual delivery boundaries. Checking the next sample leaves pointer motion
+eligible for coalescing.
+
 Pointer hits test visible candidates from front to back. A completed hit
 stops the search, including when a disabled layer blocks the pointer.
 When coverage is required, the pending input retains its position in that
@@ -157,6 +167,25 @@ bottom in BGRA or single-byte province order. The corresponding pitch property
 gives the byte stride. Only the `ForWrite` variants permit updates.
 
 ### Scenarios and script data
+
+The built-in TJS regular expression compiler accepts `\<` and `\>` as
+literal angles in character classes. Outside a class they retain their
+word-boundary meaning. A single `%` in a KAG attribute is a literal unit.
+Named references such as `%amount` still use the parser's macro scope.
+
+Wamsoft Ex can resume an older CrySirror KAG3 checkpoint without
+`paramMacros` at an idle label. It keeps the receiving parser's current
+parameter macros. Active calls, macro arguments and line buffers require
+the extended layout. An explicit saved dictionary takes precedence, even
+when empty. Invalid pairs fail before replacing the live dictionary.
+
+Parameter macro definitions are shared across parser copies until a write.
+The adapter reuses a synchronized view while the table identity and contents
+match. It checks the enumeration order of child dictionaries because even
+a lookup can move a member. Ex and Exb compare the live name/value arrays
+in order, including duplicate names. Shallow assignment keeps child objects
+live. The synchronization state is local to the parser and stays out of
+checkpoints.
 
 | Plug-in | Available features | Restrictions |
 | --- | --- | --- |

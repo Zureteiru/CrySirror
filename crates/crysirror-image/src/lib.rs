@@ -252,6 +252,9 @@ pub fn decode_standard(bytes: &[u8]) -> Result<ImageSurface> {
             return Ok(surface);
         }
     }
+    if let Some(surface) = webp_decode::simple_lossless(bytes) {
+        return Ok(surface);
+    }
     decode_reader(image::io::Reader::new(Cursor::new(bytes)).with_guessed_format()?)
 }
 
@@ -565,6 +568,9 @@ pub mod packed_yuv;
 /// formats return None so the caller retains its conservative byte cap.
 /// Call on an I/O/CPU worker: parsing a container header can seek internally.
 pub fn encoded_dimensions_hint(bytes: &[u8]) -> Option<[u32; 2]> {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return webp_decode::dimensions(bytes);
+    }
     if let Some([w, h]) = tlg_size(bytes) {
         return (w > 0 && h > 0).then_some([w, h]);
     }
@@ -691,4 +697,5 @@ pub fn encode_png_level(surface: &ImageSurface, level: u8) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+mod webp_decode;
 pub mod webp_encode;

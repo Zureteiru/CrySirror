@@ -145,6 +145,111 @@ fn ext_return_reloads_changed_caller_or_runs_owner_fallback() {
 }
 
 #[test]
+fn wamsoft_ex_restores_idle_classic_saves_with_live_parameter_pairs() {
+    let (_dir, mut rt) = fixture(r#"
+        var classic = new KAGParser();
+        classic.ignoreCR = true;
+        classic.loadScenario("scene.ks");
+        var legacy = classic.store();
+        Plugins.link("KAGParserEx.dll");
+        var p = new KAGParser();
+        p.ignoreCR = true;
+        p.loadScenario("scene.ks");
+        var table = p.paramMacros;
+        var pairs = ["x", "boot"];
+        table.style = pairs;
+        var modern = p.store();
+        table.style = ["x", "live"];
+        p.restore(legacy);
+        if (p.paramMacros !== table || p.getNextTag().x != "live" ||
+            legacy.paramMacros !== void) throw "classic restore";
+        p.restore(modern);
+        if (table.style !== pairs || p.getNextTag().x != "boot") throw "saved table";
+        modern.paramMacros = %[];
+        p.restore(modern);
+        if (table.style !== void) throw "explicit empty table";
+        Debug.message("idle classic restore ok");
+    "#, &[("scene.ks", "[item style][done]")]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "idle classic restore ok");
+}
+
+#[test]
+fn wamsoft_ex_rejects_incomplete_or_malformed_tables_without_replacing_live_values() {
+    let (_dir, mut rt) = fixture(r#"
+        var classic = new KAGParser();
+        classic.loadScenario("other.ks");
+        Plugins.link("KAGParserEx.dll");
+        var p = new KAGParser();
+        p.ignoreCR = true;
+        p.loadScenario("scene.ks");
+        var original = ["color", "blue"];
+        p.paramMacros.style = original;
+        function reject(data) {
+            var caught = false;
+            try { p.restore(data); } catch (e) { caught = true; }
+            if (!caught || p.paramMacros.style !== original || p.curStorage != "scene.ks")
+                throw "not rejected atomically";
+        }
+        var bad = classic.store();
+        delete bad.curLine;
+        reject(bad);
+        bad = classic.store();
+        bad.macroArgs = [[]];
+        reject(bad);
+        bad = classic.store();
+        bad.lineBufferUsing = 1;
+        reject(bad);
+        bad = classic.store();
+        bad.macroArgStackBase = 1;
+        reject(bad);
+        bad = classic.store();
+        bad.curPos = -1;
+        reject(bad);
+        bad = classic.store();
+        bad.AttribNameMacros = %[];
+        reject(bad);
+        bad = classic.store();
+        bad.paramMacros = void;
+        reject(bad);
+        bad.paramMacros = [];
+        reject(bad);
+        bad.paramMacros = %["style" => ["odd"]];
+        reject(bad);
+        if (p.getNextTag().color != "blue") throw "lost live parameter macro";
+        Debug.message("invalid restore rejected");
+    "#, &[("scene.ks", "[item style]"), ("other.ks", "[other]")]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "invalid restore rejected");
+}
+
+#[test]
+fn wamsoft_ex_failed_reload_keeps_the_live_table_and_position() {
+    let (_dir, mut rt) = fixture(r#"
+        Plugins.link("KAGParserEx.dll");
+        class Parser extends KAGParser {
+            function Parser() { super.KAGParser(); ignoreCR = true; }
+            function onScenarioLoaded(name) {
+                if (name == "fail.ks") throw "reject reload";
+            }
+        }
+        var p = new Parser();
+        p.loadScenario("scene.ks");
+        var live = ["unit", "%"];
+        p.paramMacros.style = live;
+        var other = new KAGParser();
+        other.loadScenario("fail.ks");
+        other.paramMacros.style = ["unit", "ms"];
+        var bad = other.store();
+        var caught = false;
+        try { p.restore(bad); } catch (e) { caught = true; }
+        if (!caught || p.curStorage != "scene.ks" || p.getNextTag().unit != "%")
+            throw "failed reload changed position or arguments";
+        if (p.paramMacros.style !== live) throw "lost shared argument array";
+        Debug.message("failed reload preserved");
+    "#, &[("scene.ks", "[item style]"), ("fail.ks", "[fail]")]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "failed reload preserved");
+}
+
+#[test]
 fn wamsoft_ex_parameter_pairs_and_semicolon_continuations() {
     let (_dir, mut rt) = fixture(r#"
         var classic = new KAGParser();
@@ -541,6 +646,22 @@ fn shift_jis_scripts_and_case_insensitive_storage() {
 }
 
 #[test]
+fn zero_height_font_keeps_nominal_height_and_rejects_excessive_magnitudes() {
+    let (_dir, mut rt) = fixture(
+        r#"
+        var w = new Window(); var l = new Layer(w, null);
+        var f = l.font;
+        f.height = 0;
+        if (f.getTextHeight("ms") != 0 || f.height != 0) throw "zero height changed";
+        f.height = -513;
+        f.getTextWidth("ms");
+    "#,
+        &[],
+    );
+    assert!(failure(&mut rt).contains("Font.height magnitude exceeds 512"));
+}
+
+#[test]
 fn nominal_font_height_uses_absolute_height_and_rejects_unmapped_styles() {
     let (_t, mut r) = fixture(
         r#"
@@ -569,7 +690,11 @@ fn font_width_and_canvas_text_share_engine_font_resources() {
     let (_t, mut r) = fixture(
         r#"
         var w = new Window(); var l = new Layer(w, null);
+        l.font.height = 0;
+        var defaultWidth = l.font.getTextWidth("   0ms");
         l.font.height = 24;
+        if (defaultWidth <= 0 || defaultWidth != l.font.getTextWidth("   0ms"))
+            throw "default font width";
         Debug.message("width", l.font.getTextWidth("AVATAR"), l.font.getTextWidth(""));
         l.drawText(5, 10, "AVATAR", 0xffffff);
     "#,
@@ -1964,4 +2089,249 @@ fn scriptsex_native_flags_and_constant_only_storage() {
         ("call.tjs", "Scripts.eval('global.danger=2')"),
     ]);
     wait_for_startup_log(&mut rt, InputFrame::default(), "scriptsex-ok");
+}
+
+#[test]
+fn ordered_parameter_arrays_stay_live_across_replacement_and_restore() {
+    for plugin in ["KAGParserEx.dll", "KAGParserExb.dll"] {
+        let script = r#"
+        Plugins.link("@PLUGIN@");
+        var p = new KAGParser();
+        p.ignoreCR=true;
+        p.loadScenario("pairs.ks");
+        var table=p.paramMacros, list=["v","initial"];
+        table.paint=list;
+        if (p.getNextTag().v!="initial" || p.getNextTag().v!="initial") throw "initial read";
+        list[1]="edit";
+        if (p.getNextTag().v!="edit" || p.paramMacros.paint!==list) throw "pair mutation";
+        var saved=p.store();
+        table.paint=["v","replace"];
+        if (p.getNextTag().v!="replace") throw "replace";
+        list[1]="detached";
+        if (p.getNextTag().v!="replace") throw "stale";
+        p.restore(saved);
+        if(p.paramMacros!==table) throw "table";
+        if("@PLUGIN@"=="KAGParserEx.dll") {
+            if(p.paramMacros.paint!==list || p.getNextTag().v!="detached") throw "Ex shallow restore";
+        } else if(p.getNextTag().v!="edit") throw "Exb value restore";
+        table.paint[1]="new";
+        if(p.getNextTag().v!="new") throw "re-read";
+        Debug.message("ordered macro edits observed");
+        "#.replace("@PLUGIN@",plugin);
+        let (_tmp, mut rt) = fixture(&script, &[("pairs.ks", "[item paint]".repeat(12).as_str())]);
+        wait_for_startup_log(
+            &mut rt,
+            InputFrame::default(),
+            "ordered macro edits observed",
+        );
+    }
+}
+#[test]
+fn parameter_dictionary_edits_follow_shallow_assign() {
+    let (_tmp, mut rt) = fixture(
+        r#"
+        Plugins.link("ExtKAGParser.dll");
+        var p = new KAGParser(), copy = new KAGParser();
+        p.ignoreCR=true;
+        p.loadScenario("dictionary.ks");
+        var table=p.pmacros, child=%[v:"one"];
+        table.paint=child;
+        if(p.getNextTag().v!="one" || p.getNextTag().v!="one") throw "init";
+        copy.assign(p);
+        child.v="two";
+        if(p.getNextTag().v!="two" || copy.getNextTag().v!="two") throw "edit";
+        table.paint=%[v:"new"];
+        if(p.getNextTag().v!="new"||copy.pmacros.paint!==child)throw "replace";
+        child.v="three";
+        if(p.getNextTag().v!="new"||copy.getNextTag().v!="three") throw "child identity";
+        Debug.message("live macro edits observed");
+    "#,
+        &[("dictionary.ks", "[item paint]".repeat(10).as_str())],
+    );
+    wait_for_startup_log(&mut rt, InputFrame::default(), "live macro edits observed");
+}
+
+#[test]
+fn parked_keydown_drains_ctrl_edges_before_another_skip_callback() {
+    let (_dir, mut rt) = fixture(
+        r#"
+ class GameWindow extends Window {
+   function GameWindow() { super.Window(); }
+   function onKeyDown(key, shift) {
+     if (key != VK_CONTROL) return;
+     if (shift & ssRepeat) { Debug.message('unexpected-repeat'); return; }
+     Debug.message('ctrl-pressed');
+     if (!global.first) return;
+     global.first=false;
+     for (var n=0;n<1024;++n) System.getTickCount();
+     Debug.message('callback-complete');
+   }
+   function onKeyUp(key, shift) {
+     if (key == VK_CONTROL) Debug.message('ctrl-released');
+   }
+ }
+ global.first=true;
+ var w = new GameWindow();
+ w.visible = true;
+ Debug.message('ctrl-ready');
+ "#,
+        &[],
+    );
+    let idle = InputFrame::default();
+    let ctrl = InputFrame {
+        buttons_down: buttons::CTRL,
+        ..idle
+    };
+    wait_for_startup_log(&mut rt, idle, "ctrl-ready");
+    rt.tick(16, ctrl).unwrap();
+    assert_eq!(rt.inspect()["sessions"][0]["native"]["suspended"], true);
+    // No key callbacks are allowed to enter while the old one is parked.
+    for sample in [idle, ctrl, idle] {
+        rt.tick(16, sample).unwrap();
+        let n = &rt.inspect()["sessions"][0]["native"];
+        assert!(!n["log_tail"].to_string().contains("ctrl-released"));
+    }
+    for _ in 0..8 {
+        rt.tick(16, ctrl).unwrap();
+        let n = &rt.inspect()["sessions"][0]["native"];
+        let log = n["log_tail"].to_string();
+        if log.contains("callback-complete") {
+            assert_eq!(n["queued_input"], 0);
+            assert_eq!(log.matches("ctrl-pressed").count(), 3);
+            assert_eq!(log.matches("ctrl-released").count(), 2);
+            // Inspect returns newest first. Check the full sequence in script order.
+            let callbacks: Vec<_> = n["log_tail"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.as_str())
+                .filter(|entry| {
+                    matches!(
+                        *entry,
+                        "ctrl-pressed" | "ctrl-released" | "callback-complete"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                callbacks,
+                [
+                    "ctrl-pressed",
+                    "callback-complete",
+                    "ctrl-released",
+                    "ctrl-pressed",
+                    "ctrl-released",
+                    "ctrl-pressed"
+                ]
+            );
+            assert!(!log.contains("unexpected-repeat"));
+            return;
+        }
+    }
+    panic!("parked key callback did not finish");
+}
+
+#[test]
+fn pending_load_preserves_getter_bitmap_and_ctrl_fifo_across_retry() {
+    use std::{sync::mpsc, time::Duration};
+    let (root, mut rt) = fixture(
+        r#"
+        var runs = 0, gets = 0, first = true;
+        property fileName { getter() { gets++; return "one.webp"; } }
+        class W extends Window {
+            function W() { super.Window(); }
+            function onKeyDown(key, flags) {
+                if (key != VK_CONTROL || (flags & ssRepeat)) return;
+                if (!global.first) { Debug.message("second-down"); return; }
+                global.first = false;
+                global.runs++;
+                Debug.message("first-down");
+                global.layer.loadImages(global.fileName);
+                if (global.gets != 1 || global.runs != 1) throw "replayed script side effect";
+                var copy = global.output;
+                copy.setImageSize(1,1);
+                copy.copyRect(0,0,global.layer,0,0,1,1);
+                global.layer.fillRect(0,0,1,1,0xff345678);
+                if (copy.getMainPixel(0,0) != 0x030205) throw "read moved past source write";
+                if (global.layer.getMainPixel(0,0) != 0x345678) throw "missing source write";
+                try { global.layer.loadImages("bad.webp"); }
+                catch (e) { Debug.message("failed-load"); }
+                Debug.message("done-once");
+            }
+            function onKeyUp(key, flags) {
+                if (key == VK_CONTROL) Debug.message("up-edge");
+            }
+        }
+        var w = new W(), base = new Layer(w,null);
+        var layer = new Layer(w,base), output = new Layer(w,base);
+        w.visible = true;
+        Debug.message("ready-edge");
+    "#,
+        &[("bad.webp", "invalid")],
+    );
+    // Generated lossless WebP, a single pixel [3, 2, 5, 127].
+    let pixel = b"RIFF\x22\x00\x00\x00WEBPVP8L\x15\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x50\x01\x85\x00\x02\xa0\xa0\x69\x41\xff\x62\x44\x44\xff\x03\x00";
+    std::fs::write(root.path().join("assets/game/one.webp"), pixel).unwrap();
+    rt.assets.set_nonblocking(true);
+    let idle = InputFrame::default();
+    let ctrl = InputFrame {
+        buttons_down: buttons::CTRL,
+        ..idle
+    };
+    wait_for_startup_log(&mut rt, idle, "ready-edge");
+    let pool = rt.assets.io_tasks();
+    let gates: Vec<_> = (0..pool.stats().workers)
+        .map(|_| {
+            let (tx, rx) = mpsc::channel();
+            let task = pool
+                .spawn(move |_| Ok(rx.recv_timeout(Duration::from_secs(5))?))
+                .unwrap();
+            (tx, task)
+        })
+        .collect();
+    assert!(!gates.is_empty());
+    for input in [ctrl, idle, ctrl, idle] {
+        rt.tick(16, input).unwrap();
+        let log = rt.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+        assert!(log.contains("first-down"));
+        assert!(!log.contains("up-edge") && !log.contains("second-down"));
+    }
+    for (tx, job) in gates {
+        tx.send(()).unwrap();
+        job.wait().unwrap();
+    }
+    for _ in 0..300 {
+        rt.tick(16, idle).unwrap();
+        let state = &rt.inspect()["sessions"][0]["native"];
+        let log: Vec<_> = state["log_tail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter_map(|s| s.as_str())
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "first-down" | "failed-load" | "done-once" | "up-edge" | "second-down"
+                )
+            })
+            .collect();
+        if log.len() >= 6 {
+            assert_eq!(
+                log,
+                [
+                    "first-down",
+                    "failed-load",
+                    "done-once",
+                    "up-edge",
+                    "second-down",
+                    "up-edge"
+                ]
+            );
+            assert_eq!(state["queued_input"], 0);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("pending callback or queued Ctrl edges did not finish");
 }

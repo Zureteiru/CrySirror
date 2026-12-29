@@ -43,6 +43,102 @@ fn prefetch_input(assets: &mut Assets, primitives: &[Primitive]) -> Result<()> {
     Ok(())
 }
 
+/// One ordinary, immutable image (or just solid fills) may be clipped to many
+/// tiles. Keep the source and target size constant while sharing an encoder.
+/// In particular, no mutable uniforms, history, routed writes, nested renders
+/// or filtered draws may run ahead of a previous tile's submission.
+#[derive(PartialEq, Eq)]
+struct TileSource {
+    owner: u32,
+    size: [u32; 2],
+    image: Option<String>,
+}
+
+impl TileSource {
+    fn from_frame(
+        owner: u32,
+        size: [u32; 2],
+        frame: &[Primitive],
+        assets: &Assets,
+    ) -> Option<Self> {
+        if u64::from(size[0]) * u64::from(size[1]) > 16_384 || frame.len() > 8 {
+            return None;
+        }
+        let mut name = None;
+        for p in frame {
+            if p.owner != owner
+                || p.target.is_some()
+                || p.output.is_some()
+                || p.filter.is_some()
+                || p.puppet.is_some()
+                || p.composite.is_some()
+                || p.depth_order.is_some()
+                || p.coverage != crysirror_scene::layer::coverage::Operation::None
+                || p.sampling != crysirror_scene::layer::ImageSampling::default()
+                || !matches!(
+                    p.blend,
+                    Blend::Normal | Blend::Atop | Blend::Add | Blend::Multiply
+                )
+            {
+                return None;
+            }
+            match &p.paint {
+                Paint::Solid { .. } => {}
+                Paint::Image { asset, .. } => {
+                    if name.is_some_and(|prior| prior != asset.as_str()) {
+                        return None;
+                    }
+                    name = Some(asset.as_str());
+                }
+                _ => return None,
+            }
+        }
+        // The normal dependency checks and uploads still run for every tile.
+        // A failed optional lookup simply selects the independent render path.
+        let image = match name {
+            Some(asset) => Some(Renderer::image_key(assets, owner, asset).ok()?),
+            None => None,
+        };
+        Some(Self { owner, size, image })
+    }
+}
+
+#[derive(Default)]
+struct TileCommands {
+    source: Option<TileSource>,
+    encoder: Option<wgpu::CommandEncoder>,
+    count: usize,
+}
+
+impl TileCommands {
+    fn flush(&mut self, queue: &wgpu::Queue) {
+        if let Some(encoder) = self.encoder.take() {
+            queue.submit(Some(encoder.finish()));
+        }
+        self.source = None;
+        self.count = 0;
+    }
+
+    fn begin(&mut self, child: &mut Renderer, source: Option<TileSource>) -> Result<()> {
+        // Bound in-flight passes/vertex uploads, independently of the existing
+        // resident texture and isolated working set checks.
+        if source != self.source || self.count == 16 {
+            self.flush(&child.gpu.queue);
+        }
+        if source.is_some() && self.encoder.is_none() {
+            child.gpu_timings.poll(&child.gpu)?;
+            self.source = source;
+            self.encoder = Some(child.gpu.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("immutable snapshot tiles"),
+                },
+            ));
+        }
+        self.count += usize::from(self.encoder.is_some());
+        Ok(())
+    }
+}
+
 pub(super) struct CompositePipeline {
     extended: std::sync::atomic::AtomicBool,
     layout: wgpu::BindGroupLayout,
@@ -1019,6 +1115,7 @@ impl Renderer {
             .unwrap_or_else(|| Compositor::new(self));
         let gpu = self.gpu.clone();
         let format = self.format;
+        let mut tiles = TileCommands::default();
         let result = (|| {
             let mut scratch = None::<([u32; 2], wgpu::TextureView)>;
             let mut alpha_uniform = None;
@@ -1054,6 +1151,8 @@ impl Renderer {
                 let mut isolated = crysirror_scene::layer::LayerSystem::default();
                 isolated.install(ClientId(owner), &layers)?;
                 c.renderer.set_engine_frame(isolated.frame(size)?)?;
+                let source = TileSource::from_frame(owner, size, &c.renderer.engine_frame, assets);
+                tiles.begin(&mut c.renderer, source)?;
                 c.renderer.scene_texture_keys.clear();
                 c.renderer.retire_unused_textures(assets)?;
                 let (resident_bytes, isolated_bytes) =
@@ -1091,7 +1190,7 @@ impl Renderer {
                         view_formats: &[],
                     })
                 };
-                // The conversion below is submitted before the next isolated
+                // The conversion below is encoded before the next isolated
                 // draw. Queue order protects the reused attachment while the
                 // immutable outputs keep their own textures.
                 let (_, input) = scratch.get_or_insert_with(|| {
@@ -1099,12 +1198,13 @@ impl Renderer {
                         .create_view(&Default::default());
                     (size, view)
                 });
-                c.renderer.render(
+                c.renderer.render_into(
                     &SceneState::default(),
                     assets,
                     RenderTarget { view: input, size },
                     size,
                     [0; 4],
+                    tiles.encoder.as_mut(),
                 )?;
                 let (resident_bytes, isolated_bytes) =
                     self.trim_isolated_snapshot_caches(&mut c.renderer, work_bytes);
@@ -1150,7 +1250,15 @@ impl Renderer {
                             },
                         ],
                     });
-                let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+                let mut standalone = tiles
+                    .encoder
+                    .is_none()
+                    .then(|| self.gpu.device.create_command_encoder(&Default::default()));
+                let encoder = tiles
+                    .encoder
+                    .as_mut()
+                    .or(standalone.as_mut())
+                    .context("snapshot alpha encoder")?;
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("snapshot alpha conversion"),
@@ -1172,7 +1280,9 @@ impl Renderer {
                     pass.set_bind_group(0, &bind, &[]);
                     pass.draw(0..3, 0..1);
                 }
-                self.gpu.queue.submit(Some(encoder.finish()));
+                if let Some(single) = standalone {
+                    self.gpu.queue.submit(Some(single.finish()));
+                }
                 let bind = self
                     .gpu
                     .device
@@ -1203,6 +1313,9 @@ impl Renderer {
             }
             Ok(())
         })();
+        // A later error must not leave earlier, already cached outputs unsubmitted.
+        // A failed tile can only have touched the unpublished scratch attachment.
+        tiles.flush(&gpu.queue);
         self.compositor = if result.is_ok() { Some(c) } else { None };
         result
     }
@@ -1382,6 +1495,45 @@ fn self_contained_image(name: &str, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod published_snapshot_tests {
     use super::*;
+    #[test]
+    fn tile_batches_exclude_mixed_inputs_effects_and_oversized_draws() {
+        let root = tempfile::tempdir().unwrap();
+        let assets = Assets::new(root.path()).unwrap();
+        let layer = serde_json::from_value(serde_json::json!({
+            "id": 1, "rect": [0, 0, 8, 8],
+            "paint": {"kind": "solid", "color": [21, 34, 55, 255]}
+        }))
+        .unwrap();
+        let mut isolated = crysirror_scene::layer::LayerSystem::default();
+        isolated.install(ClientId(1), &[layer]).unwrap();
+        let frame = isolated.frame([8, 8]).unwrap();
+        let tile = frame[0].clone();
+        let eligible =
+            |items: &[Primitive]| TileSource::from_frame(1, [8, 8], items, &assets).is_some();
+        assert!(eligible(&frame));
+        assert!(TileSource::from_frame(2, [8, 8], &frame, &assets).is_none());
+        assert!(TileSource::from_frame(1, [129, 128], &frame, &assets).is_none());
+        assert!(!eligible(&vec![tile.clone(); 9]));
+        let mut effect = tile.clone();
+        effect.blend = Blend::Screen;
+        assert!(!eligible(&[effect]));
+        let mut nested = tile.clone();
+        nested.paint = Paint::Snapshot {
+            size: [8, 8],
+            layers: Arc::new(Vec::new()),
+        };
+        assert!(!eligible(&[nested]));
+        let mut first = tile.clone();
+        let mut second = tile;
+        for (item, asset) in [(&mut first, "one.png"), (&mut second, "two.png")] {
+            item.paint = serde_json::from_value(serde_json::json!({
+                "kind": "image", "asset": asset
+            }))
+            .unwrap();
+        }
+        assert!(!eligible(&[first, second]));
+    }
+
     #[test]
     #[ignore = "uses a real GPU"]
     fn isolated_renderers_share_draw_pipelines_and_keep_separate_targets() {

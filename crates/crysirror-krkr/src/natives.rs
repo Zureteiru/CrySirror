@@ -1827,8 +1827,14 @@ fn font_metric_size(rt: &Rt, font: ObjectHandle) -> Result<u64> {
         return Err(unsupported("Font.italic", "matching engine canvas text style and metrics"));
     }
     let size = font_property(rt, font, "height").to_integer()?.unsigned_abs();
-    if !(1..=512).contains(&size) {
-        return Err(TjsError::runtime("Font.height must have magnitude 1..512"));
+    // krkrz fd5c4baa GDIFontRasterizer::ApplyFont passes zero through to
+    // LOGFONT. Select the host's default em for rasterization only; the
+    // script property and nominal getTextHeight must still report zero.
+    if size == 0 {
+        return Ok(DEFAULT_FONT_HEIGHT as u64);
+    }
+    if size > 512 {
+        return Err(TjsError::runtime("Font.height magnitude exceeds 512"));
     }
     Ok(size)
 }
