@@ -2090,3 +2090,63 @@ fn scriptsex_native_flags_and_constant_only_storage() {
     ]);
     wait_for_startup_log(&mut rt, InputFrame::default(), "scriptsex-ok");
 }
+
+#[test]
+fn ordered_parameter_arrays_stay_live_across_replacement_and_restore() {
+    for plugin in ["KAGParserEx.dll", "KAGParserExb.dll"] {
+        let script = r#"
+        Plugins.link("@PLUGIN@");
+        var p = new KAGParser();
+        p.ignoreCR=true;
+        p.loadScenario("pairs.ks");
+        var table=p.paramMacros, list=["v","initial"];
+        table.paint=list;
+        if (p.getNextTag().v!="initial" || p.getNextTag().v!="initial") throw "initial read";
+        list[1]="edit";
+        if (p.getNextTag().v!="edit" || p.paramMacros.paint!==list) throw "pair mutation";
+        var saved=p.store();
+        table.paint=["v","replace"];
+        if (p.getNextTag().v!="replace") throw "replace";
+        list[1]="detached";
+        if (p.getNextTag().v!="replace") throw "stale";
+        p.restore(saved);
+        if(p.paramMacros!==table) throw "table";
+        if("@PLUGIN@"=="KAGParserEx.dll") {
+            if(p.paramMacros.paint!==list || p.getNextTag().v!="detached") throw "Ex shallow restore";
+        } else if(p.getNextTag().v!="edit") throw "Exb value restore";
+        table.paint[1]="new";
+        if(p.getNextTag().v!="new") throw "re-read";
+        Debug.message("ordered macro edits observed");
+        "#.replace("@PLUGIN@",plugin);
+        let (_tmp, mut rt) = fixture(&script, &[("pairs.ks", "[item paint]".repeat(12).as_str())]);
+        wait_for_startup_log(
+            &mut rt,
+            InputFrame::default(),
+            "ordered macro edits observed",
+        );
+    }
+}
+#[test]
+fn parameter_dictionary_edits_follow_shallow_assign() {
+    let (_tmp, mut rt) = fixture(
+        r#"
+        Plugins.link("ExtKAGParser.dll");
+        var p = new KAGParser(), copy = new KAGParser();
+        p.ignoreCR=true;
+        p.loadScenario("dictionary.ks");
+        var table=p.pmacros, child=%[v:"one"];
+        table.paint=child;
+        if(p.getNextTag().v!="one" || p.getNextTag().v!="one") throw "init";
+        copy.assign(p);
+        child.v="two";
+        if(p.getNextTag().v!="two" || copy.getNextTag().v!="two") throw "edit";
+        table.paint=%[v:"new"];
+        if(p.getNextTag().v!="new"||copy.pmacros.paint!==child)throw "replace";
+        child.v="three";
+        if(p.getNextTag().v!="new"||copy.getNextTag().v!="three") throw "child identity";
+        Debug.message("live macro edits observed");
+    "#,
+        &[("dictionary.ks", "[item paint]".repeat(10).as_str())],
+    );
+    wait_for_startup_log(&mut rt, InputFrame::default(), "live macro edits observed");
+}

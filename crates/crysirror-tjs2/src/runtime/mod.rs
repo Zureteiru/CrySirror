@@ -1249,6 +1249,15 @@ impl<H: TjsHost + 'static> Runtime<H> {
             .then(|| object.members.content_revision())
     }
 
+    /// Revision of a live ordinary object's ordered member list. Pair this
+    /// with the object handle. Unlike the content revision alone this also
+    /// detects rehashing and a read moving a member to the head of its chain.
+    pub fn object_enumeration_revision(&self, object: ObjectHandle) -> Option<(u64, u64)> {
+        let object = self.heap.get(object.0)?;
+        (object.valid && matches!(object.kind, ObjectKind::Ordinary))
+            .then(|| object.members.enumeration_revision())
+    }
+
     pub(crate) fn enumerable_entries(&mut self, object: ObjectHandle) -> Result<Vec<(String, Variant)>> {
         if self.heap[object.0].call_missing
             && let Some(members) = H::external_entries(self, object)? {

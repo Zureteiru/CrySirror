@@ -216,6 +216,8 @@ impl std::ops::DerefMut for Buckets {
 
 #[derive(Clone, Debug)]
 struct Table {
+    // Reads can change TJS enumeration order without writing a value.
+    order_revision: u64,
     buckets: Buckets,
     count: usize,
     /// `RebuildHashMagic` (`tjsObject.h:482`), compared against
@@ -228,6 +230,7 @@ impl Table {
     fn new(hashbits: u32) -> Self {
         let hashbits = hashbits.min(HASH_BITS_LIMIT).min(HASH_BITS_ALLOCATION_CAP);
         Self {
+            order_revision: 0,
             buckets: Buckets::Private(Vec::new()),
             count: 0,
             rebuild_magic: rebuild_hash_magic(),
@@ -273,6 +276,7 @@ impl Table {
                     // `if(cnt>2) { move to first }` (`tjsObject.cpp:1110-1118`).
                     let symbol = table.buckets[bucket].chain.remove(index);
                     table.buckets[bucket].chain.push(symbol);
+                    table.order_revision = table.order_revision.wrapping_add(1);
                     return Some(Slot::Chain(bucket, 0));
                 }
                 return Some(Slot::Chain(bucket, position));
@@ -414,6 +418,7 @@ impl Table {
             return;
         }
         table.hash_bits = hash_bits;
+        table.order_revision = table.order_revision.wrapping_add(1);
         if table.count == 0 {
             table.buckets = Buckets::Private(Vec::new());
             return;
@@ -480,6 +485,10 @@ impl SymbolTable {
     /// (`tjsDictionaryClass::CreateNew`, `tjsDictionary.cpp:249-257`).
     pub fn with_dictionary_count(count: i64) -> Self {
         Self::with_hash_bits(hash_bits_for_count(count))
+    }
+
+    pub(crate) fn enumeration_revision(&self) -> (u64, u64) {
+        (self.content_revision(), self.table.borrow().order_revision)
     }
 
     /// Changes after a write to the member table, independent of bucket order.
@@ -763,6 +772,28 @@ mod tests {
             ["e2", "a", "e", "w2", "c", "b", "l2", "y2"],
             "64 buckets"
         );
+    }
+
+    #[test]
+    fn enumeration_revision_tracks_reordering_reads_and_rebuilds() {
+        let table = SymbolTable::default();
+        for name in ["e", "l", "w", "y", "ab"] {
+            table.insert(name, Variant::Integer(1));
+        }
+        let writes = table.content_revision();
+        let order = table.enumeration_revision();
+        let _ = table.get("ab");
+        let _ = table.get("y");
+        assert_eq!(order, table.enumeration_revision());
+        let _ = table.get("l");
+        assert_ne!(order, table.enumeration_revision());
+        assert_eq!(writes, table.content_revision());
+        let order = table.enumeration_revision();
+        table.rebuild(3);
+        assert_eq!(order, table.enumeration_revision());
+        table.rebuild(16);
+        assert_ne!(order, table.enumeration_revision());
+        assert_eq!(writes, table.content_revision());
     }
 
     /// A table built at `new Dictionary(16)`'s size enumerates the same

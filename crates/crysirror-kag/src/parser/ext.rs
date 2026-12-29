@@ -15,7 +15,7 @@ pub(super) struct ExtState {
     pub while_stack: Vec<WhileFrame>,
     pub local_depth: usize,
     pub attribute_aliases: BTreeMap<String,String>,
-    pub parameter_macros: BTreeMap<String, Vec<Attribute>>,
+    pub parameter_macros: Arc<BTreeMap<String, Vec<Attribute>>>,
 }
 impl Default for ExtState {
     fn default() -> Self {
@@ -27,7 +27,7 @@ impl Default for ExtState {
             while_stack: Vec::new(),
             local_depth: 1,
             attribute_aliases: BTreeMap::new(),
-            parameter_macros: BTreeMap::new(),
+            parameter_macros: Arc::default(),
         }
     }
 }
@@ -148,6 +148,15 @@ impl KagParser {
         Ok(())
     }
 
+    /// Do the parsers still share their original parameter macro definitions?
+    /// The caller must separately check for edits in the script's objects.
+    pub fn shares_parameter_macros(&self, other: &Self) -> bool {
+        match (&self.ext, &other.ext) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.parameter_macros, &b.parameter_macros),
+            _ => false,
+        }
+    }
+
     pub fn parameter_macros(&self) -> impl Iterator<Item = (&str, &[Attribute])> {
         self.ext.iter().flat_map(|s| {
             s.parameter_macros
@@ -162,7 +171,7 @@ impl KagParser {
         self.ext
             .as_mut()
             .ok_or_else(|| KagError::host("ExtKAGParser dialect required"))?
-            .parameter_macros = entries.into_iter().collect();
+            .parameter_macros = Arc::new(entries.into_iter().collect());
         Ok(())
     }
     pub(super) fn validate_ext_restore(&self, snapshot: &ParserSnapshot) -> Result<()> {
@@ -562,12 +571,13 @@ impl KagParser {
                 if ext.parameter_macros.len() >= 4096 && !ext.parameter_macros.contains_key(name) {
                     return Err(KagError::host("ExtKAGParser parameter macro limit"));
                 }
-                ext.parameter_macros.insert(name.to_owned(), attrs);
+                Arc::make_mut(&mut ext.parameter_macros).insert(name.to_owned(), attrs);
                 Ok(true)
             }
             "erasepmacro" if self.uses_parameter_pairs() => {
                 let name = self.required_attr_string(tag, "name", host)?;
-                if self.ext.as_mut().unwrap().parameter_macros.remove(&name).is_none() {
+                let definitions = &mut self.ext.as_mut().unwrap().parameter_macros;
+                if Arc::make_mut(definitions).remove(&name).is_none() {
                     return Err(self.parse_error(tag.span, format!("unknown parameter macro {name:?}")));
                 }
                 Ok(true)
@@ -662,7 +672,7 @@ impl SnapshotWriter {
         self.usize(ext.local_depth);
         self.while_frames(&ext.while_stack);
         self.usize(ext.parameter_macros.len());
-        for (name, attrs) in &ext.parameter_macros {
+        for (name, attrs) in ext.parameter_macros.iter() {
             self.string(name);
             self.attributes(attrs);
         }
@@ -701,7 +711,7 @@ impl SnapshotReader<'_> {
             local_depth: self.usize()?,
             while_stack: self.while_frames()?,
             attribute_aliases: BTreeMap::new(),
-            parameter_macros: BTreeMap::new(),
+            parameter_macros: Arc::default(),
         };
         if ext.local_depth == 0 || ext.local_depth > MAX_LOCAL_DEPTH {
             return Err(KagError::host("ExtKAGParser saved local depth limit"));
@@ -711,7 +721,7 @@ impl SnapshotReader<'_> {
             return Err(KagError::host("ExtKAGParser saved parameter macro limit"));
         }
         for _ in 0..count {
-            ext.parameter_macros
+            Arc::make_mut(&mut ext.parameter_macros)
                 .insert(self.string()?, self.attributes()?);
         }
         if self.usize()? != calls.len() {

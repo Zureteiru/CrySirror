@@ -253,6 +253,94 @@ pub(super) fn reset_locals(rt: &mut Rt, h: ObjectHandle) -> Result<()> {
     rt.array_push(array, Variant::Object(base));
     Ok(())
 }
+
+// A cached view is valid only after a round trip through the script table.
+// The table owns the child handles. Always check it before following them:
+// script code can replace a child, edit it in place or reorder its members.
+#[derive(Clone)]
+pub(super) struct ParameterVersion {
+    pub(super) table: ObjectHandle,
+    content: u64,
+    children: Vec<ParameterChild>,
+}
+
+#[derive(Clone)]
+enum ParameterChild {
+    Dictionary(ObjectHandle, (u64, u64)),
+    Pairs(ObjectHandle),
+}
+
+impl ParameterVersion {
+    fn matches(&self, rt: &Rt, table: ObjectHandle, parser: &KagParser) -> bool {
+        if self.table != table || rt.object_member_revision(table) != Some(self.content) {
+            return false;
+        }
+        if !parser.uses_parameter_pairs() {
+            return self.children.iter().all(|child| {
+                matches!(child, ParameterChild::Dictionary(id, revision)
+                    if rt.object_enumeration_revision(*id) == Some(*revision))
+            });
+        }
+        // Array elements live outside the symbol table. Ex and Exb also
+        // preserve duplicate names, so compare their ordered values directly.
+        let mut definitions = parser.parameter_macros();
+        for child in &self.children {
+            let ParameterChild::Pairs(id) = child else {
+                return false;
+            };
+            let Some((_, attrs)) = definitions.next() else {
+                return false;
+            };
+            if !rt.object_valid(*id) {
+                return false;
+            }
+            let Some(values) = rt.array_elements(*id) else {
+                return false;
+            };
+            if values.len() != 2 * attrs.len() {
+                return false;
+            }
+            for (pair, attribute) in values.chunks_exact(2).zip(attrs) {
+                let Attribute::Named { name, value } = attribute else {
+                    return false;
+                };
+                if !matches!(&pair[0], Variant::String(key) if key == name) {
+                    return false;
+                }
+                let same = match (&pair[1], value) {
+                    (Variant::Void, AttributeValue::Void) => true,
+                    (Variant::String(s), AttributeValue::Literal(v)) => s == v,
+                    (Variant::String(s), AttributeValue::Expression(v)) => {
+                        s.strip_prefix('&') == Some(v.as_str())
+                    }
+                    (Variant::String(s), AttributeValue::MacroArgument(v)) => {
+                        s.strip_prefix('%') == Some(v.as_str())
+                    }
+                    _ => false,
+                };
+                if !same {
+                    return false;
+                }
+            }
+        }
+        definitions.next().is_none()
+    }
+}
+
+fn parameters_in_sync(
+    rt: &Rt,
+    owner: ObjectHandle,
+    table: ObjectHandle,
+    parser: &KagParser,
+) -> Result<bool> {
+    let prior = state(rt, owner)?;
+    Ok(parser.shares_parameter_macros(&prior.parser)
+        && prior
+            .parameters
+            .as_ref()
+            .is_some_and(|v| v.matches(rt, table, parser)))
+}
+
 pub(super) fn read(rt: &Rt, h: ObjectHandle, parser: &mut KagParser) -> Result<()> {
     if !parser.is_ext_kag() {
         return Ok(());
@@ -264,7 +352,11 @@ pub(super) fn read(rt: &Rt, h: ObjectHandle, parser: &mut KagParser) -> Result<(
         }).collect()).map_err(error)?;
     }
     parser.set_macro_params(attrs(rt, member(rt, h, "__kag_params")?)?);
-    read_parameter_macros(rt, member(rt, h, "__kag_pmacros")?, parser)
+    let macros = member(rt, h, "__kag_pmacros")?;
+    if parameters_in_sync(rt, h, macros, parser)? {
+        return Ok(());
+    }
+    read_parameter_macros(rt, macros, parser)
 }
 
 fn read_parameter_macros(rt: &Rt, macros: ObjectHandle, parser: &mut KagParser) -> Result<()> {
@@ -351,9 +443,22 @@ pub(super) fn publish(rt: &mut Rt, h: ObjectHandle, parser: &KagParser) -> Resul
         }
     }
     let macros = member(rt, h, "__kag_pmacros")?;
+    if parameters_in_sync(rt, h, macros, parser)? {
+        // KAG stores the names in sorted order. Reproduce the normal raw
+        // lookups on the outer TJS dictionary, where a hit can still reorder
+        // a collision chain. The child tables need no materialization.
+        for (name, _) in parser.parameter_macros() {
+            let _ = rt.object_member(macros, name);
+        }
+        return Ok(());
+    }
+    // A newly allocated dictionary can enumerate its attributes in a
+    // different order. Observe a full read/write round trip before reuse.
+    let mut children = Some(Vec::new());
     for (n, _) in rt.object_members(macros) {
         if !parser.parameter_macros().any(|(name, _)| name == n) {
             rt.delete_object_member(macros, &n);
+            children = None;
         }
     }
     for (n, a) in parser.parameter_macros() {
@@ -361,6 +466,15 @@ pub(super) fn publish(rt: &mut Rt, h: ObjectHandle, parser: &KagParser) -> Resul
         // parsing must not replace them just to publish an unchanged VM view.
         if let Some(existing) = rt.object_member(macros, n).object_handle() {
             if macro_attributes(rt, existing, parser.uses_parameter_pairs())?.as_slice() == a {
+                if let Some(seen) = &mut children {
+                    if parser.uses_parameter_pairs() {
+                        seen.push(ParameterChild::Pairs(existing));
+                    } else if let Some(revision) = rt.object_enumeration_revision(existing) {
+                        seen.push(ParameterChild::Dictionary(existing, revision));
+                    } else {
+                        children = None;
+                    }
+                }
                 continue;
             }
         }
@@ -380,6 +494,17 @@ pub(super) fn publish(rt: &mut Rt, h: ObjectHandle, parser: &KagParser) -> Resul
             dict(rt, a)?
         };
         rt.set_object_member(macros, n, Variant::Object(d));
+        children = None;
+    }
+    let parameters = children.and_then(|children| {
+        Some(ParameterVersion {
+            table: macros,
+            content: rt.object_member_revision(macros)?,
+            children,
+        })
+    });
+    if let Some(state) = rt.host_mut().parsers.get_mut(&h.0) {
+        state.parameters = parameters;
     }
     Ok(())
 }
@@ -701,4 +826,103 @@ pub(super) fn restore_saved_arguments(
     rt.set_object_member(owner, "__kag_arg_depth", Variant::Integer(depth as i64));
     rt.delete_object_member(owner, "__kag_tag_values");
     Ok(())
+}
+
+#[cfg(test)]
+mod parameter_order_tests {
+    use super::*;
+    fn setup() -> (Rt, ObjectHandle, ObjectHandle, KagParser) {
+        let mut rt = Rt::with_host(crate::host::KrkrHost::new([4, 4], "default".into()));
+        let owner = rt.alloc_ordinary_object();
+        let mut parser = KagParser::new();
+        parser.enable_ext_kag();
+        initialize(&mut rt, owner);
+        rt.host_mut().parsers.insert(
+            owner.0,
+            ParserState {
+                parser: parser.clone(),
+                ..Default::default()
+            },
+        );
+        let table = member(&rt, owner, "__kag_pmacros").unwrap();
+        let child = rt.alloc_dictionary_object();
+        // TJS2's eight-bucket table moves a read of l to the front.
+        for name in ["e", "l", "w", "y", "ab"] {
+            rt.set_object_member(child, name, Variant::String(format!("value_{name}")));
+        }
+        rt.set_object_member(table, "paint", Variant::Object(child));
+        read(&rt, owner, &mut parser).unwrap();
+        publish(&mut rt, owner, &parser).unwrap();
+        rt.host_mut().parsers.get_mut(&owner.0).unwrap().parser = parser.clone();
+        (rt, owner, child, parser)
+    }
+    fn ordered(p: &KagParser) -> Vec<Attribute> {
+        p.parameter_macros()
+            .find(|(name, _)| *name == "paint")
+            .unwrap()
+            .1
+            .to_vec()
+    }
+    #[test]
+    fn child_read_respects_live_tag_enumeration() {
+        let (mut rt, owner, child, mut parser) = setup();
+        let before = rt.object_member_revision(child);
+        let old = ordered(&parser);
+        let _ = rt.object_member(child, "l");
+        assert_eq!(before, rt.object_member_revision(child));
+        let actual = attrs(&rt, child).unwrap();
+        assert_ne!(actual, old, "fixture must reorder the child");
+        let a = dict(&mut rt, &actual).unwrap();
+        let b = dict(&mut rt, &old).unwrap();
+        assert_ne!(
+            rt.object_members(a),
+            rt.object_members(b),
+            "the new order is visible to a tag consumer"
+        );
+        read(&rt, owner, &mut parser).unwrap();
+        assert_eq!(
+            ordered(&parser),
+            actual,
+            "reused stale dictionary order after a read"
+        );
+    }
+    #[test]
+    fn cached_publication_preserves_lookup_order_on_the_outer_dictionary() {
+        let (mut rt, owner, child, mut parser) = setup();
+        let table = rt.alloc_dictionary_object();
+        let reference = rt.alloc_dictionary_object();
+        // The four colliding chain entries start in sorted order. Looking
+        // them up once makes the last entry the head of the chain.
+        for key in ["e", "y", "w", "l", "ab"] {
+            rt.set_object_member(table, key, Variant::Object(child));
+            rt.set_object_member(reference, key, Variant::Object(child));
+        }
+        rt.set_object_member(owner, "__kag_pmacros", Variant::Object(table));
+        let mut changed = false;
+        for _ in 0..4 {
+            let original = rt.object_members(reference);
+            read(&rt, owner, &mut parser).unwrap();
+            for (name, _) in parser.parameter_macros() {
+                let _ = rt.object_member(reference, name);
+            }
+            publish(&mut rt, owner, &parser).unwrap();
+            rt.host_mut().parsers.get_mut(&owner.0).unwrap().parser = parser.clone();
+            changed |= original != rt.object_members(reference);
+            assert_eq!(rt.object_members(table), rt.object_members(reference));
+        }
+        assert!(changed);
+    }
+
+    #[test]
+    fn unmodified_child_stays_shared_but_edits_detach() {
+        let (mut rt, owner, child, mut parser) = setup();
+        let old = parser.clone();
+        read(&rt, owner, &mut parser).unwrap();
+        assert_eq!(ordered(&parser), attrs(&rt, child).unwrap());
+        assert!(parser.shares_parameter_macros(&old));
+        rt.set_object_member(child, "w", Variant::String("modified".to_owned()));
+        read(&rt, owner, &mut parser).unwrap();
+        assert_eq!(ordered(&parser), attrs(&rt, child).unwrap());
+        assert_ne!(ordered(&parser), ordered(&old));
+    }
 }

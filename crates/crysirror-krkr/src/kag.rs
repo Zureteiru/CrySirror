@@ -25,8 +25,13 @@ pub struct ParserState {
     pub parser: KagParser,
     pub revision: u64,
     macro_version: Option<(ObjectHandle, u64)>,
+    parameters: Option<extended::ParameterVersion>,
 }
 impl ParserState {
+    pub(crate) fn parameter_table_root(&self) -> Option<ObjectHandle> {
+        self.parameters.as_ref().map(|v| v.table)
+    }
+
     pub(crate) fn macro_table_root(&self) -> Option<ObjectHandle> {
         self.macro_version.map(|(table, _)| table)
     }
@@ -37,6 +42,7 @@ impl Default for ParserState {
             parser: KagParser::new(),
             revision: 0,
             macro_version: None,
+            parameters: None,
             boundary: true,
             extended: false,
         }
@@ -160,23 +166,14 @@ fn operate(
     // over the outer copy; native getter/store calls do not mark a mutation.
     let nested = state(host.rt, h)?.revision != rev;
     if !nested {
-        let (boundary, extended) = {
-            let s = state(host.rt, h)?;
-            (s.boundary, s.extended)
-        };
         let macro_version = publish_macros(host.rt, h, &p)?;
-        host.rt.host_mut().parsers.insert(
-            h.0,
-            ParserState {
-                boundary,
-                extended,
-                parser: p,
-                macro_version,
-                revision: rev
-                    .checked_add(1)
-                    .ok_or_else(|| error("KAG parser revision exhausted"))?,
-            },
-        );
+        // Publication can record the exact parameter tables visible to TJS.
+        // Keep those bindings together with the parser that produced them.
+        let s = host.rt.host_mut().parsers.get_mut(&h.0)
+            .ok_or_else(|| error("KAGParser is not constructed"))?;
+        s.revision = rev.checked_add(1).ok_or_else(|| error("KAG parser revision exhausted"))?;
+        s.parser = p;
+        s.macro_version = macro_version;
     }
     match result {
         Ok(v) => Ok(v),
@@ -415,6 +412,7 @@ fn install_profile(rt: &mut Rt, profile: Profile) {
                             extended,
                             parser,
                             macro_version,
+                            parameters: None,
                             revision,
                         },
                     );
