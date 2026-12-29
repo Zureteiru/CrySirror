@@ -197,7 +197,7 @@ The owner reserves layers and image slots starting at `0x4c554000`
 and alternates full views between slots `0x4c554020` and `0x4c554021`.
 Escape or right click returns one level. C closes both levels. Closing
 drops pending reads and releases the client images. The held MESSAGE
-continues to require a fresh input. See the [engine wiki](../../docs/wiki/engines/luca.md#cg-gallery)
+continues to require a fresh input. See the [adapter notes](../../docs/native-api/guides/luca.md#cg-gallery)
 for navigation.
 
 At the same wait, L opens the save browser on layers starting

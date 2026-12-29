@@ -78,7 +78,7 @@ loads version 7 saves, resolving older call frames by script name. Stores
 through `2a` use byte offsets and `2e` uses four-byte indices. They update
 the loaded copy shared by threads in that slot. Archive files are read-only.
 
-See [known limitations](../../docs/wiki/engines/kid.md#known-limitations)
+See [known limitations](../../docs/native-api/guides/kid.md#known-limitations)
 for differences from the original programs.
 
 ## Checking an owned copy

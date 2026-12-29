@@ -1,112 +1,110 @@
 # elf AI5, AI5WIN, AIWIN and AI6WIN
 
-[Engine Wiki](../README.md) · Adapter ID: `ai5win`
+## Engine detection
 
-This adapter covers elf's Windows engines from 1997 through the 2008 remakes. A separate interpreter handles the Windows 10 edition of [WORDS WORTH](https://vndb.org/r57582).
+CrySirror checks for MES scripts in `MES.ARC`, `MES.DAT` or the `ElfImage` folder and uses the game files to identify the edition.
 
-An AI5WIN installation typically has `MES.ARC` or `MES.DAT` (scripts), `BG.ARC` (pictures) and `DATA.ARC`, as a rule with
-`AI5WIN.INI`. All files belong in one folder; disc images are not read. Use `--nls gbk` or `utf8` when a
-translated release shows wrong letters.
+## Game compatibility
 
-## Game status
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-"Described" marks the titles whose own rules
-are described by a public player, "common" those that go by the rules of the closest title.
+| Game and edition | Status |
+| --- | --- |
+| [Doukyuusei 2](https://vndb.org/v2337) (Traditional Chinese Windows edition) | 🟢 Playable |
+| [Dragon Knight 4](https://vndb.org/v498) (2007) | 🟢 Playable |
+| [WORDS WORTH](https://vndb.org/v315) (Windows 10) | 🟢 Playable |
+| [YU-NO - The Girl that Chants Love at the Edge of the World](https://vndb.org/v1377) | 🟢 Playable |
+| [Ai no Katachi &#126;Ecchi na Onna no Ko wa Kirai... Desu ka?&#126;](https://vndb.org/v2942) | ⚪ Unknown |
+| [Ai Shimai &#126;Docchi ni Suru no!!&#126;](https://vndb.org/v1752) | ⚪ Unknown |
+| [Ai Shimai &#126;Futari no Kajitsu&#126;](https://vndb.org/v1836) | ⚪ Unknown |
+| [Ai Shimai IV Kuyashikute Kimochi Yokatta Nante Ienai](https://vndb.org/v14826) | ⚪ Unknown |
+| [Ai Shimai Tsubomi... Kegashite Kudasai](https://vndb.org/v1837) | ⚪ Unknown |
+| [Ashita no Yukinojou](https://vndb.org/v2342) | ⚪ Unknown |
+| [Be-Yond &#126;Kurodaishou ni Mirareteru&#126;](https://vndb.org/v1973) | ⚪ Unknown |
+| [Biniku no Kaori - Bangai Hen](https://vndb.org/v10992) | ⚪ Unknown |
+| [Crescent](https://vndb.org/v8830) | ⚪ Unknown |
+| [DE-JA 2](https://vndb.org/v2349) | ⚪ Unknown |
+| [Dōkyūsei: Bangin' Summer](https://vndb.org/v34136) | ⚪ Unknown |
+| [Dorei Kaigo](https://vndb.org/v9769) | ⚪ Unknown |
+| [Doukyuusei](https://vndb.org/v185) (2008) | ⚪ Unknown |
+| [Doukyuusei](https://vndb.org/v185) (Windows 95) | ⚪ Unknown |
+| [Doukyuusei 2](https://vndb.org/v2337) (AI5WIN, including download edition) | ⚪ Unknown |
+| [Doukyuusei 2 Special Disc](https://vndb.org/v47674) | ⚪ Unknown |
+| [Doushuusei](https://vndb.org/v47672) | ⚪ Unknown |
+| [Elf All Stars Datsui Jan](https://vndb.org/v2339) | ⚪ Unknown |
+| [Elf All Stars Datsui Jan 2](https://vndb.org/v2295) | ⚪ Unknown |
+| [Elf All Stars Datsui Jan 3](https://vndb.org/v2296) | ⚪ Unknown |
+| [ELLE](https://vndb.org/v2293) | ⚪ Unknown |
+| [flutter of birds II: Tenshi-tachi no Tsubasa](https://vndb.org/v2380) | ⚪ Unknown |
+| [flutter of birds &#126;Tori-tachi no Habataki&#126;](https://vndb.org/v2379) | ⚪ Unknown |
+| [Gakuen Saimin Reido &#126;Sakki made, Daikirai Datta Hazu na no ni&#126;](https://vndb.org/v1601) | ⚪ Unknown |
+| [Hagesaku](https://vndb.org/v33026) | ⚪ Unknown |
+| [Hana to Hebi](https://vndb.org/v2365) | ⚪ Unknown |
+| [Himekishi Angelica &#126;Anata tte, Hontou ni Saitei no Kuzu Da wa!&#126;](https://vndb.org/v449) | ⚪ Unknown |
+| [Hyakki &#126;Inmoku Sareta Haikyo&#126;](https://vndb.org/v2364) | ⚪ Unknown |
+| [Immoral Study Scenario 1: Reiko Shirakawa](https://vndb.org/v737) | ⚪ Unknown |
+| [Immoral Study Scenario 2: Yuka Ijima](https://vndb.org/v738) | ⚪ Unknown |
+| [Immoral Study Scenario 3: Asakura Manami](https://vndb.org/v3456) | ⚪ Unknown |
+| [Isaku](https://vndb.org/v2340) | ⚪ Unknown |
+| [Itoshi no Kotodama](https://vndb.org/v3206) | ⚪ Unknown |
+| [Jack &#126;Haitoku no Megami&#126;](https://vndb.org/v6387) | ⚪ Unknown |
+| [Jan Jaka Jan](https://vndb.org/v18064) | ⚪ Unknown |
+| [Jokei Kazoku III &#126;Himitsu&#126;](https://vndb.org/v11343) | ⚪ Unknown |
+| [Jokei Kazoku &#126;Inbou&#126;](https://vndb.org/v3327) | ⚪ Unknown |
+| [Kakyuusei](https://vndb.org/v2341) | ⚪ Unknown |
+| [Kakyuusei 2](https://vndb.org/v1083) (AI5WIN) | ⚪ Unknown |
+| [Kakyuusei 2](https://vndb.org/v1083) (AI6WIN) | ⚪ Unknown |
+| [Kakyuusei 2 Another Story "Ai no Kiseki"](https://vndb.org/v33610) | ⚪ Unknown |
+| [Kakyuusei 2 Another Story -Duet-](https://vndb.org/v33611) | ⚪ Unknown |
+| [Kakyuusei 2 Another Story -Lovers-](https://vndb.org/v33612) | ⚪ Unknown |
+| [Kawarazaki-ke no Ichizoku](https://vndb.org/v2351) | ⚪ Unknown |
+| [Kawarazaki-ke no Ichizoku 2](https://vndb.org/v2361) | ⚪ Unknown |
+| [Kawarazaki-ke no Ichizoku 2 - Yoru no Short Story](https://vndb.org/v33607) | ⚪ Unknown |
+| [Kisaku](https://vndb.org/v1131) (animated edition) | ⚪ Unknown |
+| [Kisaku](https://vndb.org/v1131) (original edition) | ⚪ Unknown |
+| [Knights of Xentar](https://vndb.org/v723) | ⚪ Unknown |
+| [Koihime](https://vndb.org/v2347) | ⚪ Unknown |
+| [Lime Iro Ryuukitan X &#126;Koi, Oshiete Kudasai.&#126;](https://vndb.org/v2345) | ⚪ Unknown |
+| [Lime Iro Senkitan &#126;Meiji Nippon, Otome Sakimorisu.&#126;](https://vndb.org/v1314) | ⚪ Unknown |
+| [Mama no Oppai &#126;Ore no Doutei Milk ga Shiboritorareta Ken&#126;](https://vndb.org/v19905) | ⚪ Unknown |
+| [Maro no Kanja wa Gatenkei](https://vndb.org/v12034) | ⚪ Unknown |
+| [Maro no Kanja wa Gatenkei 2](https://vndb.org/v12927) | ⚪ Unknown |
+| [Maro no Kanja wa Gatenkei 3 Kanketsuhen](https://vndb.org/v18427) | ⚪ Unknown |
+| [Masaru: Ashita no Yukinojou 2](https://vndb.org/v2344) | ⚪ Unknown |
+| [METAL EYE](https://vndb.org/v7825) | ⚪ Unknown |
+| [METAL EYE 2](https://vndb.org/v7834) | ⚪ Unknown |
+| [Mobius Roid](https://vndb.org/v8812) | ⚪ Unknown |
+| [Musou, Kawarazaki-ke no Ichizoku 2](https://vndb.org/v33609) | ⚪ Unknown |
+| [My girlfriend is a blue-collar worker/What she did, what was done to me/A plan to capture the voluptuous wife/My wife was stolen by that bastard](https://vndb.org/v8731) | ⚪ Unknown |
+| [Mysteries of the Heart: The Psychic Detective Case Files](https://vndb.org/v19684) | ⚪ Unknown |
+| [Nonomura Byouin no Hitobito](https://vndb.org/v2346) (original edition) | ⚪ Unknown |
+| [Nonomura Byouin no Hitobito](https://vndb.org/v2346) (remake) | ⚪ Unknown |
+| [Ochite Iku Niizuma &#126;Gomennasai Anata... Watashi Mou... ...demo, Aishiteru&#126;](https://vndb.org/v16598) | ⚪ Unknown |
+| [Otto no Inu Ma ni... &#126;Watashi Odosarete, Anata ni Ienai Koto Shimashita&#126;](https://vndb.org/v21535) | ⚪ Unknown |
+| [Otto no Mae de Okasarete...](https://vndb.org/v2433) | ⚪ Unknown |
+| [Premium](https://vndb.org/v6962) | ⚪ Unknown |
+| [Premium II](https://vndb.org/v6963) | ⚪ Unknown |
+| [Refrain Blue](https://vndb.org/v203) | ⚪ Unknown |
+| [REIRA](https://vndb.org/v9053) | ⚪ Unknown |
+| [Scent of Seductive Flesh](https://vndb.org/v470) | ⚪ Unknown |
+| [Sex Teacher Tsuyoshi &#126;Junjou Otome ga Nurashichau Himitsu no Seikan Jugyou&#126;](https://vndb.org/v13716) | ⚪ Unknown |
+| [SHANGRLIA](https://vndb.org/v3182) | ⚪ Unknown |
+| [SHANGRLIA2](https://vndb.org/v3183) | ⚪ Unknown |
+| [Shinseiki Evangelion: Eva to Yukai na Nakamatachi](https://vndb.org/v43243) | ⚪ Unknown |
+| [Shinseiki Evangelion Koutetsu no Girlfriend](https://vndb.org/v556) | ⚪ Unknown |
+| [Shitai o Arau](https://vndb.org/v5210) | ⚪ Unknown |
+| [Shuusaku](https://vndb.org/v1130) | ⚪ Unknown |
+| [Tenshin Ranma](https://vndb.org/v7824) | ⚪ Unknown |
+| [Tousaku](https://vndb.org/v47667) | ⚪ Unknown |
+| [Ushinawareta Rakuen](https://vndb.org/v9147) | ⚪ Unknown |
+| [Valentine Kiss: Birthdays 2](https://vndb.org/v18230) | ⚪ Unknown |
+| [Wakazuma Mangekyou](https://vndb.org/v2432) | ⚪ Unknown |
+| [Warui Oisha-san ni Damasareta Anna-chan](https://vndb.org/v33608) | ⚪ Unknown |
+| [WORDS WORTH](https://vndb.org/v315) (early Windows editions) | ⚪ Unknown |
+| [YU-NO - The Girl that Chants Love at the Edge of the World](https://vndb.org/v1377) (English) | ⚪ Unknown |
 
-| Game | Title in the settings | Rules |
-| --- | --- | --- |
-| [YU-NO - The Girl that Chants Love at the Edge of the World](https://vndb.org/v1377) | `yuno` | described |
-| [YU-NO - The Girl that Chants Love at the Edge of the World](https://vndb.org/v1377) (English) | `yuno-eng` | described |
-| [SHANGRLIA](https://vndb.org/v3182) | `shangrlia` | described |
-| [SHANGRLIA2](https://vndb.org/v3183) | `shangrlia2` | described |
-| [Isaku](https://vndb.org/v2340) | `isaku` | described |
-| [Doukyuusei](https://vndb.org/v185) (Windows 95) | `doukyuusei` | described |
-| [Doukyuusei](https://vndb.org/v185) (2008) | `doukyuusei-2008` | described |
-| [Doukyuusei 2](https://vndb.org/v2337) (AI5WIN, including download edition) | `doukyuusei2` | described |
-| [Doukyuusei 2](https://vndb.org/v2337) (Traditional Chinese Windows edition) | `nanpa2` | loose AI5 scripts, Big5 text |
-| [Kakyuusei](https://vndb.org/v2341) | `kakyuusei` | described |
-| [Kakyuusei 2](https://vndb.org/v1083) | `kakyuusei2` | described; its AI6WIN edition is another program |
-| [Ai Shimai ~Futari no Kajitsu~](https://vndb.org/v1836) | `aishimai` | described |
-| [Be-Yond ~Kurodaishou ni Mirareteru~](https://vndb.org/v1973) | `beyond` | described |
-| [Elf All Stars Datsui Jan](https://vndb.org/v2339) | `allstars` | common |
-| [Elf All Stars Datsui Jan 2](https://vndb.org/v2295) | `datsuijan2` | story only |
-| [Elf All Stars Datsui Jan 3](https://vndb.org/v2296) | `datsuijan3` | story only |
-| [ELLE](https://vndb.org/v2293) | `elle` | described |
-| [Koihime](https://vndb.org/v2347) | `koihime` | described |
-| [Ashita no Yukinojou](https://vndb.org/v2342) | `yukinojou` | described, without animations |
-| [Masaru: Ashita no Yukinojou 2](https://vndb.org/v2344) | `yukinojou2` | described, without animations |
-| [Refrain Blue](https://vndb.org/v203) | `refrain-blue` | described |
-| [Hyakki ~Inmoku Sareta Haikyo~](https://vndb.org/v2364) | `hyakki` | described |
-| [Shuusaku](https://vndb.org/v1130) | `shuusaku` | described |
-| [Kisaku](https://vndb.org/v1131) | `kisaku` | described |
-| [Kisaku](https://vndb.org/v1131) (animated edition) | `kisaku-anim` | common |
-| [Hagesaku](https://vndb.org/v33026) | `hagesaku` | described |
-| [Kawarazaki-ke no Ichizoku](https://vndb.org/v2351) | `kawarazakike` | described |
-| [Nonomura Byouin no Hitobito](https://vndb.org/v2346) | `nonomura` | described |
-| [Nonomura Byouin no Hitobito](https://vndb.org/v2346) (remake) | `nonomura-2008` | described |
-| [Dragon Knight 4](https://vndb.org/v498) (2007) | `dragon-knight4` | Title and difficulty menus, opening narration and dialogue. VSD1 playback, town maps, movement, interior transitions, tactical briefings and party selection. |
-| [WORDS WORTH](https://vndb.org/r57582) (Windows 10) | `words-worth` | AI6WIN title, new game, VSD1 movies, dialogue, choices, floor events, read markers, FLAG import and CrySirror checkpoints. |
-| [Hana to Hebi](https://vndb.org/v2365) | `hanatohebi` | described |
-| [Lime Iro Senkitan ~Meiji Nippon, Otome Sakimorisu.~](https://vndb.org/v1314) | `raimuiro-senkitan` | described |
-| [Lime Iro Ryuukitan X ~Koi, Oshiete Kudasai.~](https://vndb.org/v2345) | `raimuiro-ryuukitan-x` | described |
-| [WORDS WORTH](https://vndb.org/v315) (early Windows editions), [Tousaku](https://vndb.org/v47667) and others | `unknown-gp4`, `-gp8`, `-g16`, `-g24`, `-aiwin` | common |
+## References
 
-In [Dragon Knight 4](https://vndb.org/v498), use the mouse or arrow keys
-and Enter to select an enabled title button. Advance dialogue with a click,
-Enter or Space. Some window styles, transitions and status controls are
-incomplete. Use the arrow keys to move in town and Enter to interact.
-Town scenes support scripted walks, turns, model changes and animated
-markers. Camera paths, walking poses and teleport effects are approximate.
-At the deployment screen, select a portrait to change members. MT and AT
-choose the command mode. Use the arrow keys and wheel in the field
-preview, then press Escape to return. The settings panel offers audio
-levels. **Starting combat stops at the first tactical action.** The turn
-controller, combat results and battle resume are missing.
+[Adapter guide](../../../crates/crysirror-ai5win/README.md)
 
-The [Windows 10 edition of WORDS WORTH](https://vndb.org/r57582) uses AI6WIN.
-Click or press Enter to skip a movie, advance text or select a choice.
-The fourth title option opens the extra menu. The replay, CG and music
-lists use numbered entries. Replay availability is approximate. In the
-CG viewer, Enter advances and Right moves to the next item. In the music
-room, select a track again to stop it. Escape returns to the previous menu.
-In the dungeon, Left and Right turn, Up moves forward and Down steps back.
-Use the in-game diary choices to save or load a CrySirror checkpoint.
-The panel has ten pages of ten slots. Escape or right-click cancels.
-The player can import a native FLAG slot and restart its scenario page.
-It does not restore the original call stack or SaveData preview. Writes
-stay in the host save directory. Dungeon materials, actor replacement,
-town transitions and trap effects are approximate. Combat, some native
-services and the remaining floor modes are incomplete. Other AI6WIN editions
-require their own identification and script checks.
-Use [ai5win_inspect](../../../crates/crysirror-ai5win/README.md#checking-an-owned-copy)
-to check the archives.
-
-For the Traditional Chinese edition of [Doukyuusei 2](https://vndb.org/v2337), open the folder
-containing `nanpa2.exe`, `DATA`, `MUSIC` and `SPEECH`. The player detects the
-[earlier AI5 format](../../native-api/ai5win.md#nanpa2-traditional-chinese-edition)
-from the startup script and uses Big5. Choose characters with the mouse and
-click **END** to confirm the name. Press Enter or click to advance dialogue.
-The player writes the original 3,072-byte FLAG records in its save mount.
-On the town and school maps, use the arrow keys or click in the direction
-of travel. Right-click a destination to walk there. Route selection and
-collision handling at corners may differ from the original. The opening
-`LOGO.AVI` is skipped.
-
-The voice edition of [YU-NO - The Girl that Chants Love at the Edge of the World](https://vndb.org/v1377) runs the Japanese scripts when both launchers name
-the same `vMES.ARC` and the translation requires `AI5CHS.DLL` and `mes_chs.bin`.
-The player does not load Windows DLLs. Translated script archives can use GBK.
-
-At startup, select the first line (`このディスプレイはカラー表示`) for colour.
-Press Enter during the opening to skip ahead. Choose `最初から始める` for a
-new game, select a save area and click `OK` to keep the default name.
-
-Films are skipped except for the short ones in *Shuusaku*. *Shuusaku* lacks its timetable, its list of
-things and its gallery of scenes. The remakes, *Kisaku* and *Kawarazaki-ke no Ichizoku* ask for choices, names and saves on
-plain pages. The right-click menu of *Isaku* is not there; its keys are Space, S, L and Tab.
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-ai5win/README.md)
-- [Developer reference](../../native-api/ai5win.md)
-- [Implementation](../../../crates/crysirror-ai5win/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/ai5win.rs)
+[Game catalog sources](../README.md#vndb-catalog)

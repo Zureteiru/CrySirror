@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! WebP allocation hints and the single-chunk lossless decode path.
 
-use super::{ImageSurface, MAX_DECODED_BYTES, STANDARD_EDGE_LIMIT, rgba_len};
+use super::{ImageSurface, MAX_DECODED_BYTES, MAX_IMAGE_DIMENSION, rgba_len};
 use std::io::Cursor;
 
 // image 0.24's WebPDecoder::new decodes the first frame, including when
@@ -49,8 +49,8 @@ pub(super) fn simple_lossless(bytes: &[u8]) -> Option<ImageSurface> {
     let chunk = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
     if riff.checked_add(8)? != bytes.len()
         || chunk.checked_add(20 + (chunk & 1))? != bytes.len()
-        || width > STANDARD_EDGE_LIMIT
-        || height > STANDARD_EDGE_LIMIT
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
     {
         return None;
     }

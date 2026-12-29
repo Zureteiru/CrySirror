@@ -264,12 +264,10 @@ pub fn decode_tga(bytes: &[u8]) -> Result<ImageSurface> {
     decode_reader(image::io::Reader::with_format(Cursor::new(bytes), image::ImageFormat::Tga))
 }
 
-const STANDARD_EDGE_LIMIT: u32 = 8192;
-
 fn decode_reader(mut reader: image::io::Reader<Cursor<&[u8]>>) -> Result<ImageSurface> {
     let mut limits = image::io::Limits::default();
-    limits.max_image_width = Some(STANDARD_EDGE_LIMIT);
-    limits.max_image_height = Some(STANDARD_EDGE_LIMIT);
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
     reader.limits(limits);
     let image = reader.decode()?.to_rgba8();
