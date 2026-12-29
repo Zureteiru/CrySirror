@@ -1,49 +1,65 @@
 # MAGES.
 
-[Engine Wiki](../README.md) · Adapter ID: `mages`
+## Engine detection
 
-The engine of MAGES. (5pb.) with `SC3` scripts, for the PC release of
-*Memories Off 6 ~T-Wave~*. It descends from [KID](kid.md)'s engine. The early PC releases
-of *Chaos;Head* and *Steins;Gate* use [N2System](n2system.md) instead.
+CrySirror checks for SC3 scripts in MPK or CPK archives, or in folders with matching `.cls` file lists.
 
-The game folder needs `SCRIPT`, `BG`, `CHARA`, `MASK`, `SYSTEM`, `BGM` and `SE`.
-`VOICE` and `MOVIE` are optional. Each can be a `.CPK` archive or a `.cls` list
-next to a folder of loose files. Detection compares SC3 string counts in
-sampled chapters with the game's profile. Other releases need their own
-tables, menus and instruction sets.
+## Game compatibility
 
-## Save files
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-SC3 uses `mages/SYSTEM.DAT` under the client save root. A failed mount
-preserves the existing file and blocks subsequent writes until a successful
-mount. Quick saves retain empty slots. CrySirror stores thumbnail drawing
-commands in `mages/pictures.bin` and matches each picture by slot and date.
-A damaged thumbnail file does not prevent loading a readable slot.
+| Game and edition | Status |
+| --- | --- |
+| [Memories Off 6 &#126;T-Wave&#126;](https://vndb.org/v1646) (multilingual PC) | 🟢 Playable |
+| [Memories Off Sousou: &#126;Not always true&#126;](https://vndb.org/v47203) (Steam, Simplified Chinese) | 🟢 Playable |
+| [11eyes -Tsumi to Batsu to Aganai no Shoujo-](https://vndb.org/v729) | ⚪ Unknown |
+| [11eyes -Utsuro naru Kyoukai-](https://vndb.org/v52881) | ⚪ Unknown |
+| [CHAOS;CHILD](https://vndb.org/v14018) | ⚪ Unknown |
+| [CHAOS;HEAD NOAH](https://vndb.org/v22505) | ⚪ Unknown |
+| [Close to &#126;Inori no Oka&#126;](https://vndb.org/v95) | ⚪ Unknown |
+| [code&#95;18](https://vndb.org/v5950) | ⚪ Unknown |
+| [Emio – The Smiling Man: Famicom Detective Club](https://vndb.org/v51838) | ⚪ Unknown |
+| [Ever17 -out of infinity-](https://vndb.org/v17) | ⚪ Unknown |
+| [Ever 17 - The Out of Infinity](https://vndb.org/v19373) | ⚪ Unknown |
+| [Go-toubun no Princess &#126;Gensou to Shin'en no Mahou Gakuin&#126;](https://vndb.org/v63385) | ⚪ Unknown |
+| [Hanasaku Manimani](https://vndb.org/v11677) | ⚪ Unknown |
+| [Iwakura Aria](https://vndb.org/v49686) | ⚪ Unknown |
+| [Memories Off](https://vndb.org/v1152) | ⚪ Unknown |
+| [Memories Off 2nd](https://vndb.org/v1153) | ⚪ Unknown |
+| [Memories Off 2nd &#126;yukihotaru&#126;](https://vndb.org/v48916) | ⚪ Unknown |
+| [Memories Off #5 Togireta Film](https://vndb.org/v1325) | ⚪ Unknown |
+| [Memories Off 6 &#126;T-Wave&#126;](https://vndb.org/v1646) (inline PC) | ⚪ Unknown |
+| [Memories Off -Innocent Fille-](https://vndb.org/v21964) | ⚪ Unknown |
+| [Memories Off -Innocent Fille- Extra Scenario DLC &#126;Noel Fullbloom&#126;](https://vndb.org/v30748) | ⚪ Unknown |
+| [Memories Off -Innocent Fille- for Dearest](https://vndb.org/v23725) | ⚪ Unknown |
+| [Memories Off &#126;Pure&#126;](https://vndb.org/v1284) | ⚪ Unknown |
+| [Memories Off &#126;Sorekara&#126;](https://vndb.org/v1171) | ⚪ Unknown |
+| [Memories Off Sousou Break out of my shell](https://vndb.org/v56147) | ⚪ Unknown |
+| [Memories Off: Yubikiri no Kioku](https://vndb.org/v5690) | ⚪ Unknown |
+| [My Merry May](https://vndb.org/v3696) | ⚪ Unknown |
+| [My Merry Maybe](https://vndb.org/v3697) | ⚪ Unknown |
+| [Mystereet &#126;Fukagyaku Sekai no Tantei Shinshi&#126;](https://vndb.org/v1267) | ⚪ Unknown |
+| [Never 7 - The End of Infinity](https://vndb.org/v248) | ⚪ Unknown |
+| [Omoide ni Kawaru Kimi &#126;Memories Off&#126;](https://vndb.org/v1170) | ⚪ Unknown |
+| [Que &#126;Ancient Leaf no Yousei&#126;](https://vndb.org/v2311) | ⚪ Unknown |
+| [ROBOTICS;NOTES](https://vndb.org/v5883) | ⚪ Unknown |
+| [ROBOTICS;NOTES DaSH](https://vndb.org/v21281) | ⚪ Unknown |
+| [SINce Memories: Off the Starry Sky](https://vndb.org/v28683) | ⚪ Unknown |
+| [Steins;Gate](https://vndb.org/v2002) | ⚪ Unknown |
+| [STEINS;GATE 0](https://vndb.org/v17102) | ⚪ Unknown |
+| [STEINS;GATE: Linear Bounded Phenogram](https://vndb.org/v11660) | ⚪ Unknown |
+| [STEINS;GATE: My Darling’s Embrace](https://vndb.org/v6618) | ⚪ Unknown |
+| [Umisho](https://vndb.org/v6207) | ⚪ Unknown |
+| [Yahari Game demo Ore no Seishun Love Come wa Machigatteiru.](https://vndb.org/v12630) | ⚪ Unknown |
+| [Yahari Game demo Ore no Seishun Love Come wa Machigatteiru. Kan](https://vndb.org/v41947) | ⚪ Unknown |
+| [Yahari Game demo Ore no Seishun Love Come wa Machigatteiru. Zoku](https://vndb.org/v17731) | ⚪ Unknown |
+| [Yume no Tsubasa](https://vndb.org/v5850) | ⚪ Unknown |
+| [YU-NO - The Girl that Chants Love at the Edge of the World](https://vndb.org/v1377) | ⚪ Unknown |
 
-## Game status
+## References
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| Memories Off 6 ~T-Wave~ (PC) | Unverified | Only constructed files were tested: a small made-up story runs from its first script through text, a choice, a save and its loading to the end, and all menus take keys pressed by chance. In the player, without a window, the effects, a Theora movie, the text, the menus, the pictures of saves and a restart showed as intended. |
+[Adapter guide](../../../crates/crysirror-mages/README.md)
 
-Known gaps: moving characters by a table (`10 0D`), drawing character waves (`10 30` stores the parameters), effects
-on backgrounds (`10 36`), cut-ins (`10 2A`), two music tracks at once (`00 3A`), rumble,
-system voices and sounds of the interface, and the slider for a television's picture size.
-The public reference has none of these either. The pictures of saves and the options are
-kept in files of their own, and framework snapshots are refused. Movies play as far as the
-shared media path knows their format.
+[Adapter notes](../../native-api/guides/mages.md)
 
-With voice sync enabled, text waits for the matching dialogue decoder and
-follows playback. Music streams from the compressed entry. The shared
-ADX decoder preserves predictor history at loop points. The player treats
-`00 40` as a wait for a pending music stop fade. The original game's
-condition remains unverified.
-
-The separate sound commands `00 39`, `00 3C`, `00 3E`, `00 3F`
-and `01 0B` lack verified wait or reset behavior. The VM reports them once
-and consumes their operands.
-
-Some instructions have no known meaning; they are logged once and passed over. One that is
-not in the list of the game stops it with its script and place. The
-[adapter guide](../../../crates/crysirror-mages/README.md) lists all instructions with
-their state, what is unconfirmed, and how to make a report on an owned copy.
+[Game catalog sources](../README.md#vndb-catalog)

@@ -12,6 +12,8 @@ nfs = ["crysirror-network/nfs", "crysirror-siglus-integrated/nfs", "crysirror-bg
 smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bgi-integrated/smb", "crysirror-softpal/smb", "crysirror-rfvp-integrated/smb", "crysirror-cmvs-integrated/smb"]
 
 [dependencies]
+crysirror-tmrhiro.workspace = true
+crysirror-yuka.workspace = true
 crysirror-translation.workspace = true
 crysirror-unity = {workspace=true, optional=true, features=["player"]}
 crysirror-malie.workspace = true
@@ -34,6 +36,7 @@ crysirror-vita-io.workspace = true
 crysirror-qlie = {workspace=true,features=["runtime"]}
 crysirror-minori.workspace = true
 crysirror-entisgls = {workspace=true,features=["runtime"]}
+crysirror-nexas = {workspace=true,features=["runtime"]}
 crysirror-sugarpot = {workspace=true,features=["runtime"]}
 crysirror-nsystem = {workspace=true,features=["runtime"]}
 crysirror-rscript = {workspace=true,features=["runtime"]}

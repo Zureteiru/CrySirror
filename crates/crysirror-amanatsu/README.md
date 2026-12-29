@@ -88,4 +88,4 @@ distributed.
 `AMANATSU_ROOT=<game> cargo test --release -p crysirror-amanatsu --test owner_corpus -- --ignored --nocapture`:
 2,678 scenarios (35,224 commands, 45 command kinds in use) decode; textures
 and meshes of `lib` decode through the shared readers (see
-`crysirror-unity` README). Scope still to port: the [wiki page](../../docs/wiki/engines/amanatsu.md#known-gaps).
+`crysirror-unity` README). Scope still to port: the [adapter notes](../../docs/native-api/guides/amanatsu.md#known-gaps).

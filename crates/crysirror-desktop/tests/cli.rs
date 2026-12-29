@@ -35,7 +35,7 @@ fn inspection_reports_only_actually_registered_native_vms() {
         "ai5win", "amanatsu", "aoi", "artemis", "avg32", "bgi", "bishop", "catsystem2",
         "circus", "cm3d2", "cmvs", "cocos2d", "com3d2", "crysirror-script-v1", "entisgds", "entisgls",
         "exhibit", "flash", "illusion", "kid", "krkr", "leaf", "livemaker", "luca", "mages",
-        "majiro", "malie", "minori", "n2system", "naughty-dog", "nscripter", "nsystem",
+        "majiro", "malie", "minori", "n2system", "naughty-dog", "nexas", "nscripter", "nsystem",
         "pasture", "qlie", "reallive", "renpy", "rfvp", "rgss", "rmmv", "rpg2k", "rscript",
         "siglus", "silky", "softpal", "srpgstudio", "sugarpot", "system-nnn", "system3",
         "system35", "system4", "tyrano", "unity", "vnm", "willplus", "wolf", "yuris",

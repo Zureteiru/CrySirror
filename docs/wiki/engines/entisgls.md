@@ -1,138 +1,108 @@
-# EntisGLS
+# EntisGLS / Entis GDS 1
 
-[Engine Wiki](../README.md) · Adapter IDs `entisgls` and `entisgds`
+## Engine detection
 
-The [Cotopha adapter](../../../crates/crysirror-entisgls/README.md) reads
-`Script.csx` in the selected folder or its `System` directory. If neither file
-is present, the launcher looks for the same paths inside plain `.noa` files
-in the selected folder. Multiple matching images in archives are ambiguous.
+CrySirror looks for `Script.csx` in the game folder, under `System` or inside a NOA archive. Entis GDS 1 uses `Egld1.exe` and a GDE scenario.
 
-Use `crysirror play <folder>`. Detection checks the container signature.
-The Shiravune release of *PRIMAL×HEARTS* contains `script.csx`
-in `script.noa`. Keep the sibling system archives beside it for input maps
-and form resources. This edition supports language selection, the title,
-New Game and early dialogue with mouse and keyboard input. MIO streams
-use the shared audio decoder. Later routes remain unverified.
+## Game compatibility
 
-## Entis GDS 1
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-The 1998 two-CD edition of *luv wave* uses the CLW dialect. Keep the original
-`luvwave.gde` and `Egld1.exe` beside the merged `graphics/`, `wavs/` and
-`streams/` folders. Use lower-case asset paths. The `entisgds` adapter uses
-a 640×480 canvas. Select Start 01 or Start 02 with the arrows and Enter,
-or click a row. Start 01 runs the initialization section before the story.
-Start 02 enters the alternate scenario. Enter, Space and left-click advance
-dialogue. Escape or right-click during a pause opens Hide text, Load and
-Return to title. DisableExit hides only the last choice. Scroll up during
-dialogue to open message history. On the map, Left and Right cycle through
-visible locations and Up and Down adjust the camera height. Moving the mouse
-works in the same directions. Enter or a left-click confirms.
-The plate points to the destination on the projected map. Masked locations
-are skipped without renumbering the remaining destinations.
+| Game and edition | Status |
+| --- | --- |
+| [luv wave](https://vndb.org/v2694) (Windows, 1998) | 🟢 Playable |
+| [PRIMAL HEARTS](https://vndb.org/v14887) (Shiravune) | 🟢 Playable |
+| [21-TwoOne-](https://vndb.org/v1823) | ⚪ Unknown |
+| [Alea - Akaki Tsuki o Haruka ni Nozomi](https://vndb.org/v251) | ⚪ Unknown |
+| [Amesarasa &#126;Ame to, Fushigi na Kimi ni, Koi o Suru&#126;](https://vndb.org/v255) | ⚪ Unknown |
+| [Angel Tear: Goddess Betrayed](https://vndb.org/v11487) | ⚪ Unknown |
+| [Asylum](https://vndb.org/v7692) | ⚪ Unknown |
+| [Bakaple Supplement](https://vndb.org/v52031) | ⚪ Unknown |
+| [BLESS &#126;CLOSE YOUR EYES,OPEN YOUR MIND.&#126;](https://vndb.org/v3759) | ⚪ Unknown |
+| [Bloomers Haha &#126;Miwaku no Asebami Uniform&#126;](https://vndb.org/v2004) | ⚪ Unknown |
+| [Chanter &#126;Kimi no Uta ga Todoitara&#126;](https://vndb.org/v1219) | ⚪ Unknown |
+| [Chiccha Love Apaato](https://vndb.org/v14805) | ⚪ Unknown |
+| [Chikaku Kabin "Oku-san, Sugoku Nuretemasu yo... Gaman Dekinain Desu ka?"](https://vndb.org/v5756) | ⚪ Unknown |
+| [Chu Shite Agechau &#126;Oshikake Onee-san no Seikou Chiryou&#126;](https://vndb.org/v11181) | ⚪ Unknown |
+| [Donor](https://vndb.org/v5395) | ⚪ Unknown |
+| [Do S Ane to Boku no Hounyou Kankei](https://vndb.org/v2263) | ⚪ Unknown |
+| [Friends](https://vndb.org/v9267) | ⚪ Unknown |
+| [Fudeoroshi Sensei](https://vndb.org/v3919) | ⚪ Unknown |
+| [Gap P](https://vndb.org/v11591) | ⚪ Unknown |
+| [Garden](https://vndb.org/v335) | ⚪ Unknown |
+| [Gensou Fuuinroku &#126;Inkou wa Hakanaki Ningen no Tame ni&#126;](https://vndb.org/v5062) | ⚪ Unknown |
+| [GIGOLO](https://vndb.org/v28708) | ⚪ Unknown |
+| [Haruka na Sora](https://vndb.org/v1899) | ⚪ Unknown |
+| [Houkago no Tokubetsu Jugyou](https://vndb.org/v8248) | ⚪ Unknown |
+| [Icha x2 Study](https://vndb.org/v30793) | ⚪ Unknown |
+| [Icha x2 Study Yuno &#126;Dear Future&#126;](https://vndb.org/v47676) | ⚪ Unknown |
+| [Innyuu Famiresu &#126;Shin'ya no Bonyuu Service wa Ikaga?](https://vndb.org/v4751) | ⚪ Unknown |
+| [Iroha &#126;Aki no Yuuhi ni Kagefumi o&#126;](https://vndb.org/v356) | ⚪ Unknown |
+| [I Walk Among Zombies Vol. 0](https://vndb.org/v22776) | ⚪ Unknown |
+| [I Walk Among Zombies Vol. 1](https://vndb.org/v16802) | ⚪ Unknown |
+| [I Walk Among Zombies Vol. 2](https://vndb.org/v22774) | ⚪ Unknown |
+| [I Walk Among Zombies Vol. 3](https://vndb.org/v22775) | ⚪ Unknown |
+| [Kegasareta Natsu -10-pon no Te de Naburareta Shoujo-](https://vndb.org/v5798) | ⚪ Unknown |
+| [Kiss to Maou to Darjeeling](https://vndb.org/v2412) | ⚪ Unknown |
+| [Koi Iro Marriage](https://vndb.org/v10396) | ⚪ Unknown |
+| [Koishiki Manual](https://vndb.org/v13718) | ⚪ Unknown |
+| [Konneko](https://vndb.org/v1315) | ⚪ Unknown |
+| [Kura no Naka wa Kiken ga Ippai!?](https://vndb.org/v4280) | ⚪ Unknown |
+| [Lollipop Factory](https://vndb.org/v16847) | ⚪ Unknown |
+| [Love 2 Quad](https://vndb.org/v6751) | ⚪ Unknown |
+| [Machi Gurumi no Wana &#126;Hakudaku Mamire no Nanako&#126;](https://vndb.org/v61677) | ⚪ Unknown |
+| [Machi Gurumi no Wana &#126;Hakudaku ni Mamireta Shitai&#126;](https://vndb.org/v1704) | ⚪ Unknown |
+| [Machi Gurumi no Wana &#126;Hakudaku ni Mamireta Yuuri&#126;](https://vndb.org/v15214) | ⚪ Unknown |
+| [Maina &#126;Haja no Ketsumyaku&#126;](https://vndb.org/v18042) | ⚪ Unknown |
+| [Majokko Mama](https://vndb.org/v5485) | ⚪ Unknown |
+| [Man'in Chijo Densha 3 &#126;Chijo Forever&#126;](https://vndb.org/v5512) | ⚪ Unknown |
+| [Man'in Chijo Densha &#126; Hosoi Yubi de Shigokanaide](https://vndb.org/v5510) | ⚪ Unknown |
+| [Manyokko ☆ Makorin &#126;Boku mo Mahou Shoujo!?&#126;](https://vndb.org/v12026) | ⚪ Unknown |
+| [Marshmallow All the Way Home](https://vndb.org/v20622) | ⚪ Unknown |
+| [Mitama no Yuki](https://vndb.org/v5863) | ⚪ Unknown |
+| [Mogitate BasiL! -commencement-](https://vndb.org/v2209) | ⚪ Unknown |
+| [Nanairo Kouro](https://vndb.org/v4894) | ⚪ Unknown |
+| [Natsu no Ame](https://vndb.org/v1898) | ⚪ Unknown |
+| [Nerawareta Yuutousei - Migawari no Daishou](https://vndb.org/v51926) | ⚪ Unknown |
+| [Onachu!](https://vndb.org/v16141) | ⚪ Unknown |
+| [Onii-chan, Migite no Shiyou o Kinshi Shimasu!](https://vndb.org/v15344) | ⚪ Unknown |
+| [Onii-chan, Migite no Shiyou o Kinshi Shimasu! 2](https://vndb.org/v21247) | ⚪ Unknown |
+| [Onii-chan Sharing](https://vndb.org/v12598) | ⚪ Unknown |
+| [Oshiete Sensei Otoko no Ko Gakuen &#126;Icha Love! Otoko no Ko Triangle&#126;](https://vndb.org/v12691) | ⚪ Unknown |
+| [Otoko Miko &#126;Ma o Shizumeru wa Uruwashiki Otome&#126;](https://vndb.org/v15582) | ⚪ Unknown |
+| [Otouto Shibori &#126;Ane-tachi no Sei Kyouiku&#126;](https://vndb.org/v12134) | ⚪ Unknown |
+| [Parallel Harmony &#126;Getsuyou no Tobira wa Suiyou no Mukou ni&#126;](https://vndb.org/v5875) | ⚪ Unknown |
+| [PRIMAL HEARTS 2](https://vndb.org/v17038) | ⚪ Unknown |
+| [Primal x Hearts 2: Alicetia Love Love After](https://vndb.org/v32227) | ⚪ Unknown |
+| [Primal x Hearts: Kuragano Sera Love Love After](https://vndb.org/v31866) | ⚪ Unknown |
+| [Re-Laive](https://vndb.org/v6294) | ⚪ Unknown |
+| [Reversible](https://vndb.org/v1416) | ⚪ Unknown |
+| [Sakura Musubi](https://vndb.org/v1466) | ⚪ Unknown |
+| [Santaful☆Summer](https://vndb.org/v12254) | ⚪ Unknown |
+| [Sore wa Maichiru Sakura no You ni](https://vndb.org/v1115) | ⚪ Unknown |
+| [Space☆Trouble](https://vndb.org/v5513) | ⚪ Unknown |
+| [Spicy Spycy!](https://vndb.org/v1429) | ⚪ Unknown |
+| [Study § Steady](https://vndb.org/v24689) | ⚪ Unknown |
+| [Study § Steady 2](https://vndb.org/v32624) | ⚪ Unknown |
+| [Timepiece Ensemble](https://vndb.org/v12831) | ⚪ Unknown |
+| [Tonarizuma](https://vndb.org/v5514) | ⚪ Unknown |
+| [Tonarizuma 2 &#126;Inwaku no Keibou&#126;](https://vndb.org/v5515) | ⚪ Unknown |
+| [Tonarizuma Mini Fandisk Featuring Hayakawa Hiromi Kouzu Ryouko](https://vndb.org/v7419) | ⚪ Unknown |
+| [Tsubasa o Kudasai](https://vndb.org/v2937) | ⚪ Unknown |
+| [Tsumi to Batsu Gee - Renewal](https://vndb.org/v11272) | ⚪ Unknown |
+| [Uta no Okaa-san to Issho](https://vndb.org/v7458) | ⚪ Unknown |
+| [VIST](https://vndb.org/v6108) | ⚪ Unknown |
+| [Yami no Kanata](https://vndb.org/v4834) | ⚪ Unknown |
+| [Yatohime Zankikou](https://vndb.org/v1022) | ⚪ Unknown |
+| [Yosuga no Sora](https://vndb.org/v1194) | ⚪ Unknown |
+| [You! Apron Chakuyou](https://vndb.org/v1214) | ⚪ Unknown |
+| [Yuutousei Kurashina Mutsumi &#126;Hamedori Nakadashi Douga&#126;](https://vndb.org/v21253) | ⚪ Unknown |
+| [Zettai Joshi Ryouiki!](https://vndb.org/v1208) | ⚪ Unknown |
 
-The 16 regular slots and the separate game-clear record live under
-`save:/csware/luvwave/lwNNNN.sav`, numbered from zero. CLW saves contain
-the flag banks and two history rings. Loading resumes at a section boundary
-and clears local flags. The original installation remains read-only.
+## References
 
-The adapter reads GDE resources, Shift-JIS text, byte-offset labels, flag
-expressions, subroutines and choice lists. It presents event backgrounds,
-portraits, map plates and item layers using the shared SVRAC Image-24,
-Image-08, Alpha-08 and Alpha-01 decoder. Voice templates address mono
-Sound-1 clips, decoded on a worker into the shared PCM voice bus.
-The installation supplies the scalar codec guest. The host owns
-movie playback, WAV effects and MIDI synthesis. The adapter selects the
-SC-88 resource variants, with pause, resume and palette-linked fades. The shared
-synthesizer includes a GM bank. Override it with `CRYSIRROR_MIDI_SOUNDFONT`
-or the client asset `__midi/GeneralMidi.sf2`.
+[Adapter guide](../../../crates/crysirror-entisgls/README.md)
 
-## Cotopha supported subset
+[Adapter notes](../../native-api/guides/entisgls.md)
 
-- Object-mode control flow, function calls, local scopes, scalar operations,
-  global and tagged data, serialized arrays and UTF-16 string operations.
-  String cursors support tokenization, seeking, splitting and quoted strings.
-  `String.Calculate` handles scalar arithmetic and global constants.
-  `String.Execute` searches globals before shared data. Expressions support
-  member and subscript access, scalar and container methods, assignment,
-  increment, bitwise operations and short-circuit conditionals. Failed
-  expressions leave the original data unchanged.
-  Boolean and narrow integer variables preserve their masks on assignment.
-- Forward class declarations, instance fields, typed arrays and hashes,
-  indexed calls, scoped script throws and a subset of Sakura2 initializers.
-- Asset and memory files, atomic writes to client save storage, binary reads, per-file character encodings,
-  length, position, seek and end checks.
-  `File.SaveThumbnailImage` stages a resized BMP, flushed with the context or on close.
-  `File.SaveContext` stores the title, globals, call stack, arguments,
-  catch scopes and resume point in an uncompressed EMC record. Arrays,
-  hashes, declared structures and path references can share objects.
-  Named worker threads can resume with their pending sleeps, events and joins.
-  `LoadContextTitle` reads a detached title without resuming the script.
-  `LoadContext` validates the replacement before publication, accepting
-  both uncompressed and ERISA-N contexts.
-- XML keyboard and mouse mappings feed InputFilter queues. Window commands
-  support ordering, replacement, timeouts and retrieval. ResourceManager
-  loads images, labels, buttons and sliders from nested NOA skins. Page
-  offsets are included in named controls' rectangles. Optional controls
-  report empty bounds when absent. The `input` command independently gates
-  keyboard navigation and slider wheel events. Arrow keys focus
-  dialogue toolbar buttons. Enter advances dialogue when the toolbar has
-  no focus. Input can also reach scripted mouse
-  movement and left/right button callbacks.
-- Cooperative script threads, joins and manual events with timeouts.
-  Sound resources support loading, play, pause, stop, release, volume
-  groups and single cubic stereo volume envelopes via the host mixer.
-- Sleep, GetCurrentTime, GetLocalTime, Trace, Exit and Window.MessageBox. The shared UI
-  presents dialogs on the current logical canvas.
-- The launcher starts with an 800 × 600 fallback. The first open window's
-  `CreateDisplay` and `ChangeDisplaySize` requests set the host canvas and
-  window size. A centered camera or a top-level form with a matching
-  full-page backdrop can supply omitted display dimensions. Pointer
-  callbacks and form buttons use the same coordinates as the published scene.
-  `GetDisplaySize`, `Refresh`, `UpdateWindow` and `CloseDisplay` act on the
-  corresponding logical window.
-- Sprite and Resource support LoadImage, AttachImage and Release. ERI images
-  retain their signed origins. Lossless keyframes and difference frames
-  decode into a strip. Playback supports fixed frames, sequence
-  order, timed loops, rewind ranges, stopping and playback queries.
-  Child sprites support movement, visibility, transparency, priority changes,
-  reparenting and detachment. Camera projection handles fixed-point positions
-  and depth. Chained cubic curves support motion, scale, opacity, rotation,
-  camera position and roll. SuperSprite supports alpha masks and approximate
-  shading on retained images. Points, sizes and rectangles expose integer fields.
-- MessageSprite plain text, position, visibility, timed reveal, flush,
-  clear, character count, font selection, color, outline and shadow.
-  `MoveCursorPos` positions subsequent runs without moving earlier text.
-  `GetCursorPos` and `GetMessageRect` use approximate logical cell metrics.
-  Shared text layers present each visible sprite. Inline controls adjust
-  color, size and reveal speed. Ruby annotations display the base text.
-- `Sprite.DrawImage` composites an image frame or the visible children of a
-  window onto a writable sprite through the shared layer service. Image
-  sources support a source rectangle, scaling, rotation and transparency.
-- `MovieSprite` uses the shared video decoder for open, playback, looping,
-  stop, close, seeking and queries. Frame queries use the reported timing.
-
-## Known gaps
-
-- GDS 1 support targets the CLW scenario dialect and the original EGLD1
-  codec build. The portable menus omit the Windows configuration utility
-  and opening scenario files in an external editor. Indirect calls accept
-  known CLW exports and a script receiver. Raw host object pointers cannot
-  be used as destinations. Some layer transitions approximate the original.
-  Chip animation needs the optional numbered BMP frames.
-  Missing voice clips, unfinished instructions and missing labels in the
-  original scripts are diagnosed. Other GDE programs
-  and arbitrary Windows imports are unsupported.
-
-- Other packaging and game-specific launch conventions remain unsupported.
-- Native contexts cannot restore live display and media objects, active
-  host callbacks, custom worker exception handlers, worker-local references
-  or nonempty Sakura2 object heaps. Original game save interchange has not
-  been established.
-- General pointer operations, arbitrary multiple-inheritance layouts and
-  arbitrary Rosetta method calls remain unsupported.
-- Form pages support a subset of widgets and input callbacks. Arbitrary camera
-  transforms, mixed styles within one text run, per-glyph fades and variable
-  frame timing remain open. DrawImage supports normal blending. Video depends
-  on the host codecs and does not implement native player selection.
-- The host uses a logical canvas. Separate native windows and physical
-  display-mode changes are outside this adapter.
+[Game catalog sources](../README.md#vndb-catalog)
