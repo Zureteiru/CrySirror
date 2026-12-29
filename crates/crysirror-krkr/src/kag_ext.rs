@@ -36,7 +36,7 @@ pub(super) fn attributes(pairs: Vec<(String, Variant)>, macro_refs: bool) -> Res
                     let text = value.to_tjs_string()?;
                     match text.as_bytes().first().filter(|_| macro_refs) {
                         Some(b'&') => AttributeValue::Expression(text[1..].to_owned()),
-                        Some(b'%') => AttributeValue::MacroArgument(text[1..].to_owned()),
+                        Some(b'%') if text.len() > 1 => AttributeValue::MacroArgument(text[1..].to_owned()),
                         _ => AttributeValue::Literal(text),
                     }
                 }
@@ -264,7 +264,10 @@ pub(super) fn read(rt: &Rt, h: ObjectHandle, parser: &mut KagParser) -> Result<(
         }).collect()).map_err(error)?;
     }
     parser.set_macro_params(attrs(rt, member(rt, h, "__kag_params")?)?);
-    let macros = member(rt, h, "__kag_pmacros")?;
+    read_parameter_macros(rt, member(rt, h, "__kag_pmacros")?, parser)
+}
+
+fn read_parameter_macros(rt: &Rt, macros: ObjectHandle, parser: &mut KagParser) -> Result<()> {
     let mut entries = Vec::new();
     for (n, v) in rt.object_members(macros) {
         entries.push((
@@ -548,6 +551,10 @@ pub(super) fn restore_values(
     numeric: bool,
 ) -> Result<()> {
     if parser.is_ex() {
+        if !rt.has_object_member(data, "paramMacros") {
+            // Keep this parser's synchronized definitions, including script edits.
+            return validate_classic_checkpoint(rt, data);
+        }
         return restore_parameter_macros(rt, owner, data, parser);
     }
     if parser.is_exb() {
@@ -604,6 +611,25 @@ fn copy_parameter_macros(rt: &mut Rt, source: ObjectHandle, p: &KagParser) -> Re
     }
 }
 
+fn validate_classic_checkpoint(rt: &Rt, data: ObjectHandle) -> Result<()> {
+    // Older CrySirror builds used the KAG3 store layout for wamsoft Ex.
+    // Only an idle checkpoint has enough information to resume without a
+    // saved parameter table. Never infer one for Ext, Exb or an active frame.
+    if !matches!(rt.object_member(data, "storageName"), Variant::String(s) if !s.is_empty())
+        || !matches!(rt.object_member(data, "curLabel"), Variant::String(_))
+        || !matches!(rt.object_member(data, "lineBuffer"), Variant::String(s) if s.is_empty())
+        || ["curLine", "curPos", "lineBufferUsing", "macroArgStackBase", "macroArgStackDepth"]
+            .iter()
+            .any(|key| !matches!(rt.object_member(data, key), Variant::Integer(n) if n >= 0))
+        || ["AttribNameMacros", "attribNameMacros", "LocalVariables", "whileStack", "WhileStack"]
+            .iter()
+            .any(|key| rt.has_object_member(data, key))
+    {
+        return Err(error("KAGParserEx incomplete classic checkpoint"));
+    }
+    crate::kag_save::validate(rt, data)
+}
+
 fn restore_parameter_macros(
     rt: &mut Rt,
     owner: ObjectHandle,
@@ -614,28 +640,28 @@ fn restore_parameter_macros(
         .object_member(data, "paramMacros")
         .object_handle()
         .ok_or_else(|| error("ExtKAGParser original paramMacros missing"))?;
-    let mut entries = Vec::new();
+    if parser.is_ex() && !rt.is_dictionary_instance(source) {
+        return Err(error("KAGParserEx paramMacros must be a Dictionary"));
+    }
     let copied = copy_parameter_macros(rt, source, parser)?;
+    // Check all pair arrays on the staged parser before touching any
+    // script-held dictionary or replacing its shared arrays.
+    read_parameter_macros(rt, copied, parser)?;
     let destination = member(rt, owner, "__kag_pmacros")?;
-    for (name, _) in rt.object_members(destination) {
-        rt.delete_object_member(destination, &name);
-    }
-    for (name, value) in rt.object_members(copied) {
-        rt.set_object_member(destination, name, value);
-    }
-    for (n, v) in rt.object_members(destination) {
-        entries.push((
-            n,
-            macro_attributes(
-                rt,
-                v.object_handle()
-                    .ok_or_else(|| error("native parameter macro object missing"))?,
-                parser.uses_parameter_pairs(),
-            )?,
-        ));
-    }
-    parser.set_parameter_macros(entries).map_err(error)
+    let pairs = rt.object_members(copied);
+    replace_pairs(rt, destination, pairs);
+    Ok(())
 }
+
+pub(super) fn replace_pairs(rt: &mut Rt, table: ObjectHandle, pairs: Vec<(String, Variant)>) {
+    for (name, _) in rt.object_members(table) {
+        rt.delete_object_member(table, &name);
+    }
+    for (name, value) in pairs {
+        rt.set_object_member(table, name, value);
+    }
+}
+
 pub(super) fn restore_saved_arguments(
     rt: &mut Rt,
     owner: ObjectHandle,

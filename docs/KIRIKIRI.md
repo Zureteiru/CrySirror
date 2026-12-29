@@ -68,6 +68,9 @@ the backing font through `(Layer incontextof layer).font`. Native measurement
 and drawing use the backing font properties even when a script's getter
 returns the alias it displays in settings. This also applies to faces
 registered from the game's own archives.
+For a zero height the script property and `getTextHeight` stay zero. Outline
+measurement and drawing use the adapter's default em size (24 pixels), the
+portable equivalent of requesting a default height from the font mapper.
 Pre-rendered bitmap fonts retain their stored metrics.
 
 `PSBFile` accepts a storage name or octet at construction and on `load`.
@@ -157,6 +160,17 @@ bottom in BGRA or single-byte province order. The corresponding pitch property
 gives the byte stride. Only the `ForWrite` variants permit updates.
 
 ### Scenarios and script data
+
+The built-in TJS regular expression compiler accepts `\<` and `\>` as
+literal angles in character classes. Outside a class they retain their
+word-boundary meaning. A single `%` in a KAG attribute is a literal unit.
+Named references such as `%amount` still use the parser's macro scope.
+
+Wamsoft Ex can resume an older CrySirror KAG3 checkpoint without
+`paramMacros` at an idle label. It keeps the receiving parser's current
+parameter macros. Active calls, macro arguments and line buffers require
+the extended layout. An explicit saved dictionary takes precedence, even
+when empty. Invalid pairs fail before replacing the live dictionary.
 
 | Plug-in | Available features | Restrictions |
 | --- | --- | --- |

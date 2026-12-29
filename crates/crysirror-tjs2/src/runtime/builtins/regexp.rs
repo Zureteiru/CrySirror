@@ -3,6 +3,45 @@
 //! while RegExp.last follows the last exec/test in this global context.
 use super::*;
 use Variant::{Integer as I, Object as O, String as S};
+
+// TJS patterns can escape literal < and > in a character class. The regex
+// backend reserves those escapes for word boundaries outside a class. Only
+// adapt the compiled view; scripts can read the original pattern back.
+pub(super) fn class_angles(pattern: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !pattern.contains(r"\<") && !pattern.contains(r"\>") {
+        return Cow::Borrowed(pattern);
+    }
+    let mut chars = pattern.chars().peekable();
+    let mut depth = 0usize;
+    let mut out = String::with_capacity(pattern.len());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(mark @ ('<' | '>')) if depth != 0 => out.push(mark),
+                Some(escaped) => {
+                    out.push('\\');
+                    out.push(escaped);
+                }
+                None => out.push('\\'),
+            },
+            '[' => {
+                depth += 1;
+                out.push(c);
+                // An initial ] (also after ^) is a member, not a terminator.
+                out.extend(chars.next_if_eq(&'^'));
+                out.extend(chars.next_if_eq(&']'));
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
 pub(super) fn install<H: TjsHost + 'static>(rt: &mut Runtime<H>, h: ObjectHandle) {
     rt.set_object_member(h, "__start", I(0));
     rt.register_object_native_property(

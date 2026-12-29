@@ -552,7 +552,7 @@ impl KagParser {
                         {
                             if let Some(expr) = text.strip_prefix('&') {
                                 *value = AttributeValue::Expression(expr.to_owned());
-                            } else if let Some(arg) = text.strip_prefix('%') {
+                            } else if let Some(arg) = text.strip_prefix('%').filter(|s| !s.is_empty()) {
                                 *value = AttributeValue::MacroArgument(arg.to_owned());
                             }
                         }
@@ -1136,6 +1136,27 @@ mod tests {
 #[cfg(test)]
 mod void_arguments {
     use super::*;
+    #[test]
+    fn exb_percent_unit_is_literal_but_named_arguments_require_a_macro() {
+        let mut parser = KagParser::new();
+        parser.enable_exb();
+        parser.set_ignore_cr(true);
+        parser
+            .load_scenario_text(
+                "units.ks",
+                r#"[slider unit="%" other=%][macro name=m][item unit="%name" fallback=%none|%][endmacro][m name=ms][bad v=%name]"#,
+            )
+            .unwrap();
+        let slider = parser.next_tag().unwrap().unwrap();
+        assert_eq!(slider.literal_attr("unit"), Some("%"));
+        assert_eq!(slider.literal_attr("other"), Some("%"));
+        let item = parser.next_tag().unwrap().unwrap();
+        assert_eq!(item.literal_attr("unit"), Some("ms"));
+        assert_eq!(item.literal_attr("fallback"), Some("%"));
+        let error = parser.next_tag().unwrap_err();
+        assert!(error.to_string().contains("macro argument outside macro"));
+    }
+
     #[test]
     fn missing_macro_argument_remains_void_and_an_explicit_fallback_is_literal() {
         let mut parser = KagParser::new();

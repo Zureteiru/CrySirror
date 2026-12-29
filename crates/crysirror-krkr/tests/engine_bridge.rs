@@ -145,6 +145,111 @@ fn ext_return_reloads_changed_caller_or_runs_owner_fallback() {
 }
 
 #[test]
+fn wamsoft_ex_restores_idle_classic_saves_with_live_parameter_pairs() {
+    let (_dir, mut rt) = fixture(r#"
+        var classic = new KAGParser();
+        classic.ignoreCR = true;
+        classic.loadScenario("scene.ks");
+        var legacy = classic.store();
+        Plugins.link("KAGParserEx.dll");
+        var p = new KAGParser();
+        p.ignoreCR = true;
+        p.loadScenario("scene.ks");
+        var table = p.paramMacros;
+        var pairs = ["x", "boot"];
+        table.style = pairs;
+        var modern = p.store();
+        table.style = ["x", "live"];
+        p.restore(legacy);
+        if (p.paramMacros !== table || p.getNextTag().x != "live" ||
+            legacy.paramMacros !== void) throw "classic restore";
+        p.restore(modern);
+        if (table.style !== pairs || p.getNextTag().x != "boot") throw "saved table";
+        modern.paramMacros = %[];
+        p.restore(modern);
+        if (table.style !== void) throw "explicit empty table";
+        Debug.message("idle classic restore ok");
+    "#, &[("scene.ks", "[item style][done]")]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "idle classic restore ok");
+}
+
+#[test]
+fn wamsoft_ex_rejects_incomplete_or_malformed_tables_without_replacing_live_values() {
+    let (_dir, mut rt) = fixture(r#"
+        var classic = new KAGParser();
+        classic.loadScenario("other.ks");
+        Plugins.link("KAGParserEx.dll");
+        var p = new KAGParser();
+        p.ignoreCR = true;
+        p.loadScenario("scene.ks");
+        var original = ["color", "blue"];
+        p.paramMacros.style = original;
+        function reject(data) {
+            var caught = false;
+            try { p.restore(data); } catch (e) { caught = true; }
+            if (!caught || p.paramMacros.style !== original || p.curStorage != "scene.ks")
+                throw "not rejected atomically";
+        }
+        var bad = classic.store();
+        delete bad.curLine;
+        reject(bad);
+        bad = classic.store();
+        bad.macroArgs = [[]];
+        reject(bad);
+        bad = classic.store();
+        bad.lineBufferUsing = 1;
+        reject(bad);
+        bad = classic.store();
+        bad.macroArgStackBase = 1;
+        reject(bad);
+        bad = classic.store();
+        bad.curPos = -1;
+        reject(bad);
+        bad = classic.store();
+        bad.AttribNameMacros = %[];
+        reject(bad);
+        bad = classic.store();
+        bad.paramMacros = void;
+        reject(bad);
+        bad.paramMacros = [];
+        reject(bad);
+        bad.paramMacros = %["style" => ["odd"]];
+        reject(bad);
+        if (p.getNextTag().color != "blue") throw "lost live parameter macro";
+        Debug.message("invalid restore rejected");
+    "#, &[("scene.ks", "[item style]"), ("other.ks", "[other]")]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "invalid restore rejected");
+}
+
+#[test]
+fn wamsoft_ex_failed_reload_keeps_the_live_table_and_position() {
+    let (_dir, mut rt) = fixture(r#"
+        Plugins.link("KAGParserEx.dll");
+        class Parser extends KAGParser {
+            function Parser() { super.KAGParser(); ignoreCR = true; }
+            function onScenarioLoaded(name) {
+                if (name == "fail.ks") throw "reject reload";
+            }
+        }
+        var p = new Parser();
+        p.loadScenario("scene.ks");
+        var live = ["unit", "%"];
+        p.paramMacros.style = live;
+        var other = new KAGParser();
+        other.loadScenario("fail.ks");
+        other.paramMacros.style = ["unit", "ms"];
+        var bad = other.store();
+        var caught = false;
+        try { p.restore(bad); } catch (e) { caught = true; }
+        if (!caught || p.curStorage != "scene.ks" || p.getNextTag().unit != "%")
+            throw "failed reload changed position or arguments";
+        if (p.paramMacros.style !== live) throw "lost shared argument array";
+        Debug.message("failed reload preserved");
+    "#, &[("scene.ks", "[item style]"), ("fail.ks", "[fail]")]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "failed reload preserved");
+}
+
+#[test]
 fn wamsoft_ex_parameter_pairs_and_semicolon_continuations() {
     let (_dir, mut rt) = fixture(r#"
         var classic = new KAGParser();
@@ -541,6 +646,22 @@ fn shift_jis_scripts_and_case_insensitive_storage() {
 }
 
 #[test]
+fn zero_height_font_keeps_nominal_height_and_rejects_excessive_magnitudes() {
+    let (_dir, mut rt) = fixture(
+        r#"
+        var w = new Window(); var l = new Layer(w, null);
+        var f = l.font;
+        f.height = 0;
+        if (f.getTextHeight("ms") != 0 || f.height != 0) throw "zero height changed";
+        f.height = -513;
+        f.getTextWidth("ms");
+    "#,
+        &[],
+    );
+    assert!(failure(&mut rt).contains("Font.height magnitude exceeds 512"));
+}
+
+#[test]
 fn nominal_font_height_uses_absolute_height_and_rejects_unmapped_styles() {
     let (_t, mut r) = fixture(
         r#"
@@ -569,7 +690,11 @@ fn font_width_and_canvas_text_share_engine_font_resources() {
     let (_t, mut r) = fixture(
         r#"
         var w = new Window(); var l = new Layer(w, null);
+        l.font.height = 0;
+        var defaultWidth = l.font.getTextWidth("   0ms");
         l.font.height = 24;
+        if (defaultWidth <= 0 || defaultWidth != l.font.getTextWidth("   0ms"))
+            throw "default font width";
         Debug.message("width", l.font.getTextWidth("AVATAR"), l.font.getTextWidth(""));
         l.drawText(5, 10, "AVATAR", 0xffffff);
     "#,

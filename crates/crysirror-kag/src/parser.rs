@@ -3103,6 +3103,9 @@ impl AttributeParser<'_> {
 
         if entity {
             Ok(AttributeValue::Expression(value))
+        } else if macro_arg && value.is_empty() {
+            // A percent unit (quoted or bare) has no macro argument name.
+            Ok(AttributeValue::Literal("%".into()))
         } else if macro_arg {
             Ok(AttributeValue::MacroArgument(value))
         } else {

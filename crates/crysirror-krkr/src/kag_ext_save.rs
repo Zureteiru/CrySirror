@@ -384,6 +384,51 @@ fn decode(rt: &Rt, h: ObjectHandle, ordered_pairs: bool) -> Result<(NativeExtCon
     control.local_count = retained;
     Ok((control, args))
 }
+
+// Ex reload callbacks must see the incoming table. A failed callback must
+// also leave script-held references to the old pair arrays intact. Publishing
+// the cloned parser alone can reconstruct values but not their identities.
+fn with_ex_bindings(
+    host: &mut Bridge<'_>,
+    ex: bool,
+    apply: impl FnOnce(&mut Bridge<'_>) -> crysirror_kag::Result<()>,
+) -> crysirror_kag::Result<()> {
+    if !ex {
+        return apply(host);
+    }
+    let owner = host.owner;
+    let previous = state(host.rt, owner).map_err(|e| KagError::host(e.to_string()))?;
+    let (revision, boundary) = (previous.revision, previous.boundary);
+    let table = host
+        .rt
+        .object_member(owner, "__kag_pmacros")
+        .object_handle()
+        .ok_or_else(|| KagError::host("KAGParserEx parameter table missing"))?;
+    let table_revision = host.rt.object_member_revision(table);
+    let pairs = host.rt.object_members(table);
+    let bindings = ["__kag_arg_stack", "__kag_params", "__kag_arg_depth", "__kag_tag_values"]
+        .map(|key| (key, host.rt.object_member(owner, key)));
+    let result = apply(host);
+    // As in operate(), an explicit nested parser mutation takes precedence.
+    if result.is_err()
+        && let Some(current) = host.rt.host_mut().parsers.get_mut(&owner.0)
+        && current.revision == revision
+    {
+        current.boundary = boundary;
+        for (key, value) in bindings {
+            if matches!(value, Variant::Void) {
+                host.rt.delete_object_member(owner, key);
+            } else {
+                host.rt.set_object_member(owner, key, value);
+            }
+        }
+        if table_revision.is_none() || table_revision != host.rt.object_member_revision(table) {
+            extended::replace_pairs(host.rt, table, pairs);
+        }
+    }
+    result
+}
+
 pub(super) fn restore(
     rt: &mut Rt,
     this: Option<ObjectHandle>,
@@ -418,20 +463,24 @@ pub(super) fn restore(
             }
         }
         staged.restore_native_ext_control(control.clone(), args.clone(), macros.clone())?;
-        extended::restore_values(host.rt, host.owner, data, &mut staged, multiline, numeric)
+        with_ex_bindings(host, p.is_ex(), |host| {
+            extended::restore_values(host.rt, host.owner, data, &mut staged, multiline, numeric)
+                .map_err(|e| host.wrap(e))?;
+            extended::restore_saved_arguments(
+                host.rt, host.owner, data, ordered_pairs, control.macro_base,
+            )
             .map_err(|e| host.wrap(e))?;
-        extended::restore_saved_arguments(host.rt, host.owner, data, ordered_pairs, control.macro_base)
-            .map_err(|e| host.wrap(e))?;
-        // The reload publishes staged state before invoking onScenarioLoaded.
-        // Import the restored Exb aliases first so that publication cannot erase them.
-        extended::read(host.rt, host.owner, &mut staged).map_err(|e| host.wrap(e))?;
-        staged.reload_native_scenario_with(
-            control.current.storage.clone(),
-            args[..control.macro_base].last().cloned().unwrap_or_default(),
-            host,
-        )?;
-        staged.restore_native_ext_control(control, args, macros)?;
-        extended::read(host.rt, host.owner, &mut staged).map_err(|e| host.wrap(e))?;
+            // The reload publishes staged state before invoking onScenarioLoaded.
+            // Import the restored Exb aliases first so publication cannot erase them.
+            extended::read(host.rt, host.owner, &mut staged).map_err(|e| host.wrap(e))?;
+            staged.reload_native_scenario_with(
+                control.current.storage.clone(),
+                args[..control.macro_base].last().cloned().unwrap_or_default(),
+                host,
+            )?;
+            staged.restore_native_ext_control(control, args, macros)?;
+            extended::read(host.rt, host.owner, &mut staged).map_err(|e| host.wrap(e))
+        })?;
         *p = staged;
         host.rt
             .host_mut()
