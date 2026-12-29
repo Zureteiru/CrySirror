@@ -1,58 +1,40 @@
 # KID
 
-[Engine Wiki](../README.md) · Adapter ID: `kid`
+## Engine detection
 
-## Windows editions
+CrySirror checks the LNK index in `script.dat` for startup scripts such as `op.scr` or `op00.scr` and the matching audio archives.
 
-| Game | Example Windows release | Required files | Compatibility |
-| --- | --- | --- | --- |
-| [Never 7 - The End of Infinity](https://vndb.org/v248) | [Windows, 2001](https://vndb.org/r631) and the 2008 Windows reissue | `script.dat` containing `op.scr`, plus `wave.dat` | Supports dialogue, choices, AVI movies and CD audio from local tracks. |
-| [Ever17 -out of infinity-](https://vndb.org/v17) | [Premium Edition DVD, 2005](https://vndb.org/r4500) or [Download Edition, 2014](https://vndb.org/r34387) | `script.dat` containing `op00.scr`, plus `voice.dat` | Supports dialogue, choices, map overlays and MPEG movies. The original title sequence is optional. |
+## Game compatibility
 
-The KID adapter reads the original PC `LNK` archive layout. The
-[2025 remasters](https://game.mages.co.jp/infinity/) are separate
-releases with unverified compatibility. The adapter can read some PS2
-and PSP formats but cannot play those editions.
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Opening a game
+| Game and edition | Status |
+| --- | --- |
+| [Ever17 -out of infinity-](https://vndb.org/v17) (Premium Edition DVD, 2005) | 🟢 Playable |
+| [Memories Off](https://vndb.org/v1152) (Windows, 2000) | 🟢 Playable |
+| [Never 7 - The End of Infinity](https://vndb.org/v248) (Windows, 2001) | 🟢 Playable |
+| [12RIVEN -the Ψcliminal of integral-](https://vndb.org/v247) | ⚪ Unknown |
+| [Close to &#126;Inori no Oka&#126;](https://vndb.org/v95) | ⚪ Unknown |
+| [Ever17 -out of infinity-](https://vndb.org/v17) (Download Edition, 2014) | ⚪ Unknown |
+| [Ever 17 - The Out of Infinity](https://vndb.org/v19373) | ⚪ Unknown |
+| [I/O](https://vndb.org/v96) | ⚪ Unknown |
+| [Mabino×Style](https://vndb.org/v7010) | ⚪ Unknown |
+| [Memories Off 2nd](https://vndb.org/v1153) | ⚪ Unknown |
+| [Memories Off #5 Encore](https://vndb.org/v1326) | ⚪ Unknown |
+| [Memories Off 6 &#126;T-Wave&#126;](https://vndb.org/v1646) | ⚪ Unknown |
+| [Memories Off &#126;Sorekara&#126;](https://vndb.org/v1171) | ⚪ Unknown |
+| [My Merry May](https://vndb.org/v3696) | ⚪ Unknown |
+| [My Merry Maybe](https://vndb.org/v3697) | ⚪ Unknown |
+| [Never 7 - The End of Infinity](https://vndb.org/v248) (Windows, 2008) | ⚪ Unknown |
+| [Omoide ni Kawaru Kimi &#126;Memories Off&#126;](https://vndb.org/v1170) | ⚪ Unknown |
+| [Remember11 -the age of infinity-](https://vndb.org/v13) | ⚪ Unknown |
+| [STEINS;GATE: My Darling’s Embrace](https://vndb.org/v6618) | ⚪ Unknown |
+| [Tentama](https://vndb.org/v11517) | ⚪ Unknown |
 
-Pass the folder containing `script.dat` to `crysirror play`. Keep
-`bg.dat`, `chara.dat`, `se.dat`, `system.dat` and the voice archive
-together. Keep movies under `movie/`.
+## References
 
-- **Never 7 - The End of Infinity** reads CD tracks as
-  `cdda/track02.pcm`, `cdda/track03.pcm` and so on. Use raw stereo
-  signed 16-bit little-endian PCM at 44,100 Hz. Track 1 is the data track.
-- **Ever17 -out of infinity-** uses `bgm.dat`. Keep `Ever17PC.exe`
-  alongside the archives for the original music titles and credits.
-  CrySirror reads the string tables without executing the program.
+[Adapter guide](../../../crates/crysirror-kid/README.md)
 
-Use `--nls gbk` for Simplified Chinese,
-`--nls big5` for Traditional Chinese or `--nls western` for English.
+[Adapter notes](../../native-api/guides/kid.md)
 
-Click or press Enter or Space to advance. Right-click or press Esc for
-the menu. Ctrl skips, F1 toggles automatic play and F2 hides the text.
-Use the mouse wheel or arrow keys to navigate menus.
-
-For **Never 7 - The End of Infinity**, keep the optional Shift-JIS scenarios
-in `append/` or `append/<folder>/`. The title menu lists `.snr` files with
-a `SCRIP-400` header. Keep their continuation files in the same directory.
-
-## Known limitations
-
-The default player provides its own title screen, menus, album and saves.
-Effects driven by system threads can require assets absent from some
-editions. Text positioning, transitions and sound fades can differ from
-the original.
-Unknown instructions stop playback and report their number and location.
-
-For **Ever17 -out of infinity-**, `CRYSIRROR_KID_NATIVE=1` starts
-`startup.scr` and the original menu threads. The two modes keep separate
-CrySirror saves. Original Windows save files are incompatible. Text layout,
-album effects and bonus menus can differ from the Windows program.
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-kid/README.md)
-- [Implementation](../../../crates/crysirror-kid/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/kid.rs)
+[Game catalog sources](../README.md#vndb-catalog)

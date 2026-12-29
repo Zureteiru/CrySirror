@@ -15,7 +15,7 @@ A profile selects a compatible reader independently of the install name.
   [direct scene entry](src/ai2/player.rs) uses the shared primitive
   renderer with repeating UVs, the shared image decoders and a recorded
   Gmap route. The host holds the current image until the observer moves.
-  [Controls and limitations](../../docs/wiki/engines/illusion.md#ai2-direct-scene-playback).
+  [Controls and limitations](../../docs/native-api/guides/illusion.md#ai2-direct-scene-playback).
 - [DirectX models](src/model.rs) select native ticks and looping for
   independent scene instances. The [shared reader](../crysirror-scene/src/milkshape/interchange/directx/clips.rs)
   resolves skeletal meshes, UVs, weights and separate animation sets. It

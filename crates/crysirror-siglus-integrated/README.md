@@ -267,7 +267,7 @@ and limits resizes to 16,777,216 pixels, matching the importer's thumbnail
 budget.
 
 The desktop
-[save importer](../../docs/wiki/engines/siglus.md#importing-desktop-saves)
+[save importer](../../docs/native-api/guides/siglus.md#importing-desktop-saves)
 uses the runtime's format readers on detached data before publishing a new
 directory. The matching VM resolves the local stream when loading a slot.
 

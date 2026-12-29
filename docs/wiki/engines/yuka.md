@@ -1,33 +1,49 @@
 # Yuka System
 
-[Engine Wiki](../README.md) · Adapter ID `yuka`
+## Engine detection
 
-Open the installed directory containing `data01.ykc` and its companion
-volumes. Keep the original file names. Mouse and keyboard input use the
-logical screen size from the game's configuration.
+CrySirror checks the `.ykc` archives for a `start.yks` script with a `YKS001` header and a `default.ini` file with a valid `WindowSize`.
 
-```sh
-crysirror play "/path/to/game" --detect-only
-crysirror play "/path/to/game"
-```
+## Game compatibility
 
-## Game status
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-| Windows edition | Scope |
+| Game and edition | Status |
 | --- | --- |
-| あかね色に染まる坂 (feng, 2007) | 800×600, YKC001 and YKS001. Title, menus, dialogue, history and transitions. |
-| ストロベリーノーツ (HOOKSOFT, 2011) | 1024×576, YKC001 and YKS001. Title, settings, dialogue, selections, history, saving, loading, going back to the last selection and the opening movie. |
-| 星空へ架かる橋 AA (feng, 2012) | 1280×960, YKC001 and YKS001. Title, menus, dialogue, history and transitions. |
+| [Akaneiro ni Somaru Saka](https://vndb.org/v547) (Windows, 2007) | 🟢 Playable |
+| [Hoshizora e Kakaru Hashi AA](https://vndb.org/v8309) (Windows, 2012) | 🟢 Playable |
+| [Strawberry Nauts](https://vndb.org/v7507) (Windows, 2011) | 🟢 Playable |
+| [Ama Ane](https://vndb.org/v3034) | ⚪ Unknown |
+| [Amakan Ecchi na "Love Icha" Tsumechaimashita](https://vndb.org/v7752) | ⚪ Unknown |
+| [Aozora no Mieru Oka](https://vndb.org/v1073) | ⚪ Unknown |
+| [Dousei Lover Able](https://vndb.org/v7774) | ⚪ Unknown |
+| [Fairly Life](https://vndb.org/v1037) | ⚪ Unknown |
+| [Honey Coming](https://vndb.org/v180) | ⚪ Unknown |
+| [Hoshizora e Kakaru Hashi](https://vndb.org/v2968) | ⚪ Unknown |
+| [Iinazuke wa Imouto-sama!](https://vndb.org/v11086) | ⚪ Unknown |
+| [Koi × Koi = ∞ &#126;Koisuru Otome ni Dekiru Koto&#126;](https://vndb.org/v12377) | ⚪ Unknown |
+| [Koisuru Shimai no Sextet](https://vndb.org/v13353) | ⚪ Unknown |
+| [Like Life](https://vndb.org/v254) | ⚪ Unknown |
+| [Lover Able](https://vndb.org/v5734) | ⚪ Unknown |
+| [My Fair Princess](https://vndb.org/v5942) | ⚪ Unknown |
+| [PriministAr](https://vndb.org/v12447) | ⚪ Unknown |
+| [Sakura Bitmap](https://vndb.org/v3859) | ⚪ Unknown |
+| [Sakura Bitmap - Kanae After](https://vndb.org/v26019) | ⚪ Unknown |
+| [Semiramis no Tenbin](https://vndb.org/v14760) | ⚪ Unknown |
+| [Semiramis no Tenbin Fated Dolls](https://vndb.org/v16742) | ⚪ Unknown |
+| [Shitsuji ga Aruji o Erabu Toki](https://vndb.org/v10932) | ⚪ Unknown |
+| [SuGirly Wish](https://vndb.org/v7068) | ⚪ Unknown |
+| [&#95;summer](https://vndb.org/v89) | ⚪ Unknown |
+| [Tsukushite Ageru no ni!!](https://vndb.org/v641) | ⚪ Unknown |
+| [Tsukushite Ageru no ni!! Okaeshi Disc](https://vndb.org/v7434) | ⚪ Unknown |
+| [Tsun na Kanojo Dere na Kanojo](https://vndb.org/v1336) | ⚪ Unknown |
+| [Your Heart Will be Stolen at the 24th Hour &#126; Phantom Thief Jade &#126;](https://vndb.org/v3448) | ⚪ Unknown |
+| [Zutto Tsukushite Ageru no!](https://vndb.org/v8439) | ⚪ Unknown |
 
-## Known gaps
+## References
 
-The [adapter](../../../crates/crysirror-yuka/README.md) handles every command
-the three executables register. Commands that none of these games use follow
-the original program's code and have had less testing against it.
+[Adapter guide](../../../crates/crysirror-yuka/README.md)
 
-- Original save files are not imported, and generic snapshots are unsupported.
-- There is no disc audio; the `CD*` commands answer as an empty drive.
-- The games' MS Gothic and MS Mincho faces are replaced by the host's font.
-  Half-width characters are fitted to the original cells.
-- Titles after 2012 and other script revisions are unverified, as is playback
-  on Windows, Linux, mobile, web, Vita and Switch.
+[Adapter notes](../../native-api/guides/yuka.md)
+
+[Game catalog sources](../README.md#vndb-catalog)
