@@ -2087,6 +2087,20 @@ impl Renderer {
         canvas: [u32; 2],
         background: [u8; 4],
     ) -> Result<()> {
+        self.render_into(scene, assets, target, canvas, background, None)
+    }
+
+    // The isolated compositor can supply a bounded tile encoder. Normal frames
+    // own their submission, timestamp queries and post-submit callbacks.
+    fn render_into(
+        &mut self,
+        scene: &SceneState,
+        assets: &mut Assets,
+        target: RenderTarget<'_>,
+        canvas: [u32; 2],
+        background: [u8; 4],
+        external: Option<&mut wgpu::CommandEncoder>,
+    ) -> Result<()> {
         ensure!(
             target.size.iter().all(|n| *n > 0) && canvas.iter().all(|n| *n > 0),
             "zero-size render target"
@@ -2166,26 +2180,33 @@ impl Renderer {
                     }),
             )
         };
-        self.gpu_timings.poll(&self.gpu)?;
+        if external.is_none() {
+            self.gpu_timings.poll(&self.gpu)?;
+        }
         let _profile_span = self
             .profiler
             .span(self.profile_frame, "renderer.prepare_encode_submit");
         let vp = Viewport::with_mode(canvas, target.size, self.presentation_scale);
         let color = geometry::tint(background);
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut owned = external.is_none().then(|| {
+            self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
-            });
-        // Each render owns a fresh encoder and submits internally on success.
+            })
+        });
+        let owned_frame = owned.is_some();
+        let encoder = external
+            .or(owned.as_mut())
+            .context("frame command encoder")?;
         // Any tokens left by a prior error belong to an abandoned encoder.
         if !self.flushing_target_writes {
             if let Some(p) = &mut self.pbr { p.cancel_unsubmitted_vfx()?; }
         }
-        let gpu_sample =
+        let gpu_sample = if owned_frame {
             self.gpu_timings
-                .begin(&mut encoder, self.profiler.clone(), self.profile_frame, "frame");
+                .begin(encoder, self.profiler.clone(), self.profile_frame, "frame")
+        } else {
+            None
+        };
         let pbr_active = !self.flushing_target_writes && self.pbr_active();
         // Compose into a retained frame; `transitions.finish` presents it.
         if !self.flushing_target_writes { self.transitions.begin(&self.gpu.device, target.size); }
@@ -2221,7 +2242,7 @@ impl Renderer {
                         inverse.to_cols_array_2d(),
                         canvas,
                         color,
-                        &mut encoder,
+                        encoder,
                     )?,
             )
         } else if let (false, RenderingPath::ComputeRaytrace, Some(lite)) = (self.flushing_target_writes, self.path, &self.ray_lite) {
@@ -2230,7 +2251,7 @@ impl Renderer {
                 self.scene3d.as_ref().context("compute raytrace requires a 3D scene")?,
                 canvas,
                 background,
-                &mut encoder,
+                encoder,
             )?)
         } else if !self.flushing_target_writes && self.path == RenderingPath::ComputeRaytrace {
             Some(
@@ -2244,7 +2265,7 @@ impl Renderer {
                             .context("compute raytrace requires a 3D scene")?,
                         canvas,
                         background,
-                        &mut encoder,
+                        encoder,
                     )?,
             )
         } else {
@@ -2311,14 +2332,14 @@ impl Renderer {
             if pbr_active {
                 let pbr = self.pbr.as_mut().unwrap();
                 pbr.photo_alpha = true;
-                let encoded = pbr.encode(assets, &mut encoder, view, pbr_raster_canvas(canvas), [0., 0., size[0] as f32, size[1] as f32]);
+                let encoded = pbr.encode(assets, encoder, view, pbr_raster_canvas(canvas), [0., 0., size[0] as f32, size[1] as f32]);
                 pbr.photo_alpha = false;
                 encoded?;
             }
         } else if pbr_active {
             self.pbr.as_mut().unwrap().encode(
                 assets,
-                &mut encoder,
+                encoder,
                 frame_view,
                 pbr_raster_canvas(canvas),
                 [vp.x, vp.y, vp.width, vp.height],
@@ -2446,7 +2467,7 @@ impl Renderer {
                     }Ok(())
                 };
                 let backdrop=draw.key==BACKDROP_KEY||backdrop_mips::is_key(&draw.key);
-                if backdrop&&!draw.capture_after||matches!(draw.blend,Blend::StoredByte{..}){open=None;capture(&mut encoder)?;}
+                if backdrop&&!draw.capture_after||matches!(draw.blend,Blend::StoredByte{..}){open=None;capture(encoder)?;}
                 let target_key=(if writing {Some(format!("coverage:{}",draw.owner))}else{draw.output.as_ref().map(|(key,_,_)|key.clone())},draw.depth.is_some());
                 if open.as_ref().is_none_or(|(key,_)|*key!=target_key) {
                     open=None;
@@ -2525,19 +2546,21 @@ impl Renderer {
                 }
                 pass.draw(draw.range.clone(), 0..1);
 
-                if backdrop&&draw.capture_after{open=None;capture(&mut encoder)?;}
+                if backdrop&&draw.capture_after{open=None;capture(encoder)?;}
             }
             drop(open);
         }
         if !self.flushing_target_writes { self.transitions.finish(
             &self.gpu.device,
-            &mut encoder,
+            encoder,
             target.view,
             self.transition.as_ref(),
             canvas,
         ); }
-        self.gpu_timings.end(&mut encoder, gpu_sample);
-        self.gpu.queue.submit(Some(encoder.finish()));
+        self.gpu_timings.end(encoder, gpu_sample);
+        if let Some(frame) = owned {
+            self.gpu.queue.submit(Some(frame.finish()));
+        }
         for draw in &draws {
             if let Some((key,_,revision)) = &draw.output { self.target_write_revisions.insert(key.clone(),*revision); }
         }

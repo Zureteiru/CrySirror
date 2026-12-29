@@ -1452,3 +1452,75 @@ fn byte_table_blends_match_the_image_kernels_on_the_scene_target() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a real wgpu adapter; execute explicitly"]
+fn snapshot_prefix_survives_a_later_dependency_failure() {
+    let (_root, mut rt, mut renderer) = fixture();
+    let mut tiles = Vec::new();
+    for n in 0..19 {
+        let base = serde_json::from_value(json!({
+            "id": 1, "rect": [0, 0, 4, 4],
+            "paint": {"kind":"solid", "color":[n * 11, 128, 246 - n * 11, 255]}
+        }))
+        .unwrap();
+        tiles.push(rectangle(
+            1,
+            n + 1,
+            0,
+            [0., 0., 4., 4.],
+            Paint::Snapshot {
+                size: [4, 4],
+                layers: vec![base].into(),
+            },
+            None,
+            [n as i32, 0],
+        ));
+    }
+    let mut invalid = tiles.last().unwrap().clone();
+    invalid.id = 55;
+    if let Paint::Snapshot { layers, .. } = &mut invalid.paint {
+        // A hidden dependency participates in preflight even when the visible
+        // primitives would otherwise reuse the current tile attachment.
+        Arc::make_mut(layers).push(
+            serde_json::from_value(json!({
+                "id":2, "parent":1, "order":[0,1], "rect":[0, 0, 4, 4], "visible":false,
+                "paint":{"kind":"image", "asset":"__image_resource/dead"}
+            }))
+            .unwrap(),
+        );
+    }
+    let mut mixed = tiles.clone();
+    mixed.push(invalid);
+    renderer.set_engine_frame(mixed).unwrap();
+    let error = renderer
+        .capture(&rt.host.scene, &mut rt.assets, [16, 16], [0; 4])
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("snapshot published image is missing"),
+        "{error:#}"
+    );
+    assert_eq!(bakes(&mut renderer), 19);
+
+    renderer.set_engine_frame(tiles.clone()).unwrap();
+    let frame = renderer
+        .capture(&rt.host.scene, &mut rt.assets, [16, 16], [0; 4])
+        .unwrap();
+    assert_eq!(
+        bakes(&mut renderer),
+        19,
+        "the retry should reuse the good prefix"
+    );
+    assert_eq!(frame.get_pixel(1, 1).0, [198, 128, 48, 255]);
+    for (i, p) in tiles.iter().enumerate() {
+        let Paint::Snapshot { size, layers } = &p.paint else {
+            unreachable!()
+        };
+        let tile = renderer
+            .read_snapshot(&rt.assets, 1, *size, layers)
+            .unwrap()
+            .unwrap();
+        let channel = i as u8 * 11;
+        assert_eq!(tile.get_pixel(1, 1).0, [channel, 128, 246 - channel, 255]);
+    }
+}
