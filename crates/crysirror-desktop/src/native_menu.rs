@@ -19,7 +19,31 @@ use winit::window::Window;
 pub struct Selections {
     pub quit: bool,
     pub settings: bool,
+    pub commands: Vec<HostCommand>,
 }
+
+/// Items of the player's own menu that act on the running game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum HostCommand {
+    OpenSaves,
+    Restart,
+    FullScreen,
+    /// Window pixels for each game pixel, in percent.
+    WindowSize(u32),
+    Screenshot,
+}
+
+#[cfg(any(target_os = "macos", test))]
+const COMMANDS: [(&str, HostCommand); 7] = [
+    ("crysirror:open-saves", HostCommand::OpenSaves),
+    ("crysirror:restart", HostCommand::Restart),
+    ("crysirror:full-screen", HostCommand::FullScreen),
+    ("crysirror:size-100", HostCommand::WindowSize(100)),
+    ("crysirror:size-150", HostCommand::WindowSize(150)),
+    ("crysirror:size-200", HostCommand::WindowSize(200)),
+    ("crysirror:screenshot", HostCommand::Screenshot),
+];
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod imp {
@@ -32,9 +56,20 @@ mod imp {
 
     const SETTINGS: &str = "crysirror:settings";
     const QUIT: &str = "crysirror:quit";
+    #[cfg(target_os = "macos")]
+    const ABOUT: &str = "crysirror:about";
+    #[cfg(target_os = "macos")]
+    const REPOSITORY: &str = "crysirror:repository";
+    #[cfg(target_os = "macos")]
+    const REPORT: &str = "crysirror:report";
 
     pub struct NativeMenu {
         menu: Menu,
+        /// What the About panel and a problem report say is running.
+        #[cfg(target_os = "macos")]
+        game: String,
+        #[cfg(target_os = "macos")]
+        engine: String,
         /// Bars last mirrored; a native check toggle forces a rebuild.
         shown: Option<Vec<(u32, MenuSpec)>>,
         pending: Vec<String>,
@@ -67,6 +102,10 @@ mod imp {
             return Ok(Selections { quit: true, ..Default::default() });
         }
         if name == SETTINGS { return Ok(Selections { settings: true, ..Default::default() }); }
+        #[cfg(any(target_os = "macos", test))]
+        if let Some((_, command)) = COMMANDS.iter().find(|(id, _)| *id == name) {
+            return Ok(Selections { commands: vec![*command], ..Default::default() });
+        }
         let (owner, bar, item) =
             parse_id(name).ok_or_else(|| anyhow::anyhow!("unknown native menu identity {name}"))?;
         ui.activate_menu_item(owner, bar, item)?;
@@ -183,10 +222,14 @@ mod imp {
     }
 
     impl NativeMenu {
-        pub fn new(app_name: &str, window: &Window) -> Result<Self> {
-            let _ = (app_name, window);
+        pub fn new(game: &str, engine: &str, window: &Window) -> Result<Self> {
+            let _ = (game, engine, window);
             Ok(Self {
                 menu: Menu::new(),
+                #[cfg(target_os = "macos")]
+                game: game.to_owned(),
+                #[cfg(target_os = "macos")]
+                engine: engine.to_owned(),
                 shown: None,
                 pending: Vec::new(),
                 #[cfg(target_os = "windows")]
@@ -223,6 +266,12 @@ mod imp {
         /// Mirror the engine's visible bars when they changed.
         #[cfg_attr(target_os = "windows", allow(unsafe_code))]
         pub fn sync(&mut self, ui: &mut UiSystem) -> Result<()> {
+            #[cfg(target_os = "macos")]
+            if let Some((_, title)) = &ui.title
+                && *title != self.game
+            {
+                self.game.clone_from(title);
+            }
             ui.menus.set_native_bars(true);
             let engine_menu = std::env::var_os("CRYSIRROR_ENGINE_MENU").is_some_and(|v| v == "1");
             ui.menus.set_native_bars(!engine_menu);
@@ -240,14 +289,40 @@ mod imp {
             #[cfg(target_os = "macos")]
             {
                 let app = Submenu::new("CrySirror", true);
+                let command = |command: HostCommand, label: &str, keys: &str| {
+                    let id = COMMANDS.iter().find(|(_, c)| *c == command).map_or("", |(id, _)| *id);
+                    MenuItem::with_id(id, label, true, accelerator(keys))
+                };
+                let game = Submenu::with_items("Game", true, &[
+                    &command(HostCommand::OpenSaves, "Open Save Folder", ""),
+                    &PredefinedMenuItem::separator(),
+                    &command(HostCommand::Restart, "Restart…", ""),
+                ])?;
+                let display = Submenu::with_items("Display", true, &[
+                    &command(HostCommand::FullScreen, "Toggle Full Screen", "Ctrl+Cmd+F"),
+                    &PredefinedMenuItem::separator(),
+                    &command(HostCommand::WindowSize(100), "Window Size 1×", ""),
+                    &command(HostCommand::WindowSize(150), "Window Size 1.5×", ""),
+                    &command(HostCommand::WindowSize(200), "Window Size 2×", ""),
+                    &PredefinedMenuItem::separator(),
+                    &command(HostCommand::Screenshot, "Save Screenshot", ""),
+                ])?;
                 app.append_items(&[
+                    &MenuItem::with_id(ABOUT, "About CrySirror", true, None),
+                    &PredefinedMenuItem::separator(),
+                    &MenuItem::with_id(REPOSITORY, "CrySirror on GitHub", true, None),
+                    &MenuItem::with_id(REPORT, "Report a Problem…", true, None),
+                    &PredefinedMenuItem::separator(),
+                    &game,
+                    &display,
+                    &PredefinedMenuItem::separator(),
                     &MenuItem::with_id(SETTINGS, "Settings…", true, "CmdOrCtrl+Comma".parse().ok()),
                     &PredefinedMenuItem::separator(),
-                    &PredefinedMenuItem::hide(None),
+                    &PredefinedMenuItem::hide(Some("Hide CrySirror")),
                     &PredefinedMenuItem::hide_others(None),
                     &PredefinedMenuItem::separator(),
                     // Routed through the engine's close path, never NSApp terminate.
-                    &MenuItem::with_id(QUIT, "Quit", true, "CmdOrCtrl+Q".parse().ok()),
+                    &MenuItem::with_id(QUIT, "Quit CrySirror", true, "CmdOrCtrl+Q".parse().ok()),
                 ])?;
                 menu.append(&app)?;
             }
@@ -320,22 +395,38 @@ mod imp {
             Ok(())
         }
 
-        /// Host Settings stays responsive while a guest frame is pending.
+        /// Items of the player's own menu that need nothing from the game.
+        #[cfg(target_os = "macos")]
+        fn host_item(&self, name: &str) -> bool {
+            match name {
+                ABOUT => crate::about::show(&self.game, &self.engine),
+                REPOSITORY => crate::about::open_repository(),
+                REPORT => crate::about::report(&self.engine),
+                _ => return false,
+            }
+            true
+        }
+        #[cfg(target_os = "windows")]
+        fn host_item(&self, _: &str) -> bool {
+            false
+        }
+
+        /// The player's own items stay responsive while a guest frame is
+        /// pending; the game's items wait for `drain`.
         pub fn settings_requested(&mut self) -> bool {
             let mut requested=false;
             while let Ok(event)=MenuEvent::receiver().try_recv(){
                 if event.id().as_ref()==SETTINGS {requested=true;}
+                else if self.host_item(event.id().as_ref()) {}
                 else if self.pending.len()<256 {self.pending.push(event.id().as_ref().to_owned());}
             }
             requested
         }
         pub fn drain(&mut self, ui: &mut UiSystem) -> Result<Selections> {
-            let mut out = Selections::default();
-            let mut pending=std::mem::take(&mut self.pending);
-            while let Ok(event)=MenuEvent::receiver().try_recv(){pending.push(event.id().as_ref().to_owned());}
-            for name in pending {
+            let mut out = Selections { settings: self.settings_requested(), ..Default::default() };
+            for name in std::mem::take(&mut self.pending) {
                 match dispatch(ui, &name) {
-                    Ok(selection) => { out.quit |= selection.quit; out.settings |= selection.settings; },
+                    Ok(selection) => { out.quit |= selection.quit; out.settings |= selection.settings; out.commands.extend(selection.commands); },
                     Err(error) => log::warn!("native menu {name}: {error:#}"),
                 }
                 // Native check items toggle themselves; re-mirror even a
@@ -489,6 +580,10 @@ mod imp {
         fn quit_uses_host_close_path_and_unknown_id_is_rejected() {
             let mut ui = UiSystem::default();
             assert!(dispatch(&mut ui, QUIT).unwrap().quit);
+            for (id, command) in COMMANDS {
+                assert_eq!(dispatch(&mut ui, id).unwrap().commands, [command]);
+            }
+            assert!(accelerator("Ctrl+Cmd+F").is_some());
             for bad in ["1:2:3:4", "1:2", "bar:1:2:3", "1:2:x"] {
                 assert!(dispatch(&mut ui, bad).is_err());
             }
@@ -504,7 +599,7 @@ mod imp {
     /// an OS-native presentation.
     pub struct NativeMenu;
     impl NativeMenu {
-        pub fn new(_: &str, _: &Window) -> Result<Self> {
+        pub fn new(_: &str, _: &str, _: &Window) -> Result<Self> {
             log::warn!(
                 "native menu bar unavailable on this platform (needs a GTK window); using engine-drawn menu bar"
             );

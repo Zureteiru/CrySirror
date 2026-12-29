@@ -2,6 +2,7 @@
 #[cfg(feature = "embedded-host")]
 pub mod embedded;
 mod frame_clock;
+use crate::native_menu::HostCommand;
 use frame_clock::FrameClock;
 pub(crate) use crysirror_launch::core::{Core, load_fonts, materialize_canvases, settle_vm_preparations};
 use crate::audio::Audio;
@@ -273,6 +274,10 @@ pub struct App {
     /// OS menu bar mirroring engine menu bars (default; opt out with
     /// `CRYSIRROR_ENGINE_MENU=1` for the engine-drawn bar).
     native_menu: Option<crate::native_menu::NativeMenu>,
+    /// Menu commands for the next redraw.
+    host_commands: Vec<HostCommand>,
+    /// Start the same game again once this one has shut down.
+    restart: bool,
     #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
     settings: crate::settings::Host,
     cursor: crate::cursor::CursorPresenter,
@@ -439,6 +444,12 @@ fn capture_ready_with_renderer(
         .unwrap_or(serde_json::Value::Null);
     Ok(stats)
 }
+/// The adapters a project runs, as shown to the user.
+fn engine_name(rt: &Runtime) -> String {
+    let mut names: Vec<&str> = rt.project.clients.iter().map(|c| c.adapter.as_str()).collect();
+    names.dedup();
+    if names.is_empty() { "none".into() } else { names.join(", ") }
+}
 impl App {
     pub fn run(mut core: Core, options: RunOptions) -> Result<()> {
         let audio = Audio::new(options.muted);
@@ -465,6 +476,8 @@ impl App {
                 .with_default_menu(false)
                 .build()?
         };
+        #[cfg(target_os = "macos")]
+        crate::dock_icon::set_name();
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let event_loop = EventLoop::new()?;
         if options.frames.is_none() {
@@ -492,6 +505,8 @@ impl App {
             native_monitor_frames: Vec::new(),
             replay_tick: 0,
             native_menu: None,
+            host_commands: Vec::new(),
+            restart: false,
             #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
             settings: crate::settings::Host::new()?,
             cursor: Default::default(),
@@ -539,7 +554,20 @@ impl App {
             std::fs::write(path, serde_json::to_vec(&trace)?)?;
         }
         match app.error {
-            Some(e) => Err(e),
+            Some(e) => {
+                crate::about::print_report_link(&engine_name(app.core.rt()), &e);
+                Err(e)
+            }
+            #[cfg(target_os = "macos")]
+            None if app.restart => {
+                drop(app);
+                use std::os::unix::process::CommandExt;
+                // Replacing the process keeps it in the same terminal.
+                let error = std::process::Command::new(std::env::current_exe()?)
+                    .args(std::env::args_os().skip(1))
+                    .exec();
+                Err(error).context("restart the player")
+            }
             None => Ok(()),
         }
     }
@@ -607,6 +635,8 @@ impl App {
                     .with_resizable(true),
             )?,
         );
+        #[cfg(target_os = "macos")]
+        crate::dock_icon::install();
         window.set_ime_allowed(true);
         crysirror_scene::ui::theme::set_dark(window.theme() == Some(winit::window::Theme::Dark));
         self.core.rt().host.text_input.set_presenter_available(true);
@@ -641,8 +671,9 @@ impl App {
         // game canvas. CRYSIRROR_ENGINE_MENU=1 keeps the engine-drawn bar
         // inside the window (debugging).
         {
+            let engine = engine_name(self.core.rt());
             let name = self.core.rt().project.name.clone();
-            match crate::native_menu::NativeMenu::new(&name, &window) {
+            match crate::native_menu::NativeMenu::new(&name, &engine, &window) {
                 Ok(menu) => self.native_menu = Some(menu),
                 Err(e) => log::warn!("native menu bar unavailable: {e:#}"),
             }
@@ -740,6 +771,54 @@ impl App {
         }
         el.exit();
     }
+    fn screenshot(&mut self) -> Result<PathBuf> {
+        let path = self.options.capture.clone().unwrap_or_else(|| {
+            self.options.state_dir.join(format!("capture-{}.png", self.core.rt().host.scene.frame()))
+        });
+        let w = self.window.as_mut().context("no game window")?;
+        capture_existing(&mut w.renderer, self.core.rt(), self.options.font.as_deref(), &path)?;
+        Ok(path)
+    }
+    /// The player's own commands. The game goes on when one fails.
+    fn host_command(&mut self, command: HostCommand) {
+        let result = match command {
+            HostCommand::Screenshot => {
+                self.screenshot().map(|_| ()).context("The screenshot was not saved")
+            }
+            HostCommand::OpenSaves => {
+                #[cfg(target_os = "macos")]
+                crate::about::reveal(&self.options.state_dir);
+                Ok(())
+            }
+            HostCommand::Restart => {
+                #[cfg(target_os = "macos")]
+                crate::alert::ask_restart();
+                Ok(())
+            }
+            HostCommand::FullScreen => {
+                if let Some(w) = &self.window {
+                    apply_game_fullscreen(&w.window, !window_is_fullscreen(&w.window));
+                }
+                Ok(())
+            }
+            HostCommand::WindowSize(percent) => {
+                let canvas = self.core.rt().project.canvas;
+                if let Some(w) = &self.window {
+                    if window_is_fullscreen(&w.window) {
+                        apply_game_fullscreen(&w.window, false);
+                    }
+                    let [width, height] = canvas.map(|edge| edge * percent / 100);
+                    let _ = w.window.request_inner_size(PhysicalSize::new(width, height));
+                }
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            log::warn!("{error:#}");
+            #[cfg(target_os = "macos")]
+            crate::alert::show(&error.to_string(), &error.root_cause().to_string());
+        }
+    }
     fn save(&mut self) -> Result<()> {
         let bytes = self.core.rt().snapshot()?;
         std::fs::create_dir_all(&self.options.state_dir)?;
@@ -765,6 +844,15 @@ impl App {
     fn redraw(&mut self, el: &ActiveEventLoop) -> Result<()> {
         let profiler = self.core.rt().profiler.clone();
         let _redraw_span = profiler.span(profiler.frame(), "desktop.redraw");
+        for command in std::mem::take(&mut self.host_commands) {
+            self.host_command(command);
+        }
+        #[cfg(target_os = "macos")]
+        if crate::alert::restart_confirmed() {
+            self.restart = true;
+            el.exit();
+            return Ok(());
+        }
         let Some(w) = self.window.as_mut() else {
             return Ok(());
         };
@@ -787,6 +875,10 @@ impl App {
                 let selection = menu.drain(&mut self.core.rt().host.engine.ui)?;
                 #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
                 if selection.settings { self.settings.show(); }
+                if !selection.commands.is_empty() {
+                    self.host_commands.extend(selection.commands);
+                    w.window.request_redraw();
+                }
                 if selection.quit && !self.core.rt().request_close() {
                     el.exit();
                     return Ok(());
@@ -1322,22 +1414,7 @@ impl App {
                         match shortcut {
                             DesktopShortcut::Save => self.save()?,
                             DesktopShortcut::Load => self.load()?,
-                            DesktopShortcut::Capture => {
-                                let path = self.options.capture.clone().unwrap_or_else(|| {
-                                    self.options.state_dir.join(format!(
-                                        "capture-{}.png",
-                                        self.core.rt().host.scene.frame()
-                                    ))
-                                });
-                                if let Some(w) = &mut self.window {
-                                    capture_existing(
-                                        &mut w.renderer,
-                                        self.core.rt(),
-                                        self.options.font.as_deref(),
-                                        &path,
-                                    )?;
-                                }
-                            }
+                            DesktopShortcut::Capture => self.host_command(HostCommand::Screenshot),
                         }
                     }
                     let bit = match code {

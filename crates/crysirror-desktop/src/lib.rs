@@ -2,9 +2,14 @@
 // `deny`, not `forbid`: native menu, display-activity and IME FFI boundaries
 // opt out within their own platform modules.
 #![deny(unsafe_code)]
+mod about;
+#[cfg(target_os = "macos")]
+mod alert;
 mod app;
 mod audio;
 mod cursor;
+#[cfg(target_os = "macos")]
+mod dock_icon;
 pub(crate) use crysirror_launch::detect;
 pub(crate) use crysirror_launch::source_path;
 pub(crate) use crysirror_launch::integrated_roots;
