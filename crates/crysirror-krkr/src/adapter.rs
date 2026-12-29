@@ -1003,11 +1003,17 @@ impl KrkrVm {
                     (batch.samples.first().map_or(input,|s|s.frame),batch.receipt)
                 } else {(input,None)};
                 let posted=self.input_delivery.as_ref().is_some_and(|d|d.is_posted());
+                // Drain adjacent stationary Ctrl edges before continuous handlers
+                // can advance a page on an already released key. Keep each normal
+                // callback, suspension, and acknowledgement in FIFO order.
+                let ctrl = self.inbox.len() > 1 && self.front_ctrl_edge()?;
                 let Some(receipt)=self.deliver_input(h,frame,receipt)? else {
                     return Ok(VmYield::BudgetExhausted);
                 };
                 if let Some(receipt)=receipt {self.inbox.acknowledge(self.client.0,receipt)?;}
-                if posted{continue;}
+                if posted || (ctrl && receipt.is_some() && self.front_ctrl_edge()?) {
+                    continue;
+                }
                 self.pass.as_mut().unwrap().phase=2;
                 continue;
             }
