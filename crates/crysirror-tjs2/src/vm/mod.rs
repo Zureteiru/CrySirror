@@ -353,6 +353,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                 sites.push((call_frame.file_id,call_frame.object_handle,inst_offset));
             }
             match self.execute_instruction(InstructionContext {
+                file: &call_frame.file,
                 object: &call_frame.object,
                 object_handle: call_frame.object_handle,
                 frame: &mut call_frame.frame,
@@ -831,6 +832,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
 
     fn execute_instruction(&mut self, ctx: InstructionContext<'_>) -> Result<Step> {
         let InstructionContext {
+            file,
             object,
             object_handle,
             frame,
@@ -1030,7 +1032,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             100 => {
                 self.runtime.native_caller_this = frame.this_obj;
                 let object_value = frame.get(inst.operands[1])?;
-                let name = self.data_slot_string(object, inst.operands[2])?;
+                let name = self.direct_name(file, object, inst.operands[2])?;
                 let mut direct = Vec::new();
                 let args = self.materialize_call_args(frame, object, inst.call_args.as_ref(), &mut direct)?;
                 let continuation = Continuation::CallerRegister {
@@ -1110,7 +1112,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                     DispatchFlags::default()
                 };
                 let object_value = frame.get(inst.operands[1])?;
-                let name = self.data_slot_string(object, inst.operands[2])?;
+                let name = self.direct_name(file, object, inst.operands[2])?;
                 let value = self.prop_get(object_value, &name, flags, frame.this_obj)?;
                 frame.set(inst.operands[0], value)?;
             }
@@ -1122,7 +1124,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                     _ => DispatchFlags::default(),
                 };
                 let object_value = frame.get(inst.operands[0])?;
-                let name = self.data_slot_string(object, inst.operands[1])?;
+                let name = self.direct_name(file, object, inst.operands[1])?;
                 let value = frame.get(inst.operands[2])?;
                 self.prop_set(object_value, &name, value, flags, frame.this_obj)?;
             }
@@ -1160,7 +1162,7 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             }
             116 => {
                 let object_value = frame.get(inst.operands[1])?;
-                let name = self.data_slot_string(object, inst.operands[2])?;
+                let name = self.direct_name(file, object, inst.operands[2])?;
                 let value = self.delete_member(object_value, &name)?;
                 if inst.operands[0] != 0 {
                     frame.set(inst.operands[0], Variant::Integer(i64::from(value)))?;
@@ -1276,6 +1278,25 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             .ok_or_else(|| TjsError::runtime(format!("data slot {index} does not exist")))?
             .value(&self.file)?;
         Ok(self.materialize_code_object(value))
+    }
+
+    // A direct member operand is immutable for the entire instruction, even
+    // when a property getter temporarily activates another script file.
+    fn direct_name<'f>(
+        &self,
+        file: &'f BytecodeFile,
+        object: &CodeObject,
+        index: i16,
+    ) -> Result<std::borrow::Cow<'f, str>> {
+        if let Some(slot) = object.data_slots.get(index as usize)
+            && slot.ty == crate::bytecode::DataSlotType::String
+            && let Some(name) = file.data.strings.get(slot.index as usize)
+        {
+            return Ok(std::borrow::Cow::Borrowed(name));
+        }
+        // Keep the original bytecode checks and diagnostics for invalid slots.
+        self.data_slot_string(object, index)
+            .map(std::borrow::Cow::Owned)
     }
 
     pub(super) fn data_slot_string(&self, object: &CodeObject, data_index: i16) -> Result<String> {
@@ -1628,6 +1649,7 @@ impl DispatchFlags {
 /// decode-time index tables.  Grouped so the dispatcher call stays a single
 /// borrowed context instead of seven separate arguments.
 struct InstructionContext<'a> {
+    file: &'a BytecodeFile,
     object: &'a CodeObject,
     object_handle: ObjectHandle,
     frame: &'a mut Frame,
@@ -1721,6 +1743,46 @@ mod tests {
             vm.execute_top_level().expect("execute"),
             Variant::Integer(42)
         );
+    }
+
+    #[test]
+    fn direct_member_names_borrow_the_frame_and_keep_data_slot_errors() {
+        let file = Arc::new(file_with_code(
+            vec![
+                DataSlot {
+                    ty: DataSlotType::String,
+                    index: 0,
+                },
+                DataSlot {
+                    ty: DataSlotType::Integer,
+                    index: 0,
+                },
+                DataSlot {
+                    ty: DataSlotType::String,
+                    index: 9,
+                },
+            ],
+            DataPool {
+                strings: vec!["field".to_owned()],
+                integers: vec![19],
+                ..DataPool::default()
+            },
+            vec![119],
+            2,
+        ));
+        let mut runtime = Runtime::new();
+        let id = runtime.install_script_file(file.clone());
+        let vm = Vm::new(id, &mut runtime).unwrap();
+        let object = &file.objects[0];
+        let name = vm.direct_name(&file, object, 0).unwrap();
+        assert!(matches!(name, std::borrow::Cow::Borrowed("field")));
+        assert!(std::ptr::eq(name.as_ref(), file.data.strings[0].as_str()));
+        for i in [-1, 1, 2, 3] {
+            assert_eq!(
+                vm.direct_name(&file, object, i).unwrap_err().to_string(),
+                vm.data_slot_string(object, i).unwrap_err().to_string(),
+            );
+        }
     }
 
     #[test]
@@ -1942,6 +2004,56 @@ mod tests {
         let resumed = runtime.resume_suspended().expect("resume");
         assert_eq!(resumed, Some(Variant::Integer(42)));
         assert!(!runtime.is_suspended());
+    }
+
+    #[test]
+    fn resource_retries_keep_temporaries_locals_and_their_members_alive() {
+        let file = compile_source_to_bytecode(
+            "suspended-locals.tjs",
+            r#"
+            global.started = 0;
+            function readBoth(temp, ignored, local) {
+                return temp.child.v + local.child.v;
+            }
+            function pending() {
+                var held = makeRecord();
+                return readBoth(makeRecord(), waitForReady(), held);
+            }
+            return pending();
+            "#,
+        )
+        .unwrap();
+        let mut rt = Runtime::new();
+        rt.register_global_native("makeRecord", |rt: &mut Runtime, _, _| {
+            let Variant::Integer(before) = rt.global_member("started") else {
+                panic!("missing counter");
+            };
+            let parent = rt.alloc_dictionary_object();
+            let child = rt.alloc_dictionary_object();
+            rt.set_object_member(child, "v", Variant::Integer(20 + before));
+            rt.set_object_member(parent, "child", Variant::Object(child));
+            rt.set_global_member("started", Variant::Integer(before + 1));
+            Ok(Variant::Object(parent))
+        });
+        rt.register_global_native("waitForReady", |rt: &mut Runtime, _, _| {
+            if rt.global_member("ready") == Variant::Void {
+                return Err(TjsError::resource_pending("held"));
+            }
+            Ok(Variant::Void)
+        });
+        assert_eq!(rt.execute_file(&file).unwrap(), Variant::Void);
+        assert_eq!(rt.global_member("started"), Variant::Integer(2));
+        for _ in 0..2 {
+            assert!(rt.is_suspended());
+            rt.collect_garbage(&[]);
+        }
+        rt.resume_suspended().unwrap();
+        assert!(rt.is_suspended());
+        rt.collect_garbage(&[]);
+        rt.set_global_member("ready", Variant::Integer(1));
+        assert_eq!(rt.resume_suspended().unwrap(), Some(Variant::Integer(41)));
+        assert_eq!(rt.global_member("started"), Variant::Integer(2));
+        assert!(!rt.is_suspended());
     }
 
     #[test]
