@@ -122,6 +122,13 @@ window key-up can then clear the held state. Ctrl auto-repeat notifications
 do not create new presses. Games still own the policy for ending skip at
 a dialogue wait or at a later scenario label.
 
+When a key callback or bitmap wait resumes, the adapter finishes that
+delivery and acknowledges it before advancing the input queue. Consecutive
+Ctrl edges at a stationary pointer can complete before the next continuous
+handler. Pointer activity, other keys, posted work and modal UI keep their
+usual delivery boundaries. Checking the next sample leaves pointer motion
+eligible for coalescing.
+
 Pointer hits test visible candidates from front to back. A completed hit
 stops the search, including when a disabled layer blocks the pointer.
 When coverage is required, the pending input retains its position in that
@@ -171,6 +178,14 @@ Wamsoft Ex can resume an older CrySirror KAG3 checkpoint without
 parameter macros. Active calls, macro arguments and line buffers require
 the extended layout. An explicit saved dictionary takes precedence, even
 when empty. Invalid pairs fail before replacing the live dictionary.
+
+Parameter macro definitions are shared across parser copies until a write.
+The adapter reuses a synchronized view while the table identity and contents
+match. It checks the enumeration order of child dictionaries because even
+a lookup can move a member. Ex and Exb compare the live name/value arrays
+in order, including duplicate names. Shallow assignment keeps child objects
+live. The synchronization state is local to the parser and stays out of
+checkpoints.
 
 | Plug-in | Available features | Restrictions |
 | --- | --- | --- |
