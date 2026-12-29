@@ -237,14 +237,23 @@ impl Area {
 pub(crate) fn areas(storage: &dyn ClientStorage, name: &str, digest: &str) -> Result<Vec<Area>> {
     let data = read(storage, &format!("silky/data/{name}.AREA"), 4096)?;
     verify_bytes(&data, digest, name)?;
-    let n = le32(&data, 0)? as usize;
+    parse_areas(&data, name, &[])
+}
+
+fn parse_areas(data: &[u8], name: &str, paired: &[u32]) -> Result<Vec<Area>> {
+    let n = le32(data, 0)? as usize;
     ensure!(n <= 100 && data.len() == 4 + 20 * n, "invalid {name} area");
     let mut result = Vec::with_capacity(n);
     for rec in data[4..].chunks_exact(20) {
         let id = le32(rec, 0)?;
         let [l, t, r, b] = [le32(rec, 4)?, le32(rec, 8)?, le32(rec, 12)?, le32(rec, 16)?];
         ensure!(
-            l < r && r <= 1280 && t < b && b <= 720 && !result.iter().any(|a: &Area| a.id == id),
+            l < r
+                && r <= 1280
+                && t < b
+                && b <= 720
+                && result.iter().filter(|a: &&Area| a.id == id).count()
+                    <= usize::from(paired.contains(&id)),
             "invalid {name} rectangle"
         );
         result.push(Area {
@@ -372,6 +381,25 @@ mod tests {
         );
         assert!(code(&mes[..12]).is_err());
         assert!(member(b"\x33../title.akb\0", 0, "layer", ".AKB").is_err());
+    }
+    #[test]
+    fn only_declared_log_commands_can_have_a_second_hit_region() {
+        let area = |ids: &[u32]| {
+            let mut data = (ids.len() as u32).to_le_bytes().to_vec();
+            for (i, &id) in ids.iter().enumerate() {
+                let x = 10 * i as u32;
+                for word in [id, x, 10, x + 10, 20] {
+                    data.extend(word.to_le_bytes());
+                }
+            }
+            data
+        };
+        let paired = area(&[0, 0, 1, 2]);
+        assert!(parse_areas(&paired, "menu", &[]).is_err());
+        let log = parse_areas(&paired, "log", &[0, 1, 2]).unwrap();
+        assert!(log[1].hit(10, 10) && !log[0].hit(10, 10));
+        assert!(parse_areas(&area(&[0, 0, 0]), "log", &[0, 1, 2]).is_err());
+        assert!(parse_areas(&area(&[3, 3]), "log", &[0, 1, 2]).is_err());
     }
     #[test]
     fn area_ids_drive_atlas_selection_and_exclude_far_edges() {

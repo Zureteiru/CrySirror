@@ -10,8 +10,8 @@ CrySirror matches the game executable and its ARC archives, including `script.ar
 
 | Game and edition | Status |
 | --- | --- |
+| [Fuyukuru. - Winter winds, adieu? -](https://vndb.org/v30012) (Japanese, 1.01) | 🟢 Playable |
 | [Kimagure Temptation](https://vndb.org/v26000) | 🟢 Playable |
-| [Fuyukuru. - Winter winds, adieu? -](https://vndb.org/v30012) (Japanese, 1.01) | 🟡 In-game |
 | [Adabana Odd Tales](https://vndb.org/v27457) | ⚪ Unknown |
 | [Ai Shimai &#126;Futari no Kajitsu&#126;](https://vndb.org/v1836) | ⚪ Unknown |
 | [Akeiro Kaikitan](https://vndb.org/v18495) | ⚪ Unknown |
@@ -37,6 +37,8 @@ CrySirror matches the game executable and its ARC archives, including `script.ar
 | [Senpai ga Watashi no Mousou ni Doujin Suru?! &#126;Body Touch ni Goyoujin&#126;](https://vndb.org/v51122) | ⚪ Unknown |
 
 ## References
+
+[Fuyukuru 1.01 routes and saves](../../../crates/crysirror-silky/FUYUKURU.md)
 
 [Adapter guide](../../../crates/crysirror-silky/README.md)
 

@@ -1,10 +1,16 @@
 //! Host for profiles which enter via START, not a precomputed opening.
+mod backlog;
 mod checkpoint;
+mod credits;
 mod display;
 mod flow;
+mod photo;
 mod presentation;
+mod preview;
+mod progress;
 #[cfg(test)]
 mod routes;
+mod slots;
 mod snow;
 mod stage;
 use super::{
@@ -29,23 +35,26 @@ use std::{collections::BTreeMap, sync::Arc};
 struct Assets {
     scripts: Arc<Scripts>,
     buttons: Vec<profile::Button>,
+    slot_areas: Vec<profile::Area>,
+    log_areas: Vec<profile::Area>,
     rules: BTreeMap<u16, Arc<crysirror_core::image_processing::RgbaImage>>,
     loops: BTreeMap<String, crysirror_resource::WaveLoop>,
     data: Data,
 }
 impl Assets {
     fn load(s: &dyn ClientStorage, client: ClientId, exe: &str) -> Result<Self> {
-        let buttons = spec::title(s, exe)?;
+        let (buttons, catalogue) = spec::title(s, exe)?;
         ensure!(
             profile::dimensions(s, "silky/layer/NAMEPLATE.AKB")? == [376, 1850],
             "name atlas"
         );
         let mut scripts =
             Scripts::load(|name| profile::read(s, &format!("silky/script/{name}"), 2 << 20))?;
+        scripts.catalogue = catalogue;
         scripts
             .bind_tracks(|path| profile::read(s, path, crate::voice_events::BYTE_LIMIT as u64))?;
         let mut rules = BTreeMap::new();
-        for id in [0, 1, 12, 17, 18, 19, 43, 44] {
+        for id in [0, 1, 12, 17, 18, 19, 43, 44, 61] {
             let rule = room::read_rule(
                 s,
                 client,
@@ -59,7 +68,17 @@ impl Assets {
             profile::dimensions(s, "silky/layer/MESSAGE_P.AKB")? == [1480, 920],
             "message atlas"
         );
+        ensure!(
+            profile::dimensions(s, "silky/layer/SAVELOAD_P.AKB")? == [2300, 920],
+            "save atlas"
+        );
         Ok(Self {
+            log_areas: spec::log_areas(s)?,
+            slot_areas: profile::areas(
+                s,
+                "SAVELOAD",
+                "5e93e1e7190b283a32c8822ee1db9decb291a2e201a0ddcd055168eb321a1f3a",
+            )?,
             scripts: Arc::new(scripts),
             buttons,
             rules,
@@ -75,10 +94,10 @@ enum Screen {
     Message,
     Choice,
     Movie,
-    Boundary,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Menu {
+    Log,
     Save,
     Load,
     Settings,
@@ -88,6 +107,7 @@ enum Menu {
 }
 enum Wait {
     Time(u64),
+    Staff(u64),
     Cover {
         reveal: bool,
         tween: room::SurfaceTween,
@@ -104,6 +124,8 @@ struct Transition {
 }
 enum EffectKind {
     Spin(bool),
+    ReverseSpin,
+    Pulse,
     Impact,
     Flash(u16),
     Slash(String),
@@ -117,10 +139,22 @@ impl Transition {
         }))
     }
 }
+struct Restore {
+    flow: Box<Flow>,
+    reader: Option<Arc<dyn AssetReader>>,
+}
+#[derive(Clone, Copy)]
+enum Write {
+    Settings,
+    Slot(usize),
+    Rolling,
+    Exit,
+}
 enum Job {
     Open(Arc<dyn AssetReader>),
-    Stored(Box<Data>),
-    Loaded(Box<Flow>, Option<Arc<dyn AssetReader>>),
+    Stored(Box<Data>, Write),
+    Archived(Box<Data>),
+    Loaded(Restore),
 }
 pub(super) struct Controller {
     client: ClientId,
@@ -134,10 +168,14 @@ struct Session {
     client: ClientId,
     scripts: Arc<Scripts>,
     buttons: Vec<profile::Button>,
+    slot_areas: Vec<profile::Area>,
+    log_areas: Vec<profile::Area>,
     rules: BTreeMap<u16, String>,
     data: Data,
     sound: Sound,
     flow: Flow,
+    photos: photo::Photos,
+    restoring: Option<Restore>,
     wait: Option<Wait>,
     job: Option<Task<Job>>,
     screen: Screen,
@@ -158,6 +196,12 @@ struct Session {
     pointed: Option<usize>,
     focus: Option<usize>,
     new_game: bool,
+    exiting: bool,
+    log: backlog::Log,
+    bank: slots::Bank,
+    capture: Option<Box<preview::Capture>>,
+    thumbnails: [Option<String>; 8],
+    overwrite: Option<usize>,
     last: BTreeMap<u32, Value>,
     notice: String,
     notice_time: u64,
@@ -208,10 +252,22 @@ impl Controller {
                 SessionSeedState::Cancelled => bail!("MES seed cancelled"),
             }
         }
-        if session.tick(h, &self.pool, input)? {
+        // Keep the previous presentation until both surfaces of a transition
+        // are ready. Do not advance the script, wait or tween during preparation.
+        if !session.photos.pending() && session.tick(h, &self.pool, input)? {
             return Ok(VmYield::Halted);
         }
-        session.draw(h)?;
+        if session.prepare_photos(h)? {
+            let slots = matches!(session.menu, Some(Menu::Load | Menu::Save));
+            if slots {
+                session.sync_previews(h)?;
+            }
+            session.draw(h)?;
+            if !slots {
+                session.sync_previews(h)?;
+            }
+            session.photos.retire(h, c, &session.flow)?;
+        }
         Ok(VmYield::WaitUntil(now.saturating_add(16)))
     }
 }
@@ -234,7 +290,12 @@ impl Session {
             client,
             scripts: a.scripts,
             buttons: a.buttons,
+            slot_areas: a.slot_areas,
+            log_areas: a.log_areas,
+            log: Default::default(),
             rules,
+            photos: photo::Photos::default(),
+            restoring: None,
             flow: Flow::new(0, a.data.settings.movies),
             data: a.data,
             sound,
@@ -257,12 +318,30 @@ impl Session {
             pointed: None,
             focus: None,
             new_game: false,
+            exiting: false,
+            bank: Default::default(),
+            capture: None,
+            thumbnails: Default::default(),
+            overwrite: None,
             snow: None,
             last: BTreeMap::new(),
             notice: String::new(),
             notice_time: 0,
             restored: false,
         })
+    }
+    fn publish_progress(&mut self) {
+        self.flow.collect_flags();
+        self.data.progress.merge(&self.flow.earned);
+        self.flow.earned = Default::default();
+    }
+    fn record_voice(&mut self, h: &mut dyn HostServices) -> Result<()> {
+        if let Some(cur) = &mut self.flow.track
+            && let Some(info) = h.audio_info(self.client, 1)?
+        {
+            cur.voice_frame = info.source_playing.then_some(info.position_frames);
+        }
+        Ok(())
     }
     fn store(
         &mut self,
@@ -277,27 +356,65 @@ impl Session {
                     && i < candidate.slots.len(),
                 "invalid save request"
             );
-            if let Some(cur) = &mut self.flow.track
-                && let Some(info) = h.audio_info(self.client, 1)?
-            {
-                cur.voice_frame = info.source_playing.then_some(info.position_frames);
+            if self.menu.is_none() {
+                self.record_voice(h)?;
             }
             candidate.slots[i] = Some(Receipt::capture(&self.flow)?);
             candidate.last = Some(i);
+            self.capture = Some(Box::new(preview::Capture::begin(h, self, candidate, i)));
+            return Ok(());
         }
+        self.write(h, pool, candidate, Write::Settings)
+    }
+    fn archive(&mut self, h: &mut dyn HostServices, pool: &TaskPool) -> Result<()> {
+        let mut candidate = self.data.clone();
+        candidate.rotate(&self.flow)?;
+        self.write(h, pool, candidate, Write::Rolling)
+    }
+    fn write(
+        &mut self,
+        h: &mut dyn HostServices,
+        pool: &TaskPool,
+        candidate: Data,
+        write: Write,
+    ) -> Result<()> {
         let storage = h.storage(self.client)?;
         self.job = Some(pool.spawn(move |cancel| {
             cancel.check()?;
             candidate.store(storage.as_ref())?;
-            Ok(Job::Stored(Box::new(candidate)))
+            let data = Box::new(candidate);
+            Ok(if matches!(write, Write::Rolling) {
+                Job::Archived(data)
+            } else {
+                Job::Stored(data, write)
+            })
         })?);
         Ok(())
     }
     fn load(&mut self, h: &mut dyn HostServices, pool: &TaskPool, slot: usize) -> Result<()> {
-        let Some(rec) = self.data.slots.get(slot).cloned().flatten() else {
-            self.notice = "Empty slot".into();
+        let rec = if slot >= 101 {
+            self.data.automatic.get(slot - 101).cloned()
+        } else {
+            self.data.slots.get(slot).cloned().flatten()
+        };
+        let Some(rec) = rec else {
+            self.notice_time = h.now_ms();
+            self.notice = if slot == 7 {
+                "No quick save yet. Use F5 to save."
+            } else {
+                "Empty slot"
+            }
+            .into();
             return Ok(());
         };
+        self.restore_wait(h, pool, rec)
+    }
+    fn restore_wait(
+        &mut self,
+        h: &mut dyn HostServices,
+        pool: &TaskPool,
+        rec: Receipt,
+    ) -> Result<()> {
         let scripts = self.scripts.clone();
         let storage = h.storage(self.client)?;
         self.job = Some(pool.spawn(move |cancel| {
@@ -309,7 +426,10 @@ impl Session {
                 .as_deref()
                 .map(|p| crate::play::room_movie::open(storage.as_ref(), p))
                 .transpose()?;
-            Ok(Job::Loaded(Box::new(flow), reader))
+            Ok(Job::Loaded(Restore {
+                flow: Box::new(flow),
+                reader,
+            }))
         })?);
         Ok(())
     }
@@ -321,6 +441,7 @@ impl Session {
         Ok(())
     }
     fn silence(&mut self, h: &mut dyn HostServices) -> Result<()> {
+        self.stop_log_voice(h)?;
         self.release_surface(h)?;
         for lane in 0..7 {
             self.sound.fade_channel(h, self.client, lane, 0)?;
@@ -328,6 +449,7 @@ impl Session {
         Ok(())
     }
     fn message(&mut self, h: &mut dyn HostServices, restored: bool) -> Result<()> {
+        self.log.publish(&self.flow)?;
         self.screen = if self.flow.choices.is_empty() {
             Screen::Message
         } else {
@@ -364,6 +486,59 @@ impl Session {
             frame.flatten(),
         )
     }
+    fn prepare_photos(&mut self, h: &mut dyn HostServices) -> Result<bool> {
+        let target = self.restoring.as_ref().map_or(&self.flow, |r| &*r.flow);
+        match self.photos.prepare(h, self.client, target) {
+            Ok(false) => return Ok(false),
+            Err(e) if self.restoring.is_some() => {
+                self.restoring = None;
+                self.notice = format!("Save/load failed: {e}");
+                self.notice_time = h.now_ms();
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+            Ok(true) => {}
+        }
+        if let Some(Restore { flow, reader }) = self.restoring.take() {
+            self.bank = slots::Bank::Manual;
+            self.overwrite = None;
+            self.menu = None;
+            self.auto = false;
+            self.skip = false;
+            self.hidden = false;
+            self.silence(h)?;
+            if let Some(reader) = reader {
+                let path = h.media_reader(
+                    self.client,
+                    0,
+                    reader,
+                    MediaSourceOptions {
+                        looping: true,
+                        audio: false,
+                        gain: 1.,
+                    },
+                )?;
+                self.surface = Some(path.relative().to_owned());
+            }
+            if let Some(track) = &flow.music {
+                self.sound.play_music_member(h, self.client, track)?;
+            }
+            self.flow = *flow;
+            self.publish_progress();
+            self.snow = None;
+            if self.flow.archiving {
+                self.flow.reply(None)?;
+                self.screen = Screen::Running;
+                self.pressed = None;
+                self.hover = None;
+            } else {
+                self.message(h, true)?;
+            }
+            self.notice_time = h.now_ms();
+            self.notice = "Loaded".into();
+        }
+        Ok(true)
+    }
     fn poll_task(&mut self, h: &mut dyn HostServices) -> Result<()> {
         let Some(task) = &mut self.job else {
             return Ok(());
@@ -371,7 +546,11 @@ impl Session {
         let done = match task.try_take() {
             Ok(Some(done)) => done,
             Ok(None) => return Ok(()),
-            Err(e) if self.screen != Screen::Running => {
+            Err(e) if self.screen != Screen::Running || self.flow.archiving => {
+                if self.flow.archiving {
+                    self.flow.reply(None)?;
+                }
+                self.notice_time = h.now_ms();
                 self.notice = format!("Save/load failed: {e}");
                 self.job = None;
                 return Ok(());
@@ -379,6 +558,19 @@ impl Session {
             Err(e) => return Err(e),
         };
         self.job = None;
+        if let Job::Archived(data) = done {
+            self.data = *data;
+            if self.flow.archiving {
+                self.flow.reply(None)?;
+            }
+            return Ok(());
+        }
+        if let Job::Loaded(restore) = done {
+            self.restoring = Some(restore);
+            return Ok(());
+        }
+        self.bank = slots::Bank::Manual;
+        self.overwrite = None;
         self.menu = None;
         if !matches!(done, Job::Open(_)) {
             self.auto = false;
@@ -402,33 +594,21 @@ impl Session {
                 self.surface = Some(surface.relative().to_string());
                 self.flow.reply(None)?;
             }
-            Job::Stored(data) => {
+            Job::Archived(_) => unreachable!(),
+            Job::Stored(data, write) => {
                 self.data = *data;
-                self.notice = "Saved".into();
+                self.notice = match write {
+                    Write::Slot(7) => "Quick saved".into(),
+                    Write::Slot(i) => format!("Saved {:03}", i + 1),
+                    Write::Settings => "Saved".into(),
+                    Write::Exit => {
+                        self.exiting = true;
+                        String::new()
+                    }
+                    Write::Rolling => unreachable!(),
+                };
             }
-            Job::Loaded(flow, reader) => {
-                self.silence(h)?;
-                if let Some(reader) = reader {
-                    let path = h.media_reader(
-                        self.client,
-                        0,
-                        reader,
-                        MediaSourceOptions {
-                            looping: true,
-                            audio: false,
-                            gain: 1.,
-                        },
-                    )?;
-                    self.surface = Some(path.relative().to_owned());
-                }
-                if let Some(track) = &flow.music {
-                    self.sound.play_music_member(h, self.client, track)?;
-                }
-                self.flow = *flow;
-                self.snow = None;
-                self.message(h, true)?;
-                self.notice = "Loaded".into();
-            }
+            Job::Loaded(_) => unreachable!(),
         }
         Ok(())
     }
@@ -442,9 +622,16 @@ impl Session {
         let now = h.now_ms();
         self.sound.poll(h, c)?;
         self.sound.update_gains(h, c, &self.data.settings)?;
+        if self.capture.is_some() {
+            self.poll_capture(h, pool)?;
+            return Ok(false);
+        }
         if self.job.is_some() {
             self.poll_task(h)?;
             return Ok(false);
+        }
+        if self.exiting {
+            return Ok(true);
         }
         let pressed = input.buttons_pressed;
         let advance = pressed & (buttons::MOUSE_LEFT | buttons::ENTER | buttons::WHEEL_DOWN) != 0;
@@ -482,13 +669,17 @@ impl Session {
                         self.notice.clear();
                     }
                     Some(1) => {
-                        if let Some(slot) = self.data.last {
+                        if let Some(slot) = self
+                            .data
+                            .last
+                            .or_else(|| (!self.data.automatic.is_empty()).then_some(101))
+                        {
                             self.load(h, pool, slot)?;
                         } else {
                             self.notice = "No previous save".into();
                         }
                     }
-                    Some(2) => self.menu = Some(Menu::Load),
+                    Some(2) => self.open_slots(h, Menu::Load)?,
                     Some(3) => self.menu = Some(Menu::Settings),
                     Some(4) => {
                         self.menu = Some(Menu::Bonus);
@@ -498,12 +689,6 @@ impl Session {
                     _ if cancel => self.menu = Some(Menu::Exit),
                     _ if pressed & buttons::F9 != 0 => self.load(h, pool, 7)?,
                     _ => {}
-                }
-                return Ok(false);
-            }
-            Screen::Boundary => {
-                if advance || cancel {
-                    self.restart(h)?;
                 }
                 return Ok(false);
             }
@@ -550,6 +735,19 @@ impl Session {
                     return Ok(false);
                 }
                 Wait::Time(_) => {}
+                Wait::Staff(start) => {
+                    let complete = now.saturating_sub(*start) >= credits::END;
+                    // 498b4d tests the same cancel bit as Kimaten.
+                    if !complete
+                        && !((advance || cancel || fast)
+                            && self.flow.vm.vars.global_int(55)? & 0x800 != 0)
+                    {
+                        return Ok(false);
+                    }
+                    self.wait = None;
+                    self.flow.reply(Some(i32::from(!complete)))?;
+                    return Ok(false);
+                }
                 Wait::Cover { reveal, tween } => {
                     tween.advance(skip);
                     if !tween.done() {
@@ -578,6 +776,8 @@ impl Session {
                     }
                     if let EffectKind::Spin(reveal) = t.effect {
                         self.flow.white = !reveal;
+                    } else if matches!(t.effect, EffectKind::ReverseSpin) {
+                        self.flow.white = false;
                     }
                 }
                 Wait::Blend(tween) => {
@@ -595,6 +795,9 @@ impl Session {
             use Command::*;
             let mut answer = None;
             let cmd = self.flow.drive(&self.scripts)?;
+            if matches!(cmd, Title | Choice | Archive | Message) {
+                self.publish_progress();
+            }
             match cmd {
                 Frame => {
                     self.flow.reply(None)?;
@@ -603,7 +806,7 @@ impl Session {
                 Title => {
                     if self.flow.pages != 0 {
                         // MAIN returned through the script, including all teardown.
-                        // Start the next playthrough with a fresh title history.
+                        // The Log survives title changes in this process.
                         self.skip = false;
                         self.auto = false;
                         self.store(h, pool, None)?;
@@ -617,17 +820,15 @@ impl Session {
                     self.start = now;
                     return Ok(false);
                 }
-                Boundary => {
-                    self.screen = Screen::Boundary;
-                    self.skip = false;
-                    self.auto = false;
-                    self.store(h, pool, None)?;
+                Archive => {
+                    self.archive(h, pool)?;
                     return Ok(false);
                 }
                 Choice => {
                     self.skip = false;
                     self.auto = false;
                     self.message(h, false)?;
+                    self.archive(h, pool)?;
                     return Ok(false);
                 }
                 Join(steps) => self.wait = Some(Wait::Stage(room::SurfaceTween::new(None, steps))),
@@ -636,6 +837,16 @@ impl Session {
                 }
                 Spin(n, reveal) => self.wait = Transition::wait(EffectKind::Spin(reveal), n),
                 Flash(n, id) => self.wait = Transition::wait(EffectKind::Flash(id as u16), n),
+                Staff => {
+                    self.sound.play_member_once(
+                        h,
+                        c,
+                        self.flow.music.as_deref().context("missing staff track")?,
+                    )?;
+                    self.wait = Some(Wait::Staff(now));
+                }
+                Pulse => self.wait = Transition::wait(EffectKind::Pulse, 17),
+                ReverseSpin(n) => self.wait = Transition::wait(EffectKind::ReverseSpin, n),
                 Impact => self.wait = Transition::wait(EffectKind::Impact, 8),
                 Slash(asset) => self.wait = Transition::wait(EffectKind::Slash(asset), 10),
                 Message => {
@@ -671,6 +882,12 @@ impl Session {
                     self.flow.reply(answer)?;
                     return Ok(false);
                 }
+                VoiceBusy => {
+                    self.flow
+                        .reply(Some(i32::from(!fast && self.sound.channel_busy(h, c, 1)?)))?;
+                    return Ok(false);
+                }
+                FadeIn(path, steps) => self.sound.fade_in_member(h, c, &path, steps)?,
                 MusicBusy => {
                     self.flow
                         .reply(Some(i32::from(!fast && self.sound.music_busy(h, c)?)))?;
@@ -705,6 +922,8 @@ impl Session {
 
     fn restart(&mut self, h: &mut dyn HostServices) -> Result<()> {
         self.wait = None;
+        self.bank = slots::Bank::Manual;
+        self.overwrite = None;
         self.pointed = None;
         self.focus = None;
         self.silence(h)?;
@@ -735,7 +954,10 @@ impl VmAdapter for Controller {
     fn preparation_pending(&self) -> bool {
         self.active.is_none()
             || self.seed.is_some()
-            || self.active.as_ref().is_some_and(|s| s.job.is_some())
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|s| s.job.is_some() || s.capture.is_some() || s.photos.pending())
     }
     fn step(
         &mut self,
@@ -758,10 +980,12 @@ impl VmAdapter for Controller {
         if let Some(s) = &self.active {
             let f = &s.flow;
             data["phase"] = json!(format!("{:?}", s.screen).to_lowercase());
+            data["log"] = s.log.summary();
+            data["progress"] = json!(s.data.progress.summary());
             data["scenario"] = json!({"module":f.module,"pc":f.vm.pc,"label":f.vm.label,"pages":f.pages,
                 "background":f.bg.path,"portrait":f.portrait,"music":f.music,"voice":f.voice,"movies":f.results,"frames":s.movie_frames,
                 "hover":s.hover,"menu":s.menu.map(|m|format!("{m:?}")),"shown":s.shown,"auto":s.auto,"skip":s.skip,
-                "options":f.choices.len(),"history":f.history,"var18":f.vm.vars.global_int(18).ok(),
+                "archives":s.data.automatic.len(),"options":f.choices.len(),"history":f.history,"var18":f.vm.vars.global_int(18).ok(),
                 "stage":f.planes,"track":f.track,"loop":f.looping,"overlay":f.bg.overlay,"snow":f.snow,"prepared":s.sound.prepared,
                 "last":s.data.last,"restored":s.restored,"notice":s.notice});
         }

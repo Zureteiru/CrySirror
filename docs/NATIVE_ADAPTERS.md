@@ -43,9 +43,11 @@ slot loads and restarts. CG, Scene and Music link to one another.
 Movie playback requires the corresponding assets.
 
 The [Fuyukuru 1.01 profile](../crates/crysirror-silky/FUYUKURU.md) uses the same
-MES interpreter for the opening and first choice. Its checkpoints replay
-validated movie and selection inputs in a separate store. They cannot import
-the original game's saves.
+MES interpreter for all three choices. Two paths return to the title early
+and two reach the credits in `FK035`. Manual, quick and rolling saves and
+history jumps replay checked inputs from `START`. The profile keeps unlocks
+in a separate file so an older save cannot roll back progress. It cannot
+import the original game's saves.
 
 ## KiriKiri
 
