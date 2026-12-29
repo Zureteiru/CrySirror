@@ -114,7 +114,7 @@ impl ArchiveFormat for Legacy {
         let archive = finish(self.id, source, context, rows)?;
         Ok(if encrypted_malie {
             e::malie::wrap(archive, context)
-        } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe" | "yuka-script/ykc" | "tmrhiro/pac" | "tmrhiro/mus") {
+        } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe" | "yuka-script/ykc" | "azsystem/arc" | "azsystem/arc2" | "tmrhiro/pac" | "tmrhiro/mus") {
             b::folded_names(archive)
         } else {
             archive
@@ -190,6 +190,7 @@ pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
         .iter()
         .chain(b::FORMATS)
         .chain(tmrhiro::FORMATS)
+        .chain(crate::azsystem::FORMATS)
         .chain(c::FORMATS)
         .chain(d::FORMATS)
         .chain(e::FORMATS)

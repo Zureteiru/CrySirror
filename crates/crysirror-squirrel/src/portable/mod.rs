@@ -63,6 +63,12 @@ pub struct Interpreter {
     refs: Vec<V>,
     jobs: HashMap<u32, Task>,
     host: Callback,
+    decode: Decode,
+}
+/// How the bytes of a narrow-character stream become text.
+type Decode = fn(&[u8]) -> Result<String>;
+fn utf8(bytes: &[u8]) -> Result<String> {
+    Ok(std::str::from_utf8(bytes)?.to_owned())
 }
 impl Interpreter {
     pub fn new(mut f: impl FnMut(Vec<Json>) -> Result<Json> + 'static) -> Result<Self> {
@@ -73,6 +79,11 @@ impl Interpreter {
     /// Use the Win32 Unicode build's SQChar indexing and extended string delegates.
     pub fn with_utf16_strings(mut self) -> Self {
         self.heap.wide = true;
+        self
+    }
+    /// Text encoding of streams whose build had one-byte characters.
+    pub fn with_narrow_text(mut self, decode: fn(&[u8]) -> Result<String>) -> Self {
+        self.decode = decode;
         self
     }
     pub fn with_bindings(
@@ -96,6 +107,7 @@ impl Interpreter {
             refs: vec![],
             jobs: HashMap::new(),
             host: Box::new(f),
+            decode: utf8,
         })
     }
     /// Install an explicit global in this session, without encoding capabilities in JSON.
@@ -184,7 +196,7 @@ impl Interpreter {
     /// Decode a checked, owner-local closure. Never pass untrusted bytes to a native backend.
     pub fn load_bytecode(&mut self, data: &[u8]) -> Result<u32> {
         self.gc();
-        let code = stream::read(data)?;
+        let code = stream::read(data, self.decode)?;
         let v = self.heap.function(code, vec![], vec![])?;
         self.save(v)
     }
@@ -194,7 +206,7 @@ impl Interpreter {
                 self.heap
                     .function(Rc::new(compiler::compile(s)?), vec![], vec![])
             }
-            Callable::Bytecode(bytes) => self.heap.function(stream::read(bytes)?, vec![], vec![]),
+            Callable::Bytecode(bytes) => self.heap.function(stream::read(bytes, self.decode)?, vec![], vec![]),
             Callable::Global(s) => self.heap.get(&Obj(0), &string(s), false),
             Callable::Closure(i) => self
                 .refs
@@ -288,6 +300,10 @@ impl Interpreter {
             self.jobs.insert(id, task);
         }
         Ok((paused, exit))
+    }
+    /// Whether a paused thread waits for the host rather than by its own wish.
+    pub fn waiting(&self, id: u32) -> bool {
+        self.jobs.get(&id).is_some_and(Task::waiting)
     }
     pub fn cancel(&mut self, id: u32) -> Result<()> {
         self.jobs.remove(&id).context("inactive thread")?;

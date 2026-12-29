@@ -31,6 +31,8 @@ pub const FORMATS: &[&str] = &[
     "fvp/nvsg",
     "yuka-script/ykg",
     "tmrhiro/grd",
+    "azsystem/cpb",
+    "azsystem/map",
     "qlie/dpng",
     "aoi/agf",
     "aoi/iph",
@@ -55,6 +57,9 @@ fn ext(path: &str, extension: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, e)| e.eq_ignore_ascii_case(extension))
 }
+/// A decoded AZ System picture, for adapters that look at its pixels.
+pub use crate::azsystem::cpb as azsystem_picture;
+
 pub fn probe(id: &str, path: &str, b: &[u8]) -> bool {
     match id {
         "abogado/kg" => has(b, 0, b"KG\x02"),
@@ -73,6 +78,8 @@ pub fn probe(id: &str, path: &str, b: &[u8]) -> bool {
         "gs/gfx" => has(b, 0, b"\0\0\x04\0"),
         "fvp/nvsg" => has(b, 0, b"hzc1") && has(b, 12, b"NVSG"),
         "tmrhiro/grd" => tmrhiro::probe(b),
+        "azsystem/cpb" => crate::azsystem::is_cpb(b),
+        "azsystem/map" => crate::azsystem::is_map(b),
         "yuka-script/ykg" => has(b, 0, b"YKG000"),
         "qlie/dpng" => has(b, 0, b"DPNG"),
         "aoi/agf" => has(b, 0, b"AGF\0"),
@@ -138,6 +145,8 @@ pub fn decode(id: &str, b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageS
         "gs/gfx" => misc::gs(b),
         "fvp/nvsg" => misc::nvsg(b),
         "tmrhiro/grd" => tmrhiro::decode(b),
+        "azsystem/cpb" => crate::azsystem::cpb(b),
+        "azsystem/map" => crate::azsystem::map(b),
         "yuka-script/ykg" => misc::ykg(b, ctx),
         "qlie/dpng" => misc::dpng(b, ctx),
         "aoi/agf" => misc::agf(b),

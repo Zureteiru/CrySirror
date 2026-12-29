@@ -126,6 +126,7 @@ members = [
     "crates/crysirror-kid",
     "crates/crysirror-leaf",
     "crates/crysirror-nexas",
+    "crates/crysirror-azsystem",
     "crates/crysirror-tmrhiro",
     "crates/crysirror-yuka",
     "crates/crysirror-squirrel",
@@ -162,6 +163,7 @@ license-file = "LICENSE"
 rust-version = "1.95"
 
 [workspace.dependencies]
+crysirror-azsystem = { path = "crates/crysirror-azsystem" }
 crysirror-tmrhiro = { path = "crates/crysirror-tmrhiro" }
 crysirror-yuka = { path = "crates/crysirror-yuka" }
 crysirror-willplus = { path = "crates/crysirror-willplus" }

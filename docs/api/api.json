@@ -156,6 +156,16 @@
       ]
     },
     {
+      "adapter": "azsystem",
+      "config": [
+        {
+          "doc": "What the program calls itself; the scripts are locked with it.",
+          "name": "identity",
+          "rust_type": "Identity"
+        }
+      ]
+    },
+    {
       "adapter": "nexas",
       "config": [
         {
@@ -32284,7 +32294,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "1175f1f05aff7e25",
+  "fingerprint": "ddde3b687af01a0e",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

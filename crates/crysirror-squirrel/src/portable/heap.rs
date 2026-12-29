@@ -452,6 +452,23 @@ impl Heap {
                 class
             }
             Argument::Instance { .. } => bail!("unexpected host instance"),
+            Argument::Chunk(_) => bail!("unexpected closure stream"),
+            Argument::Pending => bail!("a host value is not ready"),
+            Argument::Object { ticket, methods } => {
+                ensure!(
+                    self.receivers.len() < 4096 && !self.receivers.contains_key(ticket),
+                    "host instance limit or duplicate receiver"
+                );
+                let object = self.map("instance", Null)?;
+                for &name in *methods {
+                    self.rawput(&object, string(name), Helper(name, false))?;
+                }
+                if let Object::Map { receiver, .. } = self.obj_mut(&object)? {
+                    *receiver = Some(*ticket);
+                }
+                self.receivers.insert(*ticket, object.clone());
+                object
+            }
             Argument::List(items) => {
                 let values = items
                     .iter()

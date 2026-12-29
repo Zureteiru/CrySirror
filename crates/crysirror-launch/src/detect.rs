@@ -54,6 +54,7 @@ mod kid;
 mod leaf;
 mod illusion;
 mod livemaker;
+mod azsystem;
 mod tmrhiro;
 mod yuka;
 mod yuris;
@@ -336,6 +337,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = entisgls::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = tmrhiro::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = yuka::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = azsystem::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = nexas::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}

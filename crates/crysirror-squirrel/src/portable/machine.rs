@@ -8,6 +8,9 @@ pub(super) struct Task {
     start: Option<(V, Vec<V>)>,
     frames: Vec<Frame>,
     resume: i32,
+    /// A host call that had no answer yet: result register, function,
+    /// environment and arguments.
+    retry: Option<(i32, V, V, Vec<V>)>,
 }
 #[derive(Clone)]
 pub(super) struct Frame {
@@ -32,9 +35,17 @@ impl Task {
             out.push(f.clone());
             out.extend_from_slice(args)
         }
+        if let Some((_, f, this, args)) = &self.retry {
+            out.extend([f.clone(), this.clone()]);
+            out.extend_from_slice(args)
+        }
         for frame in &self.frames {
             frame.roots(out)
         }
+    }
+    /// Stopped in a host call, not by the script itself.
+    pub fn waiting(&self) -> bool {
+        self.retry.is_some()
     }
 }
 enum Action {
@@ -566,8 +577,18 @@ impl Interpreter {
                     f = Host(ticket);
                 }
                 Host(id) => {
-                    let args = args.iter().map(|v| self.output(v)).collect::<Result<_>>()?;
-                    let result = (self.host)(id, args)?;
+                    let values = args.iter().map(|v| self.output(v)).collect::<Result<_>>()?;
+                    let result = (self.host)(id, values)?;
+                    if let Argument::Pending = result {
+                        ensure!(!task.frames.is_empty(), "a host function waits outside a script");
+                        task.retry = Some((dst, f, this, args));
+                        return Ok(None);
+                    }
+                    if let Argument::Chunk(bytes) = &result {
+                        let code = stream::read(bytes, self.decode)?;
+                        f = self.heap.function(code, vec![], vec![])?;
+                        continue;
+                    }
                     if let Argument::Instance { ticket, fields } = result {
                         let Object::Map {
                             kind: "instance",
@@ -671,7 +692,7 @@ impl Interpreter {
             if let Some(value) = self.begin(task, 255, f, Obj(0), args)? {
                 return Ok((false, value));
             }
-        } else {
+        } else if task.retry.is_none() {
             task.frames
                 .last_mut()
                 .context("missing thread frame")?
@@ -681,9 +702,12 @@ impl Interpreter {
             ensure!(budget > 0, "Squirrel instruction budget exhausted");
             budget -= 1;
             let frame = task.frames.last_mut().context("empty call stack")?;
-            let mut action = frame
-                .step(&mut self.heap, &mut self.host, &self.refs)
-                .unwrap_or_else(|e| Action::Throw(string(&e.to_string())));
+            let mut action = match task.retry.take() {
+                Some((dst, f, this, args)) => Action::Call(dst, f, this, args),
+                None => frame
+                    .step(&mut self.heap, &mut self.host, &self.refs)
+                    .unwrap_or_else(|e| Action::Throw(string(&e.to_string()))),
+            };
             if let Action::Call(dst, f, receiver, args) = action {
                 if f == Native("suspend") {
                     action = Action::Pause(dst, args.first().cloned().unwrap_or_default())
@@ -696,6 +720,7 @@ impl Interpreter {
                                 .set(&mut self.heap, dst, v)?;
                             Action::Next
                         }
+                        Ok(None) if task.waiting() => return Ok((true, Null)),
                         Ok(None) => Action::Next,
                         Err(e) => Action::Throw(string(&e.to_string())),
                     }

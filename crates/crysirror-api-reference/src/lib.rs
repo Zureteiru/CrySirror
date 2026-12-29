@@ -1571,6 +1571,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("entisgls", config("crates/crysirror-entisgls/src/adapter.rs")),
             ("tmrhiro", config("crates/crysirror-tmrhiro/src/lib.rs")),
             ("yuka", config("crates/crysirror-yuka/src/lib.rs")),
+            ("azsystem", config("crates/crysirror-azsystem/src/lib.rs")),
             ("nexas", config("crates/crysirror-nexas/src/adapter.rs")),
             ("flash", config("crates/crysirror-flash/src/lib.rs")),
             ("cocos2d", config("crates/crysirror-cocos2d/src/adapter.rs")),

@@ -2,7 +2,7 @@
 
 ## Engine detection
 
-CrySirror checks for `system.arc` and `scenario.arc` alongside the game executable and identifies the edition from the executable.
+CrySirror checks for `system.arc` and `scenario.arc` alongside the game executable and identifies the edition from the executable. Later games have no `scenario.arc`; they are recognised by the settings inside `system.arc`.
 
 ## Game compatibility
 
@@ -11,8 +11,8 @@ CrySirror checks for `system.arc` and `scenario.arc` alongside the game executab
 | Game and edition | Status |
 | --- | --- |
 | [Clover Heart's](https://vndb.org/v176) (Windows, 2003) | 🟢 Playable |
+| [Geki Tama! &#126;Seiryou Gakuen Engeki Bu&#126;](https://vndb.org/v4235) (Windows, 2010) | 🟢 Playable |
 | [Amaenbou &#126;Mou! Ikenai Ko ne&#126;](https://vndb.org/v1862) | ⚪ Unknown |
-| [Geki Tama! &#126;Seiryou Gakuen Engeki Bu&#126;](https://vndb.org/v4235) | ⚪ Unknown |
 | [Koi no Recipe, Oshiemasu](https://vndb.org/v1384) | ⚪ Unknown |
 | [Lamune](https://vndb.org/v1506) | ⚪ Unknown |
 | [Maria &#126;Tenshi no Kiss to Akuma no Hanayome&#126;](https://vndb.org/v1469) | ⚪ Unknown |

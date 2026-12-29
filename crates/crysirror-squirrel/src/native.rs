@@ -497,7 +497,7 @@ fn push_argument(raw: *mut c_void, a: &crate::Argument<'_>, depth: u32) -> Resul
     use crate::Argument::*;
     ensure!(depth < 16, "Squirrel argument nesting");
     match a {
-        Class { .. } | Instance { .. } | Receiver(_) => {
+        Class { .. } | Instance { .. } | Object { .. } | Chunk(_) | Pending | Receiver(_) => {
             anyhow::bail!("host objects are available only in the Rust interpreter")
         }
         Data(v) => push(raw, v, depth)?,

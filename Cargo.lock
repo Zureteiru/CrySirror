@@ -2458,6 +2458,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-azsystem"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-squirrel",
+ "crysirror-tasks",
+ "encoding_rs",
+ "flate2",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-bgi"
 version = "0.2.0"
 dependencies = [
@@ -3295,6 +3314,7 @@ dependencies = [
  "crysirror-artemis",
  "crysirror-audio",
  "crysirror-avg32",
+ "crysirror-azsystem",
  "crysirror-bgi-integrated",
  "crysirror-bishop",
  "crysirror-catsystem2",

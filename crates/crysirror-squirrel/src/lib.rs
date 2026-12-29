@@ -21,6 +21,18 @@ pub enum Argument<'a> {
         ticket: u32,
         fields: Vec<String>,
     },
+    /// A new object of the host. Its methods dispatch by name with the ticket,
+    /// and it comes back as `Export::Receiver`.
+    Object {
+        ticket: u32,
+        methods: &'static [&'static str],
+    },
+    /// A compiled closure to run in place of the host call, in the
+    /// environment of its caller; its result is that of the call.
+    Chunk(Vec<u8>),
+    /// The host cannot answer yet. The thread pauses, and its next step makes
+    /// the same call again.
+    Pending,
 }
 
 /// A script chunk, named function, or session-local compiled closure.
@@ -293,6 +305,40 @@ mod portable_tests {
         }
     }
     #[test]
+    fn the_host_makes_objects_and_runs_chunks() {
+        let chunk = Interpreter::new(|_| Ok(Value::Null))
+            .unwrap()
+            .bytecode_224("this.shared <- 5; return 2;", false)
+            .unwrap();
+        let mut vm = Interpreter::with_exports(move |ticket, args| {
+            Ok(match ticket {
+                0 => Argument::Object {
+                    ticket: 9,
+                    methods: &["twice"],
+                },
+                1 => Argument::Chunk(chunk.clone()),
+                9 => {
+                    assert_eq!(args[0], Export::String("twice".into()));
+                    let Export::Integer(n) = args[1] else { panic!() };
+                    Argument::Owned((n * 2).into())
+                }
+                _ => {
+                    assert_eq!(args[0], Export::Receiver(9));
+                    Argument::Owned(Value::Null)
+                }
+            })
+        })
+        .unwrap();
+        for (name, id) in [("make", 0), ("dofile", 1), ("take", 2)] {
+            vm.bind(name, Argument::Host(id)).unwrap();
+        }
+        let source = "local o = make(); take(o); return [o.twice(21), dofile(), shared];";
+        assert_eq!(
+            vm.invoke(Callable::Source(source), &[], 1000).unwrap(),
+            json!([42, 2, 5])
+        );
+    }
+    #[test]
     fn kirikiri_string_and_math_libraries() {
         let mut vm = Interpreter::new(|_| Ok(Value::Null)).unwrap();
         let src = r#"local x=split("x,;yy",";,");srand(1);return [vargc,format("%s/%04d/%#X/%+.2f/%%",strip(" a "),-12,42,2.75),max(1,4,3),min(2,-8,0),x,rand()];"#;
@@ -302,6 +348,25 @@ mod portable_tests {
                 .unwrap(),
             json!([1, "a/-012/0X2A/+2.75/%", 4, -8, ["x", "yy"], 41])
         );
+    }
+    #[test]
+    fn a_host_call_is_made_again_until_it_has_an_answer() {
+        let mut left = 2;
+        let mut vm = Interpreter::with_exports(move |_, args| {
+            assert_eq!(args, [Export::Integer(20)]);
+            left -= 1;
+            Ok(if left >= 0 { Argument::Pending } else { Argument::Owned(json!(22)) })
+        })
+        .unwrap();
+        vm.bind("ask", Argument::Host(0)).unwrap();
+        let job = vm.fork("local n = ask(20); suspend(n); return n + 1;", &[]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(vm.step(job, &Value::Null, 1000).unwrap(), (true, Value::Null));
+            assert!(vm.waiting(job));
+        }
+        assert_eq!(vm.step(job, &Value::Null, 1000).unwrap(), (true, json!(22)));
+        assert!(!vm.waiting(job));
+        assert_eq!(vm.step(job, &Value::Null, 1000).unwrap(), (false, json!(23)));
     }
     const CAPTURE: &str = "local n=vargv[0]; return function(step=2){n+=step;return n;};";
 

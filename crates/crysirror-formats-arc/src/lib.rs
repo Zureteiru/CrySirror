@@ -2,6 +2,7 @@
 //! Archive storage, budgets, transforms, keys and mounts are shared APIs.
 #![forbid(unsafe_code)]
 mod audio;
+mod azsystem;
 pub mod lilim_animation;
 pub mod ald_catalog;
 pub mod alice_message_log;

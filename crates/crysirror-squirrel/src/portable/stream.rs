@@ -197,6 +197,7 @@ struct Input<'a> {
     float: usize,
     chars: usize,
     legacy: bool,
+    decode: Decode,
 }
 impl<'a> Input<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -249,7 +250,7 @@ impl<'a> Input<'a> {
             16 => {
                 let n = self.count()?;
                 match self.chars {
-                    1 => string(std::str::from_utf8(self.take(n)?)?),
+                    1 => string(&(self.decode)(self.take(n)?)?),
                     2 => string(&String::from_utf16(
                         &(0..n)
                             .map(|_| Ok(self.num(2)? as u16))
@@ -396,7 +397,7 @@ fn legacy_op(Op(op, a, b, c, d): Op) -> Result<Op> {
     };
     Ok(out)
 }
-pub(super) fn read(data: &[u8]) -> Result<Rc<Code>> {
+pub(super) fn read(data: &[u8], decode: Decode) -> Result<Rc<Code>> {
     ensure!(
         data.len() <= LIMIT && data.starts_with(&[250, 250]),
         "invalid Squirrel header"
@@ -408,6 +409,7 @@ pub(super) fn read(data: &[u8]) -> Result<Rc<Code>> {
         float: 0,
         chars: 0,
         legacy: false,
+        decode,
     };
     r.big = match r.take(4)? {
         b"SQIR" => true,
