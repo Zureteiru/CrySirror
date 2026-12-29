@@ -25,7 +25,7 @@ This is a bounded scenario profile. It does not support arbitrary scripts or cla
 
 ## Restore and coverage
 
-The v2 receipt stores movie decisions, selection history, the wait kind, module, label, seed and timed cue positions. Replay starts at START. An exact state digest and a resource check precede publishing the new wait. The reader first verifies a v1 receipt under the former voice latch convention. Read-skip frontiers diverge after the first answer. A checked input prefix is sufficient here because no free-form VM mutation or generic PC jump is needed. Long-running or non-deterministic routes may need versioned VM snapshots later.
+The v3 save bank accepts v1 and v2 saves. Route receipts record movie decisions, selection history, the wait kind, module, label, seed and timed cue positions. Replay starts at START. An exact state digest and a resource check precede publishing the new wait. The reader first verifies a v1 receipt under the former voice latch convention. Read-skip frontiers diverge after the first answer. A checked input prefix is sufficient here because no free-form VM mutation or generic PC jump is needed. Long-running or non-deterministic routes may need versioned VM snapshots later.
 
 The three decision sites lead to four input histories. The two early exits converge on FK004C. Both final answers reach FK035. The lower answer at the third choice calls FK028A before resuming FK028. The snow pool is a deterministic presentation model with a ten-minute cycle. Background media and music restart on restore. Exact native particle randomness, composite pixels, device latency and original save exchange remain outside this contract.
 
@@ -90,5 +90,14 @@ For the optional installation checks, set `FUYUKURU_INSTALL` to the reviewed
 Japanese installation with its replacement archive. `FUYUKURU_SCRIPTS`
 points to the extracted effective script set and `FUYUKURU_VO` to its
 matching event tracks. Keep these fixtures and generated saves outside
-the repository. The script tests cover both first answers with movies
-disabled, completed and skipped. Device playback needs a separate check.
+the repository. Run the installed route checks with all three inputs set.
+
+```sh
+cargo test --locked --release -p crysirror-silky --lib scenario::routes::installed_ -- --ignored --test-threads=1
+```
+
+The tests cover both first answers with movies disabled, completed and
+skipped. They also check all four choice histories, the nested return on
+`122`, progression through `FK035` and the staff sequence with movies
+disabled on `121`. They supply movie results to the VM. Device playback
+needs a separate check.
