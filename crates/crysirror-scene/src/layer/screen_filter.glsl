@@ -66,6 +66,18 @@ vec4 waves(vec2 place) {
     return at(part * size);
 }
 
+// own: the direction and how many pixels count on either side.
+vec4 mean(vec2 place) {
+    vec4 sum = vec4(0.0);
+    for (int i = -127; i <= 127; i++) {
+        float far = float(i);
+        if (abs(far) <= own.z) {
+            sum += at(place + own.xy * far);
+        }
+    }
+    return floor(sum / (2.0 * own.z + 1.0) * 255.0 + 0.5) / 255.0;
+}
+
 void main() {
     vec2 place = floor(vTextureCoord * shape.yz) + 0.5;
     int kind = int(shape.x);
@@ -75,6 +87,8 @@ void main() {
         gl_FragColor = vec4(at((floor(place / own.x) + 0.5) * own.x).rgb, 1.0);
     } else if (kind == 2) {
         gl_FragColor = vec4(waves(place).rgb, 1.0);
+    } else if (kind == 4) {
+        gl_FragColor = vec4(mean(place).rgb, 1.0);
     } else {
         // For a mask: whether there is anything but black.
         vec3 color = at(place).rgb;

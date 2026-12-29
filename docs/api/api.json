@@ -156,6 +156,36 @@
       ]
     },
     {
+      "adapter": "lucifen",
+      "config": [
+        {
+          "doc": "First script, without folder and extension.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        },
+        {
+          "doc": "",
+          "name": "generation",
+          "rust_type": "Generation"
+        },
+        {
+          "doc": "File name of the program, which the archive keys depend on.",
+          "name": "program",
+          "rust_type": "String"
+        },
+        {
+          "doc": "What the scripts check the program for.",
+          "name": "identity",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
       "adapter": "azsystem",
       "config": [
         {
@@ -22127,6 +22157,12 @@
         },
         {
           "default": null,
+          "doc": "Whole-colour operation of the krkr `tvpgl` kernels: the source colour is weighted by the opacity (or, for lighten and darken, the result is) and the source alpha takes no part. Without `hold_alpha` the destination alpha gets the byte those packed kernels leave there.",
+          "name": "whole",
+          "rust_type": "blend: WholeBlend, hold_alpha: bool"
+        },
+        {
+          "default": null,
           "doc": "Encoded-byte scalar opaque-source blend onto straight alpha. Full opacity copies RGB and writes alpha 255; partial opacity uses the scalar opacity-on-opacity lookup table, ignoring source alpha.",
           "name": "opaque_on_alpha_scalar256",
           "rust_type": ""
@@ -32294,7 +32330,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "ddde3b687af01a0e",
+  "fingerprint": "abed05bc71839781",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

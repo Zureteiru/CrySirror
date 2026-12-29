@@ -493,9 +493,10 @@ fn glib_caller_mapping_and_lpk_filename_keys() {
     t.extend([1, b'a', 0, 0, 1, 0, 0, 0]);
     t.push(0);
     t.extend(36u32.to_le_bytes());
-    t.extend(3u32.to_le_bytes());
+    t.extend(4u32.to_le_bytes());
     assert_eq!(t.len(), 28);
-    let key2 = (b'x' as u32).rotate_left(7);
+    // The key comes from the name in upper case.
+    let key2 = (b'X' as u32).rotate_left(7);
     for p in t.chunks_exact_mut(4) {
         let n = u32::from_le_bytes(p.try_into().unwrap()) ^ key2;
         p.copy_from_slice(&n.to_le_bytes());

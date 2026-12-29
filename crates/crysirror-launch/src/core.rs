@@ -77,6 +77,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_yuka::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "azsystem"))]
     crysirror_azsystem::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "lucifen"))]
+    crysirror_lucifen::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "sugarpot"))]
     crysirror_sugarpot::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "nsystem"))]
@@ -318,6 +320,19 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
             if let Some(material)=config.archive_material {
                 state.resources.keys=material.provider(client,state.runtime.host.storage(client)?)?;
             }
+        }
+        if plan.engine == "Lucifen" {
+            // Keys are worked out again; they never enter a project.
+            use crysirror_core::{path::{Mount, VfsPath}, service::HostServices};
+            let state = cx.state()?;
+            let client = crysirror_core::state::ClientId(1);
+            let storage = state.runtime.host.storage(client)?;
+            let config = &state.runtime.project.clients[0].config;
+            let program = config["program"].as_str().context("Lucifen program")?.to_owned();
+            let survey = crysirror_lucifen::Survey::new(&program, &|name| {
+                Ok(storage.open_read(&VfsPath::new(Mount::Asset, name)?)?)
+            })?;
+            state.resources.keys = std::sync::Arc::new(survey.keys(client)?);
         }
         if plan.engine=="Malie" {
             use crysirror_core::{service::HostServices,path::{Mount,VfsPath}};

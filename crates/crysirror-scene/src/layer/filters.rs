@@ -104,6 +104,9 @@ pub enum ScreenFilter {
     Mosaic(f32),
     /// White for non-black RGB, transparent otherwise.
     Silhouette,
+    /// Rounded mean of the pixels up to `radius` (at most 127) away on one
+    /// axis, with the edge pixels repeated.
+    Box { vertical: bool, radius: u8 },
 }
 
 impl ScreenFilter {
@@ -117,6 +120,10 @@ impl ScreenFilter {
             }
             Self::Mosaic(side) => screen(size, 1.0, [side.max(1.0), 0.0, 0.0, 0.0]),
             Self::Silhouette => screen(size, 3.0, [0.0; 4]),
+            Self::Box { vertical, radius } => {
+                let [x, y] = if vertical { [0.0, 1.0] } else { [1.0, 0.0] };
+                screen(size, 4.0, [x, y, f32::from(radius.min(127)), 0.0])
+            }
         };
         program(SCREEN_FILTER, &words)
     }
@@ -268,11 +275,14 @@ mod tests {
             ),
             (ScreenFilter::Mosaic(8.0), 1.0),
             (ScreenFilter::Silhouette, 3.0),
+            (ScreenFilter::Box { vertical: true, radius: 200 }, 4.0),
         ] {
             let p = effect.layer_program([64.0, 32.0]);
             assert_eq!(p.params[0], kind.to_bits());
             assert_eq!(p.params.len(), WORDS);
         }
+        let far = ScreenFilter::Box { vertical: false, radius: 200 }.layer_program([64.0, 32.0]);
+        assert_eq!(far.params[4..7], [1.0, 0.0, 127.0].map(f32::to_bits));
     }
 }
 

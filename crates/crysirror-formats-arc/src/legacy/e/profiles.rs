@@ -360,6 +360,78 @@ fn words_key(cx: &DecodeContext, id: &str) -> Result<[u32; 5]> {
     }
     Ok(out)
 }
+/// How the contents of LPK entries are hidden.
+#[derive(Clone, Copy)]
+struct LpkCode {
+    /// Every byte: a mask, then its halves change places.
+    swap: Option<u8>,
+    /// Only the first bytes, by words, with a turning key.
+    head: Option<(u32, u32)>,
+}
+impl LpkCode {
+    const HEAD: usize = 0x100;
+    fn swap(self, d: &mut [u8]) {
+        if let Some(mask) = self.swap {
+            for v in d {
+                *v = (*v ^ mask).rotate_right(4);
+            }
+        }
+    }
+    fn head(self, d: &mut [u8]) {
+        let Some((mut key, mut rotate)) = self.head else {
+            return;
+        };
+        for p in d.chunks_exact_mut(4) {
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) ^ key;
+            p.copy_from_slice(&v.to_le_bytes());
+            rotate = rotate.rotate_right(4);
+            key = key.rotate_left(rotate & 31);
+        }
+    }
+}
+struct LpkReader {
+    input: Arc<dyn AssetReader>,
+    prefix: Arc<[u8]>,
+    code: LpkCode,
+}
+impl AssetReader for LpkReader {
+    fn is_immutable(&self) -> bool {
+        self.input.is_immutable()
+    }
+    fn len(&self) -> crysirror_core::Result<u64> {
+        Ok(self.input.len()? + self.prefix.len() as u64)
+    }
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
+        let lead = self.prefix.len() as u64;
+        if offset < lead {
+            let rest = &self.prefix[offset as usize..];
+            let n = rest.len().min(out.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            return Ok(n);
+        }
+        let at = offset - lead;
+        if at < LpkCode::HEAD as u64 && self.code.head.is_some() {
+            // The key turns with every word, so the start is decoded whole.
+            let mut head = [0; LpkCode::HEAD];
+            let mut n = 0;
+            while n < head.len() {
+                match self.input.read_at(n as u64, &mut head[n..])? {
+                    0 => break,
+                    more => n += more,
+                }
+            }
+            self.code.swap(&mut head[..n]);
+            self.code.head(&mut head[..n]);
+            let rest = head[..n].get(at as usize..).unwrap_or_default();
+            let n = rest.len().min(out.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            return Ok(n);
+        }
+        let n = self.input.read_at(at, out)?;
+        self.code.swap(&mut out[..n]);
+        Ok(n)
+    }
+}
 pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     ensure!(magic(s, 0, b"LPK1")?, "missing LPK1");
     let k = words_key(cx, "lucifen/lpk")?;
@@ -372,7 +444,8 @@ pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
         .context("LPK needs source_name to derive filename keys")?;
     let name = source.rsplit('/').next().unwrap_or(source);
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
-    let name = encoding_rs::SHIFT_JIS.encode(stem).0;
+    let stem = stem.to_ascii_uppercase();
+    let name = encoding_rs::SHIFT_JIS.encode(&stem).0;
     let (mut key1, mut key2) = (k[0], k[1]);
     for i in 0..name.len() {
         key1 = (key1 ^ name[name.len() - 1 - i] as u32).rotate_right(7);
@@ -440,44 +513,38 @@ pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
             .context("LPK entry outside table")?;
         let entry_flags = p[0];
         let off = (le32(p, 1)? as u64) << if flags & 1 != 0 { 11 } else { 0 };
-        let stored = le32(p, 5)? as u64;
-        let size = if flags & 8 != 0 {
-            le32(p, 9)? as u64
-        } else {
-            stored
-        };
+        // Sizes count the common prefix, which is stored only in the table.
+        let lead = prefix.len() as u64;
+        let stored = (le32(p, 5)? as u64).checked_sub(lead).context("LPK entry size")?;
+        // A size of zero marks an entry that is stored as it is.
+        let unpacked = if flags & 8 != 0 { le32(p, 9)? as u64 } else { 0 };
+        let size = if unpacked != 0 { unpacked.checked_sub(lead).context("LPK entry size")? } else { stored };
         let pre = prefix.clone();
-        let out_size = size + pre.len() as u64;
-        ensure!(
-            out_size <= cx.limits.max_entry_size,
-            "LPK entry output limit"
-        );
-        let plan = decode(move |b, _| {
-            let mut d = if flags & 8 != 0 {
-                crysirror_resource::lzss_decompress(b, size as usize, &Default::default())?
-            } else {
-                b.to_vec()
-            };
-            if flags & 16 != 0 {
-                for v in &mut d {
-                    *v = (*v ^ xor).rotate_right(4);
-                }
-            }
-            if flags & 4 != 0 {
-                let mut key = key1;
-                let mut rotate = k[4];
-                let n = d.len().min(0x100) & !3;
-                for p in d[..n].chunks_exact_mut(4) {
-                    let v = u32::from_le_bytes(p.try_into()?) ^ key;
-                    p.copy_from_slice(&v.to_le_bytes());
-                    rotate = rotate.rotate_right(4);
-                    key = key.rotate_left(rotate & 31);
-                }
-            }
-            let mut out = pre.clone();
-            out.extend(d);
-            Ok(out)
-        });
+        let out_size = size + lead;
+        let code = LpkCode {
+            swap: (flags & 16 != 0).then_some(xor),
+            head: (flags & 4 != 0).then_some((key1, k[4])),
+        };
+        let plan = if unpacked == 0 {
+            let prefix: Arc<[u8]> = pre.into();
+            Plan::View(Arc::new(move |input| {
+                Arc::new(LpkReader { input, prefix: prefix.clone(), code })
+            }))
+        } else {
+            ensure!(
+                out_size <= cx.limits.max_entry_size,
+                "LPK entry output limit"
+            );
+            decode(move |b, _| {
+                let mut d = crysirror_resource::lzss_decompress(b, size as usize, &Default::default())?;
+                code.swap(&mut d);
+                let n = d.len().min(LpkCode::HEAD);
+                code.head(&mut d[..n]);
+                let mut out = pre.clone();
+                out.extend(d);
+                Ok(out)
+            })
+        };
         rows.push(
             Row::packed(sjis(&name)?, off, stored, out_size, plan)
                 .meta(serde_json::json!({"flags":flags,"entry_flags":entry_flags})),

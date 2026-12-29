@@ -12,6 +12,7 @@ nfs = ["crysirror-network/nfs", "crysirror-siglus-integrated/nfs", "crysirror-bg
 smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bgi-integrated/smb", "crysirror-softpal/smb", "crysirror-rfvp-integrated/smb", "crysirror-cmvs-integrated/smb"]
 
 [dependencies]
+crysirror-lucifen.workspace = true
 crysirror-azsystem.workspace = true
 crysirror-tmrhiro.workspace = true
 crysirror-yuka.workspace = true

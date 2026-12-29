@@ -1,6 +1,7 @@
 //! Native VM/resource naming remains the caller's job.
 mod common;
 mod elg;
+pub use elg::{ElgPicture, elg_picture};
 mod extra;
 mod gwd;
 mod leaf;

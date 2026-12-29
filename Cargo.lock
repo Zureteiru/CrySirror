@@ -3335,6 +3335,7 @@ dependencies = [
  "crysirror-leaf",
  "crysirror-livemaker",
  "crysirror-luca",
+ "crysirror-lucifen",
  "crysirror-mages",
  "crysirror-majiro",
  "crysirror-malie",
@@ -3476,6 +3477,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "xxhash-rust",
+]
+
+[[package]]
+name = "crysirror-lucifen"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "encoding_rs",
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
