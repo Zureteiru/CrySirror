@@ -3354,6 +3354,7 @@ dependencies = [
  "crysirror-system4",
  "crysirror-tasks",
  "crysirror-tjs2",
+ "crysirror-tmrhiro",
  "crysirror-translation",
  "crysirror-tyrano",
  "crysirror-unity",
@@ -3362,6 +3363,7 @@ dependencies = [
  "crysirror-wgpu",
  "crysirror-willplus",
  "crysirror-wolf",
+ "crysirror-yuka",
  "crysirror-yuris",
  "encoding_rs",
  "image 0.24.9",
@@ -4546,6 +4548,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-tmrhiro"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "encoding_rs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-translation"
 version = "0.2.0"
 dependencies = [
@@ -4857,6 +4877,25 @@ dependencies = [
 [[package]]
 name = "crysirror-x86"
 version = "0.2.0"
+
+[[package]]
+name = "crysirror-yuka"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "encoding_rs",
+ "log",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "crysirror-yuris"

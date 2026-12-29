@@ -126,6 +126,8 @@ members = [
     "crates/crysirror-kid",
     "crates/crysirror-leaf",
     "crates/crysirror-nexas",
+    "crates/crysirror-tmrhiro",
+    "crates/crysirror-yuka",
     "crates/crysirror-squirrel",
     "crates/crysirror-rscript",
     "crates/crysirror-willplus",
@@ -160,6 +162,8 @@ license-file = "LICENSE"
 rust-version = "1.95"
 
 [workspace.dependencies]
+crysirror-tmrhiro = { path = "crates/crysirror-tmrhiro" }
+crysirror-yuka = { path = "crates/crysirror-yuka" }
 crysirror-willplus = { path = "crates/crysirror-willplus" }
 crysirror-srpgstudio = { path = "crates/crysirror-srpgstudio" }
 crysirror-artemis = { path = "crates/crysirror-artemis" }

@@ -66,6 +66,7 @@ impl PreparedAudioChannels {
     pub fn begin(&mut self, host: &mut dyn HostServices, request: AudioRequest) -> Result<()> {
         let channel = match request {
             AudioRequest::Play { channel, .. }
+            | AudioRequest::PlayAsset { channel, .. }
             | AudioRequest::PlayResident { channel, .. }
             | AudioRequest::PlayPlaylist { channel, .. }
             | AudioRequest::PlayMidiStream { channel, .. } => channel,

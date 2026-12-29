@@ -86,9 +86,11 @@ scenes in *Jinkou Shoujo 2*. Other legacy ILLUSION games are detected only.
 | [AliceSoft System 1 to 3.0](engines/system3.md) | `system3` |
 | [AliceSoft System 3.5 to 3.9](engines/system35.md) | `system35` |
 | [AliceSoft System 4](engines/system4.md) | `system4` |
+| [Tmr-Hiro ADV System](engines/tmrhiro.md) | `tmrhiro` |
 | [TyranoScript](engines/tyrano.md) | `tyrano` |
 | [Visual Novel Maker](engines/vnm.md) | `vnm` |
 | [WillPlus / AdvHD](engines/willplus.md) | `willplus` |
+| [Yuka System](engines/yuka.md) | `yuka` |
 | [YU-RIS / ERIS](engines/yuris.md) | `yuris` |
 
 ### Other project types

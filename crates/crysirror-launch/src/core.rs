@@ -71,6 +71,10 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_entisgls::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "nexas"))]
     crysirror_nexas::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "tmrhiro"))]
+    crysirror_tmrhiro::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "yuka"))]
+    crysirror_yuka::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "sugarpot"))]
     crysirror_sugarpot::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "nsystem"))]

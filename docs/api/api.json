@@ -116,6 +116,46 @@
       ]
     },
     {
+      "adapter": "tmrhiro",
+      "config": [
+        {
+          "doc": "Directory holding the srp, grd, mus, vic, se and sse mounts.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Initial entry inside the srp volume.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Profile name substitutions in alpha, beta and gamma order.",
+          "name": "default_names",
+          "rust_type": "[String; 3]"
+        }
+      ]
+    },
+    {
+      "adapter": "yuka",
+      "config": [
+        {
+          "doc": "Asset roots, highest priority first; the empty one is the game folder.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "YKS001 boot script relative to a mounted volume.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "WindowSize from default.ini in logical pixels.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
       "adapter": "nexas",
       "config": [
         {
