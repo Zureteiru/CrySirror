@@ -11,6 +11,8 @@ use crysirror_core::{
     service::{HostServices, MediaPhase, MediaRequest, MediaSourceOptions, buttons as b},
     state::ClientId,
 };
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, HashMap};
 
 /// The film of a task; those of the story have the numbers after it.
 pub(crate) const TASK: u32 = 1;
@@ -39,8 +41,79 @@ pub(crate) struct Running {
     pub looping: bool,
 }
 
+/// Pictures of the films, held still for drawings that are made of a whole
+/// scene: such a drawing cannot follow a film.
+#[derive(Default)]
+pub(crate) struct Stills {
+    live: BTreeMap<u32, String>,
+    /// Asset of a film to the asset and revision of its picture.
+    kept: HashMap<String, (String, u64)>,
+    stale: Vec<String>,
+}
+
+impl Stills {
+    pub fn idle(&self) -> bool {
+        self.live.is_empty() && self.kept.is_empty() && self.stale.is_empty()
+    }
+    fn keep_one(&mut self, h: &mut dyn HostServices, client: ClientId, id: u32) -> Result<()> {
+        let Some(film) = self.live.get(&id) else { return Ok(()) };
+        let Some(frame) = h.media_frame(client, id)? else { return Ok(()) };
+        if self.kept.get(film).is_some_and(|(_, revision)| *revision == frame.revision) {
+            return Ok(());
+        }
+        let asset = h.publish_image_resource(client, 1, frame.as_image(client))?.path.relative().to_owned();
+        let old = self.kept.insert(film.clone(), (asset, frame.revision));
+        self.stale.extend(old.map(|(asset, _)| asset));
+        Ok(())
+    }
+    /// Takes the pictures that show now, or only those not taken yet.
+    pub fn keep(&mut self, h: &mut dyn HostServices, client: ClientId, anew: bool) -> Result<()> {
+        let ids: Vec<u32> =
+            self.live.iter().filter(|(_, film)| anew || !self.kept.contains_key(*film)).map(|(id, _)| *id).collect();
+        ids.into_iter().try_for_each(|id| self.keep_one(h, client, id))
+    }
+    /// Whether a drawing made of layers has a film in it.
+    pub fn within(&self, value: &Json, inside: bool) -> bool {
+        match value {
+            Json::String(text) => inside && (self.kept.contains_key(text) || self.live.values().any(|film| film == text)),
+            Json::Array(list) => list.iter().any(|one| self.within(one, inside)),
+            Json::Object(map) => {
+                let inside = inside || map.get("kind").is_some_and(|kind| kind == "snapshot");
+                map.values().any(|one| self.within(one, inside))
+            }
+            _ => false,
+        }
+    }
+    /// Puts the pictures in place of the films in such drawings.
+    pub fn put(&self, value: &mut Json, inside: bool) {
+        match value {
+            Json::String(text) if inside => {
+                if let Some((asset, _)) = self.kept.get(text) {
+                    asset.clone_into(text);
+                }
+            }
+            Json::Array(list) => list.iter_mut().for_each(|one| self.put(one, inside)),
+            Json::Object(map) => {
+                let inside = inside || map.get("kind").is_some_and(|kind| kind == "snapshot");
+                map.values_mut().for_each(|one| self.put(one, inside));
+            }
+            _ => {}
+        }
+    }
+    /// Lets go of what the frame just sent has no use for.
+    pub fn release(&mut self, h: &mut dyn HostServices, client: ClientId, used: bool) -> Result<()> {
+        if !used {
+            self.stale.extend(self.kept.drain().map(|(_, (asset, _))| asset));
+        }
+        for asset in std::mem::take(&mut self.stale) {
+            h.release_image_resource(client, &asset)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn open(
-    w: &World,
+    w: &mut World,
     h: &mut dyn HostServices,
     client: ClientId,
     id: u32,
@@ -53,10 +126,15 @@ pub(crate) fn open(
         return Ok(None);
     };
     let path = h.media_reader(client, id, reader, MediaSourceOptions { looping, audio: true, gain })?;
-    Ok(Some(Running { asset: path.relative().to_owned(), looping }))
+    let asset = path.relative().to_owned();
+    w.stills.live.insert(id, asset.clone());
+    Ok(Some(Running { asset, looping }))
 }
 
-pub(crate) fn close(h: &mut dyn HostServices, client: ClientId, id: u32) -> Result<()> {
+/// Ends a film. Its last picture stays for a change that begins from it.
+pub(crate) fn close(w: &mut World, h: &mut dyn HostServices, client: ClientId, id: u32) -> Result<()> {
+    w.stills.keep_one(h, client, id)?;
+    w.stills.live.remove(&id);
     h.media_request(client, MediaRequest::Remove { id })?;
     Ok(())
 }
@@ -108,7 +186,7 @@ impl Film {
                 }
             }
             Stage::Close => {
-                close(h, client, TASK)?;
+                close(w, h, client, TASK)?;
                 w.requests.push_back(Request::Pop);
             }
         }

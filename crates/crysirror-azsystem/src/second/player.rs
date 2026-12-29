@@ -370,18 +370,18 @@ impl Player {
         let wanted = w.adv.as_mut().map(|adv| std::mem::take(&mut adv.reels));
         if wanted.is_none() {
             for slot in std::mem::take(&mut self.reels).into_keys() {
-                film::close(h, self.client, film::STORY + slot)?;
+                film::close(&mut w, h, self.client, film::STORY + slot)?;
             }
         }
         for reel in wanted.into_iter().flatten() {
             match reel {
                 Reel::Close { slot } => {
                     if self.reels.remove(&slot).is_some() {
-                        film::close(h, self.client, film::STORY + slot)?;
+                        film::close(&mut w, h, self.client, film::STORY + slot)?;
                     }
                 }
                 Reel::Open { slot, name, looping } => {
-                    match film::open(&w, h, self.client, film::STORY + slot, &name, looping, 0.0)? {
+                    match film::open(&mut w, h, self.client, film::STORY + slot, &name, looping, 0.0)? {
                         Some(film) => {
                             self.reels.insert(slot, (film.asset, film.looping, false));
                         }
@@ -404,7 +404,7 @@ impl Player {
         }
         for slot in over {
             self.reels.remove(&slot);
-            film::close(h, self.client, film::STORY + slot)?;
+            film::close(&mut w, h, self.client, film::STORY + slot)?;
             w.reel_ended(slot);
         }
         Ok(())
@@ -813,6 +813,11 @@ impl Player {
             let mut command = json!([{"op": "put", "layer": {
                 "id": 1, "rect": [0, 0, size[0], size[1]], "paint": scene.paint(canvas),
             }}]);
+            {
+                let stills = &mut self.world.borrow_mut().stills;
+                stills.keep(h, self.client, true)?;
+                stills.put(&mut command, false);
+            }
             self.name(&mut command);
             let bytes = serde_json::to_vec(&command)?;
             let size = size.map(|n| n.max(1) as u32);
@@ -844,6 +849,7 @@ impl Player {
     }
     fn send(&mut self, h: &mut dyn HostServices, whole: bool) -> Result<()> {
         let mut batch = json!({});
+        let mut films = false;
         if whole {
             let scene = {
                 let mut w = self.world.borrow_mut();
@@ -862,6 +868,16 @@ impl Player {
             self.publish(h)?;
             let mut layers = Json::Array(scene.layers);
             self.name(&mut layers);
+            let mut w = self.world.borrow_mut();
+            if !w.stills.idle() {
+                let turning = w.turning();
+                films = w.stills.within(&layers, false);
+                if films {
+                    w.stills.keep(h, self.client, !turning)?;
+                    w.stills.put(&mut layers, false);
+                }
+            }
+            drop(w);
             let Json::Array(layers) = layers else { bail!("a scene without layers") };
             let operations = self.composer.change(layers);
             if !operations.is_empty() {
@@ -881,6 +897,10 @@ impl Player {
             if let Err(error) = h.begin_desktop_request(self.client, DesktopRequest::OpenUrl { url }) {
                 log::warn!("AZ System: {error}");
             }
+        }
+        if whole && !w.stills.idle() {
+            let used = films || self.capture.is_some() || !w.captures.is_empty();
+            w.stills.release(h, self.client, used)?;
         }
         if whole {
             let gone = self.published.extract_if(.., |(weak, _)| weak.strong_count() == 0);

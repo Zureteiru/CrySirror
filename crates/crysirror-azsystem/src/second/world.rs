@@ -168,6 +168,7 @@ pub(crate) struct World {
     /// An object had something to say in this frame.
     pub heard: bool,
     pub flip: Option<Flip>,
+    pub stills: super::film::Stills,
     /// The scene as it was last shown.
     pub shown: Scene,
     pub shot: Option<Scene>,
@@ -225,6 +226,7 @@ impl World {
             requests: VecDeque::new(),
             heard: false,
             flip: None,
+            stills: Default::default(),
             shown: Scene::default(),
             shot: None,
             captures: VecDeque::new(),
