@@ -316,7 +316,6 @@ overflow-checks = true
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
 
 # Local iteration without changing release binaries or CI.
 [profile.dev-release]
