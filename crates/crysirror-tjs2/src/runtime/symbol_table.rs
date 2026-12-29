@@ -185,9 +185,38 @@ struct Bucket {
     chain: Vec<Symbol>,
 }
 
+/// Fresh arrays with the same length have identical method and length symbols.
+/// Only the buckets are shared. Rehash epochs and write revisions stay local.
+#[derive(Clone, Debug)]
+enum Buckets {
+    Private(Vec<Bucket>),
+    Shared(std::sync::Arc<Vec<Bucket>>),
+}
+
+impl std::ops::Deref for Buckets {
+    type Target = Vec<Bucket>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Private(buckets) => buckets,
+            Self::Shared(buckets) => buckets,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Buckets {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Includes move-to-front on reads, which changes enumeration order.
+        match self {
+            Self::Private(buckets) => buckets,
+            Self::Shared(buckets) => std::sync::Arc::make_mut(buckets),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Table {
-    buckets: Vec<Bucket>,
+    buckets: Buckets,
     count: usize,
     /// `RebuildHashMagic` (`tjsObject.h:482`), compared against
     /// [`rebuild_hash_magic`] on every read.
@@ -199,7 +228,7 @@ impl Table {
     fn new(hashbits: u32) -> Self {
         let hashbits = hashbits.min(HASH_BITS_LIMIT).min(HASH_BITS_ALLOCATION_CAP);
         Self {
-            buckets: Vec::new(),
+            buckets: Buckets::Private(Vec::new()),
             count: 0,
             rebuild_magic: rebuild_hash_magic(),
             hash_bits: hashbits as u8,
@@ -351,7 +380,7 @@ impl Table {
         if self.count == 0 {
             return;
         }
-        for bucket in &self.buckets {
+        for bucket in self.buckets.iter() {
             for symbol in bucket.chain.iter().rev() {
                 visit(symbol);
             }
@@ -386,7 +415,7 @@ impl Table {
         }
         table.hash_bits = hash_bits;
         if table.count == 0 {
-            table.buckets = Vec::new();
+            table.buckets = Buckets::Private(Vec::new());
             return;
         }
         let new_size = table.hash_size();
@@ -397,7 +426,7 @@ impl Table {
         for symbol in symbols {
             Table::add_to(&mut buckets, mask, symbol);
         }
-        table.buckets = buckets;
+        table.buckets = Buckets::Private(buckets);
     }
 }
 
@@ -415,6 +444,29 @@ impl Default for SymbolTable {
 }
 
 impl SymbolTable {
+    pub(super) fn array_template(&mut self) -> Self {
+        let table = self.table.get_mut();
+        if let Buckets::Private(buckets) = &mut table.buckets {
+            table.buckets = Buckets::Shared(std::sync::Arc::new(std::mem::take(buckets)));
+        }
+        self.clone()
+    }
+
+    pub(super) fn fresh_array_members(&self) -> Self {
+        let mut members = self.clone();
+        members.table.get_mut().rebuild_magic = rebuild_hash_magic();
+        members
+    }
+
+    // Native functions and extension values are VM roots. Array items
+    // are always visited, as are any symbols detached by a write or lookup.
+    pub(super) fn shares_array_methods(&self, template: &Self) -> bool {
+        matches!(
+            (&self.table.borrow().buckets, &template.table.borrow().buckets),
+            (Buckets::Shared(a), Buckets::Shared(b)) if std::sync::Arc::ptr_eq(a, b)
+        )
+    }
+
     /// A table with `1 << hashbits` buckets, the reference's
     /// `tTJSCustomObject(hashbits)` (`tjsObject.cpp:390-399`).
     pub fn with_hash_bits(hashbits: u32) -> Self {
@@ -513,7 +565,7 @@ impl SymbolTable {
     /// drops to zero, while `HashSize` stays as it was.
     pub fn clear(&self) {
         let mut table = self.table.borrow_mut();
-        for bucket in &mut table.buckets {
+        for bucket in table.buckets.iter_mut() {
             bucket.head = None;
             bucket.chain.clear();
         }

@@ -170,7 +170,7 @@ pub struct KrkrVm {
 
 impl KrkrVm {
     /// Reclaim unreachable TJS objects between steps (outside execution).
-    /// Collects when live objects doubled since the last collection; the
+    /// Collects after bounded growth since the last completed sweep. The
     /// pending frame handlers are extra roots; native hover/capture references
     /// are reported by KrkrHost.
     fn collect_garbage(&mut self) {
@@ -180,7 +180,9 @@ impl KrkrVm {
             return;
         }
         let live = rt.live_object_count();
-        if live < self.gc_threshold {
+        // A skipped sweep must not advance the threshold past newly built
+        // script trees. Retry after the active callback has returned.
+        if live < self.gc_threshold || !rt.can_collect_garbage() {
             return;
         }
         let mut extra: Vec<Variant> = self.pass.as_ref().map(|p| p.handlers.clone()).unwrap_or_default();
