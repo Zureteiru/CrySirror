@@ -469,6 +469,38 @@ mod tests {
     }
 
     #[test]
+    fn collection_receipts_stay_out_of_story_slots_and_chapter_saves() -> Result<()> {
+        let mut flow = Flow::new(1, false);
+        flow.vm.random_seed = Some(1);
+        flow.vm.label = Some(0);
+        flow.pages = 1;
+        flow.text = "sample".into();
+        for module in ["FK001.MES", "OMAKE.MES", "SCMODE.MES", "FK_SCENE_09.MES"] {
+            flow.module = module.into();
+            for chapter in [false, true] {
+                flow.archiving = chapter;
+                let receipt = Receipt::capture(&flow)?;
+                let mut data = Data::default();
+                if chapter {
+                    data.automatic.push(receipt);
+                } else {
+                    data.slots[0] = Some(receipt);
+                }
+                let restored = Data::decode(&serde_json::to_vec(&data)?);
+                if module == "FK001.MES" {
+                    restored?;
+                } else {
+                    assert_eq!(
+                        restored.err().unwrap().to_string(),
+                        "collection cannot be a main story save"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn upgrade_and_validate_preview_bank_without_replacing_receipts() -> Result<()> {
         let mut old = serde_json::to_value(Data::default())?;
         old.as_object_mut().unwrap().remove("previews");

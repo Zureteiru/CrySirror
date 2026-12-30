@@ -73,8 +73,12 @@ pub(super) trait Mixer {
     fn gain(&self, channel: usize, actor: usize) -> f32;
 }
 impl Mixer for super::settings::Settings {
-    fn actor(&self, path: &str) -> usize { voice_key(path).map_or(6, voice_actor) }
-    fn gain(&self, channel: usize, actor: usize) -> f32 { self.gain(channel, actor) }
+    fn actor(&self, path: &str) -> usize {
+        voice_key(path).map_or(6, voice_actor)
+    }
+    fn gain(&self, channel: usize, actor: usize) -> f32 {
+        self.gain(channel, actor)
+    }
 }
 
 fn voice_actor(key: u8) -> usize {
@@ -257,9 +261,18 @@ impl Sound {
         settings: &super::settings::Settings,
     ) -> Result<()> {
         self.bgm(host, client, page.scene.music)?;
-        let voice = page.voice.as_deref().filter(|_| start != SpeechStart::Skipped);
-        self.present_voice(host, client, voice, settings, None,
-            settings.stop_voice || start == SpeechStart::Restored)?;
+        let voice = page
+            .voice
+            .as_deref()
+            .filter(|_| start != SpeechStart::Skipped);
+        self.present_voice(
+            host,
+            client,
+            voice,
+            settings,
+            None,
+            settings.stop_voice || start == SpeechStart::Restored,
+        )?;
         if start == SpeechStart::Restored || page.stop_effect {
             self.stop(host, client, 2)?;
         }
@@ -375,8 +388,13 @@ impl Sound {
         self.channel_busy(host, client, FIRST_BACKGROUND + 1)
     }
     pub(super) fn present_voice(
-        &mut self, host: &mut dyn HostServices, client: ClientId, path: Option<&str>,
-        settings: &impl Mixer, frame: Option<u64>, stop_previous: bool,
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        path: Option<&str>,
+        settings: &impl Mixer,
+        frame: Option<u64>,
+        stop_previous: bool,
     ) -> Result<()> {
         if stop_previous || path.is_some() {
             self.voice_at(host, client, path, settings, frame)?;
@@ -582,7 +600,14 @@ pub(crate) mod tests {
             sound.present_voice(&mut host, id, None, &settings, None, false)?;
             assert!(sound.channel_busy(&mut host, id, 1)?);
             settings.stop_voice = stop;
-            sound.present_voice(&mut host, id, None, &settings, None, settings.stop_voice || restore)?;
+            sound.present_voice(
+                &mut host,
+                id,
+                None,
+                &settings,
+                None,
+                settings.stop_voice || restore,
+            )?;
             assert!(!sound.channel_busy(&mut host, id, 1)?);
             assert_eq!(host.released.len(), i + 1);
         }

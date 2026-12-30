@@ -110,3 +110,36 @@ pub(crate) fn focus(
     next.filter(|&id| controls.iter().any(|a| a.id == id))
         .or(hit)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_tracks_the_last_row_of_each_layout_with_a_stationary_pointer() {
+        for (rows, columns) in [(8, 1), (8, 2), (9, 3)] {
+            let controls = (0..rows)
+                .chain([0x300, 0xa00, 0xa01, 0xa02])
+                .map(|id| Area {
+                    id,
+                    rect: [0, 0, 10, 10],
+                })
+                .collect::<Vec<_>>();
+            let mut pointer = Some([5, 5]);
+            let mut step = |from, key| {
+                let input = InputFrame {
+                    pointer_x: 5,
+                    pointer_y: 5,
+                    buttons_down: key,
+                    buttons_pressed: key,
+                };
+                focus(&controls, &mut pointer, Some(from), input, columns)
+            };
+            assert_eq!(step(rows - 1, buttons::DOWN), Some(0x300));
+            assert_eq!(step(0x300, buttons::UP), Some(rows - 1));
+            assert_eq!(step(0xa00, buttons::DOWN), Some(0xa01));
+            assert_eq!(step(0xa02, buttons::UP), Some(0xa01));
+            assert_eq!(step(0xa02, buttons::MOUSE_LEFT), Some(0));
+        }
+    }
+}
