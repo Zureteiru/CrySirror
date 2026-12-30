@@ -5,6 +5,9 @@ description: Create, update or review CrySirror player-facing engine pages in do
 
 # CrySirror Engine Wiki
 
+List all engines together in the README and Wiki indexes without development
+status labels. Rate compatibility by game edition on each engine page.
+
 Use one English page per engine. Follow this exact order, legend and two-column
 table, even if neighboring pages use an older layout. Replace the example content.
 

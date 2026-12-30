@@ -17,7 +17,7 @@ contains multiple players, select the actual game executable. See the
 ## I want to check a specific engine
 
 Each page explains how CrySirror recognises a game and lists its editions and
-compatibility ratings. Ratings for engines in development refer to local builds.
+compatibility ratings.
 
 ### RPG Maker and RPG tools
 
@@ -48,13 +48,13 @@ compatibility ratings. Ratings for engines in development refer to local builds.
 | [Aoi / AGS](engines/aoi.md) | `aoi` |
 | [Artemis](engines/artemis.md) | `artemis` |
 | [AVG32](engines/avg32.md) | `avg32` |
-| [AZ System](engines/azsystem.md) (in development) | `azsystem` |
+| [AZ System](engines/azsystem.md) | `azsystem` |
 | [BGI / Ethornell](engines/bgi.md) | `bgi` |
 | [Bishop / BSXX](engines/bishop.md) | `bishop` |
 | [CatSystem2](engines/catsystem2.md) | `catsystem2` |
 | [Circus](engines/circus.md) | `circus` |
 | [CMVS / CVNS](engines/cmvs.md) | `cmvs` |
-| [Cyberworks](engines/cyberworks.md) (in development) | `cyberworks` |
+| [Cyberworks](engines/cyberworks.md) | `cyberworks` |
 | [EntisGLS / Entis GDS 1](engines/entisgls.md) | `entisgls`, `entisgds` |
 | [ExHibit](engines/exhibit.md) | `exhibit` |
 | [Flash](engines/flash.md) | `flash` |
@@ -63,7 +63,7 @@ compatibility ratings. Ratings for engines in development refer to local builds.
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |
 | [Leaf](engines/leaf.md) | `leaf` |
 | [LiveMaker](engines/livemaker.md) | `livemaker` |
-| [Lucifen](engines/lucifen.md) (in development) | `lucifen` |
+| [Lucifen](engines/lucifen.md) | `lucifen` |
 | [LUCA System](engines/luca.md) | `luca` |
 | [MAGES.](engines/mages.md) | `mages` |
 | [Majiro](engines/majiro.md) | `majiro` |
