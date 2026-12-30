@@ -128,6 +128,24 @@ macOS menus use the screen menu bar; Windows uses native window menus; Linux
 currently uses the engine menu fallback. An offscreen capture cannot verify OS
 menu presentation or physical input.
 
+On macOS, choose **CrySirror → Debug…** during play to open a floating performance
+panel. It samples once a second and shows the last 60 seconds. FPS counts
+frames presented to the game window. Average frame time is the interval per
+presentation, including waits. CPU usage covers the player process with 100%
+per core. Memory is its resident size. GPU usage covers all applications on
+the selected device and reads `N/A` when a unique counter is unavailable.
+Close the panel to stop sampling and discard the history.
+
+**VSync** starts on. Turn it off for immediate presentation if the display
+backend supports it. **Game speed** selects 0.25×, 0.5×, 1×, 2×, 4× or 8×.
+It scales the game and animation clocks, including timed waits. Live mixed
+audio follows the speed with a corresponding change in pitch. The graphs and
+FPS counter continue to measure real time. Engines that count rendered frames
+or use their own clocks may advance at a different rate.
+
+Both settings survive closing the panel for the current play session.
+**Reset** restores VSync and 1× without changing game saves or preferences.
+
 ## Run and inspect an engine project
 
 ```sh

@@ -513,6 +513,8 @@ impl App {
             error: None,
         };
         let event_result = event_loop.run_app(&mut app);
+        #[cfg(target_os = "macos")]
+        crate::debug_panel::close();
         let shutdown_result = app.core.shutdown(&mut app.audio);
         event_result?;
         shutdown_result?;
@@ -625,16 +627,19 @@ impl App {
         } else {
             self.core.rt().project.canvas
         };
-        let window = Arc::new(
-            el.create_window(
-                Window::default_attributes()
-                    .with_title(format!("CrySirror | {}", self.core.rt().project.name))
-                    // Game canvas dimensions are pixels, not desktop points.
-                    // Start at native resolution even on a Retina display.
-                    .with_inner_size(PhysicalSize::new(canvas[0], canvas[1]))
-                    .with_resizable(true),
-            )?,
-        );
+        let attributes = Window::default_attributes()
+            .with_title(format!("CrySirror | {}", self.core.rt().project.name))
+            // Game canvas dimensions are pixels, not desktop points.
+            .with_inner_size(PhysicalSize::new(canvas[0], canvas[1]))
+            .with_resizable(true);
+        #[cfg(target_os = "windows")]
+        let attributes = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            // winresource's application icon is group 1. Guest window icons can override it.
+            let icon = |size| winit::window::Icon::from_resource(1, Some(PhysicalSize::new(size, size))).ok();
+            attributes.with_window_icon(icon(32)).with_taskbar_icon(icon(64))
+        };
+        let window = Arc::new(el.create_window(attributes)?);
         #[cfg(target_os = "macos")]
         crate::dock_icon::install();
         window.set_ime_allowed(true);
@@ -708,6 +713,9 @@ impl App {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
+            #[cfg(target_os = "macos")]
+            present_mode: crate::debug_panel::configure(&caps.present_modes),
+            #[cfg(not(target_os = "macos"))]
             present_mode: wgpu::PresentMode::AutoVsync,
             // The engine frame is the window's final image: never let its
             // alpha composite with the desktop (krkr base layers carry alpha 0).
@@ -782,6 +790,18 @@ impl App {
     /// The player's own commands. The game goes on when one fails.
     fn host_command(&mut self, command: HostCommand) {
         let result = match command {
+            HostCommand::Debug => {
+                #[cfg(target_os = "macos")]
+                if let Some(w) = &self.window {
+                    let info = w.renderer.gpu.adapter.get_info();
+                    let rt = self.core.rt();
+                    crate::debug_panel::show(
+                        &engine_name(rt), &info.name, &format!("{:?}", info.backend),
+                        rt.project.canvas, [w.config.width, w.config.height],
+                    );
+                }
+                Ok(())
+            }
             HostCommand::Screenshot => {
                 self.screenshot().map(|_| ()).context("The screenshot was not saved")
             }
@@ -837,7 +857,7 @@ impl App {
         self.core.rt().restore(&bytes)?;
         if let Some(w) = &mut self.window { w.repaint = true; }
         self.input.buttons_pressed = 0;
-        self.frame_clock = FrameClock::new(Instant::now(), self.core.rt().now_ms());
+        self.frame_clock.restore(Instant::now(), self.core.rt().now_ms());
         log::info!("restored quick.save; audio restarts at sample zero");
         Ok(())
     }
@@ -943,6 +963,9 @@ impl App {
             } else {
                 self.presented == 0
             };
+            // A pending mix still belongs to the previous step's speed.
+            #[cfg(all(target_os = "macos", feature = "audio"))]
+            self.audio.set_speed(self.frame_clock.speed_quarters());
             self.core.begin_tick(
                 &mut self.audio,
                 if first_tick { 0 } else { ms },
@@ -1223,6 +1246,8 @@ impl App {
         {
             let _present_span = profiler.span(profiler.frame(), "desktop.present");
             w.renderer.gpu.queue.present(frame);
+            #[cfg(target_os = "macos")]
+            crate::debug_panel::presented(rt.project.canvas, surface_size);
             w.repaint = false;
         }
         w.presented_bitmap = Some(bitmap);
@@ -1610,6 +1635,25 @@ impl ApplicationHandler for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // AppKit actions only queue changes. No surface texture is held here.
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.window.as_mut()
+            && let Some((mode, quarters)) = crate::debug_panel::take_controls()
+        {
+            let now = Instant::now();
+            self.frame_clock.set_speed(quarters, now, self.audio.device_opening_interval(now));
+            if w.config.present_mode != mode {
+                w.config.present_mode = mode;
+                if !w.minimized {
+                    w.surface.configure(&w.renderer.gpu.device, &w.config);
+                }
+                w.repaint = true;
+            }
+            log::info!("Debug presentation {mode:?}, game speed {}×", f64::from(quarters) / 4.0);
+            if !w.minimized {
+                w.window.request_redraw();
+            }
+        }
         #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
         {
             if self.native_menu.as_mut().is_some_and(|m|m.settings_requested()){self.settings.show();}

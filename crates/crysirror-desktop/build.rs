@@ -1,4 +1,5 @@
-//! Names the macOS player. The menu bar shows the executable's file name
+//! Embeds the Windows player icon and names the macOS player.
+//! The menu bar shows the executable's file name
 //! unless the program carries an `Info.plist`; outside an app bundle that is a
 //! section of the executable.
 //!
@@ -21,8 +22,23 @@ fn main() {
             println!("cargo::rerun-if-changed={path}");
         }
     }
-    println!("cargo::rerun-if-changed=macos/Info.plist");
-    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets the target OS");
+    if os == "windows" {
+        const ICON: &str = "../../icon/windows/crysirror.ico";
+        println!("cargo::rerun-if-changed={ICON}");
+        winresource::WindowsResource::new()
+            .set_icon(ICON)
+            .set("ProductName", "CrySirror")
+            .set("FileDescription", "CrySirror")
+            .compile_for("crysirror")
+            .expect("compile the CrySirror executable icon");
+    }
+    if os == "macos" {
+        println!("cargo::rerun-if-changed=macos/DebugPanel.m");
+        cc::Build::new().file("macos/DebugPanel.m").flag("-fobjc-arc").compile("crysirror_debug_panel");
+        println!("cargo::rustc-link-lib=framework=AppKit");
+        println!("cargo::rustc-link-lib=framework=IOKit");
+        println!("cargo::rerun-if-changed=macos/Info.plist");
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the manifest folder");
         for arg in ["-sectcreate", "__TEXT", "__info_plist", &format!("{dir}/macos/Info.plist")] {
             println!("cargo::rustc-link-arg-bins=-Xlinker");

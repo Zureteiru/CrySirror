@@ -32,10 +32,11 @@ pub enum HostCommand {
     /// Window pixels for each game pixel, in percent.
     WindowSize(u32),
     Screenshot,
+    Debug,
 }
 
 #[cfg(any(target_os = "macos", test))]
-const COMMANDS: [(&str, HostCommand); 7] = [
+const COMMANDS: [(&str, HostCommand); 8] = [
     ("crysirror:open-saves", HostCommand::OpenSaves),
     ("crysirror:restart", HostCommand::Restart),
     ("crysirror:full-screen", HostCommand::FullScreen),
@@ -43,6 +44,7 @@ const COMMANDS: [(&str, HostCommand); 7] = [
     ("crysirror:size-150", HostCommand::WindowSize(150)),
     ("crysirror:size-200", HostCommand::WindowSize(200)),
     ("crysirror:screenshot", HostCommand::Screenshot),
+    ("crysirror:debug", HostCommand::Debug),
 ];
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -315,6 +317,7 @@ mod imp {
                     &PredefinedMenuItem::separator(),
                     &game,
                     &display,
+                    &command(HostCommand::Debug, "Debug…", ""),
                     &PredefinedMenuItem::separator(),
                     &MenuItem::with_id(SETTINGS, "Settings…", true, "CmdOrCtrl+Comma".parse().ok()),
                     &PredefinedMenuItem::separator(),

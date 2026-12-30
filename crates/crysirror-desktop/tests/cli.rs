@@ -1,5 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 use std::{path::Path, process::Command};
+
+#[cfg(target_os = "windows")]
+#[test]
+fn player_executable_has_an_application_icon() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW};
+    let path: Vec<_> = env!("CARGO_BIN_EXE_crysirror").encode_utf16().chain([0]).collect();
+    for edge in [16, 32, 256] {
+        let mut icon = std::ptr::null_mut();
+        // SAFETY: the path is NUL-terminated and the API receives one writable handle.
+        unsafe {
+            let count = PrivateExtractIconsW(
+                path.as_ptr(), 0, edge, edge, &mut icon, std::ptr::null_mut(), 1, 0,
+            );
+            assert_eq!(count, 1);
+            assert!(!icon.is_null());
+            DestroyIcon(icon);
+        }
+    }
+}
+
 fn fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desktop/project.json")
 }

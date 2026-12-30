@@ -9,6 +9,8 @@ mod app;
 mod audio;
 mod cursor;
 #[cfg(target_os = "macos")]
+mod debug_panel;
+#[cfg(target_os = "macos")]
 mod dock_icon;
 pub(crate) use crysirror_launch::detect;
 pub(crate) use crysirror_launch::source_path;
