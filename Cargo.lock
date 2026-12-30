@@ -3414,6 +3414,7 @@ dependencies = [
  "crysirror-nscripter",
  "crysirror-nsystem",
  "crysirror-pasture",
+ "crysirror-propeller",
  "crysirror-puppet",
  "crysirror-puppet-eluna",
  "crysirror-qlie",
@@ -3816,6 +3817,23 @@ dependencies = [
  "pocketjs-core",
  "serde_json",
  "wasmi",
+]
+
+[[package]]
+name = "crysirror-propeller"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "crysirror-text",
+ "encoding_rs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

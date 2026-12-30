@@ -1678,6 +1678,47 @@ pub struct TransitionSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TransitionEffect {
+    /// Parallel slats, optionally staggered by position, or interleaved
+    /// one-pixel combs. Directions are down, up, right, left.
+    BandReveal {
+        direction: u8,
+        width: u16,
+        #[serde(default)]
+        stagger: bool,
+        #[serde(default)]
+        sequential: bool,
+        #[serde(default)]
+        comb: bool,
+    },
+    /// Move either or both scenes along a normalized cardinal vector.
+    /// Scale and rotation apply at the displaced endpoint. Mosaic sizes
+    /// and horizontal scanline noise are in logical pixels.
+    SceneMotion {
+        #[serde(default)]
+        incoming: bool,
+        #[serde(default)]
+        outgoing: bool,
+        #[serde(default)]
+        direction: [i8; 2],
+        #[serde(default)]
+        fade: bool,
+        #[serde(default)]
+        zoom_percent: u16,
+        #[serde(default)]
+        degrees: i16,
+        #[serde(default)]
+        mosaic: u8,
+        #[serde(default)]
+        jitter: u8,
+    },
+    /// Hold the incoming scene with a changing camera offset, overscan
+    /// in thousandths, or a temporary photographic negative.
+    CameraHold {
+        amplitude: u16,
+        overscan: u16,
+        #[serde(default)]
+        negative: bool,
+    },
     /// Plain cross-dissolve.
     Crossfade,
     /// Grayscale mask image: bright pixels reveal first; `fade` 0..=8 is the
@@ -1854,7 +1895,7 @@ impl Easing {
 /// Transition codes implemented by shared GPU pipelines. Engine-owned effects
 /// use their own range; Siglus page curls (300/301) remain unsupported.
 pub fn transition_code_supported(code: i32) -> bool {
-    matches!(code, 0..=2 | 5..=199 | 200 | 210..=215 | 220 | 221 | 230 | 231 | 240..=243 | 900 | 901 | 910..=913 | ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE)
+    matches!(code, 0..=2 | 5..=199 | 200 | 210..=215 | 220 | 221 | 230 | 231 | 240..=243 | 900 | 901 | 910..=916 | ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE)
 }
 pub const PIXEL_STRETCH_TRANSITION_CODE: i32 = 1002;
 pub const BYTE_RULE_TRANSITION_CODE: i32 = 1001;
@@ -1868,6 +1909,22 @@ impl TransitionSpec {
     pub fn resolve(&self) -> (i32, [i32; 16], Option<String>) {
         let mut o = [0; 16];
         match &self.effect {
+            TransitionEffect::BandReveal { direction, width, stagger, sequential, comb } => {
+                o[..5].copy_from_slice(&[i32::from(*direction), i32::from(*width), i32::from(*stagger), i32::from(*comb), i32::from(*sequential)]);
+                (914, o, None)
+            }
+            TransitionEffect::SceneMotion { incoming, outgoing, direction, fade, zoom_percent, degrees, mosaic, jitter } => {
+                o[..9].copy_from_slice(&[
+                    i32::from(*incoming), i32::from(*outgoing), i32::from(direction[0]), i32::from(direction[1]),
+                    i32::from(*fade), i32::from(*zoom_percent), i32::from(*degrees), i32::from(*mosaic), i32::from(*jitter),
+                ]);
+                (915, o, None)
+            }
+            TransitionEffect::CameraHold { amplitude, overscan, negative } => {
+                o[..3].copy_from_slice(&[i32::from(*amplitude), i32::from(*overscan), i32::from(*negative)]);
+                o[3] = (self.duration_ms * 60 / 1000).max(1) as i32;
+                (916, o, None)
+            }
             TransitionEffect::Crossfade => (0, o, None),
             TransitionEffect::PixelStretch { canvas, axes, shrink_outgoing, .. } => {
                 o[1] = canvas[0] as i32;
@@ -1956,6 +2013,13 @@ impl TransitionSpec {
             "invalid transition duration"
         );
         match &self.effect {
+            TransitionEffect::BandReveal { direction, width, .. } => {
+                ensure!(*direction < 4 && *width > 0, "invalid reveal band");
+            }
+            TransitionEffect::SceneMotion { incoming, outgoing, direction, .. } => {
+                ensure!((*incoming || *outgoing) && direction.iter().all(|d| (-1..=1).contains(d)), "invalid scene motion");
+            }
+            TransitionEffect::CameraHold { .. } => {}
             TransitionEffect::PixelStretch { canvas, axes, denominator, step_ms, .. } => {
                 ensure!(canvas.iter().all(|d|(1..=16384).contains(d)) && axes.iter().any(|v|*v) && *denominator>0 && *step_ms>0,"invalid pixel stretch");
             }
@@ -1998,7 +2062,7 @@ impl TransitionSpec {
                 mask,
             } => {
                 ensure!(
-                    transition_code_supported(*code) && !matches!(*code, ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE),
+                    transition_code_supported(*code) && !matches!(*code, 914..=916 | ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE),
                     "Siglus wipe type {code} is not supported by the compositor"
                 );
                 ensure!(

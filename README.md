@@ -59,14 +59,15 @@ to check detection rules and game compatibility in the [Engine Wiki](docs/wiki/R
 | [Artemis](docs/wiki/engines/artemis.md) | [ILLUSION (AI2)](docs/wiki/engines/illusion.md) | [NeXAS](docs/wiki/engines/nexas.md) | [System-NNN](docs/wiki/engines/system-nnn.md) |
 | [AVG32](docs/wiki/engines/avg32.md) | [KaGuYa](docs/wiki/engines/kaguya.md) | [NScripter](docs/wiki/engines/nscripter.md) | [Tmr-Hiro ADV System](docs/wiki/engines/tmrhiro.md) |
 | [AZ System](docs/wiki/engines/azsystem.md) | [KID](docs/wiki/engines/kid.md) | [Pasture / Prison](docs/wiki/engines/pasture.md) | [TyranoScript](docs/wiki/engines/tyrano.md) |
-| [BGI / Ethornell](docs/wiki/engines/bgi.md) | [KiriKiri / TJS / KAG](docs/wiki/engines/krkr.md) | [QLIE](docs/wiki/engines/qlie.md) | [Unity](docs/wiki/engines/unity.md) |
-| [Bishop / BSXX](docs/wiki/engines/bishop.md) | [Leaf](docs/wiki/engines/leaf.md) | [RealLive](docs/wiki/engines/reallive.md) | [Visual Novel Maker](docs/wiki/engines/vnm.md) |
-| [CatSystem2](docs/wiki/engines/catsystem2.md) | [LiveMaker](docs/wiki/engines/livemaker.md) | [Ren'Py](docs/wiki/engines/renpy.md) | [Whale](docs/wiki/engines/whale.md) |
-| [Circus](docs/wiki/engines/circus.md) | [LUCA System](docs/wiki/engines/luca.md) | [RFVP / FAVORITE View Point](docs/wiki/engines/rfvp.md) | [WillPlus / AdvHD](docs/wiki/engines/willplus.md) |
-| [CMVS / CVNS](docs/wiki/engines/cmvs.md) | [Lucifen](docs/wiki/engines/lucifen.md) | [RPG Maker 2000 / 2003](docs/wiki/engines/rpg2k.md) | [WOLF RPG Editor](docs/wiki/engines/wolf.md) |
-| [Cocos2d](docs/wiki/engines/cocos2d.md) | [Macromedia Director](docs/wiki/engines/director.md) | [RPG Maker MV / MZ](docs/wiki/engines/rmmv.md) | [YU-RIS / ERIS](docs/wiki/engines/yuris.md) |
-| [Custom Maid 3D 2](docs/wiki/engines/cm3d2.md) | [MAGES.](docs/wiki/engines/mages.md) | [RPG Maker XP / VX / VX Ace](docs/wiki/engines/rgss.md) | [Yuka System](docs/wiki/engines/yuka.md) |
-| [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) | [Majiro](docs/wiki/engines/majiro.md) | [RScript](docs/wiki/engines/rscript.md) | [Yuuki!Novel](docs/wiki/engines/yuuki.md) |
+| [BGI / Ethornell](docs/wiki/engines/bgi.md) | [KiriKiri / TJS / KAG](docs/wiki/engines/krkr.md) | [Propeller / Stuff Script Engine](docs/wiki/engines/propeller.md) | [Unity](docs/wiki/engines/unity.md) |
+| [Bishop / BSXX](docs/wiki/engines/bishop.md) | [Leaf](docs/wiki/engines/leaf.md) | [QLIE](docs/wiki/engines/qlie.md) | [Visual Novel Maker](docs/wiki/engines/vnm.md) |
+| [CatSystem2](docs/wiki/engines/catsystem2.md) | [LiveMaker](docs/wiki/engines/livemaker.md) | [RealLive](docs/wiki/engines/reallive.md) | [Whale](docs/wiki/engines/whale.md) |
+| [Circus](docs/wiki/engines/circus.md) | [LUCA System](docs/wiki/engines/luca.md) | [Ren'Py](docs/wiki/engines/renpy.md) | [WillPlus / AdvHD](docs/wiki/engines/willplus.md) |
+| [CMVS / CVNS](docs/wiki/engines/cmvs.md) | [Lucifen](docs/wiki/engines/lucifen.md) | [RFVP / FAVORITE View Point](docs/wiki/engines/rfvp.md) | [WOLF RPG Editor](docs/wiki/engines/wolf.md) |
+| [Cocos2d](docs/wiki/engines/cocos2d.md) | [Macromedia Director](docs/wiki/engines/director.md) | [RPG Maker 2000 / 2003](docs/wiki/engines/rpg2k.md) | [YU-RIS / ERIS](docs/wiki/engines/yuris.md) |
+| [Custom Maid 3D 2](docs/wiki/engines/cm3d2.md) | [MAGES.](docs/wiki/engines/mages.md) | [RPG Maker MV / MZ](docs/wiki/engines/rmmv.md) | [Yuka System](docs/wiki/engines/yuka.md) |
+| [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) | [Majiro](docs/wiki/engines/majiro.md) | [RPG Maker XP / VX / VX Ace](docs/wiki/engines/rgss.md) | [Yuuki!Novel](docs/wiki/engines/yuuki.md) |
+|  |  | [RScript](docs/wiki/engines/rscript.md) |  |
 
 ## Try CrySirror
 

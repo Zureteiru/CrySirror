@@ -60,6 +60,7 @@ ENGINES = {
     "unity": ["Unity"],
     "vnm": ["Visual Novel Maker"],
     "kaguya": ["KaGuYa"],
+    "propeller": ["Stuff Script Engine"],
     "whale": ["Whale"],
     "willplus": ["ADV Player HD", "AdvHD"],
     "wolf": ["Wolf RPG Editor"],

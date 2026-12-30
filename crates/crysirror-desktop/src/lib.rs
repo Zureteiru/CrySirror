@@ -510,7 +510,7 @@ fn installed_game_font(project: &Project) -> Option<PathBuf> {
     let locale = project.clients.iter().find_map(|client| match client.adapter.as_str() {
         "ai5win" if client.config.get("title")?.as_str()? == "nanpa2" => Some("zh-TW"),
         "luca" => client.config.get("language")?.as_str(),
-        "krkr" => client.config.get("locale")?.as_str(),
+        "krkr" | "propeller" => client.config.get("locale")?.as_str(),
         "siglus" if client.config.get("scene")?.as_str()?.eq_ignore_ascii_case("SceneZH.pck") => {
             Some("zh-CN")
         }

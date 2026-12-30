@@ -335,6 +335,10 @@ pub struct UiSystem {
     pointer_override: Option<[i32; 2]>,
     #[serde(skip)]
     pub window_requests: window_requests::WindowRequests,
+    /// The platform presents this modal widget tree in a separate desktop
+    /// window or directly in the game view on handheld hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_window: Option<(WidgetId, String)>,
     #[serde(default)]
     pub title: Option<(u32, String)>,
     #[serde(default)]
@@ -508,6 +512,9 @@ pub enum UiCommand {
     SetTitle {
         text: String,
     },
+    /// Request platform presentation for an owned modal root. Removing
+    /// the root ends the request without destroying the game window.
+    ShowPanelWindow { id: u32, title: String },
     /// Physical client size, applied by the host after presentation-mode changes.
     SetWindowSize {
         size: [u32; 2],
@@ -833,6 +840,14 @@ impl UiSystem {
                 UiCommand::SetPresentationScale { mode } => {
                     staged.presentation_scale = Some((client.0, *mode))
                 }
+                UiCommand::ShowPanelWindow { id, title } => {
+                    let root = WidgetId { owner: client.0, id: *id };
+                    ensure!(owner.get(id).is_some_and(|w| w.spec.modal && w.spec.parent.is_none()
+                        && w.spec.visible && w.spec.kind == WidgetKind::Panel), "expected visible modal root");
+                    ensure!(!title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control), "panel window title");
+                    ensure!(staged.panel_window.as_ref().is_none_or(|(active,_)| *active == root), "another panel is active");
+                    staged.panel_window = Some((root, title.clone()));
+                }
                 UiCommand::SetWindowSize { size } => {
                     staged.window_requests.set_size(client.0, *size)?
                 }
@@ -944,10 +959,29 @@ impl UiSystem {
         staged.pressed = staged.pressed.filter(|id| exists(*id));
         staged.hover = staged.hover.filter(|id| exists(*id));
         staged.activated = staged.activated.filter(|id| exists(*id));
+        if let Some((root, _)) = staged.panel_window.as_ref()
+            && !staged.clients.get(&root.owner).and_then(|widgets| widgets.get(&root.id))
+                .is_some_and(|w| w.spec.visible && w.spec.modal && w.spec.parent.is_none() && w.spec.kind == WidgetKind::Panel)
+        {
+            staged.panel_window = None;
+        }
         staged.validate()?;
         staged.tooltips.clear_prepared();
         *self = staged;
         Ok(())
+    }
+    /// Route title-bar close and keyboard/controller cancel to the same owner.
+    pub fn cancel_panel_window(&mut self) {
+        if let Some((root, _)) = &self.panel_window
+            && !self.events.iter().any(|e| e.widget == *root && e.kind == "cancel")
+        {
+            if self.events.len() == 256 {
+                self.events.remove(0);
+            }
+            self.events.push(UiEvent {
+                widget: *root, kind: "cancel".into(), value: 0., menu_bar: None,
+            });
+        }
     }
     /// Inspect engine-owned state using a client-local handle.
     /// Inspect interaction only for a widget belonging to this client.
@@ -1072,6 +1106,7 @@ impl UiSystem {
             .copied()
             .chain(self.cursor.map(|v| v.0))
             .chain(self.pointer_motion.as_ref().map(|v| v.0))
+            .chain(self.panel_window.as_ref().map(|v|v.0.owner))
             .chain(self.title.as_ref().map(|v| v.0))
             .chain(self.window_policy.as_ref().map(|v| v.0))
             .chain(self.fullscreen.as_ref().map(|v| v.0))
@@ -1144,6 +1179,12 @@ impl UiSystem {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.capture_scale.is_none_or(|(_, scale)| matches!(scale, 1 | 2 | 4)), "capture scale");
+        if let Some((root, title)) = &self.panel_window {
+            ensure!(!title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control), "panel window title");
+            let widget = self.clients.get(&root.owner).and_then(|widgets| widgets.get(&root.id));
+            ensure!(widget.is_some_and(|w| w.spec.visible && w.spec.modal && w.spec.parent.is_none()
+                && w.spec.kind == WidgetKind::Panel), "invalid panel window root");
+        }
         self.motions.validate(false, |owner, id| {
             self.clients
                 .get(&owner)
@@ -1816,6 +1857,11 @@ impl UiSystem {
                 value: w.value,
             });
         }
+        if frame.buttons_pressed & (crysirror_core::service::buttons::ESCAPE
+            | crysirror_core::service::buttons::MOUSE_RIGHT) != 0
+        {
+            self.cancel_panel_window();
+        }
         let keyboard = (frame.buttons_pressed
             & (127
                 | crysirror_core::service::buttons::ESCAPE
@@ -2096,6 +2142,7 @@ impl UiSystem {
         state.motions=self.motions.clone();
         state.motions.retain_checkpoint_scope(client,&ids);
         state.focus=self.focus.filter(|id|id.owner==client&&ids.contains(&id.id));
+        state.panel_window=self.panel_window.as_ref().filter(|(root,_)|root.owner==client&&ids.contains(&root.id)).cloned();
         state.activation_serial=self.activation_serial;
         state.validate()?;
         Ok(state)
@@ -2103,6 +2150,11 @@ impl UiSystem {
     pub(crate) fn restore_checkpoint_scope(&mut self,client:u32,roots:&[u32],saved:&Self)->Result<()> {
         let mut ids=self.checkpoint_widget_ids(client,roots)?;
         if let Some(owner)=saved.clients.get(&client){ids.extend(owner.keys());}
+        let owns_panel=self.panel_window.as_ref().is_some_and(|(root,_)|root.owner==client&&ids.contains(&root.id));
+        if owns_panel || saved.panel_window.is_some() {
+            ensure!(self.panel_window.is_none() || owns_panel, "another panel is active");
+            self.panel_window=saved.panel_window.clone();
+        }
         if let Some(owner)=self.clients.get_mut(&client){owner.retain(|id,_|!ids.contains(id));}
         if let Some(owner)=saved.clients.get(&client){self.clients.entry(client).or_default().extend(owner.clone());}
         self.motions.restore_checkpoint_scope(client,&ids,&saved.motions)?;
@@ -2119,5 +2171,36 @@ impl UiSystem {
         self.focus_suppressed.retain(|(owner,id)|*owner!=client||!ids.contains(id));
         self.activation_serial=self.activation_serial.max(saved.activation_serial);
         self.validate()
+    }
+}
+
+#[cfg(test)]
+mod panel_window_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn panel_window_tracks_modal_owner_and_coalesces_cancel() -> Result<()> {
+        let mut ui = UiSystem::default();
+        let batch: Vec<UiCommand> = serde_json::from_value(json!([
+            {"op":"put","widget":{"id":11,"kind":"panel","modal":true,"rect":[0,0,800,600]}},
+            {"op":"show_panel_window","id":11,"title":"Options"}
+        ]))?;
+        ui.apply_batch(ClientId(1), &batch)?;
+        assert!(ui.apply_batch(ClientId(2), &batch).is_err());
+        assert!(!ui.frame([800,600])?.is_empty());
+        ui.tick(InputFrame {
+            buttons_pressed: crysirror_core::service::buttons::ESCAPE,
+            ..Default::default()
+        }, [800,600])?;
+        ui.cancel_panel_window();
+        assert!(ui.drain_events(2, None).is_empty());
+        let events = ui.drain_events(1, None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "cancel");
+        assert_eq!(events[0].widget.id, 11);
+        ui.apply_batch(ClientId(1), &[UiCommand::Remove {id: 11}])?;
+        assert!(ui.panel_window.is_none());
+        Ok(())
     }
 }

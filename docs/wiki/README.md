@@ -75,6 +75,7 @@ compatibility ratings.
 | [NScripter](engines/nscripter.md) | `nscripter` |
 | [N-System](engines/nsystem.md) | `nsystem` |
 | [Pasture / Prison](engines/pasture.md) | `pasture` |
+| [Propeller / Stuff Script Engine](engines/propeller.md) | `propeller` |
 | [QLIE](engines/qlie.md) | `qlie` |
 | [RealLive](engines/reallive.md) | `reallive` |
 | [Ren'Py](engines/renpy.md) | `renpy` |

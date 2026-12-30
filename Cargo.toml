@@ -131,6 +131,7 @@ members = [
     "crates/crysirror-lucifen",
     "crates/crysirror-azsystem",
     "crates/crysirror-kaguya",
+    "crates/crysirror-propeller",
     "crates/crysirror-whale",
     "crates/crysirror-tmrhiro",
     "crates/crysirror-cyberworks",
@@ -172,6 +173,7 @@ rust-version = "1.95"
 crysirror-lucifen = { path = "crates/crysirror-lucifen" }
 crysirror-azsystem = { path = "crates/crysirror-azsystem" }
 crysirror-kaguya = { path = "crates/crysirror-kaguya" }
+crysirror-propeller = { path = "crates/crysirror-propeller" }
 crysirror-whale = { path = "crates/crysirror-whale" }
 crysirror-tmrhiro = { path = "crates/crysirror-tmrhiro" }
 crysirror-cyberworks = { path = "crates/crysirror-cyberworks" }

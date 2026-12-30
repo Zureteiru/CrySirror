@@ -319,6 +319,9 @@ Program { name: "shared_wipe_fs_main_k901_f", stage: "fragment", gxp: &AlignedGx
 Program { name: "shared_wipe_fs_main_k910_f", stage: "fragment", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_fs_main_k910_f.gxp")).0 },
 Program { name: "shared_wipe_fs_main_k911_f", stage: "fragment", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_fs_main_k911_f.gxp")).0 },
 Program { name: "shared_wipe_fs_main_k912_f", stage: "fragment", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_fs_main_k912_f.gxp")).0 },
+Program { name: "shared_wipe_fs_main_k914_f", stage: "fragment", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_fs_main_k914_f.gxp")).0 },
+Program { name: "shared_wipe_fs_main_k915_f", stage: "fragment", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_fs_main_k915_f.gxp")).0 },
+Program { name: "shared_wipe_fs_main_k916_f", stage: "fragment", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_fs_main_k916_f.gxp")).0 },
 Program { name: "shared_wipe_fs_main_kdefault_f", stage: "fragment", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_fs_main_kdefault_f.gxp")).0 },
 Program { name: "shared_wipe_vs_main_v", stage: "vertex", gxp: &AlignedGxp(*include_bytes!("../native/psv/gxp/shared_wipe_vs_main_v.gxp")).0 },
 ]

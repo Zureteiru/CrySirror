@@ -1571,6 +1571,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("entisgds", config("crates/crysirror-entisgls/src/gds.rs")),
             ("entisgls", config("crates/crysirror-entisgls/src/adapter.rs")),
             ("kaguya", config("crates/crysirror-kaguya/src/lib.rs")),
+            ("propeller", config("crates/crysirror-propeller/src/lib.rs")),
             ("whale", config("crates/crysirror-whale/src/lib.rs")),
             ("tmrhiro", config("crates/crysirror-tmrhiro/src/lib.rs")),
             ("cyberworks", config("crates/crysirror-cyberworks/src/lib.rs")),

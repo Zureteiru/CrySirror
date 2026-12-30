@@ -156,6 +156,31 @@
       ]
     },
     {
+      "adapter": "propeller",
+      "config": [
+        {
+          "doc": "Case-folded Stuff paths mapped to actual MPK entry names.",
+          "name": "assets",
+          "rust_type": "BTreeMap<String, String>"
+        },
+        {
+          "doc": "Text locale for the MSC string pool and host font selection.",
+          "name": "locale",
+          "rust_type": "String"
+        },
+        {
+          "doc": "",
+          "name": "wide",
+          "rust_type": "bool"
+        },
+        {
+          "doc": "",
+          "name": "compact",
+          "rust_type": "bool"
+        }
+      ]
+    },
+    {
       "adapter": "whale",
       "config": [
         {
@@ -29700,6 +29725,24 @@
       "fields": [
         {
           "default": null,
+          "doc": "Parallel slats, optionally staggered by position, or interleaved one-pixel combs. Directions are down, up, right, left.",
+          "name": "band_reveal",
+          "rust_type": "direction: u8, width: u16, stagger: bool, sequential: bool, comb: bool"
+        },
+        {
+          "default": null,
+          "doc": "Move either or both scenes along a normalized cardinal vector. Scale and rotation apply at the displaced endpoint. Mosaic sizes and horizontal scanline noise are in logical pixels.",
+          "name": "scene_motion",
+          "rust_type": "incoming: bool, outgoing: bool, direction: [i8; 2], fade: bool, zoom_percent: u16, degrees: i16, mosaic: u8, jitter: u8"
+        },
+        {
+          "default": null,
+          "doc": "Hold the incoming scene with a changing camera offset, overscan in thousandths, or a temporary photographic negative.",
+          "name": "camera_hold",
+          "rust_type": "amplitude: u16, overscan: u16, negative: bool"
+        },
+        {
+          "default": null,
           "doc": "Plain cross-dissolve.",
           "name": "crossfade",
           "rust_type": ""
@@ -31657,6 +31700,12 @@
         },
         {
           "default": null,
+          "doc": "Request platform presentation for an owned modal root. Removing the root ends the request without destroying the game window.",
+          "name": "show_panel_window",
+          "rust_type": "id: u32, title: String"
+        },
+        {
+          "default": null,
           "doc": "Physical client size, applied by the host after presentation-mode changes.",
           "name": "set_window_size",
           "rust_type": "size: [u32; 2]"
@@ -32727,7 +32776,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "c9eac1ae427b2e34",
+  "fingerprint": "824f42b4bdd1f7e0",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

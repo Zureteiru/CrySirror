@@ -22899,7 +22899,7 @@
       "stage": "vertex",
       "status": "gxp_compiled",
       "uniforms": [],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": null
     },
     {
@@ -22990,7 +22990,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": -1
     },
     {
@@ -23074,7 +23074,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 0
     },
     {
@@ -23158,7 +23158,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 1
     },
     {
@@ -23242,7 +23242,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 2
     },
     {
@@ -23333,7 +23333,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 50
     },
     {
@@ -23424,7 +23424,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 200
     },
     {
@@ -23515,7 +23515,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 210
     },
     {
@@ -23606,7 +23606,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 211
     },
     {
@@ -23697,7 +23697,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 212
     },
     {
@@ -23788,7 +23788,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 213
     },
     {
@@ -23879,7 +23879,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 214
     },
     {
@@ -23970,7 +23970,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 215
     },
     {
@@ -24061,7 +24061,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 220
     },
     {
@@ -24152,7 +24152,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 221
     },
     {
@@ -24243,7 +24243,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 230
     },
     {
@@ -24334,7 +24334,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 231
     },
     {
@@ -24431,7 +24431,7 @@
           "name": "cg_loop_limits"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 240
     },
     {
@@ -24528,7 +24528,7 @@
           "name": "cg_loop_limits"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 241
     },
     {
@@ -24625,7 +24625,7 @@
           "name": "cg_loop_limits"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 242
     },
     {
@@ -24722,7 +24722,7 @@
           "name": "cg_loop_limits"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 243
     },
     {
@@ -24820,7 +24820,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 900
     },
     {
@@ -24918,7 +24918,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 901
     },
     {
@@ -25009,7 +25009,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 910
     },
     {
@@ -25100,7 +25100,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 911
     },
     {
@@ -25191,8 +25191,274 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 912
+    },
+    {
+      "bindings": [
+        {
+          "binding": 0,
+          "dimensions": "cg_size_under_tex",
+          "group": 0,
+          "name": "under_tex",
+          "texture_unit": 0
+        },
+        {
+          "binding": 2,
+          "dimensions": "cg_size_current_tex",
+          "group": 0,
+          "name": "current_tex",
+          "texture_unit": 1
+        },
+        {
+          "binding": 4,
+          "dimensions": "cg_size_next_tex",
+          "group": 0,
+          "name": "next_tex",
+          "texture_unit": 2
+        }
+      ],
+      "cg_blake3": "224024dfc21ef046d08fd44f0ed21dd71686e80d668f9fb0536d36ab17ec7c23",
+      "compiler_optimization": 3,
+      "compiler_options": {
+        "compiler": "libshacccg_version: SDK 3.0.0, graphics/release_branches/release_03.000/shacc r13225, sys/release_branches/release_03.000 r85995",
+        "fastint": "0",
+        "fastmath": "0",
+        "fastprecision": "0",
+        "optimization": "3",
+        "program_bytes": "1540"
+      },
+      "compute_lowering": null,
+      "distortion_variant": null,
+      "entry": "fs_main",
+      "file": "shared_wipe_fs_main_k914_f.cg",
+      "filter_record": "one LayerFilter per draw, split batches by flat filter index",
+      "gxp": "gxp/shared_wipe_fs_main_k914_f.gxp",
+      "gxp_blake3": "16c00d74045760573d8714ea16e0ffab27aaca82c16aae03ddba35ee251716ce",
+      "loop_limits": [
+        10,
+        3,
+        3,
+        16
+      ],
+      "module": "wipe",
+      "name": "wipe-fs_main_k914",
+      "native_entry": "main",
+      "position": "vertex attributes / fragment WPOS, top-left pixel centers",
+      "sampling_variant": null,
+      "stage": "fragment",
+      "status": "gxp_compiled",
+      "uniforms": [
+        {
+          "binding": 8,
+          "group": 0,
+          "members": [
+            {
+              "byte_offset": 0,
+              "name": "kind_progress",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 16,
+              "name": "option0",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 32,
+              "name": "option1",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 48,
+              "name": "option2",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 64,
+              "name": "option3",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            }
+          ],
+          "name": "wipe"
+        }
+      ],
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
+      "wipe_variant": 914
+    },
+    {
+      "bindings": [
+        {
+          "binding": 0,
+          "dimensions": "cg_size_under_tex",
+          "group": 0,
+          "name": "under_tex",
+          "texture_unit": 0
+        },
+        {
+          "binding": 2,
+          "dimensions": "cg_size_current_tex",
+          "group": 0,
+          "name": "current_tex",
+          "texture_unit": 1
+        },
+        {
+          "binding": 4,
+          "dimensions": "cg_size_next_tex",
+          "group": 0,
+          "name": "next_tex",
+          "texture_unit": 2
+        }
+      ],
+      "cg_blake3": "19ef066705a7006cb09e2da31c656f1ad64280ef227454c1b97e907d8923eb97",
+      "compiler_optimization": 3,
+      "compiler_options": {
+        "compiler": "libshacccg_version: SDK 3.0.0, graphics/release_branches/release_03.000/shacc r13225, sys/release_branches/release_03.000 r85995",
+        "fastint": "0",
+        "fastmath": "0",
+        "fastprecision": "0",
+        "optimization": "3",
+        "program_bytes": "2608"
+      },
+      "compute_lowering": null,
+      "distortion_variant": null,
+      "entry": "fs_main",
+      "file": "shared_wipe_fs_main_k915_f.cg",
+      "filter_record": "one LayerFilter per draw, split batches by flat filter index",
+      "gxp": "gxp/shared_wipe_fs_main_k915_f.gxp",
+      "gxp_blake3": "51c7d16d28d8ddf3c729d046bad20908f25355ec486a4872f5d5ed0ad03c87de",
+      "loop_limits": [
+        10,
+        3,
+        3,
+        16
+      ],
+      "module": "wipe",
+      "name": "wipe-fs_main_k915",
+      "native_entry": "main",
+      "position": "vertex attributes / fragment WPOS, top-left pixel centers",
+      "sampling_variant": null,
+      "stage": "fragment",
+      "status": "gxp_compiled",
+      "uniforms": [
+        {
+          "binding": 8,
+          "group": 0,
+          "members": [
+            {
+              "byte_offset": 0,
+              "name": "kind_progress",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 16,
+              "name": "option0",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 32,
+              "name": "option1",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 48,
+              "name": "option2",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 64,
+              "name": "option3",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            }
+          ],
+          "name": "wipe"
+        }
+      ],
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
+      "wipe_variant": 915
+    },
+    {
+      "bindings": [
+        {
+          "binding": 0,
+          "dimensions": "cg_size_under_tex",
+          "group": 0,
+          "name": "under_tex",
+          "texture_unit": 0
+        },
+        {
+          "binding": 2,
+          "dimensions": "cg_size_current_tex",
+          "group": 0,
+          "name": "current_tex",
+          "texture_unit": 1
+        }
+      ],
+      "cg_blake3": "74b3dffeb45f4932a87c3ebf95aef5165b504d1eedcc678a54906379e06e1384",
+      "compiler_optimization": 3,
+      "compiler_options": {
+        "compiler": "libshacccg_version: SDK 3.0.0, graphics/release_branches/release_03.000/shacc r13225, sys/release_branches/release_03.000 r85995",
+        "fastint": "0",
+        "fastmath": "0",
+        "fastprecision": "0",
+        "optimization": "3",
+        "program_bytes": "1292"
+      },
+      "compute_lowering": null,
+      "distortion_variant": null,
+      "entry": "fs_main",
+      "file": "shared_wipe_fs_main_k916_f.cg",
+      "filter_record": "one LayerFilter per draw, split batches by flat filter index",
+      "gxp": "gxp/shared_wipe_fs_main_k916_f.gxp",
+      "gxp_blake3": "cca941a0d7832e324a74b44203de392b4d7dd9cabf2950bb240eba3ea12f3920",
+      "loop_limits": [
+        10,
+        3,
+        3,
+        16
+      ],
+      "module": "wipe",
+      "name": "wipe-fs_main_k916",
+      "native_entry": "main",
+      "position": "vertex attributes / fragment WPOS, top-left pixel centers",
+      "sampling_variant": null,
+      "stage": "fragment",
+      "status": "gxp_compiled",
+      "uniforms": [
+        {
+          "binding": 8,
+          "group": 0,
+          "members": [
+            {
+              "byte_offset": 0,
+              "name": "kind_progress",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 16,
+              "name": "option0",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 32,
+              "name": "option1",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 48,
+              "name": "option2",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            },
+            {
+              "byte_offset": 64,
+              "name": "option3",
+              "type": "Vector { size: Quad, scalar: Scalar { kind: Float, width: 4 } }"
+            }
+          ],
+          "name": "wipe"
+        }
+      ],
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
+      "wipe_variant": 916
     },
     {
       "bindings": [
@@ -25289,7 +25555,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 1001
     },
     {
@@ -25380,7 +25646,7 @@
           "name": "wipe"
         }
       ],
-      "wgsl_blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "wgsl_blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "wipe_variant": 1002
     },
     {
@@ -38214,7 +38480,7 @@
   ],
   "errors": [],
   "native_compiled": true,
-  "native_program_count": 320,
+  "native_program_count": 323,
   "source_files": [
     {
       "blake3": "d9db96e62381cf5b8b33b820f385908b4d84f8936e049e1f4a90ca2eedf3be5d",
@@ -38457,7 +38723,7 @@
       "name": "vsm_mark.wgsl"
     },
     {
-      "blake3": "1b2afa926a07bebb2a797e369e5cebfd2e529f8a1394b680963b6ad8836d6ef8",
+      "blake3": "3459403df95fe186e0222acff48af811fbfc65ffc980c09b9b924a8afb9bdd3b",
       "name": "wipe.wgsl"
     }
   ],

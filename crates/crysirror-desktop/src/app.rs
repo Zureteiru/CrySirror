@@ -2,6 +2,7 @@
 #[cfg(feature = "embedded-host")]
 pub mod embedded;
 mod frame_clock;
+mod panel_window;
 use crate::native_menu::HostCommand;
 use frame_clock::FrameClock;
 pub(crate) use crysirror_launch::core::{Core, load_fonts, materialize_canvases, settle_vm_preparations};
@@ -214,6 +215,7 @@ fn a_long_ctrl_hold_ends_even_without_a_window_key_up() {
 }
 
 struct WindowState {
+    parent: Option<panel_window::Parent>,
     pending_snapshot: Option<crysirror_runtime::frame::PendingFrame>,
     render_snapshot: Option<crysirror_runtime::frame::RenderSnapshot>,
     presented_bitmap: Option<(u64, [u32; 2], crysirror_core::service::PresentationScale)>,
@@ -750,6 +752,7 @@ impl App {
         renderer.set_rendering_path(self.options.rendering_path)?;
         load_fonts(self.core.rt(), self.options.font.as_deref())?;
         self.window = Some(WindowState {
+            parent: None,
             pending_snapshot: None,
             render_snapshot: None,
             presented_bitmap: None,
@@ -997,6 +1000,15 @@ impl App {
             w.window.request_redraw();
             return Ok(());
         }
+        let panel = self.core.rt().host.engine.ui.panel_window.as_ref().map(|(_, title)|title.clone());
+        if w.sync_panel(el, &self.instance, panel.as_deref(), self.core.rt().project.canvas)? {
+            self.input = InputFrame::default();
+            self.extended_keys = 0;
+            self.ctrl_sides = 0;
+            self.focused = w.window.has_focus();
+            w.window.request_redraw();
+            return Ok(());
+        }
         let exiting = self.core.should_exit();
         #[cfg(feature = "gamepad")]
         if let Some(gamepad) = &self.gamepad {
@@ -1028,7 +1040,7 @@ impl App {
             }
         }
         let fullscreen_request = self.core.rt().host.engine.ui.fullscreen;
-        if w.applied_fullscreen_request != fullscreen_request {
+        if w.parent.is_none() && w.applied_fullscreen_request != fullscreen_request {
             w.applied_fullscreen_request = fullscreen_request;
             if let Some((_, enabled)) = fullscreen_request
                 && window_is_fullscreen(&w.window) != enabled
@@ -1094,7 +1106,7 @@ impl App {
             w.window.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(f64::from(vp.x)+f64::from(x)*sx,f64::from(vp.y)+f64::from(y)*sy),
                 winit::dpi::PhysicalSize::new((f64::from(width)*sx).ceil().max(1.) as u32,(f64::from(height)*sy).ceil().max(1.) as u32));
         }
-        if let Some((_, title)) = &self.core.rt().host.engine.ui.title {
+        if w.parent.is_none() && let Some((_, title)) = &self.core.rt().host.engine.ui.title {
             w.window.set_title(title);
         }
         // On Windows, changing styles, the menu or fullscreen can resize the
@@ -1298,6 +1310,10 @@ impl App {
         }
         match event {
             // A running game may confirm or save first; it halts when done.
+            WindowEvent::CloseRequested if self.window.as_ref().is_some_and(|w| w.parent.is_some()) => {
+                self.core.rt().host.engine.ui.cancel_panel_window();
+                if let Some(w) = &self.window { w.window.request_redraw(); }
+            }
             WindowEvent::CloseRequested => {
                 if !self.core.rt().request_close() {
                     el.exit();
@@ -1628,6 +1644,12 @@ impl ApplicationHandler for App {
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(w) = &mut self.window && let Some(parent) = &mut w.parent && parent.window.id() == id {
+            if matches!(event, WindowEvent::Focused(true) | WindowEvent::CloseRequested) {
+                w.window.focus_window();
+            }
+            return;
+        }
         if self.window.as_ref().is_some_and(|w| w.window.id() == id) {
             if let Err(e) = self.event(el, event) {
                 self.fail(el, e);

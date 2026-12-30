@@ -57,6 +57,7 @@ mod livemaker;
 mod azsystem;
 mod lucifen;
 mod kaguya;
+mod propeller;
 mod whale;
 mod tmrhiro;
 mod cyberworks;
@@ -344,6 +345,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = minori::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = entisgls::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = kaguya::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = propeller::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = whale::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = tmrhiro::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = cyberworks::detect(dir, &names, &name)? { return Ok(plan); }

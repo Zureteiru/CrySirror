@@ -8,6 +8,7 @@ pub mod capability_tree;
 pub mod circus_pck;
 pub mod luca_pak;
 pub mod luca_lzw;
+pub mod lzf;
 pub mod circus_voice;
 pub mod exhibit_voice;
 pub mod exhibit_pcm;
