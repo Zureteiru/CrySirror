@@ -340,7 +340,7 @@ fn malformed_and_unknown_are_errors() {
 }
 /// Public upstream binary fixtures stay outside the repository. No game data or fonts copied.
 #[test]
-#[ignore = "requires complete external pinned arc_unpacker checkout"]
+#[ignore = "requires complete external pinned upstream checkout"]
 fn upstream_images_a_pixels() {
     let root = std::env::var("ARC_UNPACKER_SOURCE").expect("ARC_UNPACKER_SOURCE");
     let root = std::path::Path::new(&root);
@@ -602,7 +602,7 @@ fn prt_padding_alpha_and_sotes_indirect_dimensions() {
     assert_eq!(decode("lizsoft/sotes", &b).unwrap().rgba, [1, 2, 3, 255]);
 }
 #[test]
-#[ignore = "requires external pinned arc_unpacker PB3 base-image fixtures"]
+#[ignore = "requires external pinned PB3 base-image fixtures"]
 fn upstream_pb3_reference_is_client_scoped() {
     let root = std::path::PathBuf::from(std::env::var("ARC_UNPACKER_SOURCE").unwrap())
         .join("tests/dec/purple_software/files/pb3");

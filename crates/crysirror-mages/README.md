@@ -1,22 +1,65 @@
 # crysirror-mages
 
 Mode: **adopt** (ADR 0102). The engine of MAGES. (5pb.) with `SC3` scripts, which descends
-from KID's. The first and so far only game is the PC release of *Memories Off 6 ~T-Wave~*:
-its archives, script machine, scenes, text, menus and saves. What was built was tested
-with constructed files only; no file of the game has been seen.
+from KID's. The PC release of *Memories Off 6 ~T-Wave~* uses the tables in
+`src/mo6tw`. The Steam release of *Memories Off Sousou – Not always true –*
+uses a second, partial profile. Both share the SC3 interpreter and host.
+The instruction tables below describe the inline T-Wave profile unless explicitly qualified.
 
-The scripts and most of the screen flow belong to the engine. What belongs to the game is
-in `src/mo6tw` (character table, font widths, lengths of its scripts, album) and in the
-sprites and layouts of `src/ui`. Another game of the engine needs its own tables, menus
-and list of instructions, since the later groups of instructions differ between games.
+## Sousou
 
-## Playing
+The profile requires the 403-entry script MPK layout and a matching MES
+bank. The loader checks numeric IDs and names including `_startup.scx` at
+4 and `_system.scx` at 5. The order of preference is `mes02`, `mes03`,
+then `mes00`. Localized system sheets take precedence over `system_win`.
+Preserve archive filenames and keep the MPKs in the same directory.
+The optional `movie.cls` maps each line to a stem in `movie/webm/`.
+The player appends `.webm` and preserves blank lines as unused IDs.
+
+The newer VM associates each script buffer with an external message bank.
+A message key selects a record by ID. The MSB text path reads four-byte
+glyphs, while inline strings retain the SC3 encoding. Call continuations
+and selection checkpoints use the script's return table. The named
+`ScriptMain` thread owns the story. The explicit thread-name flag on
+`00 01` controls whether the name follows the target label.
+
+`src/sousou.rs` handles title phases, New Game, work-variable interpolation
+and dialogue framing. The authoring size is 1920 × 1080. The shared PNG
+reader expands grayscale font coverage in overlapping bands. `src/mvl.rs`
+reads the indexed triangles and normalized UVs of character and portrait
+states. The shared renderer draws these meshes against the WebP atlas.
+`src/sousou/chat.rs` handles `01 1E` in the Steam profile. The two Choco
+channels use text tables 7 and 8, with script words 0x16FD through 0x1700
+at stride four. Scroll and reveal run in sequence before wait releases.
+The Steam save dispatcher snapshots system data at 40 and sets flags
+0x832 and 0x833 at 45 and 46. End steps 41 and 47 only advance the PC.
+The profile uses `mages/sousou/` for adapter state. Original Sousou save
+interchange, other title actions and full instruction coverage remain open.
+
+## Playing T-Wave
 
 `crysirror play path/to/game` recognises a folder with `SCRIPT`, `BG`, `CHARA`, `MASK`,
 `SYSTEM`, `BGM` and `SE`, each either as `.CPK` or as a `.cls` list next to a folder of
 loose files, whose scripts are those of the game: most sampled SC3 chapters must match
 the known release’s string counts (`crysirror-launch/src/detect/mages.rs`). `VOICE` and `MOVIE` may be
-missing. Other games of the engine are not claimed.
+missing. The multilingual T-Wave reissue uses 196 SC3 files and per-script MES
+banks in `mes00.cpk`, `mes01.cpk` or `mes02.cpk`. Match the numeric IDs and
+filenames together. This profile uses return IDs, MVL characters and
+`mages/twave-mes` for its saves. Its start script is 0, unlike Sousou's 4.
+
+For this reissue, `00 5A` selects a resource by archive, original ID and
+language. `01 05` performs arithmetic, `01 09` records a return-table
+checkpoint and `10 10` / `10 11` release a background or actor by mask.
+The script controls title phases via `10 34`, word 2115 and flag 1241.
+Only the New Game path is connected. Background and actor banks start
+at words 4500 and 5100 with 40 words per slot. The adapter renders the
+1920×1080 scene on the shared canvas and reads 48-pixel glyphs from
+alpha-bearing PNG bands. HCA playback uses the shared CRI audio reader.
+For ordinary CRID/USM movies, the adapter exposes channel zero's MPEG-2
+video as a range reader and starts its ADX track on first frame publication.
+Both follow the same pause and stop requests. Other USM codec pairs are
+unsupported. The original game's save files and the reissue's other title actions
+remain outside the verified subset.
 
 Each line in a `.cls` list identifies a file number. A blank line reserves
 that number. Relative paths may use either slash convention and must stay
@@ -46,8 +89,8 @@ format. CrySirror owns everything else, through `src/adapter.rs`:
 
 | Part | Shared service |
 |---|---|
-| Archives | `ClientStorage::open_read` and the shared `cri/cpk` reader; nothing is unpacked or mounted |
-| Pictures | `crysirror-image` for DDS; the consoles' plain pictures are read here |
+| Archives | `ClientStorage::open_read` and the shared CPK and MPK readers |
+| Pictures | `crysirror-image` for DDS, PNG and WebP, the consoles' plain pictures are read here |
 | Picture | `upload_rgba` and retained layers, 1280x720: `projected_mesh` for runs of one picture, `snapshot` with a mask filter for masked and captured pictures, `image` for movies. [`WaveGrid` and `ScreenFilter`](../crysirror-scene/src/layer/filters.rs) produce the background mesh and snapshot filter programs. SC3 controls the 160×90 sampling grid, phase updates and blur pass count. Only layers that changed are sent |
 | Sound | Music streams with `Play` on channel 7. `PlayResident` handles effects on 0 to 2, voices on 3 to 5 and backlog replay on 6 |
 | Movies | `media_reader` for two players; which formats play is the host's matter |
@@ -94,7 +137,7 @@ Entry points: `adapter::register` for the launcher, `host::Session` for a host o
 | Choices | done | |
 | Backgrounds: placing, scaling, turning, fades, masks, links, waves, shattering | done | effects of `10 36` *; a captured picture is drawn flat when it shatters |
 | Effects on the screen: blur, squares, waves, a captured picture as a mask | done | |
-| Characters with eyes and mouths | done | moving them by a table (`10 0D`) *, waves * |
+| Characters with eyes and mouths | done | waves * |
 | Music, sounds, voices | done | two tracks at once (`00 3A`) *; sounds of the interface *, for which the game has no archive |
 | Movies, loaded ahead or not, and pausing them | done through the shared media path | |
 | Restart from a script | done | |
@@ -139,7 +182,7 @@ game variables. The game's scripts subsequently reload the script buffers.
 | 1F, 20 | switch and case | `vm` | connected | |
 | 21, 22, 2C | play, stop music, mark it as heard | `Play` | connected | second track of kind 2 |
 | 23, 24 | play, stop a sound | `PlayResident` | connected | |
-| 25, 4E | rumble | | passed over, as in the reference | what its three numbers mean, for `set_controller_rumble` |
+| 25, 4E | rumble | `set_controller_rumble` | mapped to host motors | T-Wave intensity scale and exact extended arguments |
 | 26, 27 | sounds of the interface | | passed over, as in the reference | the archive |
 | 29, 2B, 2D to 30, 32, 35, 36, 3D, 42, 49 to 4B, 4F | loading states, achievements, devices of the consoles | | connected, nothing to do | |
 | 2A | saves: system data, slots, writing, reading | `ClientStorage` | connected | |
@@ -190,7 +233,8 @@ game variables. The game's scripts subsequently reload the script buffers.
 | 03 | background of one color | layers | connected | |
 | 04 | link two backgrounds | layers | connected | |
 | 05, 06, 08, 0B | load, swap, copy characters | layers | connected | |
-| 0D, 16 | move characters by a table | | passed over, as in the reference; `0D 4` says that none moves | the table |
+| 0D | reset, bind, run, step, query or append a character motion | character words | signed 16-bit key records, 16.16 interpolation and per-mask waits | inline edition timing unverified |
+| 16 | look up a paired pose | work word | paired entries 0–1719 on the multilingual edition | inline edition table unverified |
 | 0E to 11, 37 to 3A | unknown, the last four of later games | | passed over | their meaning |
 | 09, 0A, 0C, 12 to 15, 1C to 21, 2D to 2F | menus, which follow the shared words | `ui` | connected | |
 | 17 | shatter a background | `projected_mesh` | connected | |

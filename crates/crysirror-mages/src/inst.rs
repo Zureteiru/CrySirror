@@ -26,10 +26,27 @@ impl Engine {
         let immediate = group & IMMEDIATE != 0;
         let group = group & !IMMEDIATE;
         if group != 0 && group != 1 && group != 0x10 {
+            if self.vm.sousou {
+                anyhow::bail!("unexpected SC3 group {group:#x}");
+            }
             return self.leave_data();
         }
         let code = self.byte()?;
         self.vm.seen.insert([group, code]);
+        // These multilingual PC entries share 0x444c00 (advance three
+        // bytes) or 0x44dc70 (advance two). Other editions have operands.
+        if self.vm.external_wave {
+            match (group, code) {
+                (0, 0x29 | 0x2d | 0x36 | 0x41 | 0x49 | 0x4b)
+                | (1, 0x2c | 0x2f)
+                | (16, 0xc | 0x15 | 0x1b | 0x1c | 0x36 | 0x37 | 0x3f) => {
+                    self.byte()?;
+                    return Ok(Flow::Next);
+                }
+                (16, 0xf) => return Ok(Flow::Next),
+                _ => {}
+            }
+        }
         match group {
             0 => self.system_instruction(code, immediate),
             1 => self.graphics_instruction(code),
@@ -48,6 +65,7 @@ impl Engine {
 
     fn system_instruction(&mut self, code: u8, immediate: bool) -> Result<Flow> {
         match code {
+            0x50 | 0x53 if self.vm.external_text() => self.flow_instruction(code, immediate),
             0x00..=0x03 | 0x05..=0x20 | 0x28 | 0x33 | 0x55 => {
                 self.flow_instruction(code, immediate)
             }
@@ -63,6 +81,8 @@ impl Engine {
 
     fn graphics_instruction(&mut self, code: u8) -> Result<Flow> {
         match code {
+            9 | 10 if self.vm.external_text() => self.message_instruction(code),
+            5 if self.vm.external_wave => self.calculate(),
             0x0A => self.calculate(),
             0x0B..=0x15 | 0x21 | 0x25 => self.message_instruction(code),
             0x22..=0x24 | 0x26..=0x2C => self.movie_instruction(code),
@@ -77,6 +97,9 @@ impl Engine {
             0x01..=0x08 | 0x0B | 0x0D | 0x0E | 0x16 | 0x17 | 0x30 | 0x36 => {
                 self.scene_instruction(code)
             }
+            0x10 if self.vm.external_wave => self.scene_instruction(code),
+            0x2c if self.vm.sousou => self.tween(),
+            0x0f | 0x10 | 0x3c | 0x3d if self.vm.sousou => self.scene_instruction(code),
             0x27 | 0x32 | 0x33 => self.message_instruction_of_game(code),
             _ => self.menu_instruction(code),
         }

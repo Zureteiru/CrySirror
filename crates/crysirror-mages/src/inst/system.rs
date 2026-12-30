@@ -34,15 +34,76 @@ fn quotient(number: i64, by: i64) -> i32 {
 impl Engine {
     pub(super) fn machine_instruction(&mut self, code: u8) -> Result<Flow> {
         match code {
+            // T-wave 0x44a270 / 0x41adb0: group and one file ID per language.
+            0x5a if self.vm.external_wave => {
+                let mut at = self.label()?;
+                let lang = self.vm.language;
+                let script = self.here()?;
+                let count = usize::from(script.u16(at)?);
+                anyhow::ensure!(
+                    (1..=32).contains(&count) && lang < count,
+                    "invalid localized resource width {count}"
+                );
+                let mut map = std::collections::BTreeMap::new();
+                at += 2;
+                loop {
+                    let group = script.u16(at)?;
+                    if group == u16::MAX {
+                        break;
+                    }
+                    let source = script.u16(at + 2)?;
+                    let dest = script.u16(at + 2 + 2 * lang)?;
+                    script.u16(at + 2 * count)?;
+                    map.insert((i32::from(group), i32::from(source)), i32::from(dest));
+                    at += 2 * (count + 1);
+                }
+                self.vm.localized = map;
+            }
             // ScriptLoad
             0x04 => {
+                let mode = if self.vm.sousou { self.byte()? } else { 0 };
                 let [buffer, script] = self.args()?;
-                self.load_script(buffer, script)?;
+                match mode {
+                    0 => self.load_script(buffer, script)?,
+                    1 => self.load_messages(buffer, script.try_into()?)?,
+                    _ => anyhow::bail!("unsupported ScriptLoad mode {mode}"),
+                }
+            }
+            // CPU boost is an execution hint. Never change host clock settings.
+            0x5e if self.vm.sousou => {
+                self.vm.boost = self.byte()? != 0;
             }
             // PadAct, PadActEx: rumble
+            0x4e if self.vm.sousou => {
+                let kind = self.byte()?;
+                let pad = usize::try_from(self.arg()?)?;
+                let previous = [self.vars[0xd0a], self.vars[0xd0b]];
+                let (levels, ms) = match kind {
+                    0 => {
+                        let [motor, ms] = self.args()?;
+                        ([motor, 0], ms)
+                    }
+                    1 => {
+                        let [a, b, ms] = self.args()?;
+                        ([a, b], ms)
+                    }
+                    10 => ([0; 2], 0),
+                    11 => (previous, 0),
+                    _ => anyhow::bail!("unknown PadActEx {kind}"),
+                };
+                self.pad_act(pad, levels, ms);
+                [self.vars[0xd0a], self.vars[0xd0b]] =
+                    if kind <= 1 && ms == 0 { levels } else { [0; 2] };
+            }
             0x25 | 0x4E => {
-                self.args::<3>()?;
-                return self.left_out("rumble (00 25, 00 4E)");
+                let [_, strong, weak] = self.args()?;
+                if self.vm.sousou {
+                    self.vars[0xd0a] = strong;
+                    self.vars[0xd0b] = weak;
+                    self.pad_act(0, [strong, weak], 0);
+                } else {
+                    self.pad_act(0, [strong, weak].map(|v| v.clamp(0, 255) * 257), 0);
+                }
             }
             // UPLmenuUI, UPLxTitle, SetPlayer, AchievementIcon, ReloadScriptMenu
             0x29 | 0x2D | 0x30 | 0x36 | 0x49 | 0x4A | 0x4B => {
@@ -62,12 +123,20 @@ impl Engine {
             }
             // VoiceTableLoad
             0x31 => {
+                let kind = if self.vm.sousou { self.byte()? } else { 0 };
                 let file = self.arg()?;
-                if !self.sounds.lips.is_loaded() {
+                if kind == 1 {
+                    let data = self.files.read(Mount::System, file.try_into()?)?;
+                    self.sounds.set_voice_lengths(&data)?;
+                } else if kind != 0 {
+                    anyhow::bail!("unknown SC3 voice table {kind}")
+                } else if !self.sounds.lips.is_loaded() {
                     let data = u32::try_from(file)
                         .map_err(Into::into)
                         .and_then(|file| self.files.read(Mount::System, file));
-                    match data.and_then(Lips::parse) {
+                    match data
+                        .and_then(|v| Lips::parse_words(v, self.vm.external_wave, self.vm.sousou))
+                    {
                         Ok(lips) => self.sounds.lips = lips,
                         Err(error) => self.note(format!("mouth movements: {error:#}")),
                     }
@@ -144,6 +213,42 @@ impl Engine {
     /// The save file. Reading and writing it end within the instruction.
     fn saves(&mut self) -> Result<Flow> {
         match self.byte()? {
+            mode @ (60 | 70 | 80) if self.vm.external_wave => {
+                let previous = self.vars[SW_SAVEERRORCODE];
+                if mode == 60 {
+                    self.write_saves();
+                } else {
+                    self.mount_saves(mode == 70);
+                }
+                self.vars[3333] = self.vars[SW_SAVEERRORCODE];
+                self.vars[SW_SAVEERRORCODE] = previous;
+            }
+            61 | 71 | 81 if self.vm.external_wave => {} // synchronous store, result already final
+            41 | 47 | 52 if self.vm.external_wave => self.vars[3333] = 0,
+            k @ (45 | 46) if self.vm.external_wave => {
+                self.vars.set_flag(0xab * 8 + 3 + usize::from(k - 45), true)
+            }
+            40 if self.vm.external_wave => {
+                self.save.store_system(&self.vars);
+                self.vars.set_flag(0xab * 8 + 2, true);
+            }
+            // Sousou snapshots the system block at 40. Its dispatch table
+            // sends 41/47 straight to the next instruction (no result write).
+            40 if self.vm.sousou => self.save.store_system(&self.vars),
+            41 | 47 if self.vm.sousou => {}
+            k @ (45 | 46) if self.vm.sousou => {
+                self.vars.set_flag(0x832 + usize::from(k - 45), true)
+            }
+            4 if self.vm.sousou => self.load_system_save()?,
+            60 | 200 if self.vm.sousou => {
+                self.vars.set_flag(SF_SAVEICON, true);
+                self.write_saves();
+            }
+            kind @ (70 | 80) if self.vm.sousou => {
+                self.vars.set_flag(SF_SAVEICON, true);
+                self.mount_saves(kind == 70);
+            }
+            61 | 71 | 81 | 201 if self.vm.sousou => self.vars.set_flag(SF_SAVEICON, false),
             0 | 13 => self.save.store_system(&self.vars),
             2 => self.load_system_save()?,
             16 => {
@@ -173,7 +278,13 @@ impl Engine {
         let kind = self.byte()?;
         let by_expression = kind & 0x80 != 0;
         let kind = kind & 0x3F;
-        let kind = if kind > 0x10 { kind - 0x10 } else { kind };
+        let kind = if self.vm.external_wave {
+            kind % 10
+        } else if kind > 0x10 {
+            kind - 0x10
+        } else {
+            kind
+        };
         let id = self.vm.current;
         let boxes = &mut self.ui.boxes;
         match kind {
@@ -187,10 +298,14 @@ impl Engine {
                 }
             }
             3 | 4 => {
-                if by_expression && self.byte()? == 1 {
+                if by_expression && !self.vm.external_wave && self.byte()? == 1 {
                     self.arg()?;
                 }
-                let (_, at) = self.line(by_expression)?;
+                let at = if self.vm.external_wave && !by_expression {
+                    self.string()?
+                } else {
+                    self.line(by_expression)?.1
+                };
                 let text = MessageBox::text(self, at);
                 if let Some(message) = self.ui.boxes.get_mut(&id) {
                     if kind == 3 {
@@ -350,6 +465,18 @@ impl Engine {
             self.vars[SW_BGLINK] = 0;
             self.vars[SW_BGLINK2] = 0;
         }
+        if self.vm.external_wave && kind <= 2 {
+            for id in 0..BACKGROUNDS {
+                self.vars[3400 + id] = id as i32;
+                self.vars[4507 + id * 40] = NONE;
+                self.vars[4513 + id * 40] = 256;
+            }
+            for id in 0..CHARACTERS {
+                self.vars[3450 + id] = id as i32;
+                self.vars[5107 + id * 40] = 256;
+                self.vars[5109 + id * 40] = NONE;
+            }
+        }
         for id in 0..BACKGROUNDS {
             self.vars[SW_BG1SURF + id] = id as i32;
             self.vars[SW_BG1ALPHA + STRIDE * id] = 256;
@@ -375,6 +502,23 @@ impl Engine {
     /// AutoSaveOld
     pub(super) fn auto_save(&mut self) -> Result<Flow> {
         let kind = self.byte()?;
+        if self.vm.external_text() {
+            match kind {
+                10 => {
+                    self.set_checkpoint()?;
+                    return Ok(Flow::Next);
+                }
+                40 => {
+                    self.vars[SW_AUTOSAVERESTART] = 0;
+                    return Ok(Flow::Next);
+                }
+                255 => {
+                    self.vars.set_flag(SF_SAVECAPTURE, true);
+                    return Ok(Flow::Block);
+                }
+                _ => {}
+            }
+        }
         let wanted = if self.vars.flag(SF_SAVEDISABLE) {
             QuickSave::Never
         } else {

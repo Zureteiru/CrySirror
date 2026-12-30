@@ -106,6 +106,7 @@ impl Entry {
     /// The state of the story now; `None` when no story runs.
     pub fn capture(vars: &Vars, machine: &Machine) -> Option<Self> {
         let thread = story_thread(vars, machine)?;
+        let tid = thread;
         let thread = machine.threads[thread].as_ref()?;
         let mut data = vec![0; entry::VARS];
         data[0] = 1;
@@ -115,6 +116,12 @@ impl Entry {
         let mut words = [0; 8];
         for (index, field) in THREAD {
             words[index] = thread[field];
+        }
+        if let Some((t, buffer, pc)) = machine.checkpoint
+            && t == tid
+            && thread[field::BUFFER] == buffer
+        {
+            words[4] = pc;
         }
         words[1] = (thread.group as i32) << 16 | thread[field::BUFFER];
         let returns = (0..CALL_DEPTH).flat_map(|level| {
@@ -226,6 +233,20 @@ impl Entry {
 
 /// The thread that tells the story, which the scripts name.
 fn story_thread(vars: &Vars, machine: &Machine) -> Option<usize> {
+    if machine.external_wave {
+        // The multilingual PC scenario selects its checkpoint by return ID
+        // on 01 09/01 12. SW_MAINTHDP belongs to the inline edition.
+        let (id, buffer, _) = machine.checkpoint?;
+        let thread = machine.threads.get(id)?.as_ref()?;
+        return (thread[field::BUFFER] == buffer && STORY_GROUPS.contains(&thread.group))
+            .then_some(id);
+    }
+    if machine.sousou {
+        return machine
+            .thread_names
+            .iter()
+            .position(|n| n.as_deref() == Some("ScriptMain"));
+    }
     let id = (vars[SW_MAINTHDP] & i32::MAX) as usize;
     let thread: &Thread = machine.threads.get(id)?.as_ref()?;
     STORY_GROUPS.contains(&thread.group).then_some(id)

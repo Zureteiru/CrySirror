@@ -49,6 +49,9 @@ pub const STORY: std::ops::RangeInclusive<usize> = 0x09..=0xBF;
 /// Require the story's SC3 table layout, even for a list of exactly 193 names.
 /// A translated edition may change the string counts of some chapters.
 pub fn has_scripts(archives: &Archives) -> bool {
+    if archives.external_wave() {
+        return true;
+    }
     let same = |id: usize| -> Result<bool> {
         let reader = archives.reader(Mount::Script, id as u32)?;
         let mut header = [0u8; 16];

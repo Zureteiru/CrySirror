@@ -1330,7 +1330,7 @@ fixture only.
 > 2026-12-09 勘误：上述八组计数之和 7,015 是**全部 15 个卷**的聚合
 > （独立帧 2,122 + 容器内层帧 4,893、层全为色型 0：comp1 1,061 +
 > comp2 3,832）；这三卷的独立帧仅 1,475。八组计数本身不变。口径由
-> 社区工具独立走查复核（其索引与 GARbro/arc_unpacker 逐条一致，见
+> 社区工具独立走查复核（见
 > `residue/external/bishop-community-assessment.md` §3.4）。
 
 - Compression 0 stores pixels interleaved. `museum_bgv_close.bsg`

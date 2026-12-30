@@ -72,6 +72,7 @@ fn programs_calculate_and_jump() {
     let code = [
         set(1, 7),
         set(2, 3),
+        flag(8, F("148+0x100")),
         flag(1, F("(Reg1 + 2) * reg2 - -4 % 3")),
         // 7 * 3 + 5, the way the compiler writes it: 13 bytes, two registers, "multiply",
         // a value, "add".
@@ -98,6 +99,7 @@ fn programs_calculate_and_jump() {
         mark("end"),
     ];
     let wanted = [
+        (8, 404),
         (1, 28),
         (7, 26),
         (2, 3),

@@ -159,17 +159,17 @@
       "adapter": "whale",
       "config": [
         {
-          "doc": "Startup script under the asset root or a client-scoped DAT mount.",
-          "name": "entry",
+          "doc": "",
+          "name": "title",
           "rust_type": "String"
         },
         {
-          "doc": "Logical coordinates for the scene and input.",
+          "doc": "The size of the picture, before the scripts tell in what units they count.",
           "name": "canvas",
           "rust_type": "[u32; 2]"
         },
         {
-          "doc": "Number of client-scoped DAT mounts, zero for loose scripts.",
+          "doc": "",
           "name": "volumes",
           "rust_type": "usize"
         }
@@ -32696,7 +32696,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "5614f8b5f0381c39",
+  "fingerprint": "72b085ec1b833fcf",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

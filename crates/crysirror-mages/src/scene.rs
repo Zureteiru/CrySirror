@@ -3,6 +3,7 @@
 
 pub mod background;
 pub mod character;
+mod motion;
 
 use crate::{
     bend::Bend,
@@ -31,6 +32,7 @@ pub struct Scene {
     pub backgrounds: [Surface; BACKGROUNDS],
     pub characters: [Option<Character>; CHARACTERS],
     pub mouths: Mouths,
+    pub(crate) motion: motion::Motion,
     pub waves: Waves,
     /// SC3 has a separate parameter bank for character distortion. The
     /// reference leaves CHAWave::CalcPos empty, so no mesh is inferred.
@@ -50,6 +52,36 @@ pub fn slot(bits: i32) -> usize {
 }
 
 impl Scene {
+    pub(crate) fn draw_wave_backgrounds(&mut self, canvas: &mut Canvas, vars: &Vars) {
+        // Translate just the visual work words. The script may use the old
+        // locations for other purposes so they must never be overwritten.
+        let mut mapped = Vars::default();
+        let mut slots = Vec::new();
+        for id in 0..BACKGROUNDS {
+            if !vars.flag(SF_BG1DISP + id) {
+                continue;
+            }
+            let from = 4500 + 40 * id;
+            let to = SW_BG1POSX + STRIDE * id;
+            mapped.work[to..to + STRIDE].copy_from_slice(&vars.work[from..from + STRIDE]);
+            mapped[SW_BG1SURF + id] = vars[3400 + id];
+            mapped.set_flag(SF_BG1DISP + id, true);
+            slots.push((vars[from + 8], id));
+        }
+        slots.sort_unstable();
+        for (priority, id) in slots {
+            let start = canvas.draws.len();
+            self.draw_background(canvas, &mut mapped, id, priority);
+            for draw in &mut canvas.draws[start..] {
+                if !matches!(draw.paint, crate::draw::Paint::Fill)
+                    && mapped[SW_BG1DISPMODE + STRIDE * id] != 3
+                {
+                    draw.transform =
+                        crate::geometry::Affine::scale(2. / 3., 2. / 3.).after(draw.transform);
+                }
+            }
+        }
+    }
     pub fn draw(&mut self, canvas: &mut Canvas, vars: &mut Vars) {
         for layer in 0..=LAYERS {
             for id in 0..BACKGROUNDS {

@@ -2297,7 +2297,7 @@ dependencies = [
  "anyhow",
  "fundsp",
  "glam 0.27.0",
- "glam 0.34.3",
+ "glam 0.33.12",
  "obvhs",
  "parry3d",
  "serde",
@@ -4915,8 +4915,9 @@ name = "crysirror-whale"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "crc32fast",
  "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
  "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
@@ -4924,6 +4925,8 @@ dependencies = [
  "crysirror-squirrel",
  "crysirror-tasks",
  "encoding_rs",
+ "flate2",
+ "log",
  "regex",
  "serde",
  "serde_json",
@@ -6631,16 +6634,8 @@ version = "0.33.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
 dependencies = [
- "mint",
-]
-
-[[package]]
-name = "glam"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
-dependencies = [
  "bytemuck",
+ "mint",
 ]
 
 [[package]]
@@ -9430,7 +9425,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e079e5dff9fc17017bfb526d5b71fe077e603de662e4b22f6deb4b6b36e5895"
 dependencies = [
  "bytemuck",
- "glam 0.34.3",
+ "glam 0.33.12",
  "half",
  "log",
  "rdst",

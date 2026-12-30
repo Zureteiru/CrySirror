@@ -2,7 +2,7 @@
 
 ## Engine detection
 
-CrySirror checks for `script.dat`, `arc0.dat`, the Theora, Vorbis and regular expression plugins, and a THOR opening movie in `mv`. It also recognizes loose `script/0.txt` scenarios with Whale commands or labeled choices.
+CrySirror checks for `script.dat` and `arc0.dat` and opens the scripts inside. Their keys follow from the file itself, so an archive that opens is one of Whale's. The scripts also give the title and the size of the screen.
 
 ## Game compatibility
 

@@ -82,6 +82,21 @@ impl Choice {
 
     pub fn draw(&self, canvas: &mut Canvas) {
         let tint = self.fade.tint();
+        if canvas.atlas.is_some() {
+            if self.fade.hidden() {
+                return;
+            }
+            for (i, (choice, &area)) in self.choices.iter().zip(&self.buttons.areas).enumerate() {
+                let fill = if self.buttons.focus == Some(i) {
+                    [0.15, 0.41, 0.65, 0.92 * tint[3]]
+                } else {
+                    [0.05, 0.08, 0.16, 0.86 * tint[3]]
+                };
+                canvas.fill(area, fill);
+                draw_text(canvas, choice, tint[3]);
+            }
+            return;
+        }
         if self.plain {
             let around = self.buttons.areas.iter().copied().reduce(Rect::union);
             for (row, y, h) in frame_parts(around.map(|around| (around.y, around.h))) {

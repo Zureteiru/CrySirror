@@ -54,3 +54,51 @@ pub fn read(script: &Script, buffer: usize, label: usize) -> Result<Vec<Tip>> {
         });
     }
 }
+
+pub(crate) fn external(
+    vm: &crate::vm::Machine,
+    buffer: usize,
+    label: usize,
+    order: usize,
+) -> Result<Vec<Tip>> {
+    let script = vm.script(buffer as i32)?;
+    let mut at = script.label(label)?;
+    let mut tips = vec![];
+    let sort = vm.message(buffer, script.i32(order)? as u32)?;
+    let alphabet = vm.at(sort)?;
+    let mut categories = std::collections::BTreeMap::new();
+    for i in 0..256 {
+        let p = sort.address + 2 * i;
+        if alphabet.u8(p)? == 255 {
+            break;
+        }
+        categories.insert(alphabet.u16(p)?, i);
+    }
+    loop {
+        let count = script.u16(at)?;
+        if count == END {
+            return Ok(tips);
+        }
+        ensure!(count < END && tips.len() < LIMIT, "invalid MES tip table");
+        let picture = script.u16(at + 2)?;
+        at += 4;
+        let mut next = || {
+            let key = script.i32(at)?;
+            at += 4;
+            vm.message(buffer, key as u32)
+        };
+        let kind = next()?;
+        let name = next()?;
+        let reading = next()?;
+        let sort_key = next()?;
+        let key = vm.at(sort_key)?.u16(sort_key.address)?;
+        tips.push(Tip {
+            category: categories.get(&key).copied().unwrap_or(0),
+            picture: (picture != NO_PICTURE).then_some(picture),
+            kind,
+            name,
+            reading,
+            pages: (0..count).map(|_| next()).collect::<Result<_>>()?,
+        });
+    }
+}

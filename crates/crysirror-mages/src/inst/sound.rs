@@ -37,10 +37,23 @@ impl Engine {
             // SEplay
             0x23 => {
                 let at = self.channel()?;
+                let kind = if self.vm.external_text() {
+                    self.byte()?
+                } else {
+                    0
+                };
+                ensure!(kind <= 2, "unsupported SEplay operation {kind}");
+                if kind == 2 {
+                    self.sounds.pause(channel::SOUND + at, false);
+                    return Ok(Flow::Next);
+                }
                 let [sound, looping] = self.args()?;
                 let looping = looping != 0;
                 self.vars[SW_SEREQNO + at] = if looping { sound } else { NONE };
                 self.play(channel::SOUND + at, Mount::Sound, sound, looping);
+                if kind == 1 {
+                    self.sounds.pause(channel::SOUND + at, true);
+                }
             }
             // SEstop
             0x24 => {
@@ -48,7 +61,13 @@ impl Engine {
                 self.sounds.stop(channel::SOUND + at, FADE_MS);
                 self.vars[SW_SEREQNO + at] = NONE;
             }
-            // SSEplay, SSEstop: the game has no archive for these sounds.
+            // The multilingual edition has a separate system sound CPK.
+            0x26 if self.vm.external_wave => {
+                let sound = self.arg()?;
+                self.play(channel::INTERFACE, Mount::SystemSound, sound, false);
+            }
+            0x27 if self.vm.external_wave => self.sounds.stop(channel::INTERFACE, 0.),
+            // The inline edition has no archive for these sounds.
             0x26 => {
                 self.arg()?;
                 return self.left_out("sounds of the interface (00 26)");
@@ -63,12 +82,18 @@ impl Engine {
             0x37 => {
                 let at = self.channel()?;
                 let voice = self.arg()?;
-                self.play(channel::VOICE + at, Mount::Voice, voice, false);
+                let looping = self.vm.external_text() && self.arg()? != 0;
+                self.play(channel::VOICE + at, Mount::Voice, voice, looping);
             }
             // VoiceStop
             0x38 => {
                 let at = self.channel()?;
-                self.sounds.stop(channel::VOICE + at, 0.0);
+                let fade = if self.vm.external_text() {
+                    self.arg()?.max(0) as f32
+                } else {
+                    0.
+                };
+                self.sounds.stop(channel::VOICE + at, fade);
             }
             // The pinned reference only reads the channel. Preparation
             // and playback completion are different events.
@@ -102,7 +127,15 @@ impl Engine {
                     self.sounds.pause(at, paused);
                 }
             }
-            0x3E => return self.left_out("ResetSoundAll (00 3E)"),
+            0x3E => {
+                for i in 0..channel::COUNT {
+                    self.sounds.stop(i, 0.);
+                }
+                self.vars[SW_BGMREQNO] = NONE;
+                for i in 0..CHANNELS {
+                    self.vars[SW_SEREQNO + i] = NONE;
+                }
+            }
             0x3F => return self.left_out("SNDloadStop (00 3F)"),
             // The reference leaves BGMstopWait empty. Wait only on a
             // requested stop. A replacement loop must not trap the thread.

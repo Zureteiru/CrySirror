@@ -300,10 +300,18 @@ impl Formula<'_> {
             .rest
             .get(..3)
             .is_some_and(|word| word.eq_ignore_ascii_case("reg"));
-        let digits = &self.rest[if register { 3 } else { 0 }..];
-        let end = digits.find(|sign: char| !sign.is_ascii_digit());
+        let hex = self.rest.starts_with("0x") || self.rest.starts_with("0X");
+        let digits = &self.rest[if register {
+            3
+        } else if hex {
+            2
+        } else {
+            0
+        }..];
+        let radix = if hex { 16 } else { 10 };
+        let end = digits.find(|sign: char| !sign.is_digit(radix));
         let (number, rest) = digits.split_at(end.unwrap_or(digits.len()));
-        let mut value: i32 = number.parse().context("a number is missing")?;
+        let mut value = i32::from_str_radix(number, radix).context("a number is missing")?;
         if register {
             let registers = &self.machine.registers;
             let place = registers.get(value as usize);

@@ -280,6 +280,48 @@ fn colors_change_slowly_and_music_fades() {
 }
 
 #[test]
+fn palette_and_volume_fades_gate_the_next_save_only_when_blocking() {
+    for (command, blocking) in [(4, true), (7, false)] {
+        let s = Setup::new(Game::Yuno);
+        let page = s
+            .page()
+            .sys(5, &[N(0), S("A.WAV")])
+            .sys(9, &[N(0), N(0)])
+            .sys(9, &[N(2), N(1), N(0x3f1)])
+            .sys(4, &[N(1), N(1)])
+            .sys(5, &[N(command), N(0), N(29), N(1)])
+            .sys(4, &[N(1), N(2)])
+            .stop()
+            .done();
+        let mut h = s
+            .file("START.MES", page)
+            .file("A.OGG", b"OggS".to_vec())
+            .run();
+        h.steps(8);
+        let [r, g, b] = h.pixel(0, 0);
+        assert!(r < 255 && r > g && g > b && b > 0);
+        assert!(h.saves.borrow().is_empty());
+        // The palette transition lasts 240 ms. The two-step audio fade
+        // takes another 250 ms, so the second save distinguishes the modes.
+        h.steps(14);
+        assert_eq!(h.pixel(0, 0), [255, 51, 17]);
+        assert!(h.saves.borrow().contains_key("FLAG01"));
+        assert_eq!(h.saves.borrow().contains_key("FLAG02"), !blocking);
+        let stopped = |c: &SoundCommand| matches!(c, SoundCommand::Stop { .. });
+        assert!(!h.sounds.iter().any(stopped));
+        assert!(
+            h.sounds
+                .iter()
+                .any(|c| matches!(c, SoundCommand::Gain { gain, .. } if *gain > 0. && *gain < 1.))
+        );
+        h.steps(18);
+        assert!(h.saves.borrow().contains_key("FLAG02"));
+        assert!(h.sounds.iter().any(stopped));
+        assert!(h.log().is_empty());
+    }
+}
+
+#[test]
 fn unknown_calls_are_named() {
     let s = Setup::new(Game::Shangrlia);
     let page = s

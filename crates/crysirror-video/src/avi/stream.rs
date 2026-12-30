@@ -440,6 +440,12 @@ fn decode_field(mut bytes: Vec<u8>) -> Result<crysirror_image::ImageSurface> {
 }
 
 fn mjpeg(mut bytes: Vec<u8>, [w, h]: [u32; 2]) -> Result<Vec<u8>> {
+    if let Some(opacity) = crysirror_image::jpeg_alpha::opacity(&bytes, [w, h])? {
+        let mut image = decode_field(bytes)?;
+        ensure!([image.width, image.height] == [w, h], "AVI MJPEG picture size");
+        image.rgba.chunks_exact_mut(4).zip(opacity).for_each(|(texel, a)| texel[3] = a);
+        return Ok(image.rgba);
+    }
     let (end, polarity) = jpeg_end(&bytes)?;
     let tail = bytes.split_off(end);
     let first = decode_field(bytes)?;

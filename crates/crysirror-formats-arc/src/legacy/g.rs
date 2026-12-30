@@ -2,7 +2,6 @@ use super::*;
 mod images;
 mod keyed;
 mod pickle;
-mod whale_catalog;
 pub(crate) static FORMATS: &[Legacy] = &[
     Legacy {
         id: "will/pnap",
@@ -28,11 +27,6 @@ pub(crate) static FORMATS: &[Legacy] = &[
         id: "valkyria/odn",
         probe: None,
         open: images::odn,
-    },
-    Legacy {
-        id: "whale/dat",
-        probe: None,
-        open: keyed::whale,
     },
     Legacy {
         id: "tactics/arc",

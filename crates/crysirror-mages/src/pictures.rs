@@ -280,6 +280,7 @@ impl Stored for Bend {
 impl Stored for Texture {
     fn put(&self, out: &mut Vec<u8>) {
         let (kind, id): (u8, u32) = match self {
+            Self::Mvl { file, portrait } => (if *portrait { 11 } else { 10 }, *file),
             Self::System(id) => (0, *id),
             Self::Background(id) => (1, *id),
             Self::Mask(id) => (2, *id),
@@ -289,10 +290,12 @@ impl Stored for Texture {
             Self::Movie(player) => (6, *player as u32),
             Self::Screen(_) => (7, 0),
             Self::Bent(..) => (8, 0),
+            Self::FontBand { sheet, .. } => (9, *sheet),
         };
         kind.put(out);
         id.put(out);
         match self {
+            Self::FontBand { first, .. } => first.put(out),
             Self::Character { state, .. } => state.put(out),
             Self::Screen(draws) => draws.put(out),
             Self::Bent(draws, bend) => {
@@ -306,6 +309,10 @@ impl Stored for Texture {
     fn take(input: &mut Input) -> Result<Self> {
         let (kind, id) = (u8::take(input)?, u32::take(input)?);
         Ok(match kind {
+            10 | 11 => Self::Mvl {
+                file: id,
+                portrait: kind == 11,
+            },
             0 => Self::System(id),
             1 => Self::Background(id),
             2 => Self::Mask(id),
@@ -318,6 +325,10 @@ impl Stored for Texture {
             6 if id < 2 => Self::Movie(id as usize),
             7 => Self::Screen(Stored::take(input)?),
             8 => Self::Bent(Stored::take(input)?, Stored::take(input)?),
+            9 => Self::FontBand {
+                sheet: id,
+                first: u32::take(input)?,
+            },
             _ => bail!("texture {kind} of a picture"),
         })
     }
@@ -380,4 +391,24 @@ impl Stored for Draw {
             mask: Stored::take(input)?,
         })
     }
+}
+
+#[test]
+fn coverage_bands_preserve_sheet_and_first_row_in_thumbnails() -> Result<()> {
+    let texture = Texture::FontBand {
+        sheet: 27,
+        first: 3840,
+    };
+    let mut data = vec![];
+    texture.put(&mut data);
+    Texture::System(42).put(&mut data);
+    let mut input = Input {
+        data: &data,
+        at: 0,
+        depth: 0,
+    };
+    assert_eq!(Texture::take(&mut input)?, texture);
+    assert_eq!(Texture::take(&mut input)?, Texture::System(42));
+    assert_eq!(input.at, data.len());
+    Ok(())
 }

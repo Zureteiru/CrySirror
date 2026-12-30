@@ -6,6 +6,9 @@ use anyhow::Result;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Mount {
     Script,
+    Messages,
+    SystemSound,
+    Face,
     Background,
     Character,
     Mask,

@@ -294,7 +294,11 @@ fn mesh(
         Some(texture) => Some(pictures(texture)?),
         None => None,
     };
-    let size = picture.as_ref().map_or(vec2(1.0, 1.0), |(_, size)| *size);
+    let size = if matches!(texture, Some(Texture::Mvl { .. })) {
+        vec2(1., 1.)
+    } else {
+        picture.as_ref().map_or(vec2(1., 1.), |(_, size)| *size)
+    };
     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
     for draw in run {
         let [r, g, b, a] = draw.color;

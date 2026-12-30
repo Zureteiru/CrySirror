@@ -36,7 +36,7 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
     };
     // Other engines' games have CPK archives too, and other games this engine.
     match archive::Archives::open_scripts(Box::new(folder), ClientId(1)) {
-        Ok(archives) if mo6tw::has_scripts(&archives) => {}
+        Ok(archives) if archives.is_sousou() || mo6tw::has_scripts(&archives) => {}
         _ => return Ok(None),
     }
     Ok(Some(Plan {

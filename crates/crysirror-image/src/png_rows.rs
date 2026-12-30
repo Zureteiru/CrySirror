@@ -355,3 +355,104 @@ mod tests {
         assert_eq!(&*rows.bytes, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
     }
 }
+
+/// Read a band of a gray or alpha-bearing atlas as white RGBA with coverage
+/// in alpha. Only the requested rows are expanded. The source plane and
+/// the expanded output each have to fit the ordinary image byte budget.
+pub fn decode_coverage_band(
+    data: &[u8],
+    first: u32,
+    rows: u32,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<crate::ImageSurface> {
+    check()?;
+    ensure!(
+        data.len() <= crate::MAX_DECODED_BYTES,
+        "PNG encoded row budget"
+    );
+    let mut decoder = png::Decoder::new_with_limits(
+        Checked {
+            cursor: Cursor::new(data),
+            check,
+        },
+        png::Limits {
+            bytes: crate::MAX_DECODED_BYTES,
+        },
+    );
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let info = decoder.read_header_info()?;
+    let (width, height) = (info.width, info.height);
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgba => 4,
+        _ => anyhow::bail!("expected gray or alpha-bearing coverage atlas"),
+    };
+    ensure!(
+        info.bit_depth == png::BitDepth::Eight
+            && !info.interlaced
+            && width <= crate::MAX_IMAGE_DIMENSION
+            && height <= crate::MAX_IMAGE_DIMENSION
+            && u64::from(width) * u64::from(height) * channels as u64
+                <= crate::MAX_DECODED_BYTES as u64,
+        "expected bounded non-interlaced 8-bit coverage atlas"
+    );
+    ensure!(first < height && rows != 0, "empty coverage band");
+    let height = rows.min(height - first);
+    let mut rgba = Vec::with_capacity(crate::rgba_len(width, height)?);
+    let mut reader = decoder.read_info()?;
+    for y in 0..reader.info().height {
+        if y % 64 == 0 {
+            check()?;
+        }
+        let row = reader.next_row()?.context("missing coverage row")?;
+        if (first..first + height).contains(&y) {
+            ensure!(
+                row.data().len() == width as usize * channels,
+                "coverage row width"
+            );
+            for pixel in row.data().chunks_exact(channels) {
+                rgba.extend([255, 255, 255, pixel[channels - 1]]);
+            }
+        }
+    }
+    reader.finish()?;
+    Ok(crate::ImageSurface {
+        width,
+        height,
+        rgba,
+    })
+}
+#[cfg(test)]
+mod coverage_tests {
+    #[test]
+    fn alpha_atlases_use_opacity_instead_of_luminance() -> anyhow::Result<()> {
+        for (color, data) in [
+            (png::ColorType::GrayscaleAlpha, &[23u8, 45][..]),
+            (png::ColorType::Rgba, &[1, 2, 3, 45][..]),
+        ] {
+            let mut bytes = Vec::new();
+            let mut enc = png::Encoder::new(&mut bytes, 1, 1);
+            enc.set_color(color);
+            enc.write_header()?.write_image_data(data)?;
+            let image = super::decode_coverage_band(&bytes, 0, 1, &|| Ok(()))?;
+            assert_eq!(image.rgba, [255, 255, 255, 45]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn clips_the_last_band_and_keeps_gray_as_coverage() -> anyhow::Result<()> {
+        let mut bytes = vec![];
+        let mut enc = png::Encoder::new(&mut bytes, 2, 3);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?
+            .write_image_data(&[1, 2, 3, 4, 10, 250])?;
+        let band = super::decode_coverage_band(&bytes, 2, 8, &|| Ok(()))?;
+        assert_eq!([band.width, band.height], [2, 1]);
+        assert_eq!(band.rgba, [255, 255, 255, 10, 255, 255, 255, 250]);
+        assert!(super::decode_coverage_band(&bytes, 3, 1, &|| Ok(())).is_err());
+        Ok(())
+    }
+}

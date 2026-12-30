@@ -36,6 +36,15 @@ pub fn with_opacity([r, g, b]: [f32; 3], opacity: f32) -> Color {
 pub enum Texture {
     /// A file of `SYSTEM`.
     System(u32),
+    /// A horizontal strip of an oversized grayscale glyph atlas.
+    FontBand {
+        sheet: u32,
+        first: u32,
+    },
+    Mvl {
+        file: u32,
+        portrait: bool,
+    },
     Background(u32),
     /// A mask file as gray, for [`Mask`].
     Mask(u32),
@@ -185,6 +194,7 @@ impl Draw {
 
 #[derive(Default)]
 pub struct Canvas {
+    pub(crate) atlas: Option<std::sync::Arc<crate::text::Atlas>>,
     pub draws: Vec<Draw>,
 }
 

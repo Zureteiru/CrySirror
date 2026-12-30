@@ -1,5 +1,5 @@
 //! Self-authored archives for the table-driven legacy plugins. Layouts follow
-//! the pinned arc_unpacker readers; no game or upstream fixture bytes are used.
+//! the pinned upstream readers; no game or upstream fixture bytes are used.
 use crysirror_core::{
     service::{AssetReader, MemoryAssetReader},
     state::ClientId,
@@ -1200,14 +1200,11 @@ fn ykc_names_and_directories() {
 }
 
 #[test]
-#[ignore = "requires external arc_unpacker checkout"]
+#[ignore = "requires external upstream checkout"]
 fn ykc_external_reference() {
     let root = std::env::var_os("ARC_UNPACKER_REFERENCE")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../local/reference/arc_unpacker")
-        });
+        .expect("set ARC_UNPACKER_REFERENCE to the pinned fixture checkout");
     let file = std::fs::read(root.join("tests/dec/yuka_script/files/ykc/test.ykc")).unwrap();
     assert_eq!(
         extract("yuka-script/ykc", file, true),

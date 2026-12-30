@@ -1,96 +1,78 @@
 # Whale
 
-Mode: **adopt**. The adapter interprets Whale line scripts. CrySirror owns the
-asset namespace, DAT reader, scene layers, text shaping, input and media workers.
-No Windows executable or plugin runs. The adapter does not write to the game
-directory. Native save layout is unverified.
+Mode `adopt`. The adapter interprets the scenario scripts of a Whale game in
+Rust. No game program or plugin runs. `script.dat` and `arcN.dat` are read by
+`crysirror-formats-arc`, and so are the pictures and the films in `mv`.
 
-## Script profile
+Workers read files, decode pictures and load the save folder. A command that
+needs something which is not there yet is made again in the next frame, so
+everything is loaded before state changes. Every visible picture is a texture
+of its own and the GPU composes them. The host owns fonts, sound, dialogs and
+the window.
 
-The text grammar follows the third-party parser in VNTranslationTools
-(`VNTextPatch.Shared/Scripts/WhaleScript.cs`, commit
-`36fbe909d02f2e9bb187443e03e2df595f56bfec`). The interpreter indexes
-logical instructions and keeps physical line numbers for error messages.
-The full native dispatch table is still unknown.
+## Builds
 
-## Installation and resources
+`player.rs` looks at the commands of the scripts to tell three builds apart.
 
-Start with `crysirror play <directory>`. The installed layout requires
-`script.dat`, `arc0.dat`, the plugin set and a THOR opening movie. The
-launcher uses the dimensions of `mv/OP_L.dat` or `mv/OP.dat` as a provisional
-canvas. Each volume gets its own client-relative mount.
+| Build | How its commands differ |
+| --- | --- |
+| Dotted | Names such as `sp.xy`; results come first |
+| Plain | Names such as `sp_xy`; results come last |
+| Late | Movements have one more argument: how long ago they began |
 
-The shared `whale/dat` reader accepts optional inputs at the selected game
-root. The host reads `whale-files.txt` as UTF-8 with one asset path per line.
-A matching UTF-8 `whale.lst` takes precedence over this list. Its first line
-holds the edition title, followed by asset paths or `unk:` plus a 16-digit
-hexadecimal ID for an explicitly unidentified entry. Only listed unidentified
-entries can be omitted from the mount. The host supplies the CP932 title to
-the client-scoped provider unless the user supplies raw `whale.key` material.
-The detection plan contains only the companion path. An incompatible index
-or missing required profile stops launch before the first script instruction. The 2021 Waga Himegimi ni Eikan o
-package has an unsupported script index under the current DAT profile.
+`natives.rs` has the table that leads from the dotted names to the later
+ones, with the places of their arguments.
 
-Loose scenarios use `script/0.txt` with CP932 or BOM-marked UTF-8. A loose
-scenario with no THOR opening defaults to 1280 × 720. Names resolve through
-the host asset root and then descending mounted volume priority. Decoding and
-I/O are shared with the rest of the player. THOR uses a 44-byte header, an
-optional bounded Vorbis stream, and a separate Theora stream.
+## Scripts
 
-## Scenario execution
+A line is a label, commands between colons, or text. All scripts share their
+labels. The game begins with `script/0.txt`.
 
-The 2016 and 2021 Windows builds contain names for the scenario commands
-and register separate Lua and Squirrel callbacks. In the 2021 build,
-`fileJump` reads a string and a positive integer, then subtracts one from
-the integer. This adapter interprets that value as a physical source line.
-It indexes the first executable record at or after the requested line.
-Blank lines, comments and labels count toward source positions. A successful
-jump keeps variables and replaces the script-local call and loop stacks.
-Within one file the PC counts executable records. Errors report the file
-and physical line.
+| Module | Contents |
+| --- | --- |
+| `script.rs`, `expr.rs`, `value.rs` | Lines, expressions, variables |
+| `flow.rs` | Calls, loops, commands of the language |
+| `text.rs` | Strings and regular expressions |
+| `natives.rs` | All other commands |
+| `world.rs` | Reading a line, skipping, going on by itself, events |
+| `squirrel.rs` | Functions written in Squirrel or Lua |
 
-The following forms describe the adapter's operand conventions. The
-registration names alone do not establish parity with a particular edition.
+Strings are CP932 bytes, and positions count bytes. An unknown command stops
+with script and line. A command about a sprite that is not there does nothing.
 
-- `defsub`, `undefsub`, `gosub`, `getParam`, `goto` and `return` use a bounded
-  stack. Integer expressions use signed 32-bit operations and short-circuit
-  logical operators. Blocks accept `if`, `elseif`, `else`, `endif` or braces.
-  `for counter,first,last[,step]` uses inclusive bounds with `next`, `break`
-  and `continue`. CP932 byte offsets apply to `mid`.
-- `【speaker,tag,...】`, `[n]`, single-message `CS` and `MS.HS` records and
-  `SELECT "caption,*label"` use host layers. `preMessGosub` runs before
-  a page, `sufMessGosub` after dismissal. The first advance during timed
-  reveal completes the page. Auto and skip stop at choices. `setBtnRect`
-  and sprite buttons support pointer hits, directional focus, confirmation
-  and cancellation. `eventWait %result` returns the button ID or -1.
-- `sp_cut id,asset,x,y,sx,sy,w,h` selects a source rectangle. Position,
-  size, opacity, Euler angles and layer order have independent scalar tracks.
-  Animated forms such as `sp_axy id,x,y,ms[,curve[,delay]]` use the shared
-  scene easing curves. The VM suspends the local animation clock while
-  waiting for a blocking file operation. Blend numbering and optional track
-  arguments are provisional.
-- The shared audio owner handles playback, gain, pause, panning and seek.
-  Group gain and mute apply to pending and active voices. `movie <asset>`
-  is a CrySirror extension for the host media path.
-- `loadLua` and `loadSqu` read source files. `execLua` and `execSqu` evaluate
-  source in the corresponding session. `funcLua` and `funcSqu` accept an
-  optional output variable, a global name and scalar arguments. Both
-  interpreters expose script-variable access and canvas dimensions. They
-  receive no OS handles or native library loader.
+Screens in `embed/*.nut` see every native command as a function. A function
+rests while a command waits and goes on in a later frame. Lua functions cannot
+rest; a command that has to wait is an error there.
 
-## Save scope
+## Picture
 
-Framework snapshots store logical state, including call frames, selections,
-message timing, variables and sprite tracks. A restored VM reopens the
-installed scenario during preparation and checks its checksum before it
-executes. Script slots use the save mount under `whale/slot-<number>.cry`.
-The worker checks the slot payload and scenario before installing the
-candidate. `pushSave` holds one in-memory checkpoint. Slot captions, write
-protection, existence and deletion apply only to CrySirror slots.
-`saveText` also writes under the save mount.
+`stage.rs` keeps up to 1000 sprites. Each has the state that shows and the one
+commands change; `draw` puts the second in place of the first. Movements,
+quakes and the camera change what shows. `effect` goes from one to the other:
+`effects.rs` has the kinds, and the 64 named ones are in
+`crysirror_scene::named_wipe`.
 
-Windows slot import and export remain unverified. Active guest heaps and
-movie playback cannot be snapshotted. Voice and portrait selection from
-message tags, native movie and effect subcommands, the complete guest API,
-game-specific menu layouts and the full dispatch tables across editions
-remain unresolved. Unknown commands fail with source context.
+A game may have pictures twice as large in `z/`. They are used when the
+scripts ask for a larger screen; scripts go on counting in the smaller units.
+
+`message.rs` breaks lines, waits and keeps 200 pages of the log. Each page
+remembers its sprites for the small picture in the log.
+
+## Files
+
+These stay below the client save mount and keep the names of the original.
+
+| File | Contents |
+| --- | --- |
+| `save/setting.dat` | Settings, locked saves and `s_` variables |
+| `save/already.dat` | Lines that were read |
+| `save/saveNNN.dat` | States of the choices so far and of the present line |
+
+They have the container of the original: the size and a deflated text. The
+settings and the list of lines have its layout too. The text of a state is the
+adapter's own, so saves of the original program cannot be loaded.
+
+## Limits
+
+Unity parts, downloads and wallpapers do nothing. The motion blur of `sc_mb`
+is not drawn. All text is drawn in the engine's font.

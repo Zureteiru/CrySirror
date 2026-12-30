@@ -158,7 +158,7 @@ impl Session {
                 Some(playback) => {
                     playing.pending = playback.pending;
                     playing.position = playback.position;
-                    playing.duration = playback.duration;
+                    playing.duration = playback.duration.or(playing.duration);
                 }
                 None => self.engine.sounds.playing[channel] = None,
             }
@@ -356,6 +356,19 @@ impl Session {
         };
         match *texture {
             Texture::System(id) => load(Mount::System, id),
+            Texture::FontBand { sheet, first } => {
+                let data = self.engine.files.read(Mount::System, sheet)?;
+                crysirror_image::png_rows::decode_coverage_band(&data, first, 2048, &|| Ok(()))
+                    .with_context(|| format!("SC3 font {sheet} row {first}"))
+            }
+            Texture::Mvl { file, portrait } => load(
+                if portrait {
+                    Mount::Face
+                } else {
+                    Mount::Character
+                },
+                file,
+            ),
             Texture::Background(id) => load(Mount::Background, id),
             Texture::Mask(id) => Ok(picture::mask(load(Mount::Mask, id)?)),
             Texture::Alpha(id) => Ok(picture::mask(load(Mount::System, id)?)),

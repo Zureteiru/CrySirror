@@ -27,10 +27,12 @@ pub mod minori;
 mod nscripter;
 mod psarc;
 mod simple;
+mod whale;
 mod xp3;
 pub use images::{image_format_ids, register_images};
 pub use nscripter::{FilenameEncoding, Nscripter};
 pub use simple::{BgiArc, MajiroArc};
+pub use whale::{whale_hash, whale_scripts};
 pub use xp3::Xp3;
 
 /// Install concrete archive parsers. The reviewed inventory records native
@@ -45,6 +47,7 @@ pub fn register(registry: &mut crysirror_resource::FormatRegistry) -> anyhow::Re
     registry.register(std::sync::Arc::new(Nscripter::nsa()))?;
     registry.register(std::sync::Arc::new(Xp3))?;
     registry.register(std::sync::Arc::new(livemaker::Vf))?;
+    registry.register(std::sync::Arc::new(whale::Whale))?;
     for format in legacy::formats() {
         registry.register(std::sync::Arc::new(LegacyFormat(format)))?;
     }

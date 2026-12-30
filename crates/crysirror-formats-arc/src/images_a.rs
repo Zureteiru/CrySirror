@@ -15,6 +15,7 @@ mod pdt;
 mod spb;
 mod tlg;
 use anyhow::Result;
+pub use tlg::decode_sheet as tlg_sheet;
 use crysirror_image::{ImageDecodeContext, ImageSurface};
 pub(crate) use alice::{ajp_encoding_info, qnt_encoding_info};
 pub const FORMATS: &[&str] = &[

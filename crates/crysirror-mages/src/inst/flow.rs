@@ -23,10 +23,26 @@ impl Engine {
             }
             // CreateThread
             0x01 => {
+                let kind = if self.vm.sousou { self.byte()? } else { 0 };
                 let [group, buffer] = self.args()?;
                 let address = self.far_label(buffer)?;
+                let name = if kind & 0x80 != 0 {
+                    let mut bytes = vec![];
+                    loop {
+                        let byte = self.byte()?;
+                        if byte == 0 {
+                            break;
+                        }
+                        ensure!(bytes.len() < 1024, "SC3 thread name length");
+                        bytes.push(byte);
+                    }
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                } else {
+                    None
+                };
                 let parent = self.vm.current;
                 let child = self.vm.create(group, buffer, address)?;
+                self.vm.thread_names[child] = name;
                 self.vm.thread()[field::PARAMETER] = child as i32;
                 if let Some(thread) = &mut self.vm.threads[child] {
                     thread[field::PARAMETER] = parent as i32;
@@ -71,6 +87,51 @@ impl Engine {
             }
             // GetLabelAdr: not known to take operands.
             0x09 => return self.unknown(0, code),
+            // Sousou: single-frame polling loops use (0,1), timed scene
+            // pauses use (1,milliseconds), including 533 and 1066 ms.
+            0x50 if self.vm.external_wave => {
+                if matches!(self.byte()?, 0 | 3) {
+                    let pc = self.label()?;
+                    self.go(pc);
+                }
+            }
+            0x50 if self.vm.sousou => {
+                let mode = self.byte()?;
+                let value = self.arg()?.max(0);
+                let frames = match mode {
+                    0 => value,
+                    1 => (value as u64 * 60).div_ceil(1000) as i32,
+                    _ => anyhow::bail!("unsupported Sousou delay {mode}"),
+                };
+                return Ok(self.wait(frames));
+            }
+            // ControlOnJump uses action IDs, not the original T-Wave pad assignments.
+            0x53 if self.vm.external_text() => {
+                use crate::input::{Control, pad};
+                let expected = self.byte()? != 0;
+                let pressed = match self.arg()? {
+                    0 => self.input.any(pad::A),
+                    2 => self.input.any(pad::B),
+                    8 => self.input.control(Control::Hide),
+                    21 => self.input.control(Control::Next),
+                    22 => self.input.control(Control::ForceSkip),
+                    23 => self.input.control(Control::SkipMode),
+                    24 => self.input.control(Control::AutoMode),
+                    26 => self.input.any(pad::Y),
+                    28 => self.input.any(pad::X),
+                    // Direct menu shortcuts use the remaining pad buttons.
+                    action @ 31..=36 => self.input.any(
+                        [pad::L1, pad::R2, pad::L3, pad::R3, pad::B, pad::SELECT]
+                            [(action - 31) as usize],
+                    ),
+                    30 if self.vm.external_wave => self.input.any(pad::R1),
+                    29 => self.input.test(2, 12, 1),
+                    38 | 39 | 64 => self.input.control(Control::CancelMovie),
+                    id => anyhow::bail!("unknown SC3 control {id}"),
+                };
+                let address = self.label()?;
+                self.go_if(expected == pressed, address);
+            }
             // If
             0x0A => {
                 let wanted = self.byte()? != 0;
@@ -82,7 +143,7 @@ impl Engine {
             0x0B => {
                 let address = self.label()?;
                 let buffer = self.vm.thread()[field::BUFFER];
-                self.vm.call(buffer, address)?;
+                self.script_call(buffer, address)?;
             }
             // JumpFar, CallFar
             0x0C | 0x0D => {
@@ -91,7 +152,7 @@ impl Engine {
                 if code == 0x0C {
                     self.vm.jump(buffer, address);
                 } else {
-                    self.vm.call(buffer, address)?;
+                    self.script_call(buffer, address)?;
                 }
             }
             // Return
@@ -130,8 +191,20 @@ impl Engine {
             }
             // SetFlag, ResetFlag
             0x12 | 0x13 => {
+                let mode = if self.vm.sousou { self.byte()? } else { 0 };
                 let flag = self.arg()?;
-                self.vars.set_script_flag(flag, code == 0x12);
+                if flag < 0 {
+                    return Ok(Flow::Next);
+                }
+                let end = match mode {
+                    0 => flag.saturating_add(1),
+                    1 => flag.saturating_add(self.arg()?),
+                    2 => self.arg()?,
+                    _ => anyhow::bail!("unsupported flag range {mode}"),
+                };
+                for n in flag..end.min((self.vars.flags.len() * 8) as i32) {
+                    self.vars.set_script_flag(n, code == 0x12)
+                }
             }
             // CopyFlag
             0x14 => {

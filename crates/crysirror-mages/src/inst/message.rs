@@ -46,6 +46,56 @@ impl Engine {
 
     pub(super) fn message_instruction(&mut self, code: u8) -> Result<Flow> {
         match code {
+            9 if self.vm.external_text() => {
+                let kind = self.byte()? & 0x7f;
+                if kind < 2 {
+                    self.set_checkpoint()?;
+                }
+                match kind {
+                    0 => self.vm.thread().page = 0,
+                    1 | 2 => {
+                        self.set_page()?;
+                    }
+                    _ => anyhow::bail!("message page type {kind}"),
+                }
+            }
+            10 if self.vm.external_text() => {
+                let kind = self.byte()?;
+                match kind {
+                    0 | 2 | 6 | 8 => {
+                        let page = usize::try_from(self.arg()?)?;
+                        ensure!(page < PAGES, "message page {page}");
+                        if kind == 8 && self.pages[page].source.is_some() {
+                            self.mark_read(page);
+                            self.log_page(page);
+                        }
+                        if kind == 2 {
+                            self.vm.thread().page = page;
+                            self.vars.set_flag(SF_MESWINDOW0OPENFL + page, false);
+                        }
+                        self.pages[page].clear();
+                        self.vars.set_flag(SF_SHOWWAITICON + page, false);
+                        self.vars.set_flag(SF_MESCLEAR0 + page, true);
+                    }
+                    1 | 3 | 7 => {
+                        for page in 0..PAGES {
+                            self.pages[page].clear();
+                            self.vars.set_flag(SF_SHOWWAITICON + page, false);
+                            if kind == 3 {
+                                self.vars.set_flag(SF_MESWINDOW0OPENFL + page, false);
+                            }
+                        }
+                    }
+                    _ => anyhow::bail!("unsupported message clear {kind}"),
+                }
+            }
+            11 if self.vm.external_text() => {
+                return Ok(Flow::retry_if(
+                    self.sounds.playing[channel::VOICE]
+                        .as_ref()
+                        .is_some_and(|v| v.pending),
+                ));
+            }
             // The pinned reference has no wait condition for MesVoiceWait.
             0x0B => return self.left_out("MesVoiceWait (01 0B)"),
             // Mes
@@ -89,6 +139,9 @@ impl Engine {
             // Sel
             0x12 => match self.byte()? {
                 0 => {
+                    if self.vm.external_text() {
+                        self.set_checkpoint()?;
+                    }
                     let plain = self.arg()? != 0;
                     self.ui.choice.start(plain);
                 }
@@ -160,6 +213,14 @@ impl Engine {
 
     /// The number of a line and where it is.
     pub(super) fn line(&mut self, by_expression: bool) -> Result<(i32, Location)> {
+        if self.vm.external_text() {
+            let line = if by_expression {
+                self.arg()?
+            } else {
+                self.long()?
+            };
+            return Ok((line, self.message_at(line as u32)?));
+        }
         let line = if by_expression {
             self.arg()?
         } else {
@@ -235,7 +296,11 @@ impl Engine {
         }
         let mut text: Text = std::mem::take(&mut self.pages[id].text);
         let first = text.glyphs.len();
-        let setting = self.setting(Kind::Dialogue, self.page_mode(id));
+        let mut setting = self.setting(Kind::Dialogue, self.page_mode(id));
+        if self.vm.sousou && words.contains(&Token::Center) {
+            setting.mode.window = crate::geometry::vec2(0., 0.);
+            setting.mode.line_width = 1920.;
+        }
         let notes = setting.set(&words, &mut text)?;
         let named = !text.name.is_empty();
         let page = &mut self.pages[id];
@@ -381,7 +446,7 @@ impl Engine {
                 self.ui.choice.show();
                 let id = self.page();
                 self.vars.set_flag(SF_CHAANIME + id, false);
-                if self.vars[SW_AUTOSAVERESTART] == 2 {
+                if !self.vm.sousou && self.vars[SW_AUTOSAVERESTART] == 2 {
                     self.vm.thread()[field::ADDRESS] += CHOICE_SAVE;
                     return Ok(Flow::Next);
                 }
@@ -450,8 +515,13 @@ impl Engine {
                 0 => {
                     let label = self.short()?;
                     let buffer = self.vm.thread()[field::BUFFER] as usize;
-                    let script: &Script = self.here()?;
-                    self.tips = tips::read(script, buffer, label.into())?;
+                    self.tips = if self.vm.external_wave {
+                        let order = self.label()?;
+                        tips::external(&self.vm, buffer, label.into(), order)?
+                    } else {
+                        let script: &Script = self.here()?;
+                        tips::read(script, buffer, label.into())?
+                    };
                     ensure!(!self.tips.is_empty(), "no tips");
                 }
                 1 | 4 | 5 => self.ui.tips.stale = true,

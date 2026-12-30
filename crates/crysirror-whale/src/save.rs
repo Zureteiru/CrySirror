@@ -1,381 +1,400 @@
 // SPDX-License-Identifier: MPL-2.0
-//! CrySirror checkpoints. No Windows slot is opened or overwritten.
-use super::*;
-use crysirror_resource::io::read_all_checked;
-const MAX: u64 = 16 << 20;
-const HEADER: &[u8] = b"CRY-WHALE\x01";
+//! States of the story. One is a text of lines; a save has the states of the
+//! choices before it, then its own. Files begin with the size of that text.
+use crate::{
+    files::Answer,
+    sound::Tune,
+    stage::{
+        Kept, Stage,
+        state::{Fields, bare, hide},
+    },
+    value::{Place, decode},
+    world::World,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+};
 
-#[derive(Default)]
-struct SlotInfo {
-    protected: bool,
-    caption: String,
-    data: Vec<u8>,
+const BETWEEN: &[u8] = b"`\n";
+const SETTING: &str = "save/setting.dat";
+const ALREADY: &str = "save/already.dat";
+const LIMIT: u64 = 16 << 20;
+
+pub(crate) struct Saves {
+    /// The state a save would have, once it was made.
+    pub current: Option<Vec<u8>>,
+    /// States of the choices so far.
+    stack: Vec<Vec<u8>>,
+    pub comment: Vec<u8>,
+    pub locked: [bool; 100],
 }
-impl SlotInfo {
-    fn pack(&self) -> Result<Vec<u8>> {
-        ensure!(self.caption.len() <= 4096, "slot caption too long");
-        let mut head = b"CRY-SLOT\x01".to_vec();
-        head.push(u8::from(self.protected));
-        head.extend_from_slice(&(self.caption.len() as u16).to_le_bytes());
-        head.extend_from_slice(self.caption.as_bytes());
-        head.extend_from_slice(&self.data);
-        Ok(head)
+impl Default for Saves {
+    fn default() -> Self {
+        Self { current: None, stack: vec![], comment: vec![], locked: [false; 100] }
     }
-    fn unpack(bytes: &[u8]) -> Result<Self> {
-        if bytes.starts_with(HEADER) {
-            return Ok(Self {
-                data: bytes.into(),
-                ..Default::default()
-            });
-        }
-        let rest = bytes
-            .strip_prefix(b"CRY-SLOT\x01")
-            .context("invalid Whale slot header")?;
-        ensure!(rest.len() >= 3 && rest[0] <= 1, "invalid slot flags");
-        let n = u16::from_le_bytes([rest[1], rest[2]]) as usize;
-        ensure!(
-            n <= 4096 && rest.len() >= 3 + n,
-            "invalid slot caption length"
-        );
-        let caption = std::str::from_utf8(&rest[3..3 + n])?.into();
-        let data = rest[3 + n..].to_vec();
-        ensure!(data.starts_with(HEADER), "invalid slot payload");
-        Ok(Self {
-            protected: rest[0] != 0,
-            caption,
-            data,
-        })
+}
+impl Saves {
+    pub fn count(&self) -> i32 {
+        self.stack.len().saturating_sub(1) as i32
     }
 }
 
-impl State {
-    fn decode(bytes: &[u8], canvas: [u32; 2]) -> Result<Self> {
-        ensure!(bytes.len() as u64 <= MAX, "Whale save size");
-        let payload = bytes
-            .strip_prefix(HEADER)
-            .context("unknown Whale save format")?;
-        ensure!(
-            payload.len() >= 4
-                && crc32fast::hash(&payload[4..]) == u32::from_le_bytes(payload[..4].try_into()?),
-            "damaged Whale checkpoint"
-        );
-        let state: Self = serde_json::from_slice(&payload[4..])?;
-        VfsPath::new(Mount::Asset, &state.entry)?;
-        ensure!(
-            [state.layout.width, state.layout.height] == canvas.map(|v| v as i32)
-                && state.layout.visible <= 20,
-            "invalid saved layout"
-        );
-        for n in state.layout.origin.into_iter().flatten() {
-            ensure!((-32768..=32767).contains(&n), "invalid origin")
-        }
-        for n in state.layout.window.into_iter().flatten() {
-            ensure!((1..=32767).contains(&n), "invalid window")
-        }
-        ensure!(
-            !matches!(state.wait, Wait::Boot | Wait::Movie(_))
-                && state.sprites.len() <= 8192
-                && state.steps < u64::MAX / 2
-                && state.messages <= state.steps
-                && state.choices <= state.steps,
-            "invalid saved state"
-        );
-        state.layout.validate()?;
-        ensure!(
-            state.log.len() <= 256
-                && state.text.len() <= 128
-                && state.files.len() <= 65536
-                && state.playing.len() <= 128
-                && state.gains.iter().all(|(&c, &g)| c < 128 && g <= 100),
-            "Whale saved collection limit"
-        );
-        for (&id, s) in &state.sprites {
-            ensure!(id < 8192, "saved sprite id");
-            s.validate()?
-        }
-        for (&id, path) in &state.sounds {
-            ensure!(id < 128, "saved channel");
-            VfsPath::new(Mount::Asset, path)?;
-        }
-        Ok(state)
-    }
-    pub fn validate(&mut self, s: &Script, config: &Config) -> Result<()> {
-        ensure!(
-            self.checksum == s.checksum && self.layout.width == config.canvas[0] as i32,
-            "Whale scenario changed"
-        );
-        self.flow.validate(s)?;
-        if let Wait::Select(pc, focus) = self.wait {
-            ensure!(
-                matches!(s.lines.get(pc).map(|l|&l.op),Some(Op::Select(v)) if focus<v.len())
-                    && self.flow.pc == pc + 1,
-                "invalid saved choice"
-            );
-        }
-        Ok(())
-    }
+fn pack(text: &[u8]) -> Result<Vec<u8>> {
+    let mut out = (text.len() as u32).to_le_bytes().to_vec();
+    let mut packer = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::best());
+    packer.write_all(text)?;
+    packer.finish()?;
+    Ok(out)
 }
-impl Player {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        ensure!(
-            self.job.is_none()
-                && self.script.is_some()
-                && !matches!(self.state.wait, Wait::Movie(_) | Wait::Boot)
-                && !self.guest.active()
-                && !(0..128).any(|i| self.audio.is_pending(i))
-                && self.seek.is_none()
-                && self.replacement.is_none(),
-            "Whale checkpoint unavailable during preparation, video or guest session"
-        );
-        let mut out = Vec::from(HEADER);
-        out.extend_from_slice(&[0; 4]);
-        serde_json::to_writer(&mut out, &self.state)?;
-        ensure!(out.len() as u64 <= MAX, "Whale save size");
-        let hash = crc32fast::hash(&out[HEADER.len() + 4..]);
-        out[HEADER.len()..HEADER.len() + 4].copy_from_slice(&hash.to_le_bytes());
-        Ok(out)
+fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
+    let (size, packed) = bytes.split_first_chunk::<4>().context("a save without a size")?;
+    let size = u32::from_le_bytes(*size);
+    let mut out = vec![];
+    flate2::read::ZlibDecoder::new(packed).take(LIMIT).read_to_end(&mut out)?;
+    ensure!(out.len() == size as usize, "a save has {} bytes instead of {size}", out.len());
+    Ok(out)
+}
+fn lines(text: &[u8]) -> impl Iterator<Item = (String, &[u8])> {
+    text.split(|b| *b == b'\n').filter_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let at = line.iter().position(|b| *b == b'=')?;
+        Some((decode(&line[..at]), &line[at + 1..]))
+    })
+}
+fn states(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(at) = rest.windows(2).position(|two| two == BETWEEN) {
+        out.push(rest[..at].to_vec());
+        rest = &rest[at + 2..];
     }
-    pub fn restore_state(&mut self, bytes: &[u8]) -> Result<()> {
-        let mut saved = State::decode(bytes, self.config.canvas)?;
-        if let Some(s) = &self.script
-            && self.state.entry == saved.entry
-        {
-            saved.validate(s, &self.config)?;
-        } else {
-            // The framework creates a fresh VM without a storage capability.
-            // Rebind to the installed script on its first preparation tick.
-            self.script = None;
+    out.push(rest.to_vec());
+    out
+}
+
+impl World {
+    /// Variables whose names begin in a certain way, for a file.
+    fn write_variables(&self, sign: &[u8], out: &mut Vec<u8>, end: &[u8]) {
+        out.extend(b"Integer=");
+        for (name, value) in self.variables.numbers.iter().filter(|(name, _)| name.starts_with(sign)) {
+            out.extend([name, &b"="[..], value.to_string().as_bytes(), b","].concat());
         }
-        self.audio =
-            PreparedAudioChannels::from_replacement(self.id, saved.playing.keys().copied());
-        self.last_host_tick = None;
-        self.state = saved;
-        self.job = None;
-        self.replacement = None;
-        self.seek = None;
-        self.guest = Default::default();
-        self.checkpoint = None;
-        self.ops.clear();
-        Ok(())
+        out.extend(end);
+        out.extend(b"String=");
+        for (name, value) in self.variables.texts.iter().filter(|(name, _)| name.starts_with(sign)) {
+            out.extend([name, &b"='"[..], &hide(value), b"',"].concat());
+        }
+        out.extend(end);
     }
-    pub fn load_script(
-        &mut self,
-        h: &mut dyn HostServices,
-        entry: String,
-        line: usize,
-    ) -> Result<()> {
-        let path = VfsPath::new(Mount::Asset, &entry)?;
-        let store = h.storage(self.id)?;
-        self.job = Some(self.pool.spawn(move |cancel| {
-            let data =
-                read_all_checked(store.open_asset(&path)?.as_ref(), MAX, &|| cancel.check())?;
-            let script = Script::parse(&data).with_context(|| entry.clone())?;
-            cancel.check()?;
-            Ok(Loaded::Script(entry, script, line))
-        })?);
-        Ok(())
-    }
-    pub fn save_command(
-        &mut self,
-        h: &mut dyn HostServices,
-        cmd: &str,
-        args: &[String],
-    ) -> Result<()> {
-        let store = h.storage(self.id)?;
-        if matches!(
-            cmd,
-            "pushsave" | "makesave" | "savesave" | "loadsave" | "popsave"
-        ) && (0..128).any(|ch| self.audio.is_pending(ch))
-        {
-            self.state.flow.pc -= 1;
-            self.state.wait = Wait::Sleep(h.now_ms());
-            return Ok(());
-        }
-        if matches!(cmd, "pushsave" | "makesave" | "savesave") {
-            self.sample_audio(h)?
-        }
-        if cmd == "pushsave" || cmd == "makesave" {
-            self.checkpoint = Some(self.encode()?);
-            return Ok(());
-        }
-        if cmd == "clearsave" {
-            self.checkpoint = None;
-            return Ok(());
-        }
-        let slot = if cmd == "popsave" {
-            0
-        } else {
-            self.state.flow.eval(args.first().context("save slot")?)?
-        };
-        ensure!((0..=9999).contains(&slot), "Whale save slot out of bounds");
-        let path = VfsPath::new(Mount::Save, &format!("whale/slot-{slot}.cry"))?;
-        match cmd {
-            "existsave" => {
-                return self.state.flow.assign(
-                    args.get(1).context("existSave output")?,
-                    u8::from(store.exists(&path)).to_string(),
-                );
+    fn read_variables(&mut self, key: &str, line: &[u8]) {
+        for one in line.split(|b| *b == b',') {
+            let Some(at) = one.iter().position(|b| *b == b'=') else { continue };
+            let (name, value) = (one[..at].to_vec(), &one[at + 1..]);
+            if key == "Integer" {
+                self.variables.numbers.insert(name, crate::value::number(value) as i32);
+            } else {
+                let value = value.strip_prefix(b"'").unwrap_or(value);
+                self.variables.texts.insert(name, bare(value.strip_suffix(b"'").unwrap_or(value)));
             }
-            "deletesave" | "savesave" | "setsavetext" | "getsavetext" | "loadsavetext"
-            | "setsaveprotect" | "getsaveprotect" => {
-                let data = if cmd == "savesave" {
-                    Some(match &self.checkpoint {
-                        Some(s) => s.clone(),
-                        None => self.encode()?,
-                    })
-                } else {
-                    None
-                };
-                let caption = if cmd == "setsavetext" || cmd == "savesave" && args.len() > 1 {
-                    Some(
-                        self.state
-                            .flow
-                            .value(args.get(1).context("save caption")?)?
-                            .to_owned(),
-                    )
-                } else {
-                    None
-                };
-                let protect = if cmd == "setsaveprotect" {
-                    Some(
-                        self.state
-                            .flow
-                            .eval(args.get(1).context("save protect flag")?)?
-                            != 0,
-                    )
-                } else {
-                    None
-                };
-                let output = if matches!(cmd, "getsavetext" | "loadsavetext" | "getsaveprotect") {
-                    Some((
-                        args.get(1).context("slot metadata destination")?.clone(),
-                        cmd == "getsaveprotect",
-                    ))
-                } else {
-                    None
-                };
-                let delete = cmd == "deletesave";
-                self.job = Some(self.pool.spawn(move |cancel| {
-                    cancel.check()?;
-                    let mut slot = if store.exists(&path) {
-                        let bytes = read_all_checked(
-                            store.open_read(&path)?.as_ref(),
-                            MAX + 4112,
-                            &|| cancel.check(),
-                        )?;
-                        SlotInfo::unpack(&bytes)?
-                    } else if delete {
-                        return Ok(Loaded::Written);
-                    } else {
-                        ensure!(data.is_some(), "missing save slot");
-                        SlotInfo::default()
-                    };
-                    if let Some((key, flag)) = output {
-                        let result = if flag {
-                            u8::from(slot.protected).to_string()
-                        } else {
-                            slot.caption
-                        };
-                        return Ok(Loaded::Variable(key, result));
+        }
+    }
+
+    // Settings, and what was read.
+
+    fn packed(&self, name: &str) -> Option<Vec<u8>> {
+        let bytes = self.store.get(name)?;
+        unpack(&bytes).inspect_err(|error| log::warn!("Whale: {name}: {error:#}")).ok()
+    }
+    pub fn load_settings(&mut self) -> Result<()> {
+        if let Some(text) = self.packed(SETTING) {
+            self.settings.read(&text);
+            for (key, line) in lines(&text) {
+                match key.as_str() {
+                    "saveProtect" => {
+                        let mut own = Fields::new(line);
+                        self.saves.locked.iter_mut().for_each(|locked| *locked = own.int() != 0);
                     }
-                    ensure!(!slot.protected || protect.is_some(), "protected Whale slot");
-                    if let Some(v) = protect {
-                        slot.protected = v
-                    }
-                    if let Some(v) = caption {
-                        slot.caption = v
-                    }
-                    if let Some(v) = data {
-                        slot.data = v
-                    }
-                    cancel.check()?;
-                    if delete {
-                        store.remove(&path)?
-                    } else {
-                        store.write_atomic(&path, &slot.pack()?)?
-                    }
-                    Ok(Loaded::Written)
-                })?);
+                    "Integer" | "String" => self.read_variables(&key, line),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(text) = self.packed(ALREADY) {
+            for (key, line) in lines(&text) {
+                let Some(hash) = key.strip_prefix('S').and_then(|hash| u64::from_str_radix(hash, 16).ok()) else { continue };
+                let numbers = line.split(|b| *b == b',').filter(|own| !own.is_empty());
+                let numbers: BTreeSet<i32> = numbers.map(|own| crate::value::number(own) as i32).collect();
+                self.read.entry(hash).or_default().extend(numbers);
+            }
+        }
+        if self.old {
+            // This build tells the time in a variable instead.
+            let place = Place { text: false, name: b"s_TotalTime".to_vec() };
+            self.variables.set(&place, ((self.settings.played * 1000) as i32).into());
+        }
+        self.sounds.settle(&self.settings);
+        if self.settings.on("FullScreen") {
+            self.out.ui.push(serde_json::json!({"op": "set_fullscreen", "enabled": true}));
+        }
+        Ok(())
+    }
+    fn write_packed(&mut self, name: &str, text: &[u8]) {
+        match pack(text) {
+            Ok(bytes) => {
+                let time = self.unix_ms();
+                self.store.put(name, bytes, time);
+            }
+            Err(error) => log::error!("Whale: {name}: {error:#}"),
+        }
+    }
+    pub fn save_settings(&mut self) {
+        let mut out = self.settings.write(self.played());
+        out.extend(b"saveProtect=");
+        out.extend(self.saves.locked.iter().flat_map(|own| [b'0' + u8::from(*own), b',']));
+        out.extend(b"\r\n");
+        self.write_variables(b"s_", &mut out, b"\r\n");
+        self.write_packed(SETTING, &out);
+    }
+    pub fn save_already(&mut self) {
+        let mut out = String::new();
+        for (hash, own) in &self.read {
+            out += &format!("S{hash:016x}=");
+            own.iter().for_each(|line| out += &format!("{line},"));
+            out += "\r\n";
+        }
+        self.write_packed(ALREADY, out.as_bytes());
+    }
+
+    // The state.
+
+    pub fn make_save(&mut self) {
+        if self.saves.current.is_some() {
+            return;
+        }
+        self.commit();
+        let mut out = vec![];
+        self.stage.write_state(&mut out);
+        for n in 1..10 {
+            let own = &self.sounds.list[n];
+            if own.count == 0 && self.sounds.busy(n as i32) {
+                let tail = format!(",{},{},{},{}\n", own.count, own.volume, self.sounds.panned(n), self.sounds.position(n));
+                out.extend([format!("Sound{n}=").as_bytes(), &hide(&own.name), tail.as_bytes()].concat());
+            }
+        }
+        let mut put = |text: String| out.extend(text.bytes());
+        let shape = &self.message.shape;
+        put(format!("Massage={},{},{},{},{},{},{}\n", shape.ends[0], shape.ends[1], shape.indents[0], shape.indents[1],
+            self.message.count, self.message.flag, self.saves.count()));
+        let numbers = [
+            shape.at[0], shape.at[1], shape.shift, shape.grid.size[0], shape.grid.size[1], shape.grid.gap[0],
+            shape.grid.gap[1], shape.columns, shape.rows, shape.log.size[0], shape.log.size[1], shape.log.gap[0],
+            shape.log.gap[1], shape.log_columns, shape.log_rows, self.stage.visible,
+        ];
+        put(format!("Window={}\n", numbers.map(|n| n.to_string()).join(",")));
+        let (size, style) = self.label;
+        let [a, b, c] = style.colors;
+        put(format!("Font={size},{},{a:X},{b:X},{c:X}\n", style.bits));
+        for (n, page) in self.message.pages.iter().enumerate() {
+            let head = format!("Page{n}={},{},{:016x},{},{},", page.lines, page.at.1, page.at.0, page.pushed, page.flag);
+            out.extend([head.as_bytes(), &hide(&page.tag), b",", &hide(&page.text), b"\n"].concat());
+            for own in &page.sprites {
+                out.extend(b"PageImage=");
+                own.write(&mut out);
+                out.push(b'\n');
+            }
+        }
+        self.write_variables(b"g_", &mut out, b"\n");
+        let page = self.message.pages.back().filter(|page| self.talking.is_some() && !page.text.is_empty());
+        let (hash, line) = page.map_or_else(|| self.position(), |page| page.at);
+        out.extend(format!("File={hash:016x},{line}\n").bytes());
+        self.saves.current = Some(out);
+    }
+    fn commented(&self, mut state: Vec<u8>) -> Vec<u8> {
+        state.extend([b"Comment=", &hide(&self.saves.comment)[..], b"\n"].concat());
+        state
+    }
+    /// Keeps the state of a choice. `label` is where the story goes on behind
+    /// it.
+    pub fn push_save(&mut self, more: i32, label: &[u8]) -> Result<()> {
+        self.make_save();
+        let mut state = self.saves.current.take().unwrap_or_default();
+        if !label.is_empty() {
+            let (script, line) = self.flow.book.label(label).with_context(|| format!("no label {}", decode(label)))?;
+            state.extend(format!("File2={:016x},{line}\n", self.library.hashes[script]).bytes());
+        }
+        let state = self.commented(state);
+        if more == 0 {
+            self.saves.stack.clear();
+        }
+        self.saves.stack.push(state);
+        Ok(())
+    }
+    pub fn save_name(&self, n: i32, kind: i32) -> String {
+        format!("save/save{n:03}.{}", if kind == 0 { "txt" } else { "dat" })
+    }
+    pub fn save_save(&mut self, n: i32, kind: i32) -> Result<()> {
+        self.make_save();
+        let state = self.commented(self.saves.current.clone().unwrap_or_default());
+        let mut all = self.saves.stack.clone();
+        all.push(state);
+        let text = all.join(BETWEEN);
+        let bytes = if kind == 0 { text } else { pack(&text)? };
+        let time = self.unix_ms();
+        self.store.put(&self.save_name(n, kind), bytes, time);
+        Ok(())
+    }
+    fn saved_state(&self, n: i32, kind: i32) -> Option<Vec<u8>> {
+        let name = self.save_name(n, kind);
+        if kind == 0 { self.store.get(&name).map(|bytes| bytes.to_vec()) } else { self.packed(&name) }
+    }
+    pub fn save_text(&self, n: i32, kind: i32) -> Vec<u8> {
+        let Some(text) = self.saved_state(n, kind) else { return vec![] };
+        lines(&text).filter(|(key, _)| key == "Comment").last().map_or_else(Vec::new, |(_, own)| bare(own))
+    }
+    pub fn load_save(&mut self, n: i32, kind: i32) -> Answer {
+        let Some(text) = self.saved_state(n, kind) else {
+            log::warn!("Whale: there is no save {n}");
+            return Ok(());
+        };
+        let mut all = states(&text);
+        let own = all.pop().unwrap_or_default();
+        self.restore(&own, false)?;
+        self.saves.stack = all;
+        Ok(())
+    }
+    /// Back to the choice before, or to a page of the log.
+    pub fn pop_save(&mut self, n: i32) -> Answer {
+        if n < 0 {
+            let Some(own) = self.saves.stack.pop() else {
+                log::warn!("Whale: there was no choice to go back to");
+                return Ok(());
+            };
+            let stack = std::mem::take(&mut self.saves.stack);
+            self.restore(&own, false)?;
+            self.saves.stack = stack;
+            return Ok(());
+        }
+        let Some((target, pushed)) = self.message.past(n).map(|page| (page.at, page.pushed)) else { return Ok(()) };
+        let mut stack = std::mem::take(&mut self.saves.stack);
+        stack.truncate(pushed.max(0) as usize + 1);
+        let own = stack.last().context("there is no state to go back to")?.clone();
+        self.restore(&own, true)?;
+        self.saves.stack = stack;
+        self.target = Some(target);
+        self.modes.jump = 2;
+        (self.stage.jump, self.waking, self.sounds.quiet) = (true, false, true);
+        Ok(())
+    }
+
+    /// Puts everything as a state has it. `behind` goes on after the choice.
+    fn restore(&mut self, state: &[u8], behind: bool) -> Result<()> {
+        // Nothing is touched before the place is known.
+        let place = |wanted: &str| {
+            let (_, line) = lines(state).find(|(key, _)| key == wanted)?;
+            let (hash, line) = decode(line).split_once(',').map(|(a, b)| (a.to_owned(), b.to_owned()))?;
+            Some((u64::from_str_radix(&hash, 16).ok()?, line.parse::<usize>().ok()?))
+        };
+        let own = if behind { place("File2").or_else(|| place("File")) } else { place("File").or_else(|| place("File2")) };
+        let (hash, line) = own.context("a state without a place")?;
+        let script = self.script_of(hash)?;
+        self.films.close_all();
+        // Sprites and sounds of the system are in no state, and stay.
+        self.sounds.stop_story();
+        self.sounds.quiet = true;
+        self.commit();
+        let mut stage = Stage::new(self.stage.size, self.stage.scale);
+        stage.sprites = std::mem::take(&mut self.stage.sprites);
+        stage.sprites.retain(|_, own| own.seen().is_some_and(|props| props.layer & 8 != 0));
+        (stage.now, stage.calm) = (self.now, self.stage.calm);
+        self.stage = stage;
+        self.input.buttons.clear();
+        self.input.now = -1;
+        self.modes = Default::default();
+        self.message.format();
+        self.message.pages.clear();
+        self.variables.numbers.retain(|name, _| !name.starts_with(b"g_"));
+        self.variables.texts.retain(|name, _| !name.starts_with(b"g_"));
+        self.saves = Saves { locked: self.saves.locked, ..Saves::default() };
+        (self.target, self.talking, self.turn, self.until) = (None, None, None, None);
+        for (key, line) in lines(state) {
+            if self.stage.read_state(&key, line) {
+                continue;
+            }
+            self.read_line(&key, line)?;
+        }
+        if self.message.pages.is_empty() {
+            self.message.pages.push_back(Default::default());
+        }
+        // The text at the place is told anew.
+        self.message.page().text.clear();
+        self.forget_said();
+        self.flow.restart((script, line));
+        self.screens.leave();
+        (self.moved, self.waking) = (true, true);
+        Ok(())
+    }
+    fn read_line(&mut self, key: &str, line: &[u8]) -> Result<()> {
+        let mut own = Fields::new(line);
+        match key {
+            "Integer" | "String" => self.read_variables(key, line),
+            "Comment" => self.saves.comment = bare(line),
+            "Massage" => {
+                let shape = &mut self.message.shape;
+                (shape.ends, shape.indents) = (own.ints(), own.ints());
+                (self.message.count, self.message.flag) = (own.int().max(1), own.int());
+            }
+            "Window" => {
+                let shape = &mut self.message.shape;
+                (shape.at, shape.shift) = (own.ints(), own.int());
+                (shape.grid.size, shape.grid.gap) = (own.ints(), own.ints());
+                [shape.columns, shape.rows] = own.ints();
+                (shape.log.size, shape.log.gap) = (own.ints(), own.ints());
+                [shape.log_columns, shape.log_rows] = own.ints();
+                self.stage.visible = own.int();
+            }
+            "Font" => {
+                self.label.0 = own.int();
+                self.label.1.bits = own.int();
+                self.label.1.colors = std::array::from_fn(|_| own.hex());
+            }
+            "PageImage" => {
+                if let Some(kept) = Kept::read(&mut own, &self.stage) {
+                    self.message.page().sprites.push(kept);
+                }
             }
             _ => {
-                let memory = if cmd == "popsave" {
-                    Some(self.checkpoint.clone().context("no pushed save")?)
-                } else {
-                    None
-                };
-                let config = self.config.clone();
-                self.job = Some(self.pool.spawn(move |cancel| {
-                    let bytes = match memory {
-                        Some(s) => s,
-                        None => {
-                            read_all_checked(store.open_read(&path)?.as_ref(), MAX + 4112, &|| {
-                                cancel.check()
-                            })?
-                        }
-                    };
-                    let slot = SlotInfo::unpack(&bytes)?;
-                    let mut state = State::decode(&slot.data, config.canvas)?;
-                    let entry = VfsPath::new(Mount::Asset, &state.entry)?;
-                    let bytes = read_all_checked(store.open_asset(&entry)?.as_ref(), MAX, &|| {
-                        cancel.check()
-                    })?;
-                    let script = Script::parse(&bytes)?;
-                    state.validate(&script, &config)?;
-                    cancel.check()?;
-                    Ok(Loaded::Saved(Box::new(state), script))
-                })?);
+                if key.strip_prefix("Page").is_some_and(|n| n.parse::<usize>().is_ok()) {
+                    let [lines, at] = own.ints();
+                    let hash = u64::from_str_radix(&decode(&own.text()), 16).unwrap_or(0);
+                    let [pushed, flag] = own.ints();
+                    let (tag, text) = (own.text(), own.text());
+                    let page = crate::message::Page { text, tag, lines, at: (hash, at), pushed, flag, sprites: vec![] };
+                    self.message.pages.push_back(page);
+                } else if let Some(n) = key.strip_prefix("Sound").and_then(|n| n.parse().ok()) {
+                    let name = own.text();
+                    let [count, volume, pan, start] = own.ints();
+                    self.sounds.load(n, name)?;
+                    self.sounds.play(n, Tune { fade: 1000, delay: 0, volume, pan, count, start })?;
+                }
             }
         }
         Ok(())
     }
-    pub fn publish(
-        &mut self,
-        h: &mut dyn HostServices,
-        mut state: State,
-        script: Script,
-        audio: Option<&Arc<dyn crysirror_core::service::AudioReplacementResource>>,
-    ) -> Result<()> {
-        let mut ops = Vec::new();
-        for &id in self.state.sprites.keys() {
-            if !state.sprites.contains_key(&id) {
-                ops.push(json!({"op":"remove","id":id+1}))
-            }
-        }
-        for (&id, s) in &state.sprites {
-            s.probe(h, self.id)?;
-            ops.push(s.draw(id));
-        }
-        let mut old = self.state.layout.clone();
-        old.clear(&mut ops);
-        state.layout.visible = 0;
-        state.redraw_page(&mut ops);
-        if let Wait::Select(pc, i) = state.wait
-            && let Op::Select(items) = &script.lines[pc].op
-        {
-            state.layout.choices(items, i, &mut ops)
-        }
-        if !ops.is_empty() {
-            h.submit_engine(self.id, 1, &serde_json::to_vec(&json!({"layers":ops}))?)?
-        }
-        if !self.state.playing.is_empty() || audio.is_some() {
-            let channels: Vec<_> = self
-                .state
-                .playing
-                .keys()
-                .chain(state.playing.keys())
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            h.replace_audio_channels(self.id, &channels, audio)?;
-        }
-        self.audio =
-            PreparedAudioChannels::from_replacement(self.id, state.playing.keys().copied());
-        self.last_host_tick = None;
-        self.state = state;
-        self.guest = Default::default();
-        self.script = Some(Arc::new(script));
-        self.checkpoint = None;
-        Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_have_their_size_and_fall_into_states() {
+        let text = [&b"File=1,2\nComment=a\n"[..], b"File=3,4\nComment=b\n"].join(BETWEEN);
+        let bytes = pack(&text).unwrap();
+        assert_eq!(bytes[..4], (text.len() as u32).to_le_bytes());
+        assert_eq!(unpack(&bytes).unwrap(), text);
+        assert_eq!(states(&text).len(), 2);
+        assert_eq!(lines(&states(&text)[1]).last().unwrap(), ("Comment".to_owned(), &b"b"[..]));
     }
 }

@@ -55,6 +55,21 @@ fn character_slot(bits: i32) -> Result<usize> {
 impl Engine {
     pub(super) fn surface_instruction(&mut self, code: u8) -> Result<Flow> {
         match code {
+            0x1e if self.vm.sousou => return self.chat_instruction(),
+            // LoadFontMeta. Both PNG sheets precede their metrics in the system MPK.
+            0x30 if self.vm.sousou => {
+                let kind = self.byte()?;
+                let [font, archive, file] = self.args()?;
+                ensure!(
+                    kind == 0 && archive == 2 && (0..=1).contains(&font) && file == 28 + font * 2,
+                    "unsupported SC3 font metadata {kind}/{font}/{archive}/{file}"
+                );
+                let bytes = self.files.read(Mount::System, file as u32)?;
+                self.fonts[font as usize] = Some(std::sync::Arc::new(crate::text::Atlas::parse(
+                    file as u32 - 1,
+                    &bytes,
+                )?));
+            }
             // CreateSurf: all surfaces are there already.
             0x00 => {
                 self.byte()?;
@@ -62,6 +77,13 @@ impl Engine {
             }
             // ReleaseSurf
             0x01 | 0x03 => {
+                if self.vm.sousou && code == 1 {
+                    let kind = self.byte()?;
+                    ensure!(kind == 1, "unsupported SC3 release type {kind}");
+                    let id = self.arg()?;
+                    self.sousou_title.release(id);
+                    return Ok(Flow::Next);
+                }
                 let id = self.arg()?;
                 if let Some(surface) = self.surface(id) {
                     *surface = Surface::Empty;
@@ -70,6 +92,10 @@ impl Engine {
             // LoadPic: into a background, or a picture of a menu, which the menus load.
             0x02 => {
                 let [surface, archive, file] = self.args()?;
+                let file = self.vm.local_file(archive, file);
+                if archive == 2 && self.vm.sousou {
+                    self.sousou_title.load(surface, file.try_into()?);
+                }
                 if archive == 0 {
                     let slot = usize::try_from(surface)
                         .ok()
@@ -146,8 +172,9 @@ impl Engine {
     }
 
     fn swap(&mut self, words: usize, surfaces: usize, flags: usize, from: usize, to: usize) {
-        for word in 0..STRIDE {
-            let at = |slot: usize| words + STRIDE * slot + word;
+        let stride = if self.vm.external_wave { 40 } else { STRIDE };
+        for word in 0..stride {
+            let at = |slot: usize| words + stride * slot + word;
             self.vars.work.swap(at(from), at(to));
         }
         self.vars.work.swap(surfaces + from, surfaces + to);
@@ -158,24 +185,58 @@ impl Engine {
 
     pub(super) fn scene_instruction(&mut self, code: u8) -> Result<Flow> {
         match code {
+            0x10 if self.vm.external_wave => {
+                let slot = background_slot(self.arg()?)?;
+                self.vars[4507 + slot * 40] = NONE;
+                let surface = self.picture_slot(3400, slot, BACKGROUNDS)?;
+                self.scene.backgrounds[surface] = Surface::Empty;
+            }
             // BGload
             0x01 => {
+                let kind = if self.vm.sousou { self.byte()? } else { 0 };
                 let [bits, file] = self.args()?;
-                return self.show_background(background_slot(bits)?, file);
+                if kind & 0x7f == 0x10 {
+                    self.arg()?;
+                    self.note("BGload extra parameter");
+                }
+                if kind & 0x80 != 0 {
+                    let mut n = 0;
+                    while self.byte()? != 0 {
+                        n += 1;
+                        ensure!(n <= 1024, "SC3 background name length");
+                    }
+                }
+                return self.show_background(background_slot(bits)?, self.vm.local_file(0, file));
             }
             // BGswap
             0x02 => {
                 let [from, to] = self.args()?;
                 let [from, to] = [background_slot(from)?, background_slot(to)?];
-                self.swap(SW_BG1POSX, SW_BG1SURF, SF_BG1DISP, from, to);
+                if self.vm.external_wave {
+                    self.swap(4500, 3400, SF_BG1DISP, from, to);
+                } else {
+                    self.swap(SW_BG1POSX, SW_BG1SURF, SF_BG1DISP, from, to);
+                }
             }
             // BGsetColor
             0x03 => {
                 let [bits, color] = self.args()?;
                 let slot = background_slot(bits)?;
-                let surface = self.picture_slot(SW_BG1SURF, slot, BACKGROUNDS)?;
+                let surface = self.picture_slot(
+                    if self.vm.external_wave {
+                        3400
+                    } else {
+                        SW_BG1SURF
+                    },
+                    slot,
+                    BACKGROUNDS,
+                )?;
                 self.scene.backgrounds[surface] = Surface::Color(rgb(color as u32));
-                self.vars[SW_BG1NO + STRIDE * slot] = NONE;
+                self.vars[if self.vm.external_wave {
+                    4507 + 40 * slot
+                } else {
+                    SW_BG1NO + STRIDE * slot
+                }] = NONE;
             }
             // BGsetLink
             0x04 => {
@@ -186,64 +247,122 @@ impl Engine {
                     .wrapping_add(parent << 8)
                     .wrapping_add(child);
             }
+            // Sousou releases a background by buffer bit, e.g. the language overlay.
+            0x05 if self.vm.sousou => {
+                let slot = background_slot(self.arg()?)?;
+                let surface = self.picture_slot(SW_BG1SURF, slot, BACKGROUNDS)?;
+                self.scene.backgrounds[surface] = Surface::Empty;
+                self.vars[SW_BG1NO + STRIDE * slot] = NONE;
+            }
+            // The paired load/release commands address the same character
+            // buffers. Sousou packs pose and file in one expression.
+            0x0f | 0x3c if self.vm.sousou => {
+                let kind = self.byte()?;
+                ensure!(kind <= 1, "unsupported actor load {kind}");
+                let [bits, file] = self.args()?;
+                return self.actor(code == 0x3c, bits, Some(file));
+            }
+            0x10 | 0x3d if self.vm.sousou => {
+                let bits = self.arg()?;
+                return self.actor(code == 0x3d, bits, None);
+            }
             // CHAload
             0x05 => {
                 self.byte()?;
                 let [bits, file] = self.args()?;
+                if self.vm.external_wave {
+                    return self.actor(false, bits, Some(file));
+                }
                 return self.show_character(character_slot(bits)?, file);
             }
             // CHAswap
             0x06 => {
                 let [from, to] = self.args()?;
                 let [from, to] = [character_slot(from)?, character_slot(to)?];
-                self.swap(SW_CHA1POSX, SW_CHA1SURF, SF_CHA1DISP, from, to);
+                if self.vm.external_wave {
+                    self.swap(5100, 3450, 2410, from, to);
+                    if from != to {
+                        let a = self.actors.remove(&(false, from));
+                        let b = self.actors.remove(&(false, to));
+                        if let Some(actor) = a {
+                            self.actors.insert((false, to), actor);
+                        }
+                        if let Some(actor) = b {
+                            self.actors.insert((false, from), actor);
+                        }
+                    }
+                } else {
+                    self.swap(SW_CHA1POSX, SW_CHA1SURF, SF_CHA1DISP, from, to);
+                }
             }
             // BGcopy
             0x07 => {
                 let [from, to] = self.args()?;
-                let file = self.vars[SW_BG1NO + STRIDE * background_slot(from)?];
+                let from = background_slot(from)?;
+                let file = self.vars[if self.vm.external_wave {
+                    4507 + 40 * from
+                } else {
+                    SW_BG1NO + STRIDE * from
+                }];
                 return self.show_background(background_slot(to)?, file);
             }
             // CHAcopy
             0x08 => {
                 let [from, to] = self.args()?;
+                if self.vm.external_wave {
+                    let base = 5100 + 40 * character_slot(from)?;
+                    let file = self.vars[base + 9] | (self.vars[base + 12] << 16);
+                    return self.actor(false, to, Some(file));
+                }
                 let base = STRIDE * character_slot(from)?;
                 let file = self.vars[SW_CHA1FACE + base] << 16 | self.vars[SW_CHA1NO + base];
                 return self.show_character(character_slot(to)?, file);
             }
             // CharaLayerLoad: not known to take operands.
             0x0B => {}
-            // CHAmove
-            0x0D => {
-                match self.byte()? {
-                    1 => {
-                        self.arg()?;
-                        self.short()?;
-                    }
-                    2 => {
-                        self.arg()?;
-                    }
-                    4 => {
-                        // Tells that nothing moves any more.
-                        let [_, target] = self.args()?;
-                        *self.vars.word(target)? = 0;
-                    }
-                    5 => {
-                        self.args::<7>()?;
-                    }
-                    _ => {}
+            // CHAmove, script-driven. Retrying the blocking instruction
+            // re-evaluates its mask and advances the sequence one step.
+            0x0D => match self.byte()? {
+                0 => self.scene.motion = Default::default(),
+                1 => {
+                    let mask = self.arg()?;
+                    let at = self.label()?;
+                    let buffer = self.vm.thread()[field::BUFFER];
+                    self.scene.motion.bind(mask, self.vm.script(buffer)?, at)?;
                 }
-                return self.left_out("moving characters by a table (10 0D)");
-            }
+                2 => {
+                    let mask = self.arg()?;
+                    self.scene
+                        .motion
+                        .exec(&mut self.vars, self.vm.external_wave);
+                    if self.scene.motion.remaining(mask) != 0 {
+                        return Ok(Flow::Retry);
+                    }
+                }
+                3 => self
+                    .scene
+                    .motion
+                    .exec(&mut self.vars, self.vm.external_wave),
+                4 => {
+                    let [mask, target] = self.args()?;
+                    *self.vars.word(target)? = self.scene.motion.remaining(mask);
+                }
+                5 => {
+                    let args = self.args()?;
+                    self.scene.motion.direct(args)?;
+                }
+                n => anyhow::bail!("unknown CHAmove mode {n}"),
+            },
             // BGloadEx
             0x0E => {
                 self.args::<2>()?;
                 return self.unknown(0x10, code);
             }
-            // GetCharaPause
+            // T-wave PC 0x44e1e0 indexes 1,720 paired pose entries.
             0x16 => {
-                self.args::<2>()?;
-                return self.left_out("the state of a moving character (10 16)");
+                let [pose, target] = self.args()?;
+                ensure!((0..1720).contains(&pose), "GetCharaPause index {pose}");
+                *self.vars.word(target)? = pose / 2;
             }
             // BGfadeExpInit
             0x17 => {
@@ -277,6 +396,22 @@ impl Engine {
     }
 
     fn show_background(&mut self, slot: usize, file: i32) -> Result<Flow> {
+        if self.vm.external_wave {
+            let surface = self.picture_slot(3400, slot, BACKGROUNDS)?;
+            self.vars[4507 + 40 * slot] = file;
+            if (file as u32 >> 24) == 255 {
+                self.scene.backgrounds[surface] = Surface::Color(rgb(file as u32));
+            } else {
+                self.load_background(surface, file);
+            }
+            return Ok(Flow::Block);
+        }
+        if self.vm.sousou && (file as u32 >> 24) == 255 {
+            let buffer = self.picture_slot(SW_BG1SURF, slot, BACKGROUNDS)?;
+            self.scene.backgrounds[buffer] = Surface::Color(rgb(file as u32));
+            self.vars[SW_BG1NO + STRIDE * slot] = file;
+            return Ok(Flow::Next);
+        }
         let word = SW_BG1NO + STRIDE * slot;
         if self.vars[word] == file {
             return Ok(Flow::Next);

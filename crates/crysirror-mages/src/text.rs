@@ -64,11 +64,19 @@ pub enum Advance {
 }
 
 /// Reads a string up to its end mark.
-pub fn tokens(script: &Script, mut at: usize) -> Result<Vec<Token>> {
+pub fn tokens(script: &Script, at: usize) -> Result<Vec<Token>> {
+    read_tokens(script, at, script.data.starts_with(b"MES\0"))
+}
+pub(crate) fn read_tokens(script: &Script, mut at: usize, wide: bool) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
     loop {
         let code = script.u8(at)?;
         at += 1;
+        // T-wave's two-byte MES banks also end labels with 05 FF.
+        // Only accept the pair at a token boundary in this encoding.
+        if code == 5 && !wide && script.data.starts_with(b"MES\0") && script.u8(at)? == 0xff {
+            return Ok(tokens);
+        }
         let mut short = || {
             at += 2;
             script.u16(at - 2).map(u16::swap_bytes)
@@ -101,6 +109,12 @@ pub fn tokens(script: &Script, mut at: usize) -> Result<Vec<Token>> {
                 let (value, end) = expression::parse(script, at)?;
                 at = end;
                 Token::Evaluate(value)
+            }
+            0x80..=0xfe if wide => {
+                let high = u16::from(code & 0x7f) << 8 | u16::from(script.u8(at)?);
+                anyhow::ensure!(high == 0, "SC3 glyph outside atlas");
+                at += 3;
+                Token::Glyph(script.u16(at - 2)?.swap_bytes())
             }
             0x80..=0xFE => {
                 at += 1;
@@ -152,6 +166,49 @@ pub fn shift(glyphs: &mut [Glyph], by: Vec2) {
     }
 }
 
+/// Proportional SC3 fonts use signed bearings followed by a packed
+/// atlas rectangle, horizontal advance and em size, all in pixels.
+pub(crate) struct Atlas {
+    sheet: u32,
+    metrics: Vec<[i16; 8]>,
+}
+impl Atlas {
+    pub(crate) fn wave(sheet: u32) -> Self {
+        // The multilingual atlas has 64 columns of 48 px cells.
+        let metrics = (0..8000i16)
+            .map(|i| [0, 0, (i % 64) * 48, (i / 64) * 48, 48, 48, 48, 48])
+            .collect();
+        Self { sheet, metrics }
+    }
+    pub fn parse(sheet: u32, bytes: &[u8]) -> Result<Self> {
+        anyhow::ensure!(
+            !bytes.is_empty() && bytes.len() <= 32768 * 16 && bytes.len() % 16 == 0,
+            "SC3 font metric table size"
+        );
+        let metrics = bytes
+            .chunks_exact(16)
+            .map(|v| std::array::from_fn(|i| i16::from_le_bytes([v[2 * i], v[2 * i + 1]])))
+            .collect();
+        Ok(Self { sheet, metrics })
+    }
+    fn placement(&self, glyph: &Glyph) -> Option<(Rect, Rect)> {
+        let [dx, dy, x, y, w, h, _, em] = self.metrics.get(usize::from(glyph.code))?.map(f32::from);
+        if em <= 0. || w <= 0. || h <= 0. || x < 0. || y < 0. {
+            return None;
+        }
+        let scale = glyph.rect.h / em;
+        Some((
+            rect(x, y, w, h),
+            rect(
+                glyph.rect.x + dx * scale,
+                glyph.rect.y + dy * scale,
+                w * scale,
+                h * scale,
+            ),
+        ))
+    }
+}
+
 pub fn draw(canvas: &mut Canvas, glyphs: &[Glyph], by: Vec2, opacity: f32, outlined: bool) {
     let offsets: &[Vec2] = if outlined {
         &[vec2(-1.0, -1.0), vec2(1.0, 1.0)]
@@ -160,6 +217,23 @@ pub fn draw(canvas: &mut Canvas, glyphs: &[Glyph], by: Vec2, opacity: f32, outli
     };
     let mut pass = |offset: Vec2, color: &dyn Fn(&Glyph) -> Color| {
         for glyph in glyphs {
+            if let Some(font) = canvas.atlas.as_ref() {
+                if let Some((mut source, target)) = font.placement(glyph) {
+                    // Leave 128 extra scanlines for glyphs crossing a boundary.
+                    let first = (source.y as u32 / 1920) * 1920;
+                    source.y -= first as f32;
+                    canvas.picture(
+                        crate::draw::Texture::FontBand {
+                            sheet: font.sheet,
+                            first,
+                        },
+                        source,
+                        target.moved(by + offset),
+                        color(glyph),
+                    );
+                }
+                continue;
+            }
             let (column, row) = (glyph.code % COLUMNS, glyph.code / COLUMNS);
             let sprite = Sprite {
                 sheet: mo6tw::sheet::FONT,

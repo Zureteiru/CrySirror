@@ -530,6 +530,8 @@ impl Cursor {
         match self.source.poll_read(&mut self.buffer)? {
             SourceRead::Pending => Ok(SampleRead::Pending),
             SourceRead::End => {
+                // Interpolation can still ask for the last frame.
+                self.edge = edge.or(self.edge);
                 self.start = index;
                 self.count = 0;
                 self.next = index;

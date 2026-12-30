@@ -11,7 +11,8 @@ pub mod channel {
     /// Voices played again from the backlog.
     pub const BACKLOG: usize = 6;
     pub const MUSIC: usize = 7;
-    pub const COUNT: usize = 8;
+    pub(crate) const INTERFACE: usize = 8;
+    pub const COUNT: usize = 9;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,9 +52,21 @@ pub struct Sounds {
     pub playing: [Option<Playing>; channel::COUNT],
     pub requests: Vec<Request>,
     pub lips: Lips,
+    voice_lengths: Vec<u32>,
 }
 
 impl Sounds {
+    pub(crate) fn set_voice_lengths(&mut self, data: &[u8]) -> Result<()> {
+        let count = crate::bytes::u32(data, 0)? as usize;
+        anyhow::ensure!(
+            count <= 1_000_000 && data.len() == 4 + 4 * count,
+            "invalid SC3 voice lengths"
+        );
+        self.voice_lengths = (0..count)
+            .map(|i| crate::bytes::u32(data, 4 + 4 * i))
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
     pub fn play(&mut self, channel: usize, mount: Mount, id: i32, looping: bool) {
         let Ok(id) = u32::try_from(id) else {
             return;
@@ -61,6 +74,13 @@ impl Sounds {
         self.playing[channel] = Some(Playing {
             id,
             pending: true,
+            duration: if mount == Mount::Voice {
+                self.voice_lengths
+                    .get(id as usize)
+                    .map(|&frames| frames as f32 / 60.)
+            } else {
+                None
+            },
             ..Default::default()
         });
         self.requests.push(Request::Play {
@@ -138,14 +158,25 @@ impl Lips {
     }
 
     pub(crate) fn parse(data: Vec<u8>) -> Result<Self> {
-        let count = usize::from(u16_be(&data, 0)?);
+        Self::parse_format(data, false)
+    }
+    pub(crate) fn parse_format(data: Vec<u8>, big_endian_ticks: bool) -> Result<Self> {
+        Self::parse_words(data, false, big_endian_ticks)
+    }
+    pub(crate) fn parse_words(data: Vec<u8>, little: bool, big_endian_ticks: bool) -> Result<Self> {
+        let word = if little { crate::bytes::u16 } else { u16_be };
+        let count = usize::from(word(&data, 0)?);
         let base = 4 + 4 * count;
         crate::bytes::slice(&data, 0, base)?;
         let mut entries = Vec::with_capacity(count);
         for index in 0..count {
             let at = 4 + 4 * index;
-            let offset = base + 4 * usize::from(u16_be(&data, at)?);
-            let ticks = usize::from(crate::bytes::u16(&data, at + 2)?);
+            let offset = base + 4 * usize::from(word(&data, at)?);
+            let ticks = usize::from(if big_endian_ticks {
+                u16_be(&data, at + 2)?
+            } else {
+                crate::bytes::u16(&data, at + 2)?
+            });
             entries.push((offset, ticks));
         }
         // A corrupt length must not sample another voice. Entries may

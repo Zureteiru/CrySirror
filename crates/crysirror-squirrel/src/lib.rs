@@ -256,6 +256,12 @@ mod portable_tests {
     }
 
     #[test]
+    fn commas_give_the_last_value() {
+        let mut vm = Interpreter::new(|_| Ok(Value::Null)).unwrap();
+        let src = "a <- 1, b <- a + 1; local n = 0; for (local i = 0, k = 9; i < k; i++, k--) n = i, n += k; return a, [b, (a, n)];";
+        assert_eq!(vm.invoke(Callable::Source(src), &[], 10000).unwrap(), json!([2, 9]));
+    }
+    #[test]
     fn generators_switch_and_do_while() {
         let mut vm = Interpreter::new(|_| Ok(Value::Null)).unwrap();
         let src = r#"

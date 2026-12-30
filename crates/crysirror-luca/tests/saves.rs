@@ -515,6 +515,63 @@ fn nested_native_returns_recover_the_caller_and_reject_invalid_active_rows() -> 
 }
 
 #[test]
+fn named_farcall_restores_the_caller_and_rejects_mid_record_pcs() -> Result<()> {
+    use crysirror_luca::vm::{Operation, Scenario};
+
+    let cx = DecodeContext::new(ClientId(1));
+    let mut caller = vec![4, 0, 26, 0, 0, 0, 0x16, 0, 17, 0];
+    let target = "test_01章";
+    caller.extend((target.encode_utf16().count() as u16).to_le_bytes());
+    caller.extend(target.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    caller.extend(0u32.to_le_bytes());
+    caller[4] = (caller.len() - 4) as u8;
+    let resume = caller.len();
+    caller.extend([6, 0, 0x48, 0, 10, 0, 4, 0, 0x19, 0]);
+    let (mut pak, _) = system::script(caller)?;
+    let child = [4, 0, 26, 0, 6, 0, 0x48, 0, 5, 0, 4, 0, 0x17, 0];
+    let at = u32::from_le_bytes(pak[52..56].try_into()?) as usize * 4;
+    pak[56..60].copy_from_slice(&(child.len() as u32).to_le_bytes());
+    pak[at..at + child.len()].copy_from_slice(&child);
+    let game = Harmonia::open(
+        Arc::new(MemoryAssetReader(pak.into())),
+        common::game_paks(b"x").1,
+        &cx,
+    )?;
+    let mut live = Scenario::start(&game, &cx)?;
+    for chapter in [1, 2] {
+        let start = live.run(&cx, |_| unreachable!())?.unwrap();
+        assert_eq!(start.location, Location { chapter, pc: 0 });
+        live.complete(start)?;
+    }
+
+    // A native save at the child's WAIT, with one return into chapter 1.
+    let mut slot = system::frame(4, 3, MOCK);
+    slot[121..123].copy_from_slice(&2u16.to_le_bytes());
+    slot[132..139].copy_from_slice(&[1, 0, 17, 0, resume as u8, 0, 0]);
+    slot[284] = 1;
+    slot.extend([0; 6]);
+    let saved = StoryData::parse(&game, &cx, &system::container(slot.clone()))?;
+    for mut vm in [live, saved.prepare_scenario(&cx)?] {
+        for (chapter, pc, ticks) in [(2, 4, 5), (1, resume, 10)] {
+            let event = vm.run(&cx, |_| unreachable!())?.unwrap();
+            assert_eq!(event.location, Location { chapter, pc });
+            assert!(matches!(event.operation, Operation::Wait(t) if t == ticks));
+            vm.complete(event)?;
+        }
+        assert!(vm.run(&cx, |_| unreachable!())?.is_none());
+    }
+    for offset in [123, 136] {
+        let mut bad = slot.clone();
+        bad[offset] += 2; // Word-aligned but inside a WAIT instruction.
+        let err = StoryData::parse(&game, &cx, &system::container(bad))
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("outside instruction boundaries"));
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_duplicate_or_out_of_range_saved_scene_slots() -> Result<()> {
     let (game, cx, _) = setup()?;
     for (bank, keys) in [

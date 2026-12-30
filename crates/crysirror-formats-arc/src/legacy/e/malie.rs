@@ -6,8 +6,7 @@
 
 use super::*;
 
-/// Additional format beyond the arc_unpacker decoder inventory. It uses the
-/// same public registry/mount route as the existing LIBP and LIBU plugins.
+/// Classic LIB uses the same registry and mount path as LIBP and LIBU.
 pub(crate) static ADDITIONAL_FORMATS: &[Legacy] = &[Legacy {
     id: "malie/lib",
     // KISS PLG has a more specific eight-byte signature with the same prefix.

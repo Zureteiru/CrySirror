@@ -172,7 +172,10 @@ impl Mouths {
         }
     }
 
-    fn mouth(&self, vars: &Vars, id: usize) -> i32 {
+    pub(crate) fn eye_frame(&self, id: usize) -> u32 {
+        self.eyes[id].0 as u32
+    }
+    pub(crate) fn mouth(&self, vars: &Vars, id: usize) -> i32 {
         if self.skipping {
             return 0;
         }

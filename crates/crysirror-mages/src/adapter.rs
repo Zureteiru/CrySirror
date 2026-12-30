@@ -84,17 +84,18 @@ impl Folder for Assets {
     }
 }
 
-struct Saves(Arc<dyn ClientStorage>);
+struct Saves(Arc<dyn ClientStorage>, &'static str);
 
 impl Saves {
-    fn path(name: &str) -> Result<VfsPath> {
-        Ok(VfsPath::new(Mount::Save, &format!("{SAVES}/{name}"))?)
+    fn path(&self, name: &str) -> Result<VfsPath> {
+        let root = self.1;
+        Ok(VfsPath::new(Mount::Save, &format!("{root}/{name}"))?)
     }
 }
 
 impl Store for Saves {
     fn load(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        match self.0.read(&Self::path(name)?) {
+        match self.0.read(&self.path(name)?) {
             Ok(data) => Ok(Some(data)),
             Err(crysirror_core::Error::NotFound) => Ok(None),
             Err(error) => Err(error.into()),
@@ -102,7 +103,7 @@ impl Store for Saves {
     }
 
     fn save(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        Ok(self.0.write_atomic(&Self::path(name)?, data)?)
+        Ok(self.0.write_atomic(&self.path(name)?, data)?)
     }
 }
 
@@ -112,6 +113,8 @@ struct Output {
     audio: PreparedAudioChannels,
     /// Asset paths of the movies' pictures.
     movies: [Option<String>; 2],
+    movie_audio: [Option<Sound>; 2],
+    movie_started: [bool; 2],
     clock: Option<Box<dyn CivilTimeQuery>>,
     /// When to look at the clock again.
     look: u64,
@@ -210,13 +213,13 @@ impl Host for Services<'_> {
             loop_start,
             loop_end,
             bus: match channel {
-                channel::SOUND..channel::VOICE => PcmBus::Sfx,
-                channel::MUSIC => PcmBus::Music,
+                channel::SOUND..channel::VOICE | channel::INTERFACE => PcmBus::Sfx,
+                channel::MUSIC | channel::COUNT.. => PcmBus::Music,
                 _ => PcmBus::Voice,
             },
             ..Default::default()
         };
-        let request = if channel == channel::MUSIC {
+        let request = if channel == channel::MUSIC || channel >= channel::COUNT {
             AudioRequest::Play {
                 channel: channel as u32,
                 source,
@@ -275,15 +278,29 @@ impl Host for Services<'_> {
     fn movie(&mut self, player: usize, id: u32, looping: bool, gain: f32) -> Result<()> {
         let archives = self.output.archives.as_ref().context("game archives")?;
         let reader = archives.reader(Files::Movie, id)?;
+        let (reader, audio) = crate::archive::usm::tracks(reader)?;
+        let track = audio
+            .map(|audio| -> Result<Sound> {
+                let data = crysirror_resource::read_all(audio.as_ref(), 64 << 20)?;
+                anyhow::ensure!(crate::adx::is(&data), "unsupported USM audio codec");
+                Ok(Sound {
+                    data,
+                    looping,
+                    gain,
+                    repeat: None,
+                })
+            })
+            .transpose()?;
         let options = MediaSourceOptions {
             looping,
-            audio: true,
+            audio: track.is_none(),
             gain,
         };
         let media = MOVIES + player as u32;
         let picture = self
             .host
             .media_reader(self.client, media, reader, options)?;
+        self.output.movie_audio[player] = track;
         self.output.movies[player] = Some(picture.relative().to_owned());
         Ok(())
     }
@@ -291,6 +308,13 @@ impl Host for Services<'_> {
     fn movie_state(&mut self, player: usize) -> Result<MovieState> {
         let info = self.host.media_info(self.client, MOVIES + player as u32)?;
         if matches!(info.phase, MediaPhase::Loading | MediaPhase::Playing) {
+            // Do not run audio ahead while the shared video worker opens.
+            if info.published_frames > 0
+                && let Some(sound) = self.output.movie_audio[player].take()
+            {
+                self.play(channel::COUNT + player, sound)?;
+                self.output.movie_started[player] = true;
+            }
             let picture = info.size.filter(|_| info.published_frames > 0);
             let picture = picture.zip(self.output.movies[player].clone());
             return Ok(MovieState::Playing(
@@ -305,6 +329,9 @@ impl Host for Services<'_> {
     }
 
     fn pause_movie(&mut self, player: usize, paused: bool) -> Result<()> {
+        if self.output.movie_started[player] {
+            self.pause(channel::COUNT + player, paused)?;
+        }
         let id = MOVIES + player as u32;
         let request = if paused {
             MediaRequest::Pause { id }
@@ -316,6 +343,10 @@ impl Host for Services<'_> {
     }
 
     fn stop_movie(&mut self, player: usize) -> Result<()> {
+        self.output.movie_audio[player] = None;
+        if std::mem::take(&mut self.output.movie_started[player]) {
+            self.stop(channel::COUNT + player, 0.)?;
+        }
         self.output.movies[player] = None;
         let request = MediaRequest::Remove {
             id: MOVIES + player as u32,
@@ -350,6 +381,8 @@ impl MagesVm {
                 audio: PreparedAudioChannels::new(client),
                 archives: None,
                 movies: [None, None],
+                movie_audio: [None, None],
+                movie_started: [false; 2],
                 clock: None,
                 look: 0,
                 broken: BTreeSet::new(),
@@ -382,8 +415,35 @@ impl MagesVm {
         let archives = Arc::new(Archives::open(Box::new(folder), self.client)?);
         self.output.archives = Some(archives.clone());
         let seed = seed.iter().fold(0, |seed, word| seed ^ word);
-        let known = mo6tw::has_scripts(&archives);
-        let mut engine = Engine::new(Box::new(archives), Box::new(Saves(storage)), seed)?;
+        let sousou = archives.is_sousou();
+        let known = sousou || mo6tw::has_scripts(&archives);
+        let root = if sousou {
+            "mages/sousou"
+        } else if archives.external_wave() {
+            "mages/twave-mes"
+        } else {
+            SAVES
+        };
+        let language = if archives.external_wave() {
+            match archives
+                .message_bank
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("mes01.cpk") => 1,
+                Some("mes02.cpk") => 2,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let mut engine = Engine::with_language(
+            Box::new(archives),
+            Box::new(Saves(storage, root)),
+            seed,
+            language,
+        )?;
         if !known {
             engine.note("these are not the scripts of Memories Off 6 ~T-Wave~");
         }
@@ -414,6 +474,20 @@ impl MagesVm {
         let going = services
             .poll()
             .and_then(|()| session.step(&mut services, buttons));
+        let levels = session.engine.rumble;
+        let motors = if matches!(going, Ok(true)) && levels != [0; 2] {
+            services.host.input_sources(self.client).ok().and_then(|o| {
+                o.sources
+                    .controllers
+                    .get(session.engine.vibration.map_or(0, |v| v.0))
+                    .map(|pad| (pad.id, levels))
+            })
+        } else {
+            None
+        };
+        services
+            .host
+            .set_controller_rumble(self.client, motors.as_slice());
         self.session = Some(session);
         self.log();
         self.halted = !going?;
@@ -492,10 +566,24 @@ impl VmAdapter for MagesVm {
     }
 
     fn diagnostics(&self) -> Vec<u8> {
+        let engine = self.session.as_ref().map(|session| &session.engine);
+        let chapter = engine
+            .filter(|engine| engine.vm.external_wave)
+            .and_then(|engine| {
+                use crate::vm::field;
+                engine.vm.threads.iter().flatten().find_map(|t| {
+                    let script = engine.vm.script(t[field::BUFFER]).ok()?.id;
+                    (10..195)
+                        .contains(&script)
+                        .then(|| json!({"script":script,"pc":t[field::ADDRESS]}))
+                })
+            });
         let value = json!({
-            "adapter": ENGINE_ID,
+            "story": chapter,
+            "adapter" : ENGINE_ID,
             "mode": "adopt",
-            "profile": "Memories Off 6 ~T-Wave~",
+            "profile": if self.output.archives.as_ref().is_some_and(|a|a.is_sousou()){"Memories Off Sousou"}else{"Memories Off 6 ~T-Wave~"},
+            "messages": self.output.archives.as_ref().and_then(|a|a.message_bank.as_ref()),
             "problems": self.problems().collect::<Vec<_>>(),
             "error": self.error,
         });

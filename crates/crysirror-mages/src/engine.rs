@@ -71,6 +71,7 @@ pub struct Engine {
     pub modes: [Mode; MODES],
     /// Line-break classes by character.
     pub classes: Vec<u8>,
+    pub(crate) fonts: [Option<std::sync::Arc<text::Atlas>>; 2],
     pub scene: Scene,
     pub sounds: Sounds,
     pub movies: Movies,
@@ -80,6 +81,10 @@ pub struct Engine {
     pub tips: Vec<Tip>,
     pub config: Config,
     pub ui: Ui,
+    pub(crate) language: usize,
+    pub(crate) actors: std::collections::BTreeMap<(bool, usize), crate::mvl::Actor>,
+    pub(crate) tweens: std::collections::BTreeMap<i32, crate::sousou::Tween>,
+    pub(crate) sousou_title: crate::sousou::Title,
     pub skip_mode: bool,
     pub auto_mode: bool,
     /// What to draw, from back to front.
@@ -93,6 +98,9 @@ pub struct Engine {
     /// What went wrong or was left out, each once.
     pub problems: BTreeSet<String>,
     wait_icon: Animation,
+    pub(crate) rumble: [u16; 2],
+    pub(crate) vibration: Option<(usize, u64)>,
+    pub(crate) chat: crate::sousou::Chat,
     frames: u32,
     /// The last picture of the story, without menus and text.
     picture: Option<Arc<Vec<Draw>>>,
@@ -101,6 +109,16 @@ pub struct Engine {
 impl Engine {
     /// Starts the first script. `seed` is for the scripts' random numbers.
     pub fn new(files: Box<dyn Files>, store: Box<dyn Store>, seed: u32) -> Result<Self> {
+        Self::with_language(files, store, seed, 0)
+    }
+
+    pub(crate) fn with_language(
+        files: Box<dyn Files>,
+        store: Box<dyn Store>,
+        seed: u32,
+        language: usize,
+    ) -> Result<Self> {
+        anyhow::ensure!(language < 3, "invalid T-wave language");
         let mut engine = Self {
             files,
             store,
@@ -110,6 +128,7 @@ impl Engine {
             pages: std::array::from_fn(|_| Page::new()),
             modes: [Mode::default(); MODES],
             classes: mo6tw::classes(),
+            fonts: Default::default(),
             scene: Scene::default(),
             sounds: Sounds::default(),
             movies: Movies::default(),
@@ -119,6 +138,10 @@ impl Engine {
             tips: Vec::new(),
             config: Config::default(),
             ui: Ui::default(),
+            language,
+            actors: Default::default(),
+            tweens: Default::default(),
+            sousou_title: Default::default(),
             skip_mode: false,
             auto_mode: false,
             components: Vec::new(),
@@ -127,6 +150,9 @@ impl Engine {
             restart: false,
             problems: BTreeSet::new(),
             wait_icon: Animation::endless(WAIT_ICON_TURN),
+            rumble: [0; 2],
+            vibration: None,
+            chat: Default::default(),
             frames: 0,
             picture: None,
         };
@@ -136,7 +162,18 @@ impl Engine {
     }
 
     fn boot(&mut self) -> Result<()> {
-        self.load_script(0, 0).context("the first script")?;
+        self.vm.language = self.language;
+        use crate::files::Mount;
+        let external = self.files.exists(Mount::Messages, 4);
+        self.vm.external_wave = external
+            && self.files.exists(Mount::Script, 195)
+            && !self.files.exists(Mount::Script, 402);
+        self.vm.sousou = external && !self.vm.external_wave;
+        self.load_script(0, if self.vm.sousou { 4 } else { 0 })
+            .context("the first script")?;
+        if self.vm.external_wave {
+            self.fonts[0] = Some(Arc::new(text::Atlas::wave([10, 11, 12][self.vm.language])));
+        }
         self.vars[SW_TITLE] = 1;
         let start = self.vm.script(0)?.label(0)?;
         let thread = self.vm.create(0, 0, start)?;
@@ -147,14 +184,21 @@ impl Engine {
 
     /// Begins with the first script again. Saves, options and what was read stay.
     fn begin_again(&mut self) -> Result<()> {
+        self.rumble = [0; 2];
+        self.vibration = None;
+        self.chat = Default::default();
         self.restart = false;
         let seen = std::mem::take(&mut self.vm.seen);
+        self.actors.clear();
+        self.tweens.clear();
+        self.sousou_title = Default::default();
         self.vm = Machine::new(self.vm.random() as u32);
         self.vm.seen = seen;
         self.vars = Vars::default();
         self.pages = std::array::from_fn(|_| Page::new());
         self.modes = [Mode::default(); MODES];
         self.classes = mo6tw::classes();
+        self.fonts = Default::default();
         self.scene = Scene::default();
         for channel in 0..channel::COUNT {
             self.sounds.stop(channel, 0.0);
@@ -303,6 +347,16 @@ impl Engine {
         }
     }
 
+    pub(crate) fn pad_act(&mut self, pad: usize, levels: [i32; 2], ms: i32) {
+        let end = if ms > 0 {
+            u64::from(self.frames) + (ms as u64 * u64::from(FRAMES_PER_SECOND)).div_ceil(1000)
+        } else {
+            u64::MAX
+        };
+        self.vibration = Some((pad, end));
+        self.rumble = levels.map(|v| v.clamp(0, 65535) as u16);
+    }
+
     /// Keeps the story as it is now for the next save.
     pub fn keep_state(&mut self) {
         if let Some(entry) = save::Entry::capture(&self.vars, &self.vm) {
@@ -318,7 +372,12 @@ impl Engine {
     }
 
     pub fn tokens(&self, at: Location) -> Result<Vec<Token>> {
-        text::tokens(self.vm.at(at)?, at.address)
+        let script = self.vm.at(at)?;
+        text::read_tokens(
+            script,
+            at.address,
+            !self.vm.external_wave && script.data.starts_with(b"MES\0"),
+        )
     }
 
     /// A string of a text table, for menus; empty if it is not there.
@@ -352,6 +411,7 @@ impl Engine {
                 let character = self.pages.get(page).map_or(0, |page| page.character);
                 self.voice_gain(character)
             }
+            channel::INTERFACE => self.config.sound * SOUND_GAIN,
             channel::BACKLOG => self.voice_gain(self.ui.backlog.speaker),
             _ => self.config.music * percent(SW_BGMVOL),
         }
@@ -369,13 +429,28 @@ impl Engine {
 
     /// Whether the story runs and no menu is over it.
     pub fn playing(&self) -> bool {
+        if self.vm.external_wave {
+            return self.vm.threads.iter().flatten().any(|t| {
+                self.vm
+                    .script(t[crate::vm::field::BUFFER])
+                    .is_ok_and(|s| (10..195).contains(&s.id))
+            });
+        }
+        if self.vm.sousou {
+            return !self.vars.flag(0x800)
+                && self
+                    .vm
+                    .thread_names
+                    .iter()
+                    .any(|name| name.as_deref() == Some("ScriptMain"));
+        }
         self.vars[SW_GAMESTATE] & 5 == 1
     }
 
     /// Works out whether text is skipped; an instruction asks again for each new line.
     pub fn check_skip(&mut self) {
         let (mut skip, mut skip_all) = (false, false);
-        if self.vars[SW_SYSMESALPHA] != 255 {
+        if !self.vm.sousou && self.vars[SW_SYSMESALPHA] != 255 {
             (self.skip_mode, self.auto_mode) = (false, false);
         }
         if self.playing() && !self.vars.flag(SF_UIHIDDEN) {
@@ -431,6 +506,18 @@ impl Engine {
                 self.scene.screen_waves.update();
             }
         }
+        for t in self.tweens.values_mut() {
+            t.step(&mut self.vars)
+        }
+        if self.vm.sousou {
+            self.chat.step(&mut self.vars);
+        }
+        if let Some((_, end)) = self.vibration
+            && u64::from(self.frames) >= end
+        {
+            self.vibration = None;
+            self.rumble = [0; 2];
+        }
         self.run_scripts()?;
         if self.restart {
             self.begin_again()?;
@@ -475,7 +562,29 @@ impl Engine {
     }
 
     fn draw(&mut self) -> Canvas {
-        let mut canvas = Canvas::default();
+        let mut canvas = Canvas {
+            atlas: self.fonts[0].clone(),
+            ..Default::default()
+        };
+        if self.vm.external_wave {
+            self.components.clear();
+            self.draw_main(&mut canvas);
+            self.draw_wave_title(&mut canvas);
+            self.draw_sousou_text(&mut canvas);
+            self.ui.choice.draw(&mut canvas);
+            return canvas;
+        }
+        if self.vm.sousou {
+            self.components.clear();
+            self.draw_main(&mut canvas);
+            self.draw_sousou_title(&mut canvas);
+            self.draw_actors(&mut canvas, false);
+            self.chat.draw(&self.vars, &mut canvas);
+            self.draw_sousou_text(&mut canvas);
+            self.draw_actors(&mut canvas, true);
+            self.ui.choice.draw(&mut canvas);
+            return canvas;
+        }
         for kind in std::mem::take(&mut self.components) {
             match kind {
                 component::TEXT => {
@@ -490,6 +599,7 @@ impl Engine {
                 kind => self.ui.draw(self, kind, &mut canvas),
             }
         }
+
         canvas
     }
 
@@ -508,13 +618,20 @@ impl Engine {
     }
 
     fn draw_main(&mut self, canvas: &mut Canvas) {
-        self.scene.draw(canvas, &mut self.vars);
+        if self.vm.external_wave {
+            self.scene.draw_wave_backgrounds(canvas, &self.vars);
+            self.draw_actors(canvas, false);
+        } else {
+            self.scene.draw(canvas, &mut self.vars);
+        }
         if self.vars.flag(SF_SAVECAPTURE) {
             self.vars.set_flag(SF_SAVECAPTURE, false);
             self.save.picture = canvas.capture();
         }
         self.picture = canvas.capture();
-        self.ui.date.draw(canvas);
+        if !self.vm.external_wave {
+            self.ui.date.draw(canvas);
+        }
         let opacity = (self.vars[SW_MOVIEALPHA] as f32 / 256.0).clamp(0.0, 1.0);
         for (player, movie) in self.movies.players.iter().enumerate() {
             if movie.id.is_some() {

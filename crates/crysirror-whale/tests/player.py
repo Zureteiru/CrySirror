@@ -1,239 +1,153 @@
-"""Run a self-authored Whale scenario through the desktop player."""
+"""Run a self-authored Whale game through the desktop player.
+
+usage: player.py PLAYER
+"""
 import json
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
-import wave
 import zlib
 
+MASK = (1 << 64) - 1
 
-def solid():
+
+def crc64(name):
+    crc = MASK
+    for byte in name:
+        value = (crc >> 56 ^ byte) << 56
+        for _ in range(8):
+            value = (value << 1 ^ (0x42F0E1EBA9EA3693 if value >> 63 else 0)) & MASK
+        crc = (crc << 8 ^ value) & MASK
+    return crc ^ MASK
+
+
+def archive(files):
+    """The older layout: a count, rows and the data. Scripts are deflated."""
+    title = 0x1234ABCD
+    rows, data = b"", b""
+    start = 4 + 21 * len(files)
+    for path, plain in files:
+        name = path.encode("cp932")
+        key = crc64(name)
+        low = key & 0xFFFFFFFF
+        if path.startswith("script/"):
+            kind, stored = 2, bytearray(zlib.compress(plain))
+            lock = struct.pack("<I", title ^ low)
+            for at in range(len(stored) // 4 * 4):
+                stored[at] ^= lock[at % 4]
+            parts = [0, 0, 0]
+        else:
+            kind, stored = 0, plain
+            parts = [name[len(name) >> n] for n in (1, 2, 3)]
+        numbers = (start + len(data), len(stored), len(plain))
+        rows += struct.pack("<QB", key, kind ^ key & 0xFF)
+        rows += b"".join(struct.pack("<I", n ^ p ^ low) for n, p in zip(numbers, parts))
+        data += stored
+    return struct.pack("<I", 0x26ACA46E ^ len(files)) + rows + data
+
+
+def picture():
     def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data)))
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
     header = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
     pixels = (b"\0" + bytes([20, 80, 140]) * 2) * 2
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
 
 
-SCENARIO = """*start
-sp 0,"bg.png"
-sp_wh 0,1280,720
-sp_a 0,230
-defsub show
-show 7
-SELECT "白,*white","黒,*black"
-*white
-【雪】「白い」
-end
-*black
-【夜】「黒い」
-end
-*show
-getParam %id
-【空】「青い[n]空」
+BOOT = """int Width=640,Height=360,seen=0,g_way=0,done=0
+string GameName="self test",out=""
+screen %Width,%Height,%Width,0
+loadSetting "maker",$GameName
+sufMessGosub *text_lb
+setMessXY 20,260
+setMessLine 2,2
+setPosition 1
+sp 0,"bg/plain.png",0,0
+sp_wh 0,32000,18000
+draw
+loadSqu "embed/main.nut"
+funcSqu twice,1
+twice 21,%0
+if(%0!=42) goto *bad
+goto *story
+
+*text_lb
+formatMessDraw
+*text_loop
+setMessDraw %3
+eventWaitPT %4,%5,%6
+if(%5==1 && %6==3) goto *text_end
+if(%3) draw:goto *text_loop
+draw2
+goto *text_loop
+*text_end
+endMessDraw
+cal %seen+=1
+if(%seen==2) saveSave 5,1
+clearMess2
 return
+
+*load_lb
+cal %done=1
+return
+
+*bad
+saveText "bad.txt"
+end
 """
+STORY = """*story
+cal %g_way=7
+sp_xy 0,100,90:draw
+【Ａ】「一つ目」
+二つ目の{台詞/せりふ}
+sp_a 0,10:draw
+sp_aa 0,255,200,0,0x110
+if(%done) goto *over
+cal %g_way=1
+三つ目
+loadSave 5,1
+goto *bad
+*over
+sp_gxy 0,1,1,%0,%1
+getLog 1,$1
+addText "way "+$(%g_way)+" at "+$(%0)+" log "+$1
+saveText "result.txt"
+saveSetting
+end
+"""
+NUT = "function twice(n) { sleep(20); draw(); return n * 2; }\n"
 
 
-def audio(play, root, game):
-    # A single impulse gives an exact mixer peak at half gain.
-    with wave.open(str(game / "click.wav"), "wb") as wav:
-        wav.setparams((1, 2, 22050, 22050, "NONE", "NONE"))
-        wav.writeframes(struct.pack("<h", 10000) + bytes(22049 * 2))
-    (game / "script/0.txt").write_bytes(
-        'sd_play 2,"click.wav",0\nsd_volume 2,50\n　確認\nsd_stop 2\nend'.encode("cp932"))
-    result = json.loads(subprocess.check_output([
-        *play, "--headless", "--frames", "45", "--data-dir", root / "state",
-        "--capture", root / "audio.png",
-    ]))
-    mix = result["runtime"]["channel_audio"]
-    assert mix["active"] == 1 and mix["rejected"] == 0
-    assert abs(mix["peak"] - 5000 / 32768) < 0.00001, mix
-    print("impulse", mix["peak"])
-
-
-
-def extended(play, root, game):
-    def write(name, source):
-        (game / name).write_bytes(source.encode("cp932"))
-
-    def check(label, scenario, frames=30000, presses=()):
-        write("script/0.txt", scenario)
-        track = root / "events.json"
-        track.write_text(json.dumps(presses))
-        result = json.loads(subprocess.check_output([
-            *play, "--headless", "--no-audio", "--data-dir", root / "state",
-            "--frames", str(frames), "--input-track", track,
-            "--capture", root / (label + ".png"),
-        ]))["runtime"]
-        print(label, result["sessions"][0]["native"])
-        assert result["sessions"][0]["yield"] == "WaitForInput", label
-        return result["engine"]["layers"]["clients"]["1"]
-
-    write("script/1.txt", """badLine
-; first two lines must not execute
-if %sum!=18
-badSum
-endif
-setBtnRect 1,0,0,240,240
-setBtnRect 2,300,0,240,240
-eventWait %button
-if %button!=2
-badSelection
-endif
-clearBtn
-sp_gxy 0,%x,%y
-if %x!=240 || %y!=100
-badTween
-endif
-【空】「完了」
-end""")
-    script = """newScriptInteger %sum,0
-for %i,1,4
-if %i==1
-continue
-endif
-cal %sum,%sum+2*%i
-next
-sp 0,bg.png,0,0
-sp_wh 0,100,120
-sp_cut 1,bg.png,10,20,1,0,1,2
-sp_b 1,1
-sp_color 1,100,150,200
-sp_giwh 1,%cw,%ch
-if %cw!=1 || %ch!=2
-badCrop
-endif
-sp_axy 0,240,100,100
-sp_aa 0,180,100
-sp_arz 0,90,100
-sp_gray 0,1
-fileJump 1.txt,3"""
-    layers = check("jump", script, 30000, [
-        {"frame": 21000, "pressed": ["down"]}, {"frame": 21100, "pressed": ["enter"]}])
-    assert layers["1"]["rect"] == [240, 100, 100, 120], layers["1"]
-    assert layers["2"]["uv"] == [0.5, 0, 1, 1]
-    assert layers["2"]["blend"] == "add"
-    assert layers["2"]["paint"]["tint"] == [100, 150, 200, 255]
-    assert layers["1"]["opacity"] == 180
-    assert abs(layers["1"]["transform"]["rotate"] - 1.570796) < 0.0001
-    assert layers["10002"]["paint"]["text"] == "「完了」"
-    write("logic.lua", "function twice(n) setScriptInteger(1,n*2) return n*2 end")
-    write("logic.nut", "function more(a) {return getScriptInteger(1)+1;}")
-    layers = check("guests", """newScriptInteger %n,6
-loadLua logic.lua
-funcLua %v,twice,%n
-loadSqu logic.nut
-funcSqu %out,more,%v
-if %out!=13
-badCallback
-endif
-　確認
-end""")
-    assert layers["10001"]["paint"]["text"] == "　確認"
-    # A second player instance must rebind the saved source and sprites.
-    slots = """newScriptInteger %flag,7
-existSave 8,%exists
-if %exists
-setScriptInteger %flag,0
-loadSave 8
-badFallthrough
-endif
-sp 0,bg.png,21,33
-sp_ax 0,121,1000
-sleep 160
-saveSave 8
-sp_gxy 0,%partial,%dy
-if %partial<=21 || %partial>=121
-badPhase
-endif
-if %flag!=7
-badRestore
-endif
-　復帰
-end"""
-    check("save", slots, 60000)
-    slot, = (root / "state").rglob("slot-8.cry")
-    original = slot.stat().st_mtime_ns
-    layers = check("load", slots, 60000)
-    assert slot.stat().st_mtime_ns == original
-    assert layers["1"]["rect"][0] == 121
-    assert layers["10001"]["paint"]["text"] == "　復帰"
-    write("script/0.txt", """newScriptInteger %test,1
-existSave 9,%exists
-if %exists
-loadSave 9
-bad
-endif
-sd_play 3,click.wav,1
-setMasterVolume 50
-sd_volume 3,50
-sd_panpot 3,0
-sd_seekSample 3,10
-saveSave 9
-sd_status 3,%playing
-if %playing!=1
-badAudio
-endif
-　音
-end""")
-    for stage in ("audio-save", "audio-load"):
-        proc = subprocess.check_output([
-            *play, "--headless", "--frames", "12000", "--data-dir", root / "state",
-            "--capture", root / (stage + ".png"),
-        ])
-        state = json.loads(proc)["runtime"]
-        audio_info = state["channel_audio"]
-        assert state["sessions"][0]["yield"] == "WaitForInput", state["sessions"][0]
-        assert audio_info["active"] == 1 and not audio_info["rejected"], audio_info
-        print(stage, state["sessions"][0]["native"])
-
-
-def run(player, root):
-    game = root / "game"
-    (game / "script").mkdir(parents=True)
-    (game / "script/0.txt").write_bytes(SCENARIO.encode("cp932"))
-    (game / "bg.png").write_bytes(solid())
-    play = [player, "play", game]
-    plan = json.loads(subprocess.check_output([*play, "--detect-only"]))
-    assert plan["engine"] == "Whale"
-    for name, presses, text, count in [
-        ("boot", [], "「青い\n空」", 0),
-        ("keys", [{"frame": 3, "pressed": ["enter"]},
-                  {"frame": 5, "pressed": ["down"]},
-                  {"frame": 7, "pressed": ["enter"]}], "「黒い」", 1),
-        ("click", [{"frame": 3, "pressed": ["space"]},
-                   {"frame": 6, "pressed": ["mouse_left"], "pointer": [640, 330]}],
-         "「白い」", 1),
-    ]:
+def main(player):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        game = root / "game"
+        game.mkdir()
+        texts = [("script/0.txt", BOOT), ("script/story.txt", STORY)]
+        lines = lambda text: text.replace("\n", "\r\n").encode("cp932")
+        (game / "script.dat").write_bytes(archive([(name, lines(text)) for name, text in texts]))
+        files = [("bg/plain.png", picture()), ("embed/main.nut", NUT.encode())]
+        (game / "arc0.dat").write_bytes(archive(files))
+        plan = json.loads(subprocess.check_output([player, "play", game, "--detect-only"]))
+        assert plan["engine"] == "Whale", plan
         track = root / "input.json"
-        track.write_text(json.dumps(presses))
-        capture = root / (name + ".png")
-        result = json.loads(subprocess.check_output([
-            *play, "--headless", "--no-audio", "--data-dir", root / "state",
-            "--frames", "12", "--input-track", track, "--capture", capture,
-        ]))
-        state = result["runtime"]
-        vm = state["sessions"][0]
-        assert vm["engine"] == "whale" and vm["yield"] == "WaitForInput"
-        assert vm["native"]["choices"] == count
-        assert vm["native"]["depth"] == 1 - count
-        layers = state["engine"]["layers"]["clients"]["1"]
-        assert layers["10002"]["paint"]["text"] == text
-        assert layers["1"]["opacity"] == 230
-        assert layers["1"]["rect"] == [0, 0, 1280, 720]
-        assert capture.read_bytes().startswith(b"\x89PNG")
-        print(name, vm["native"])
-    assert len({p.read_bytes() for p in root.glob("*.png")}) == 3
-    audio(play, root, game)
-    extended(play, root, game)
+        track.write_text(json.dumps([{"frame": n, "pressed": ["mouse_left"]} for n in range(120, 900, 60)]))
+        capture = root / "end.png"
+        subprocess.run([
+            player, "play", game, "--headless", "--no-audio", "--data-dir", root / "state",
+            "--frames", "1000", "--input-track", track, "--capture", capture,
+        ], check=True, stdout=subprocess.DEVNULL)
+        found = {path.name: path for path in (root / "state").rglob("*") if path.is_file()}
+        assert "bad.txt" not in found, sorted(found)
+        text = found["result.txt"].read_bytes().decode("cp932")
+        assert text.startswith("way 7 at 100 log 二つ目の{台詞/せりふ}"), text
+        packed = found["setting.dat"].read_bytes()
+        assert len(zlib.decompress(packed[4:])) == struct.unpack("<I", packed[:4])[0]
+        print("passed")
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as temp:
-        run(sys.argv[1], Path(temp))
+    main(sys.argv[1])

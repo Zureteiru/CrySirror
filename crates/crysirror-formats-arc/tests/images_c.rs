@@ -461,9 +461,7 @@ fn malformed_inputs_and_dimensions_fail_without_panics() {
 fn external_upstream_pixels_match_exactly() {
     let root = std::env::var_os("ARC_UNPACKER_REFERENCE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/reference/arc_unpacker")
-        });
+        .expect("set ARC_UNPACKER_REFERENCE to the pinned fixture checkout");
     let cases = [
         (
             "cronus/grp",

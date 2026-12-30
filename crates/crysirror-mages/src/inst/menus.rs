@@ -41,6 +41,12 @@ impl Engine {
                 self.args::<2>()?;
                 return self.unknown(0x10, code);
             }
+            0x11 if self.vm.external_wave => {
+                let bits = self.arg()?;
+                let result = self.actor(false, bits, None)?;
+                self.vars[5109 + 40 * bits.trailing_zeros() as usize] = 0xffff;
+                return Ok(result);
+            }
             0x11 => {
                 self.byte()?;
                 let kind = self.byte()?;
@@ -83,8 +89,27 @@ impl Engine {
             }
             // SetEVflag
             0x29 => {
+                if self.vm.external_text() {
+                    // Later SC3 variants prefix the expression with a byte.
+                    let kind = self.byte()?;
+                    anyhow::ensure!(kind == 0, "unknown SetEVflag kind {kind}");
+                }
                 let picture = self.arg()?;
                 self.save.unlock_picture(picture);
+            }
+            0x2a if self.vm.external_wave => {
+                let slot = self.byte()? as usize;
+                anyhow::ensure!(slot < 4, "invalid cut-in slot");
+                let [mode, a, b] = self.args()?;
+                self.vars[5800 + 20 * slot] = if mode == 0 {
+                    0
+                } else {
+                    anyhow::ensure!(
+                        a.count_ones() == 1 && b.count_ones() == 1,
+                        "invalid cut-in mask"
+                    );
+                    (mode << 16) | ((a.trailing_zeros() as i32) << 8) | (b.trailing_zeros() as i32)
+                };
             }
             // SetCutin
             0x2A => {
@@ -96,6 +121,8 @@ impl Engine {
             0x2E => {
                 self.arg()?;
             }
+            0x34 if self.vm.sousou => return self.sousou_title(),
+            0x34 if self.vm.external_wave => return self.wave_title(),
             // TitleMenuOld
             0x34 => return Ok(self.title_menu()),
             // For later games of the engine.
@@ -151,6 +178,113 @@ impl Engine {
             return Flow::Next;
         }
         Flow::retry_if(!self.input.any(pad::B))
+    }
+
+    // Multilingual PC: 0x44fa20 dispatches setup/update/close.
+    // The script advances the title once per frame and polls flag 1241.
+    fn wave_title(&mut self) -> Result<Flow> {
+        const STAGE: usize = 2115;
+        const TIMER: usize = 2117;
+        const SELECTED: usize = 2139;
+        match self.byte()? {
+            0 => {
+                self.vars[SELECTED] = 0;
+                self.vars.set_flag(1241, false);
+            }
+            1 => {
+                let stage = self.vars[STAGE];
+                let confirm = self.input.any(pad::A | pad::START) || self.input.clicked();
+                let mut next = stage;
+                match stage {
+                    1 => {
+                        if confirm || self.input.pressed != 0 {
+                            next = 2;
+                            self.vars[2116] = 0;
+                        }
+                        self.vars[2116] = self.vars[2116].saturating_add(1);
+                    }
+                    2 | 4..=11 | 18 | 19 | 21..=23 | 25 => {
+                        self.vars[TIMER] = self.vars[TIMER].saturating_add(1);
+                        if self.vars[TIMER] >= if stage == 2 { 64 } else { 32 } {
+                            next = match stage {
+                                2 => 3,
+                                4..=7 => stage + 10,
+                                8..=11 | 19 => 13,
+                                18 => 20,
+                                _ => 24,
+                            };
+                            if next == 24 {
+                                self.vars[SELECTED] = 0;
+                            }
+                            if matches!(next, 3 | 24) {
+                                self.vars.set_flag(1241, true);
+                            }
+                        }
+                    }
+                    13 => {
+                        if self.input.any(pad::B) {
+                            self.vars[SELECTED] = 999;
+                            self.vars.set_flag(1241, true);
+                        } else if self.input.any(pad::A | pad::START)
+                            || (self.input.clicked()
+                                && crate::geometry::rect(495., 538., 290., 57.)
+                                    .contains(self.input.pointer))
+                        {
+                            next = 22;
+                        }
+                    }
+                    _ => {}
+                }
+                if next != stage {
+                    self.vars[STAGE] = next;
+                    self.vars[TIMER] = 0;
+                }
+            }
+            2 => {
+                self.vars.set_flag(1240, false);
+            }
+            k => anyhow::bail!("T-wave title operation {k}"),
+        }
+        Ok(Flow::Next)
+    }
+
+    pub(crate) fn draw_wave_title(&self, canvas: &mut crate::draw::Canvas) {
+        use crate::{
+            draw::{SCREEN, Texture, white},
+            geometry::rect,
+        };
+        if !self.vars.flag(SF_TITLEMODE) {
+            return;
+        }
+        let stage = self.vars[2115];
+        let t = self.vars[2117].clamp(0, 32) as f32 / 32.;
+        let opacity = match stage {
+            0 => t,
+            21..=23 | 25 => 1. - t,
+            _ => 1.,
+        };
+        canvas.picture(
+            Texture::System(30),
+            rect(0., 0., 1920., 1080.),
+            SCREEN,
+            white(opacity),
+        );
+        let sheet = Texture::System(self.vm.local_file(2, 29) as u32);
+        if matches!(stage, 1 | 2) {
+            canvas.picture(
+                sheet,
+                rect(0., 360., 435., 74.),
+                rect(495., 590., 290., 49.),
+                white(if stage == 1 { 1. } else { 1. - t }),
+            );
+        } else if matches!(stage, 4..=23) {
+            canvas.picture(
+                sheet,
+                rect(0., 0., 435., 86.),
+                rect(495., 538., 290., 57.),
+                white(opacity),
+            );
+        }
     }
 
     fn other_games(&mut self, code: u8) -> Result<Flow> {

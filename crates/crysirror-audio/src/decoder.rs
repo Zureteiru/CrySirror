@@ -737,7 +737,7 @@ impl AudioSource for Stream {
                     track_id: Some(self.track),
                 },
             )
-            .map_err(|e| anyhow::anyhow!("audio seek: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("audio seek to frame {frame} of {:?}: {e}", self.frames))?;
         let track = self
             .format
             .as_ref()

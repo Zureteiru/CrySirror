@@ -275,6 +275,14 @@ impl Parser {
         let p = self.expr(min)?;
         self.read(p)
     }
+    /// Expressions in a row; the last one counts.
+    fn comma(&mut self) -> Result<i32> {
+        let mut r = self.value(0)?;
+        while self.eat(",") {
+            r = self.value(0)?;
+        }
+        Ok(r)
+    }
     fn inc(&mut self, p: Place, plus: bool, post: bool) -> Result<Place> {
         let i = self.read(p)?;
         let old = if post { self.emit(10, i, 0, 0)? } else { i };
@@ -306,7 +314,11 @@ impl Parser {
                 Slot(root, self.key(&k)?)
             }
             "(" => {
-                let v = self.expr(0)?;
+                let mut v = self.expr(0)?;
+                while self.eat(",") {
+                    self.read(v)?;
+                    v = self.expr(0)?;
+                }
                 self.need(")")?;
                 v
             }
@@ -583,13 +595,13 @@ impl Parser {
                 let (a, b) = if matches!(self.peek(), ";" | "}" | "") {
                     (255, 0)
                 } else {
-                    (1, self.value(0)?)
+                    (1, self.comma()?)
                 };
                 self.op(if yield_op { 49 } else { 23 }, a, b, self.f.next, 0);
             }
             "throw" => {
                 self.at += 1;
-                let r = self.value(0)?;
+                let r = self.comma()?;
                 self.op(57, r, 0, 0, 0);
             }
             "try" => {
@@ -611,7 +623,7 @@ impl Parser {
             "if" => {
                 self.at += 1;
                 self.need("(")?;
-                let cond = self.value(0)?;
+                let cond = self.comma()?;
                 self.need(")")?;
                 let no = self.op(30, cond, 0, 0, 0);
                 self.stmt()?;
@@ -642,7 +654,7 @@ impl Parser {
                 self.need("while")?;
                 self.need("(")?;
                 let again = self.pos();
-                let cond = self.value(0)?;
+                let cond = self.comma()?;
                 self.need(")")?;
                 let exit = self.op(30, cond, 0, 0, 0);
                 let back = self.op(28, 0, 0, 0, 0);
@@ -659,7 +671,7 @@ impl Parser {
             "switch" => {
                 self.at += 1;
                 self.need("(")?;
-                let test = self.value(0)?;
+                let test = self.comma()?;
                 self.need(")")?;
                 self.need("{")?;
                 self.f.loops.push(Default::default());
@@ -716,7 +728,7 @@ impl Parser {
                 let cond = if self.peek() == ";" {
                     self.emit(26, 1, 0, 0)?
                 } else {
-                    self.value(0)?
+                    self.comma()?
                 };
                 let exit = self.op(30, cond, 0, 0, 0);
                 let mut again = start;
@@ -725,7 +737,7 @@ impl Parser {
                     let skip = self.op(28, 0, 0, 0, 0);
                     again = self.pos();
                     if self.peek() != ")" {
-                        self.value(0)?;
+                        self.comma()?;
                     }
                     let jump = self.op(28, 0, 0, 0, 0);
                     self.patch(jump, start);
@@ -756,7 +768,7 @@ impl Parser {
                 self.patch(start + 1, self.pos() + 1);
             }
             _ => {
-                self.value(0)?;
+                self.comma()?;
             }
         }
         if !keep {

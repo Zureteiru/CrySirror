@@ -84,6 +84,7 @@ struct Computer {
     voice_started: Option<u64>,
     /// How often the movie was asked for.
     movie: Option<u64>,
+    split_audio: bool,
 }
 
 struct Ready;
@@ -171,7 +172,14 @@ impl HostServices for Computer {
         source: Arc<dyn AssetReader>,
         options: MediaSourceOptions,
     ) -> Outcome<VfsPath> {
-        assert!(options.audio && !options.looping && source.len()? > 0);
+        assert!(!options.looping && source.len()? > 0);
+        assert_eq!(options.audio, !self.split_audio);
+        if self.split_audio {
+            let mut video = [0; 4];
+            assert_eq!(source.len()?, 4);
+            assert_eq!(source.read_at(0, &mut video)?, 4);
+            assert_eq!(video, [0, 0, 1, 0xb3]);
+        }
         self.movie = Some(0);
         VfsPath::new(Mount::Asset, PICTURE)
     }
@@ -248,7 +256,12 @@ impl HostServices for Computer {
                 intro: None,
                 parameters,
             } => {
-                assert_eq!(channel, channel::MUSIC as u32);
+                if channel == channel::COUNT as u32 {
+                    assert!(self.split_audio && self.movie.is_some_and(|age| age > 0));
+                    assert!(!parameters.looping);
+                } else {
+                    assert_eq!(channel, channel::MUSIC as u32);
+                }
                 assert_eq!(
                     &*source.bytes,
                     sound().as_slice(),
@@ -364,6 +377,11 @@ struct Machine {
 
 impl Machine {
     fn new() -> Self {
+        Self::with_movie(b"movie".to_vec())
+    }
+
+    fn with_movie(movie: Vec<u8>) -> Self {
+        let split_audio = movie.starts_with(b"CRID");
         let mut game = game();
         let story = story(|script| {
             script.put(0x00, 0x21, &[B(1), E(TRACK as i32)]);
@@ -372,10 +390,10 @@ impl Machine {
             script.put(0x10, 0x22, &[B(5)]);
         });
         game.files.insert((files::Mount::Script, STORY), story);
-        game.files
-            .insert((files::Mount::Movie, MOVIE), b"movie".to_vec());
+        game.files.insert((files::Mount::Movie, MOVIE), movie);
         game.files.insert((files::Mount::Music, TRACK), sound());
         let host = Computer {
+            split_audio,
             storage: storage_for(&game),
             ..Default::default()
         };
@@ -408,6 +426,29 @@ impl Machine {
     fn plays(&self, channel: usize) -> bool {
         self.host.audio.contains_key(&(channel as u32))
     }
+}
+
+#[test]
+fn usm_audio_follows_published_video_without_replacing_music() {
+    fn packet(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut bytes = tag.to_vec();
+        bytes.extend((24 + data.len() as u32).to_be_bytes());
+        bytes.extend([0, 24]);
+        bytes.resize(32, 0);
+        bytes.extend(data);
+        bytes
+    }
+    let mut movie = packet(b"CRID", &[]);
+    movie.extend(packet(b"@SFA", &sound()));
+    movie.extend(packet(b"@SFV", &[0, 0, 1, 0xb3]));
+    let mut machine = Machine::with_movie(movie);
+    machine.until("loading", |m| m.host.movie == Some(0));
+    assert!(!machine.plays(channel::COUNT));
+    machine.until("movie audio", |m| m.plays(channel::COUNT));
+    assert!(machine.plays(channel::MUSIC));
+    machine.until("movie end", |m| m.host.movie.is_none());
+    assert!(!machine.plays(channel::COUNT));
+    assert!(machine.plays(channel::MUSIC));
 }
 
 #[test]

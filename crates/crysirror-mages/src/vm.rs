@@ -98,6 +98,14 @@ impl Flow {
 
 pub struct Machine {
     pub buffers: [Option<Script>; BUFFERS],
+    messages: [Option<crate::script::Messages>; BUFFERS],
+    pub(crate) sousou: bool,
+    pub(crate) external_wave: bool,
+    pub(crate) language: usize,
+    pub(crate) localized: std::collections::BTreeMap<(i32, i32), i32>,
+    pub(crate) boost: bool,
+    pub(crate) thread_names: [Option<String>; THREADS],
+    pub(crate) checkpoint: Option<(usize, i32, i32)>,
     pub threads: [Option<Thread>; THREADS],
     pub groups: [i32; GROUPS],
     /// Threads of all groups in the order they were created.
@@ -115,9 +123,23 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub(crate) fn local_file(&self, archive: i32, id: i32) -> i32 {
+        self.localized.get(&(archive, id)).copied().unwrap_or(id)
+    }
+    pub(crate) fn external_text(&self) -> bool {
+        self.sousou || self.external_wave
+    }
     pub fn new(seed: u32) -> Self {
         Self {
             buffers: Default::default(),
+            messages: Default::default(),
+            sousou: false,
+            external_wave: false,
+            language: 0,
+            localized: Default::default(),
+            boost: false,
+            thread_names: std::array::from_fn(|_| None),
+            checkpoint: None,
             threads: [const { None }; THREADS],
             groups: [state::DISPLAY; GROUPS],
             order: Vec::new(),
@@ -139,6 +161,14 @@ impl Machine {
     }
 
     pub fn at(&self, location: Location) -> Result<&Script> {
+        if location.buffer >= BUFFERS {
+            return self
+                .messages
+                .get(location.buffer - BUFFERS)
+                .and_then(Option::as_ref)
+                .map(|b| &b.script)
+                .context("missing MES buffer");
+        }
         self.script(location.buffer as i32)
     }
 
@@ -233,6 +263,17 @@ impl Machine {
         true
     }
 
+    pub(crate) fn message(&self, buffer: usize, key: u32) -> Result<Location> {
+        let bank = self
+            .messages
+            .get(buffer)
+            .and_then(Option::as_ref)
+            .context("message buffer not loaded")?;
+        Ok(Location {
+            buffer: BUFFERS + buffer,
+            address: bank.address(key)?,
+        })
+    }
     /// The string a text table names.
     pub fn table_string(&self, table: usize, index: usize) -> Result<Location> {
         let table = *self
@@ -240,6 +281,13 @@ impl Machine {
             .get(table)
             .with_context(|| format!("text table {table}"))?;
         let script = self.at(table)?;
+        if self.external_text() {
+            let offset = index
+                .checked_mul(4)
+                .and_then(|n| table.address.checked_add(n))
+                .context("text table overflow")?;
+            return self.message(table.buffer, script.i32(offset)? as u32);
+        }
         let string = script.u16(table.address + 2 * index)?;
         Ok(Location {
             buffer: table.buffer,
@@ -297,6 +345,10 @@ impl Engine {
         self.string_at(index)
     }
 
+    pub(crate) fn message_at(&mut self, key: u32) -> Result<Location> {
+        let buffer = self.vm.thread()[field::BUFFER];
+        self.vm.message(usize::try_from(buffer)?, key)
+    }
     pub fn string_at(&mut self, index: u16) -> Result<Location> {
         let buffer = self.vm.thread()[field::BUFFER];
         Ok(Location {
@@ -396,19 +448,46 @@ impl Engine {
             .with_context(|| format!("thread field {index} is out of range"))
     }
 
+    pub(crate) fn load_messages(&mut self, buffer: i32, id: u32) -> Result<()> {
+        let slot = self
+            .vm
+            .messages
+            .get_mut(usize::try_from(buffer)?)
+            .context("invalid message buffer")?;
+        let bytes = self.files.read(Mount::Messages, id)?;
+        *slot = Some(crate::script::Messages::parse(id, bytes)?);
+        Ok(())
+    }
+
+    pub(crate) fn script_call(&mut self, buffer: i32, address: usize) -> Result<()> {
+        if self.vm.external_text() {
+            let id = self.short()?;
+            let ret = self.here()?.return_pc(id)?;
+            self.vm.thread()[field::ADDRESS] = ret.try_into()?;
+        }
+        self.vm.call(buffer, address)
+    }
+
     pub fn load_script(&mut self, buffer: i32, id: i32) -> Result<()> {
         let slot = usize::try_from(buffer)
             .ok()
             .filter(|slot| *slot < BUFFERS)
             .with_context(|| format!("script buffer {buffer} is out of range"))?;
         let id = u32::try_from(id)?;
-        let data = self.files.read(Mount::Script, id)?;
-        self.vm.buffers[slot] = Some(Script::new(id, data)?);
+        let script = Script::new(id, self.files.read(Mount::Script, id)?)?;
+        if self.vm.external_text() {
+            self.load_messages(buffer, id)?;
+        }
+        self.vm.buffers[slot] = Some(script);
         self.vars[SW_SCRIPTNO0 + slot] = id as i32;
         Ok(())
     }
 
     pub fn destroy_thread(&mut self, id: usize) {
+        if self.vm.checkpoint.is_some_and(|c| c.0 == id) {
+            self.vm.checkpoint = None;
+        }
+        self.vm.thread_names[id] = None;
         self.vm.threads[id] = None;
         self.vm.order.retain(|other| *other != id);
         self.ui.boxes.remove(&id);
