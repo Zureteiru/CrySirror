@@ -3436,6 +3436,7 @@ dependencies = [
  "crysirror-wolf",
  "crysirror-yuka",
  "crysirror-yuris",
+ "crysirror-yuuki",
  "encoding_rs",
  "image 0.24.9",
  "log",
@@ -5031,6 +5032,21 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "crysirror-yuuki"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "crysirror-core",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "encoding_rs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

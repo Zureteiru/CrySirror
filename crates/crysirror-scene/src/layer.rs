@@ -1614,6 +1614,9 @@ pub struct LayerSystem {
     transition: Option<ActiveTransition>,
     #[serde(default)]
     transition_serial: u64,
+    // Alternate fields continue across wipes, independently per player.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    odd_rule_fields: BTreeSet<u32>,
     #[serde(default)]
     motions: MotionTracks,
     #[serde(default)]
@@ -1641,6 +1644,7 @@ type SideState = (
     BTreeSet<(u32, u32)>,
     Option<ActiveTransition>,
     u64,
+    BTreeSet<u32>,
     MotionTracks,
     queued::Sequences,
     DepthOrders,
@@ -1706,6 +1710,15 @@ pub enum TransitionEffect {
         denominator: u32,
         /// Milliseconds per discrete clock step.
         step_ms: u32,
+    },
+    /// An integer-percent wipe. Dark mask bytes reveal first over a ramp
+    /// measured in byte levels. RGB mode truncates each source contribution
+    /// independently. Blue mode uses one weight, truncates after summing
+    /// and updates alternate rows on successive ticks.
+    PercentRule {
+        asset: String,
+        feather: i16,
+        per_channel: bool,
     },
     /// Stretch scene pixels into a top-left rectangle at discrete clock steps.
     PixelStretch {
@@ -1864,6 +1877,11 @@ impl TransitionSpec {
                 o[5] = i32::from(*shrink_outgoing);
                 (PIXEL_STRETCH_TRANSITION_CODE, o, None)
             }
+            TransitionEffect::PercentRule { asset, feather, per_channel } => {
+                o[2] = if *per_channel { 2 } else { 3 };
+                o[3] = i32::from(*feather);
+                (BYTE_RULE_TRANSITION_CODE, o, Some(asset.clone()))
+            }
             TransitionEffect::ByteRule { asset, invert, soft, .. } => {
                 o[1] = i32::from(*invert);
                 o[2] = i32::from(*soft);
@@ -1941,6 +1959,10 @@ impl TransitionSpec {
             TransitionEffect::PixelStretch { canvas, axes, denominator, step_ms, .. } => {
                 ensure!(canvas.iter().all(|d|(1..=16384).contains(d)) && axes.iter().any(|v|*v) && *denominator>0 && *step_ms>0,"invalid pixel stretch");
             }
+            TransitionEffect::PercentRule { asset, .. } => {
+                VfsPath::new(Mount::Asset, asset).map_err(|e| anyhow::anyhow!("{e}"))?;
+                ensure!(self.easing == Easing::Linear, "percent rule requires a linear clock");
+            }
             TransitionEffect::ByteRule { asset, denominator, step_ms, .. } => {
                 VfsPath::new(Mount::Asset, asset).map_err(|e| anyhow::anyhow!("{e}"))?;
                 ensure!(*denominator > 0 && *step_ms > 0, "byte rule transition clock");
@@ -2000,6 +2022,9 @@ pub struct ActiveTransition {
     pub serial: u64,
     pub spec: TransitionSpec,
     pub elapsed_ms: u64,
+    /// Prior field time for an interlaced rule. No extra frame buffer is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_field_ms: Option<u64>,
 }
 /// What the renderer needs for this frame's transition.
 #[derive(Clone, Debug, PartialEq)]
@@ -2518,6 +2543,7 @@ impl LayerSystem {
             self.dynamic_puppets.clone(),
             self.transition.clone(),
             self.transition_serial,
+            self.odd_rule_fields.clone(),
             self.motions.clone(),
             self.sequences.clone(),
             self.depth_orders.clone(),
@@ -2562,6 +2588,7 @@ impl LayerSystem {
                 self.dynamic_puppets,
                 self.transition,
                 self.transition_serial,
+                self.odd_rule_fields,
                 self.motions,
                 self.sequences,
                 self.depth_orders,
@@ -2622,6 +2649,7 @@ impl LayerSystem {
                 self.dynamic_puppets,
                 self.transition,
                 self.transition_serial,
+                self.odd_rule_fields,
                 self.motions,
                 self.sequences,
                 self.depth_orders,
@@ -2960,6 +2988,7 @@ impl LayerSystem {
                         serial: staged.transition_serial,
                         spec: transition.clone(),
                         elapsed_ms: 0,
+                        previous_field_ms: None,
                     });
                     continue;
                 }
@@ -3275,11 +3304,22 @@ impl LayerSystem {
                 }
             }
         }
-        if let Some(transition) = self.transition.as_mut().filter(|t| t.owner == client.0) {
-            transition.elapsed_ms = transition.elapsed_ms.saturating_add(delta_ms);
-            if transition.elapsed_ms >= transition.spec.duration_ms {
-                self.transition = None;
+        if self.transition.as_ref().is_some_and(|t| t.owner == client.0) {
+            self.advance_transition(delta_ms);
+        }
+    }
+    fn advance_transition(&mut self, delta_ms: u64) {
+        let Some(t) = self.transition.as_mut() else { return };
+        if delta_ms == 0 { return; }
+        if matches!(t.spec.effect, TransitionEffect::PercentRule { per_channel: false, .. }) {
+            t.previous_field_ms = Some(t.elapsed_ms);
+            if !self.odd_rule_fields.remove(&t.owner) {
+                self.odd_rule_fields.insert(t.owner);
             }
+        }
+        t.elapsed_ms = t.elapsed_ms.saturating_add(delta_ms);
+        if t.elapsed_ms >= t.spec.duration_ms {
+            self.transition = None;
         }
     }
     /// Advance engine-owned text and transition clocks.
@@ -3318,12 +3358,7 @@ impl LayerSystem {
             }
           }
         }
-        if let Some(t) = &mut self.transition {
-            t.elapsed_ms = t.elapsed_ms.saturating_add(delta_ms);
-            if t.elapsed_ms >= t.spec.duration_ms {
-                self.transition = None;
-            }
-        }
+        self.advance_transition(delta_ms);
     }
     pub fn transition_frame(&self) -> Option<TransitionFrame> {
         let t = self.transition.as_ref()?;
@@ -3331,6 +3366,19 @@ impl LayerSystem {
         if let TransitionEffect::ByteRule { numerator, denominator, step_ms, .. } | TransitionEffect::PixelStretch { numerator, denominator, step_ms, .. } = &t.spec.effect {
             let steps = t.elapsed_ms / u64::from(*step_ms);
             options[0] = (steps * u64::from(*numerator) / u64::from(*denominator)).min(16384) as i32;
+        }
+        if let TransitionEffect::PercentRule { feather, per_channel, .. } = &t.spec.effect {
+            // The original clocks round down twice, first to whole percent.
+            let phase = |ms: u64| {
+                let percent = (ms.saturating_mul(100) / t.spec.duration_ms).min(100) as i32;
+                percent * (256 + i32::from(*feather)) / 100
+            };
+            options[0] = phase(t.elapsed_ms);
+            if !per_channel {
+                options[1] = i32::from(self.odd_rule_fields.contains(&t.owner));
+                options[4] = t.previous_field_ms.map(phase).unwrap_or(0);
+                options[5] = i32::from(t.previous_field_ms.is_some());
+            }
         }
         // Slot 15 is the per-wipe random seed (types 242/243 and random masks).
         options[15] = (t.serial as u32 as i32) & 0x7fff_ffff;

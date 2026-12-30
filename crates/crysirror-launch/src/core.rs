@@ -44,6 +44,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_rfvp_integrated::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "nscripter"))]
     crysirror_nscripter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
+    crysirror_yuuki::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "yuris"))]
     crysirror_yuris::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "bgi"))]
@@ -205,6 +207,17 @@ pub fn load_project(path: &Path) -> Result<Project> {
     for c in project.clients.iter().filter(|c| c.adapter == "reallive") {
         serde_json::from_value::<crysirror_reallive::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
+    for c in project.clients.iter().filter(|c| c.adapter == "yuuki") {
+        use crysirror_core::path::{Mount, VfsPath};
+        let cfg = serde_json::from_value::<crysirror_yuuki::Config>(c.config.clone())?;
+        VfsPath::new(Mount::Asset, &cfg.work)?;
+        if let Some(package) = cfg.package {
+            VfsPath::new(Mount::Asset, &package)?;
+            ensure!(cfg.work == "autorun.yne", "expected Yuuki!Novel package entry point");
+        }
+        ensure!(c.program.is_empty(), "Yuuki!Novel runs the configured WorkFile");
+    }
     #[cfg(any(console_engine = "all", console_engine = "yuris"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_yuris::ENGINE_ID) {
         serde_json::from_value::<crysirror_yuris::Config>(c.config.clone())?.validate()?;
@@ -300,6 +313,20 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
     crate::rgss_rtp::mount(&mut rt)?;
     #[cfg(not(target_arch = "wasm32"))]
     crate::rgss_rtp::mount_rpg2k(&mut rt)?;
+    #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
+    for i in 0..rt.project.clients.len() {
+        let spec = &rt.project.clients[i];
+        if spec.adapter == "yuuki" {
+            let cfg: crysirror_yuuki::Config = serde_json::from_value(spec.config.clone())?;
+            if let Some(file) = cfg.package {
+                use crysirror_core::path::{Mount, VfsPath};
+                let client = ClientId(i as u32 + 1);
+                let path = VfsPath::new(Mount::Asset, &file)?;
+                let source = rt.host.storage(client)?.open_asset(&path)?;
+                rt.mount_provider(client, "", Arc::new(crysirror_yuuki::Package::index(source)?))?;
+            }
+        }
+    }
     if plan.mounts.is_empty() {
         return Ok(Core::Plain(rt));
     }

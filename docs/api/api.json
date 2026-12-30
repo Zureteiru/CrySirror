@@ -351,6 +351,21 @@
       ]
     },
     {
+      "adapter": "yuuki",
+      "config": [
+        {
+          "doc": "Asset-relative path of the original Yuuki!Novel WorkFile.",
+          "name": "work",
+          "rust_type": "String"
+        },
+        {
+          "doc": "",
+          "name": "package",
+          "rust_type": "Option<String>"
+        }
+      ]
+    },
+    {
       "adapter": "lucifen",
       "config": [
         {
@@ -29693,6 +29708,12 @@
         },
         {
           "default": null,
+          "doc": "An integer-percent wipe. Dark mask bytes reveal first over a ramp measured in byte levels. RGB mode truncates each source contribution independently. Blue mode uses one weight, truncates after summing and updates alternate rows on successive ticks.",
+          "name": "percent_rule",
+          "rust_type": "asset: String, feather: i16, per_channel: bool"
+        },
+        {
+          "default": null,
           "doc": "Stretch scene pixels into a top-left rectangle at discrete clock steps.",
           "name": "pixel_stretch",
           "rust_type": "canvas: [u32; 2], axes: [bool; 2], shrink_outgoing: bool, numerator: u32, denominator: u32, step_ms: u32"
@@ -32696,7 +32717,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "72b085ec1b833fcf",
+  "fingerprint": "c9eac1ae427b2e34",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {
