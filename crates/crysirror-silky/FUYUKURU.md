@@ -165,5 +165,7 @@ cargo test --locked --release -p crysirror-silky --lib scenario::routes::install
 The tests cover both first answers with movies disabled, completed and
 skipped. They also check all four choice histories, the nested return on
 `122`, progression through `FK035` and the staff sequence with movies
-disabled on `121`. They supply movie results to the VM. Device playback
-needs a separate check.
+disabled on `121`. The scene test walks all nine replays back to OMAKE.
+It restores Log checkpoints in the matching scene and checks that another
+scene and the main story both reject them. These tests supply movie
+results to the VM. Device playback needs a separate check.
