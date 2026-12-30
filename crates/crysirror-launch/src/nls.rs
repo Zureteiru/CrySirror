@@ -11,6 +11,7 @@ pub fn options(adapter: &str) -> &'static [&'static str] {
         "leaf" => &["sjis", "gbk"],
         "luca" => &["zh-CN", "ja", "en"],
         "rfvp" | "softpal" | "cmvs" => &["sjis", "gbk", "utf8"],
+        "shiinario" => &["sjis", "gbk", "big5", "korean"],
         "nscripter" => &["sjis", "utf8"],
         "bgi" => &["sjis", "gbk"],
         "ai5win" | "system3" | "system35" => &["sjis", "gbk", "utf8"],
@@ -44,7 +45,7 @@ pub fn apply(project: &mut Value, selected: Option<&str>) -> Result<()> {
             "luca" => config["language"] = json!(selected),
             "rfvp" | "softpal" => config["nls"] = json!(selected),
             "bgi" => config["gbk"] = json!(selected == "gbk"),
-            "ai5win" | "system3" | "system35" => config["encoding"] = json!(selected),
+            "ai5win" | "shiinario" | "system3" | "system35" => config["encoding"] = json!(selected),
             _ => bail!("native NLS configuration unavailable"),
         }
     }
@@ -76,6 +77,7 @@ mod tests {
             ("leaf", "encoding", json!("gbk")),
             ("bgi", "gbk", json!(true)),
             ("ai5win", "encoding", json!("gbk")),
+            ("shiinario", "encoding", json!("gbk")),
             ("system3", "encoding", json!("gbk")),
             ("system35", "encoding", json!("gbk")),
         ] {

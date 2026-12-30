@@ -1,9 +1,18 @@
 # Desktop player and project guide
 
-On Windows, borderless fullscreen hides the host-only CrySirror menu bar
-so the render surface can fill the monitor. Ctrl+Comma remains available.
-Returning to windowed mode restores the same menu. Guest menu bars stay
-accessible in both modes. A maximized window is still windowed.
+During play, open the player tools from the window or application menu.
+
+- On macOS, open the **CrySirror** application menu.
+- On Windows, right-click the title bar or click the window icon, then open
+  **CrySirror**. Only the game's own menus use a menu bar.
+- On Linux, click **☰** at the left of the title bar. The player draws this
+  bar above the game and excludes it from screenshots and game coordinates.
+  When the surface cannot accept an RGBA or BGRA sRGB texture copy, a separate
+  **CrySirror** tool window provides the same actions.
+
+The tools include the save folder, restart, window sizes, screenshots,
+**Unpack Game…**, **Debug…** and **Settings…**. No player controls overlay
+the fullscreen game.
 
 The default workspace target is `crysirror-desktop`, binary `crysirror`.
 Build locally with the locked dependencies and release profile:
@@ -123,17 +132,22 @@ Integrated runtimes use their network I/O seam and local user overlay; they do
 not require an OS-mounted share. See [network storage](NETWORK_STORAGE.md) for
 provider ownership and platform validation boundaries.
 
-Windowed games retain their OS title bar unless borderless behavior is allowed.
-macOS menus use the screen menu bar; Windows uses native window menus; Linux
-currently uses the engine menu fallback. An offscreen capture cannot verify OS
-menu presentation or physical input.
+Windowed games retain a title bar unless borderless behavior is allowed.
+On Linux, the game keeps drawing its own menus independently of the player
+tools. An offscreen capture cannot verify menu presentation or physical input.
 
-On macOS, choose **CrySirror → Debug…** during play to open a floating performance
-panel. It samples once a second and shows the last 60 seconds. FPS counts
+Choose **Debug…** from the player tools to open a performance panel. It samples
+once a second and shows the last 60 seconds. FPS counts
 frames presented to the game window. Average frame time is the interval per
-presentation, including waits. CPU usage covers the player process with 100%
+presentation, including waits. On macOS, CPU usage covers the player process with 100%
 per core. Memory is its resident size. GPU usage covers all applications on
 the selected device and reads `N/A` when a unique counter is unavailable.
+On Windows, CPU usage is the player's share of total logical processor time.
+Memory is the process working set. GPU usage is the busiest GPU engine for
+the player process, or **Unavailable** if Windows supplies no valid counter.
+On Linux, CPU usage is per process with 100% per core. Memory is the resident
+size. GPU usage is device-wide and requires a single DRM card with a readable
+`gpu_busy_percent` counter. Missing or ambiguous counters show **Unavailable**.
 Close the panel to stop sampling and discard the history.
 
 **VSync** starts on. Turn it off for immediate presentation if the display
@@ -145,6 +159,69 @@ or use their own clocks may advance at a different rate.
 
 Both settings survive closing the panel for the current play session.
 **Reset** restores VSync and 1× without changing game saves or preferences.
+
+## Unpack game archives
+
+Choose **Unpack Game…** from the player tools. Select one source
+or all sources, a file category or extension, the output format and a parent
+folder. **Unpack** creates a timestamped subfolder. The panel remembers choices
+per engine and restores them when available. **Cancel** keeps completed files.
+Closing the panel stops its worker. Linux stores these preferences in
+`$XDG_CONFIG_HOME/CrySirror/unpack-<engine>.json`, using `~/.config` by default.
+
+On macOS, Windows and Linux, use the same exporter from the command line.
+
+```sh
+crysirror unpack /path/to/game --list
+crysirror unpack /path/to/game --archive data.xp3 --scope scripts -o /path/to/scripts
+crysirror unpack /path/to/patch.xp3 --list
+crysirror unpack /path/to/script.dat --archive-format kid/lnk --scope scripts
+crysirror unpack /path/to/Script.pac --archive-format nexas/pac --list
+crysirror unpack /path/to/game
+crysirror unpack /path/to/game --archive Thumbnail.pac --scope images --format png -o /path/to/new-folder
+```
+
+`--list` reports the exact archive names, category counts and extension filters
+for the detected installation. The default export creates a new sibling folder
+named after the game folder with `-unpacked` appended. For a network source,
+supply a new local directory with `--output`. Its parent must exist.
+
+Each archive has its own numbered folder so that patch files and base files
+remain separate. `original` writes the member bytes returned by the archive
+reader. `png` converts recognized image entries, appending `.png` to preserve
+the original name. PNG and non-image files retain their original bytes.
+Conversion failures are counted and reported. The CLI exits unsuccessfully if
+any selected file failed. No existing output is replaced.
+
+### How sources are selected
+
+- The game directory uses the same launch plan and scoped archive readers as
+  playback. KiriKiri reuses the selected XP3 profile. Choose the game directory
+  to include its companion volumes and patches. Each archive retains its own
+  versions of files with matching paths. If the directory has no recognizable
+  game, the command can still open independent XP3 files at its top level.
+- For an individual archive, `--archive-format` selects a registered reader
+  by ID. This mode reads only that file, without a launch profile. It requires
+  a format that can open the file independently.
+- Engine readers cover additional volumes such as Leaf KCAP and LAC,
+  KID LNK, LUCA PAK, elf ARC, CMVS CPZ, RealLive SEEN, SoftPAL PAC and RFVP BIN. For engines
+  with loose assets, `loose-files` groups recognized paths under the
+  installation. A loose file and its archive counterpart remain separate.
+- UnityFS and serialized files expose objects by path ID and type, alongside
+  stream nodes. PNG conversion uses the available Texture2D layout and
+  external stream. An AudioClip object can refer to a separate stream.
+- Some sources expose stored records. For example, numbered Scene.pck
+  blocks preserve their stored representation, and Flash-specific tag
+  payloads retain their native framing. Export does not decompile scripts.
+  The availability of an index does not imply that every image can be
+  converted or every stored record decoded.
+
+If a native volume fails to open, inspect `warnings` in the listing or check
+the panel for skipped sources. The CLI reports a partial export when
+exporting all sources with skipped volumes. An empty catalogue is an error.
+
+Archive indexing, decoding and file writes run on a dedicated worker. The
+desktop event loop receives progress and completion messages.
 
 ## Run and inspect an engine project
 
@@ -239,9 +316,7 @@ Compilation does not establish device, rendering, audio or game compatibility.
 
 ## Native input settings
 
-Run `crysirror settings`, or use the host Settings entry while playing. macOS
-always exposes CrySirror → Settings… (Cmd+,); Windows exposes the CrySirror
-host menu (Ctrl+,); Linux exposes a separate GTK CrySirror Host settings window.
+Run `crysirror settings` or choose **Settings…** from the player tools during play.
 Device/profile selection, live input, rebinding conflicts, defaults and the
 identity/persistence limits are documented in [Native input settings](INPUT_SETTINGS.md).
 

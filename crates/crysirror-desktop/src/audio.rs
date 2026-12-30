@@ -3,7 +3,7 @@
 use anyhow::Result;
 use crysirror_runtime::Runtime;
 
-#[cfg(all(target_os = "macos", feature = "audio"))]
+#[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
 mod debug_speed;
 
 pub struct Audio {
@@ -12,7 +12,7 @@ pub struct Audio {
     mixer: crysirror_audio::mixer::Mixer,
     #[cfg(feature = "audio")]
     mixer_output: crysirror_audio::pcm_output::PcmOutput,
-    #[cfg(all(target_os = "macos", feature = "audio"))]
+    #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
     speed: debug_speed::Playback,
     mixer_restored: Option<u64>,
     /// Set once the platform output fails terminally (a worker panic or a
@@ -59,7 +59,7 @@ impl Audio {
             .expect("canonical mixer limits"),
             #[cfg(feature = "audio")]
             mixer_output: Default::default(),
-            #[cfg(all(target_os = "macos", feature = "audio"))]
+            #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
             speed: Default::default(),
             mixer_restored: None,
             #[cfg(feature = "audio")]
@@ -179,7 +179,7 @@ impl Audio {
     pub fn frame_pending(&self) -> bool {
         self.frame.is_some()
     }
-    #[cfg(all(target_os = "macos", feature = "audio"))]
+    #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
     pub fn set_speed(&mut self, quarters: u32) {
         if self.speed.change(quarters) {
             self.mixer_output.reset();
@@ -209,7 +209,7 @@ impl Audio {
             },
         )?;
         if self.mixer_restored != Some(rt.restored) {
-            #[cfg(all(target_os = "macos", feature = "audio"))]
+            #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
             self.speed.clear();
             #[cfg(feature = "audio")]
             self.mixer_output.reset();
@@ -311,12 +311,12 @@ impl Audio {
                 return Ok(());
             }
             if self.mixer_restored != Some(restored) {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 self.speed.clear();
                 self.mixer_output.reset();
                 self.mixer_restored = Some(restored);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             let frames = self.speed.device_frames(frames);
             // A device can disappear between the tick's poll and this submit;
             // keep the session alive and go silent instead of failing the VM.

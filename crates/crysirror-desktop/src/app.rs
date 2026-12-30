@@ -116,7 +116,7 @@ pub struct RunOptions {
 }
 
 /// Desktop accessibility/navigation policy is separate from a game's retained
-/// native window request. A standard window keeps its OS title bar by default.
+/// native window request. A standard window keeps a title bar by default.
 fn window_is_fullscreen(window: &winit::window::Window) -> bool {
     #[cfg(target_os = "macos")]
     if winit::platform::macos::WindowExtMacOS::simple_fullscreen(window) {
@@ -215,6 +215,8 @@ fn a_long_ctrl_hold_ends_even_without_a_window_key_up() {
 }
 
 struct WindowState {
+    #[cfg(target_os = "linux")]
+    header: crate::linux_host::Header,
     parent: Option<panel_window::Parent>,
     pending_snapshot: Option<crysirror_runtime::frame::PendingFrame>,
     render_snapshot: Option<crysirror_runtime::frame::RenderSnapshot>,
@@ -232,6 +234,26 @@ struct WindowState {
     fps_sample: (Instant, u32),
 }
 impl WindowState {
+    fn top(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        if self.header.enabled && self.parent.is_none()
+            && self.window_policy.is_none_or(|p| p.0)
+            && !window_is_fullscreen(&self.window)
+        {
+            let height = self.header.height(&self.window);
+            if height < self.config.height { return height; }
+        }
+        0
+    }
+    fn game_size(&self) -> [u32; 2] {
+        [self.config.width, self.config.height - self.top()]
+    }
+    fn over_header(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.header.over() }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    }
     fn configure_size(&mut self, size: PhysicalSize<u32>) -> Result<()> {
         let limit = self.renderer.gpu.device.limits().max_texture_dimension_2d;
         ensure!(
@@ -515,8 +537,12 @@ impl App {
             error: None,
         };
         let event_result = event_loop.run_app(&mut app);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         crate::debug_panel::close();
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        crate::unpack::panel::close();
+        #[cfg(target_os = "linux")]
+        crate::linux_host::close();
         let shutdown_result = app.core.shutdown(&mut app.audio);
         event_result?;
         shutdown_result?;
@@ -562,7 +588,14 @@ impl App {
                 crate::about::print_report_link(&engine_name(app.core.rt()), &e);
                 Err(e)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(target_os = "windows")]
+            None if app.restart => {
+                drop(app);
+                std::process::Command::new(std::env::current_exe()?)
+                    .args(std::env::args_os().skip(1)).spawn().context("restart the player")?;
+                Ok(())
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             None if app.restart => {
                 drop(app);
                 use std::os::unix::process::CommandExt;
@@ -674,9 +707,8 @@ impl App {
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.core.rt().admit_native_game_window();
-        // Engine menu bars are presented by the OS menu bar, outside the
-        // game canvas. CRYSIRROR_ENGINE_MENU=1 keeps the engine-drawn bar
-        // inside the window (debugging).
+        // macOS and Windows can mirror the engine menu in a native menu bar.
+        // Linux keeps the engine bar in the game canvas.
         {
             let engine = engine_name(self.core.rt());
             let name = self.core.rt().project.name.clone();
@@ -701,6 +733,25 @@ impl App {
             .copied()
             .find(|format| format.is_srgb())
             .context("surface has no sRGB format")?;
+        #[cfg(target_os = "linux")]
+        let header = {
+            let mut header = crate::linux_host::Header::default();
+            header.title = format!("CrySirror | {}", self.core.rt().project.name);
+            header.enabled = self.options.frames.is_none()
+                && cfg!(target_endian = "little")
+                && caps.usages.contains(wgpu::TextureUsages::COPY_DST)
+                && matches!(format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb);
+            if header.enabled {
+                window.set_decorations(false);
+                let size = window.inner_size();
+                let _ = window.request_inner_size(PhysicalSize::new(
+                    size.width, size.height.saturating_add(header.height(&window)),
+                ));
+            } else if self.options.frames.is_none() {
+                crate::linux_host::menu(true);
+            }
+            header
+        };
         let size = window.inner_size();
         // Developer diagnostic: CRYSIRROR_SURFACE_CAPTURE=<png> saves the last
         // presented swapchain image of a `--frames` run.
@@ -715,9 +766,9 @@ impl App {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             present_mode: crate::debug_panel::configure(&caps.present_modes),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             present_mode: wgpu::PresentMode::AutoVsync,
             // The engine frame is the window's final image: never let its
             // alpha composite with the desktop (krkr base layers carry alpha 0).
@@ -728,6 +779,12 @@ impl App {
             },
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
+        };
+        #[cfg(target_os = "linux")]
+        let config = {
+            let mut config = config;
+            if header.enabled { config.usage |= wgpu::TextureUsages::COPY_DST; }
+            config
         };
         surface.configure(&gpu.device, &config);
         log::info!(
@@ -752,6 +809,8 @@ impl App {
         renderer.set_rendering_path(self.options.rendering_path)?;
         load_fonts(self.core.rt(), self.options.font.as_deref())?;
         self.window = Some(WindowState {
+            #[cfg(target_os = "linux")]
+            header,
             parent: None,
             pending_snapshot: None,
             render_snapshot: None,
@@ -793,14 +852,20 @@ impl App {
     /// The player's own commands. The game goes on when one fails.
     fn host_command(&mut self, command: HostCommand) {
         let result = match command {
+            HostCommand::Unpack => {
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                { crate::unpack::panel::show(self.core.rt()) }
+                #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+                { Ok(()) }
+            }
             HostCommand::Debug => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 if let Some(w) = &self.window {
                     let info = w.renderer.gpu.adapter.get_info();
                     let rt = self.core.rt();
                     crate::debug_panel::show(
                         &engine_name(rt), &info.name, &format!("{:?}", info.backend),
-                        rt.project.canvas, [w.config.width, w.config.height],
+                        rt.project.canvas, w.game_size(),
                     );
                 }
                 Ok(())
@@ -811,11 +876,20 @@ impl App {
             HostCommand::OpenSaves => {
                 #[cfg(target_os = "macos")]
                 crate::about::reveal(&self.options.state_dir);
+                #[cfg(target_os = "windows")]
+                { crate::windows_host::reveal(&self.options.state_dir) }
+                #[cfg(target_os = "linux")]
+                { crate::linux_host::reveal(&self.options.state_dir) }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 Ok(())
             }
             HostCommand::Restart => {
                 #[cfg(target_os = "macos")]
                 crate::alert::ask_restart();
+                #[cfg(target_os = "windows")]
+                if crate::windows_host::restart_confirmed() { self.restart = true; }
+                #[cfg(target_os = "linux")]
+                if crate::linux_host::restart_confirmed() { self.restart = true; }
                 Ok(())
             }
             HostCommand::FullScreen => {
@@ -831,7 +905,7 @@ impl App {
                         apply_game_fullscreen(&w.window, false);
                     }
                     let [width, height] = canvas.map(|edge| edge * percent / 100);
-                    let _ = w.window.request_inner_size(PhysicalSize::new(width, height));
+                    let _ = w.window.request_inner_size(PhysicalSize::new(width, height.saturating_add(w.top())));
                 }
                 Ok(())
             }
@@ -840,6 +914,10 @@ impl App {
             log::warn!("{error:#}");
             #[cfg(target_os = "macos")]
             crate::alert::show(&error.to_string(), &error.root_cause().to_string());
+            #[cfg(windows)]
+            crate::windows_host::error(&format!("{error:#}"));
+            #[cfg(target_os = "linux")]
+            crate::linux_host::error(&format!("{error:#}"));
         }
     }
     fn save(&mut self) -> Result<()> {
@@ -873,6 +951,11 @@ impl App {
         #[cfg(target_os = "macos")]
         if crate::alert::restart_confirmed() {
             self.restart = true;
+            el.exit();
+            return Ok(());
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if self.restart {
             el.exit();
             return Ok(());
         }
@@ -967,7 +1050,7 @@ impl App {
                 self.presented == 0
             };
             // A pending mix still belongs to the previous step's speed.
-            #[cfg(all(target_os = "macos", feature = "audio"))]
+            #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
             self.audio.set_speed(self.frame_clock.speed_quarters());
             self.core.begin_tick(
                 &mut self.audio,
@@ -979,13 +1062,13 @@ impl App {
         }
         materialize_canvases(&mut w.renderer, self.core.rt())?;
         let canvas=self.core.rt().project.canvas;
-        self.text_input.sync(&w.window,&mut self.core.rt().host,canvas,[w.config.width,w.config.height])?;
-        self.core.rt().host.engine.ui.pointer_surface=[w.config.width,w.config.height];
+        self.text_input.sync(&w.window,&mut self.core.rt().host,canvas,w.game_size(),w.top())?;
+        self.core.rt().host.engine.ui.pointer_surface=w.game_size();
         self.core.rt().host.window_minimized=w.window.is_minimized();
         self.core.rt().host.window_maximized = Some(w.window.is_maximized());
         self.core.rt().host.window_fullscreen=Some(window_is_fullscreen(&w.window));
         self.core.rt().host.window_geometry=Some(crysirror_core::service::WindowGeometry{
-            inner_size:[w.window.inner_size().width,w.window.inner_size().height],
+            inner_size:w.game_size(),
             outer_size:[w.window.outer_size().width,w.window.outer_size().height],
             outer_position:w.window.outer_position().ok().map(|p|[p.x,p.y]),
         });
@@ -993,9 +1076,9 @@ impl App {
         // Cursor visibility/animation follows live input even when a native
         // resource continuation is holding the scene presentation fence.
         if let Some((_, visible)) = self.core.rt().host.engine.ui.cursor {
-            w.window.set_cursor_visible(visible);
+            w.window.set_cursor_visible(visible || w.over_header());
         }
-        self.cursor.sync(el, &w.window, &self.core.rt().host.engine.ui);
+        if !w.over_header() { self.cursor.sync(el, &w.window, &self.core.rt().host.engine.ui); }
         if !tick_ready {
             w.window.request_redraw();
             return Ok(());
@@ -1032,9 +1115,9 @@ impl App {
         if let Some((_, [x, y])) = self.core.rt().host.engine.ui.pointer_warp.take() {
             let canvas = self.core.rt().project.canvas;
             let mode=self.core.rt().host.engine.ui.presentation_scale.map(|(_,mode)|mode).unwrap_or_default();
-            let vp = Viewport::with_mode(canvas, [w.config.width, w.config.height],mode);
+            let vp = Viewport::with_mode(canvas, w.game_size(),mode);
             let wx = f64::from(vp.x) + f64::from(x) / f64::from(canvas[0]) * f64::from(vp.width);
-            let wy = f64::from(vp.y) + f64::from(y) / f64::from(canvas[1]) * f64::from(vp.height);
+            let wy = f64::from(w.top()) + f64::from(vp.y) + f64::from(y) / f64::from(canvas[1]) * f64::from(vp.height);
             if let Err(e) = w.window.set_cursor_position(winit::dpi::PhysicalPosition::new(wx, wy)) {
                 log::warn!("pointer warp: {e}");
             }
@@ -1051,10 +1134,6 @@ impl App {
                 log::debug!("applied game fullscreen request {enabled}");
             }
         }
-        #[cfg(target_os = "windows")]
-        if let Some(menu) = &mut self.native_menu {
-            menu.sync_fullscreen(window_is_fullscreen(&w.window))?;
-        }
         if let Some((_, policy)) = self.core.rt().host.engine.ui.window_policy {
             let decorated = window_decorations(
                 policy.decorated,
@@ -1066,7 +1145,11 @@ impl App {
             // pointer mapping keep the original game's resolution.
             let next = (decorated, true);
             if w.window_policy != Some(next) {
-                w.window.set_decorations(decorated);
+                #[cfg(target_os = "linux")]
+                let native = decorated && (!w.header.enabled || w.parent.is_some());
+                #[cfg(not(target_os = "linux"))]
+                let native = decorated;
+                w.window.set_decorations(native);
                 w.window.set_resizable(true);
                 log::info!(
                     "window policy: requested decorations={}, applied decorations={}, requested resizable={}, applied resizable=true",
@@ -1083,7 +1166,7 @@ impl App {
         // The window owner applies shared logical requests after fullscreen and
         // decoration changes. Native VMs never own a winit window or DPI state.
         if let Some((_,size))=self.core.rt().host.engine.ui.window_requests.size.take(){
-            let _=w.window.request_inner_size(winit::dpi::PhysicalSize::new(size[0],size[1]));
+            let _=w.window.request_inner_size(winit::dpi::PhysicalSize::new(size[0],size[1].saturating_add(w.top())));
         }
         if let Some((_, icon)) = self.core.rt().host.engine.ui.window_requests.icon.take() {
             let icon = winit::window::Icon::from_rgba(icon.rgba, icon.size[0], icon.size[1])?;
@@ -1101,13 +1184,18 @@ impl App {
         if let Some((_,[x,y,width,height]))=self.core.rt().host.engine.ui.window_requests.ime_cursor_area.take(){
             let canvas=self.core.rt().project.canvas;
             let mode=self.core.rt().host.engine.ui.presentation_scale.map(|(_,mode)|mode).unwrap_or_default();
-            let vp=Viewport::with_mode(canvas,[w.config.width,w.config.height],mode);
+            let vp=Viewport::with_mode(canvas,w.game_size(),mode);
             let sx=f64::from(vp.width)/f64::from(canvas[0]);let sy=f64::from(vp.height)/f64::from(canvas[1]);
-            w.window.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(f64::from(vp.x)+f64::from(x)*sx,f64::from(vp.y)+f64::from(y)*sy),
+            w.window.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(f64::from(vp.x)+f64::from(x)*sx,f64::from(w.top())+f64::from(vp.y)+f64::from(y)*sy),
                 winit::dpi::PhysicalSize::new((f64::from(width)*sx).ceil().max(1.) as u32,(f64::from(height)*sy).ceil().max(1.) as u32));
         }
         if w.parent.is_none() && let Some((_, title)) = &self.core.rt().host.engine.ui.title {
             w.window.set_title(title);
+            #[cfg(target_os = "linux")]
+            if w.header.title != *title {
+                w.header.title = title.to_string();
+                w.repaint = true;
+            }
         }
         // On Windows, changing styles, the menu or fullscreen can resize the
         // client synchronously. The queued Resized event arrives only after
@@ -1141,7 +1229,7 @@ impl App {
                     "presented": self.presented,
                     "simulation_tick": self.replay_tick,
                     "logical_canvas": rt.project.canvas,
-                    "surface": [w.config.width,w.config.height],
+                    "surface": w.game_size(),
                     "sessions": state["sessions"],
                     "layers": state["engine"]["layers"]["clients"],
                 }));
@@ -1179,7 +1267,7 @@ impl App {
         let Some(snapshot) = &w.render_snapshot else {
             return Ok(());
         };
-        let surface_size = [w.config.width, w.config.height];
+        let surface_size = w.game_size();
         let scale = rt.host.engine.ui.presentation_scale.map(|(_, mode)| mode).unwrap_or_default();
         let bitmap = (snapshot.frame, surface_size, scale);
         // A parked bitmap transaction keeps the previous complete frame.
@@ -1225,7 +1313,14 @@ impl App {
             }
         };
         drop(acquire_span);
-        let view = frame.texture.create_view(&Default::default());
+        #[cfg(target_os = "linux")]
+        let content = &{
+            let top = w.config.height - surface_size[1];
+            w.header.target(&w.renderer.gpu, &frame.texture, top, &w.window)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let content = &frame.texture;
+        let view = content.create_view(&Default::default());
         let rt = self.core.rt();
         let render_span = profiler.span(profiler.frame(), "desktop.render");
         w.renderer.set_presentation_scale(scale);
@@ -1250,15 +1345,17 @@ impl App {
         if self.options.frames.is_some_and(|limit| self.presented + 1 >= limit) {
             if let Some(path) = std::env::var_os("CRYSIRROR_SURFACE_CAPTURE") {
                 w.renderer
-                    .read_texture(&frame.texture, w.config.width, w.config.height)?
+                    .read_texture(content, surface_size[0], surface_size[1])?
                     .save_with_format(&path, image::ImageFormat::Png)?;
             }
         }
+        #[cfg(target_os = "linux")]
+        w.header.present(&w.renderer.gpu, &frame.texture);
         w.window.pre_present_notify();
         {
             let _present_span = profiler.span(profiler.frame(), "desktop.present");
             w.renderer.gpu.queue.present(frame);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             crate::debug_panel::presented(rt.project.canvas, surface_size);
             w.repaint = false;
         }
@@ -1307,6 +1404,25 @@ impl App {
             && let Some(window) = self.window.as_mut()
         {
             window.repaint = true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(w) = self.window.as_mut() {
+            use crate::linux_host::Event;
+            let before = w.header.hover;
+            let top = w.top();
+            let action = w.header.event(&w.window, [w.config.width, w.config.height], top, &event);
+            if before != w.header.hover {
+                w.repaint = true;
+                self.cursor = Default::default();
+            }
+            match action {
+                Event::Game => {}
+                Event::Consumed => return Ok(()),
+                Event::Close => {
+                    if !self.core.rt().request_close() { el.exit(); }
+                    return Ok(());
+                }
+            }
         }
         match event {
             // A running game may confirm or save first; it halts when done.
@@ -1573,16 +1689,19 @@ impl App {
                         let mode=self.core.rt().host.engine.ui.presentation_scale.map(|(_,mode)|mode).unwrap_or_default();
                         let vp = Viewport::with_mode(
                             self.core.rt().project.canvas,
-                            [w.config.width, w.config.height],mode,
+                            w.game_size(),mode,
                         );
-                        let [x, y] =
-                            vp.pointer(position.x, position.y, self.core.rt().project.canvas);
+                        let [x, y] = if w.over_header() {
+                            [-1, -1]
+                        } else {
+                            vp.pointer(position.x, position.y - f64::from(w.top()), self.core.rt().project.canvas)
+                        };
                         self.core.rt().host.note_pointer_activity()?;
                         self.input.pointer_x = x;
                         self.input.pointer_y = y;
                         self.core.rt().host.pointer_observation = crysirror_core::service::PointerObservation {
                             position: Some([x, y]),
-                            inside: Some(true),
+                            inside: Some(!w.over_header()),
                         };
                     }
                 }
@@ -1657,8 +1776,21 @@ impl ApplicationHandler for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        // AppKit actions only queue changes. No surface texture is held here.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        crate::unpack::panel::pump();
+        #[cfg(target_os = "linux")]
+        if let Some(id) = crate::linux_host::poll() {
+            if id == "crysirror:settings" {
+                self.settings.show();
+            } else if let Some((_, command)) = crate::native_menu::COMMANDS.iter().find(|(key, _)| *key == id) {
+                self.host_commands.push(*command);
+                if let Some(w) = &self.window { w.window.request_redraw(); }
+            } else {
+                log::warn!("unknown host menu action {id}");
+            }
+        }
+        // Native actions only queue changes. No surface texture is held here.
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(w) = self.window.as_mut()
             && let Some((mode, quarters)) = crate::debug_panel::take_controls()
         {

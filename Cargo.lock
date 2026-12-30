@@ -2914,19 +2914,27 @@ dependencies = [
  "cc",
  "clap",
  "core-foundation 0.10.1",
+ "crysirror-ai5win",
+ "crysirror-artemis",
  "crysirror-audio",
  "crysirror-avg32",
  "crysirror-bgi-integrated",
+ "crysirror-bishop",
  "crysirror-catsystem2",
  "crysirror-circus",
  "crysirror-cmvs-integrated",
+ "crysirror-cmvs-native",
  "crysirror-core",
  "crysirror-engine",
  "crysirror-formats-arc",
  "crysirror-gamepad",
+ "crysirror-illusion",
+ "crysirror-image",
  "crysirror-input-settings",
+ "crysirror-kid",
  "crysirror-krkr",
  "crysirror-launch",
+ "crysirror-leaf",
  "crysirror-library",
  "crysirror-majiro",
  "crysirror-network",
@@ -2938,20 +2946,26 @@ dependencies = [
  "crysirror-resource",
  "crysirror-rfvp",
  "crysirror-rfvp-integrated",
+ "crysirror-rfvp-native",
  "crysirror-rfvp-vm",
  "crysirror-runtime",
  "crysirror-scene",
  "crysirror-script-js",
  "crysirror-siglus",
  "crysirror-siglus-integrated",
+ "crysirror-siglus-vm",
  "crysirror-softpal",
+ "crysirror-srpgstudio",
  "crysirror-sugarpot",
  "crysirror-system-nnn",
+ "crysirror-system3",
  "crysirror-system4",
  "crysirror-tasks",
  "crysirror-tjs2",
+ "crysirror-unity",
  "crysirror-wgpu",
  "crysirror-willplus",
+ "encoding_rs",
  "env_logger",
  "glam 0.27.0",
  "image 0.24.9",
@@ -2963,9 +2977,11 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "pkg-config",
  "pollster 0.3.0",
  "serde",
  "serde_json",
+ "swf 0.3.0",
  "tempfile",
  "wgpu",
  "windows-sys 0.61.2",
@@ -3446,9 +3462,11 @@ dependencies = [
  "crysirror-rmmv",
  "crysirror-rpg2k",
  "crysirror-rscript",
+ "crysirror-rugp",
  "crysirror-runtime",
  "crysirror-scene",
  "crysirror-script-js",
+ "crysirror-shiinario",
  "crysirror-siglus",
  "crysirror-siglus-integrated",
  "crysirror-silky",
@@ -4246,6 +4264,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-rugp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "encoding_rs",
+ "log",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "crysirror-runtime"
 version = "0.2.0"
 dependencies = [
@@ -4338,6 +4374,30 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "naga",
+]
+
+[[package]]
+name = "crysirror-shiinario"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "crysirror-video",
+ "crysirror-x86",
+ "encoding_rs",
+ "flate2",
+ "iced-x86",
+ "log",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -7284,6 +7344,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "iced-x86"
+version = "1.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c447cff8c7f384a7d4f741cfcff32f75f3ad02b406432e8d6c878d56b1edf6b"
+dependencies = [
+ "lazy_static",
 ]
 
 [[package]]

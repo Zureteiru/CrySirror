@@ -8,10 +8,11 @@
   in the startup library and while playing. The AppKit window and device owner
   live on the application main thread; the embedded session receives logical
   mapped samples through its bounded mailbox.
-- Windows: a persistent **CrySirror → Settings…** window-menu entry and
-  **Ctrl+,** coexist with the guest's menu roots.
-- Linux: a GTK 3 **CrySirror Host** window provides **Settings…**, independently
-  of the guest's existing menu presentation and the winit render surface.
+- On Windows, right-click the game window title bar or click its icon and
+  choose **CrySirror → Settings…**. Guest menus retain their own menu bar.
+- On Linux, choose **☰ → Settings…** from the title bar. If the display
+  backend cannot draw the title bar, choose **Settings…** in the separate
+  **CrySirror** tool window.
 - `crysirror settings` opens settings without loading a game on all three.
 
 Linux compilation requires GTK 3 development files (`libgtk-3-dev` on Debian/

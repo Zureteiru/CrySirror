@@ -96,6 +96,7 @@ members = [
     "crates/crysirror-krkr",
     "crates/crysirror-rfvp",
     "crates/crysirror-nscripter",
+    "crates/crysirror-shiinario",
     "crates/crysirror-director",
     "crates/crysirror-yuuki",
     "crates/crysirror-yuris",
@@ -131,6 +132,7 @@ members = [
     "crates/crysirror-lucifen",
     "crates/crysirror-azsystem",
     "crates/crysirror-comicmaker",
+    "crates/crysirror-rugp",
     "crates/crysirror-kaguya",
     "crates/crysirror-propeller",
     "crates/crysirror-whale",
@@ -174,6 +176,7 @@ rust-version = "1.95"
 crysirror-lucifen = { path = "crates/crysirror-lucifen" }
 crysirror-azsystem = { path = "crates/crysirror-azsystem" }
 crysirror-comicmaker = { path = "crates/crysirror-comicmaker" }
+crysirror-rugp = { path = "crates/crysirror-rugp" }
 crysirror-kaguya = { path = "crates/crysirror-kaguya" }
 crysirror-propeller = { path = "crates/crysirror-propeller" }
 crysirror-whale = { path = "crates/crysirror-whale" }
@@ -255,6 +258,7 @@ crysirror-script-js = { path = "crates/crysirror-script-js" }
 crysirror-reallive = { path = "crates/crysirror-reallive" }
 crysirror-rfvp = { path = "crates/crysirror-rfvp" }
 crysirror-nscripter = { path = "crates/crysirror-nscripter" }
+crysirror-shiinario = { path = "crates/crysirror-shiinario" }
 crysirror-director = { path = "crates/crysirror-director" }
 crysirror-yuuki = { path = "crates/crysirror-yuuki" }
 crysirror-yuris = { path = "crates/crysirror-yuris" }

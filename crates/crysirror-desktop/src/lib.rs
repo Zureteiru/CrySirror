@@ -8,7 +8,13 @@ mod alert;
 mod app;
 mod audio;
 mod cursor;
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "windows")]
+mod windows_host;
+#[cfg(target_os = "linux")]
+mod linux_host;
+#[cfg(any(target_os="linux",test))]
+mod header_hit;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod debug_panel;
 #[cfg(target_os = "macos")]
 mod dock_icon;
@@ -28,6 +34,8 @@ mod settings;
 #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
 pub use settings::application_input as native_settings_input;
 mod showcase;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod unpack;
 pub use crysirror_launch::nls;
 #[cfg(feature = "embedded-host")]
 pub use app::embedded;
@@ -136,6 +144,9 @@ enum Command {
     /// Detect the engine of an installed game and run it in place: the
     /// game folder (or a file inside it, such as its executable).
     Play(PlayOptions),
+    /// Export game archive members or inspect available packs and filters.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    Unpack(unpack::Options),
     /// Validate a local Siglus save folder and copy it to a fresh player data directory.
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     ImportSiglusSaves {
@@ -511,6 +522,11 @@ fn installed_game_font(project: &Project) -> Option<PathBuf> {
         "ai5win" if client.config.get("title")?.as_str()? == "nanpa2" => Some("zh-TW"),
         "luca" => client.config.get("language")?.as_str(),
         "krkr" | "propeller" => client.config.get("locale")?.as_str(),
+        "shiinario" => match client.config.get("encoding")?.as_str()? {
+            "big5" => Some("zh-TW"),
+            "gbk" => Some("zh-CN"),
+            _ => None,
+        },
         "siglus" if client.config.get("scene")?.as_str()?.eq_ignore_ascii_case("SceneZH.pck") => {
             Some("zh-CN")
         }
@@ -563,6 +579,10 @@ fn installed_save_identity(project: &Project) -> Result<String> {
                 config.remove("offline_steam_app_id");
                 config.remove("locale");
             }
+            // Read from the program, or chosen for the same game.
+            "shiinario" => {
+                config.remove("encoding");
+            }
             _ => {}
         }
     }
@@ -590,8 +610,32 @@ fn qlie_pc_seed_cli_preserves_installed_save_identity() -> Result<()> {
     Ok(())
 }
 
-/// `crysirror play`: engine detection, then the ordinary scripted host with
-/// the game folder as the explicit asset root.
+/// Shared game selection for play and unpack, including executable hints.
+fn resolve_input(input: PathBuf) -> Result<(source_path::SourcePath, Option<String>)> {
+    // A quoted or escaped ~/ reaches the player literally. Keep
+    // an existing relative path named "~" ahead of the shorthand.
+    let input = if let Ok(rest) = input.strip_prefix("~")
+        && !input.try_exists()?
+        && let Some(home) = std::env::home_dir()
+    {
+        home.join(rest)
+    } else {
+        input
+    };
+    let mut dir = source_path::SourcePath::from_input(&input)?;
+    let entry = if dir.metadata()?.is_file() {
+        let name = dir.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+        dir = dir.parent().context("game file without a folder")?;
+        name
+    } else { None };
+    let dir = dir.canonicalize().context("game source directory")?;
+    Ok((dir, entry))
+}
+fn detect_input(input: PathBuf) -> Result<(source_path::SourcePath, detect::Plan)> {
+    let (dir, entry) = resolve_input(input)?;
+    let plan = detect::detect_source_with_entry(&dir, entry.as_deref())?;
+    Ok((dir, plan))
+}
 fn play(options: PlayOptions) -> Result<()> {
     let PlayOptions {
         allow_http_origins,
@@ -628,27 +672,7 @@ fn play(options: PlayOptions) -> Result<()> {
     // event thread. The source identity below never contains SMB credentials.
     let detection = std::thread::Builder::new()
         .name("crysirror-detect".into())
-        .spawn(move || -> Result<_> {
-            // A quoted or escaped ~/ reaches the player literally. Keep
-            // an existing relative path named "~" ahead of the shorthand.
-            let input = if let Ok(rest) = input.strip_prefix("~")
-                && !input.try_exists()?
-                && let Some(home) = std::env::home_dir()
-            {
-                home.join(rest)
-            } else {
-                input
-            };
-            let mut dir = source_path::SourcePath::from_input(&input)?;
-            let entry = if dir.metadata()?.is_file() {
-                let name = dir.file_name().and_then(|s| s.to_str()).map(str::to_owned);
-                dir = dir.parent().context("game file without a folder")?;
-                name
-            } else { None };
-            let dir = dir.canonicalize().context("game source directory")?;
-            let plan = detect::detect_source_with_entry(&dir, entry.as_deref())?;
-            Ok((dir, plan))
-        })
+        .spawn(move || detect_input(input))
         .context("spawn engine detection worker")?
         .join()
         .map_err(|_| anyhow::anyhow!("engine detection worker panicked"))?;
@@ -895,6 +919,8 @@ fn run() -> Result<()> {
         #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
         Command::Settings => crysirror_input_settings::native::run(),
         Command::Play(options) => play(options),
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        Command::Unpack(options) => unpack::run(options),
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         Command::ImportSiglusSaves { source, data_dir } => {
             let count = crysirror_launch::siglus_saves::import(&source, &data_dir)?;

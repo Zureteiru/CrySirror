@@ -181,6 +181,26 @@
       ]
     },
     {
+      "adapter": "shiinario",
+      "config": [
+        {
+          "doc": "The game folder in the asset mount. Empty for its root.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Font aliases for a gothic and a mincho face that is not installed.",
+          "name": "fonts",
+          "rust_type": "[String; 2]"
+        },
+        {
+          "doc": "sjis, gbk, big5 or korean. Without it the program tells.",
+          "name": "encoding",
+          "rust_type": "Option<String>"
+        }
+      ]
+    },
+    {
       "adapter": "whale",
       "config": [
         {
@@ -32801,7 +32821,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "7dd96d9431a3ea60",
+  "fingerprint": "7cb2c3503c90d077",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

@@ -79,6 +79,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_kaguya::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "propeller"))]
     crysirror_propeller::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "shiinario"))]
+    crysirror_shiinario::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "whale"))]
     crysirror_whale::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "tmrhiro"))]
@@ -89,6 +91,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_yuka::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "azsystem"))]
     crysirror_azsystem::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "rugp"))]
+    crysirror_rugp::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "comicmaker"))]
     crysirror_comicmaker::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "lucifen"))]
@@ -188,6 +192,10 @@ pub fn load_project(path: &Path) -> Result<Project> {
     #[cfg(any(console_engine = "all", console_engine = "ai5win"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_ai5win::ENGINE_ID) {
         serde_json::from_value::<crysirror_ai5win::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "shiinario"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_shiinario::ENGINE_ID) {
+        serde_json::from_value::<crysirror_shiinario::Config>(c.config.clone())?.validate()?;
     }
     #[cfg(any(console_engine = "all", console_engine = "system-nnn"))]
     for client in project.clients.iter().filter(|client|client.adapter=="system-nnn") {
@@ -301,7 +309,17 @@ pub fn load_project(path: &Path) -> Result<Project> {
 pub fn bootstrap(rt: Runtime, plan: &Plan) -> Result<Core> {
     bootstrap_interruptible(rt, plan, || false)
 }
-pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn() -> bool) -> Result<Core> {
+pub fn bootstrap_interruptible(rt: Runtime, plan: &Plan, cancelled: impl Fn() -> bool) -> Result<Core> {
+    let mut core = prepare_resources(rt, plan, cancelled)?;
+    if let Core::Scripted(engine) = &mut core {
+        engine.start()?;
+    }
+    Ok(core)
+}
+
+/// Index the installed game's asset providers without starting the player loop.
+/// The caller owns the runtime and the lifetime of its scoped readers.
+pub fn prepare_resources(mut rt: Runtime, plan: &Plan, cancelled: impl Fn() -> bool) -> Result<Core> {
     ensure!(!cancelled(), "native launch cancelled");
     // Installed-game launch presents the selected scoped directory as virtual
     // media. The executable stem is its compatibility label, not an assertion
@@ -463,7 +481,6 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
             }
         }
         ensure!(!cancelled(), "native launch cancelled");
-        engine.start()?;
         Ok(Core::Scripted(Box::new(engine)))
     }
 }

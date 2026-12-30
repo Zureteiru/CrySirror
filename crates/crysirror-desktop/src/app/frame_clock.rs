@@ -24,12 +24,12 @@ impl FrameClock {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub(super) fn speed_quarters(&self) -> u32 {
         self.speed_quarters
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
     pub(super) fn set_speed(&mut self, quarters: u32, now: Instant, opening: Option<Range<Instant>>) {
         if self.speed_quarters == quarters || !matches!(quarters, 1 | 2 | 4 | 8 | 16 | 32) {
             return;

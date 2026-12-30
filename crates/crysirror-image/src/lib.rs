@@ -588,6 +588,7 @@ pub mod piecewise_resample;
 pub mod progress_curve;
 
 pub mod mag;
+pub mod rip;
 pub mod masked_pair;
 
 pub mod bmp_encode;
@@ -652,6 +653,7 @@ pub mod alpha_mask;
 pub mod block_average;
 pub mod box_reduce;
 pub mod random_runs;
+pub mod dib_ellipse;
 pub mod disc_copy;
 pub mod truncated_row_blur;
 pub mod canvas_margins;

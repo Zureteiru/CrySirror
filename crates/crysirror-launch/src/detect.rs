@@ -56,9 +56,11 @@ mod illusion;
 mod livemaker;
 mod azsystem;
 mod comicmaker;
+mod rugp;
 mod lucifen;
 mod kaguya;
 mod propeller;
+mod shiinario;
 mod whale;
 mod tmrhiro;
 mod cyberworks;
@@ -347,6 +349,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = entisgls::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = kaguya::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = propeller::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = shiinario::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = whale::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = tmrhiro::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = cyberworks::detect(dir, &names, &name)? { return Ok(plan); }
@@ -354,6 +357,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = yuka::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = lucifen::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = azsystem::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = rugp::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = comicmaker::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = nexas::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}

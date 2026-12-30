@@ -82,6 +82,7 @@ compatibility ratings.
 | [Ren'Py](engines/renpy.md) | `renpy` |
 | [RFVP / FAVORITE View Point](engines/rfvp.md) | `rfvp` |
 | [RScript](engines/rscript.md) | `rscript` |
+| [ShiinaRio](engines/shiinario.md) | `shiinario` |
 | [Silky MES](engines/silky.md) | `silky` |
 | [Siglus](engines/siglus.md) | `siglus` |
 | [SoftPAL](engines/softpal.md) | `softpal` |

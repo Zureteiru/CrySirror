@@ -66,6 +66,12 @@ impl Kind {
     }
 }
 
+/// NANPA2 stores an adaptive compressed 256-colour sheet under the same
+/// extension as the older four-plane GP4. The game profile selects it.
+pub fn decode_nanpa_gp4(data: &[u8]) -> Option<Picture> {
+    super::nanpa::picture(&super::nanpa::unpack(data)?)
+}
+
 /// Decode a picture. `upright` is for two titles whose G16 rows start at the
 /// top.
 pub fn decode(kind: Kind, data: &[u8], upright: bool) -> Result<Picture, String> {

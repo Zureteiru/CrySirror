@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Main-thread bridge to the AppKit performance panel.
+//! Main-thread bridge to the native performance panel.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char};
@@ -46,7 +46,7 @@ pub fn take_controls() -> Option<(wgpu::PresentMode, u32)> {
 pub fn show(engine: &str, gpu: &str, backend: &str, canvas: [u32; 2], window: [u32; 2]) {
     let [engine, gpu, backend] =
         [engine, gpu, backend].map(|s| CString::new(s).unwrap_or_default());
-    // SAFETY: AppKit copies the three strings during this main-thread menu action.
+    // SAFETY: The panel copies the three strings during this main-thread menu action.
     unsafe {
         cs_debug_show(
             engine.as_ptr(),

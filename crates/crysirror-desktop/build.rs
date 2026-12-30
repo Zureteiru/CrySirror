@@ -24,6 +24,14 @@ fn main() {
     }
     let os = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets the target OS");
     if os == "windows" {
+        println!("cargo::rerun-if-changed=windows");
+        cc::Build::new()
+            .files(["windows/host.c", "windows/unpack.c", "windows/debug.c"])
+            .flag_if_supported("/utf-8")
+            .compile("crysirror_windows_tools");
+        for lib in ["user32", "gdi32", "comctl32", "ole32", "shell32", "uuid", "psapi", "pdh"] {
+            println!("cargo::rustc-link-lib={lib}");
+        }
         const ICON: &str = "../../icon/windows/crysirror.ico";
         println!("cargo::rerun-if-changed={ICON}");
         winresource::WindowsResource::new()
@@ -33,8 +41,18 @@ fn main() {
             .compile_for("crysirror")
             .expect("compile the CrySirror executable icon");
     }
+    if os == "linux" {
+        println!("cargo::rerun-if-changed=linux");
+        let gtk = pkg_config::probe_library("gtk+-3.0").expect("Linux tools require GTK 3");
+        cc::Build::new()
+            .includes(gtk.include_paths)
+            .files(["linux/host.c", "linux/unpack.c", "linux/debug.c"])
+            .compile("crysirror_gtk_tools");
+    }
     if os == "macos" {
         println!("cargo::rerun-if-changed=macos/DebugPanel.m");
+        println!("cargo::rerun-if-changed=macos/UnpackPanel.m");
+        cc::Build::new().file("macos/UnpackPanel.m").flag("-fobjc-arc").compile("crysirror_unpack_panel");
         cc::Build::new().file("macos/DebugPanel.m").flag("-fobjc-arc").compile("crysirror_debug_panel");
         println!("cargo::rustc-link-lib=framework=AppKit");
         println!("cargo::rustc-link-lib=framework=IOKit");
