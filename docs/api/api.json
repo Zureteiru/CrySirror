@@ -441,6 +441,31 @@
       ]
     },
     {
+      "adapter": "comicmaker",
+      "config": [
+        {
+          "doc": "Name of the package; saves are named after it.",
+          "name": "file",
+          "rust_type": "String"
+        },
+        {
+          "doc": "The script in the package.",
+          "name": "script",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Folders in the order files are looked for.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "The script is one of the third generation.",
+          "name": "third",
+          "rust_type": "bool"
+        }
+      ]
+    },
+    {
       "adapter": "nexas",
       "config": [
         {
@@ -32776,7 +32801,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "824f42b4bdd1f7e0",
+  "fingerprint": "7dd96d9431a3ea60",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

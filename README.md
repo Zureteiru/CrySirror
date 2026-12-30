@@ -65,9 +65,9 @@ to check detection rules and game compatibility in the [Engine Wiki](docs/wiki/R
 | [Circus](docs/wiki/engines/circus.md) | [LUCA System](docs/wiki/engines/luca.md) | [Ren'Py](docs/wiki/engines/renpy.md) | [WillPlus / AdvHD](docs/wiki/engines/willplus.md) |
 | [CMVS / CVNS](docs/wiki/engines/cmvs.md) | [Lucifen](docs/wiki/engines/lucifen.md) | [RFVP / FAVORITE View Point](docs/wiki/engines/rfvp.md) | [WOLF RPG Editor](docs/wiki/engines/wolf.md) |
 | [Cocos2d](docs/wiki/engines/cocos2d.md) | [Macromedia Director](docs/wiki/engines/director.md) | [RPG Maker 2000 / 2003](docs/wiki/engines/rpg2k.md) | [YU-RIS / ERIS](docs/wiki/engines/yuris.md) |
-| [Custom Maid 3D 2](docs/wiki/engines/cm3d2.md) | [MAGES.](docs/wiki/engines/mages.md) | [RPG Maker MV / MZ](docs/wiki/engines/rmmv.md) | [Yuka System](docs/wiki/engines/yuka.md) |
-| [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) | [Majiro](docs/wiki/engines/majiro.md) | [RPG Maker XP / VX / VX Ace](docs/wiki/engines/rgss.md) | [Yuuki!Novel](docs/wiki/engines/yuuki.md) |
-|  |  | [RScript](docs/wiki/engines/rscript.md) |  |
+| [Comic Maker](docs/wiki/engines/comicmaker.md) | [MAGES.](docs/wiki/engines/mages.md) | [RPG Maker MV / MZ](docs/wiki/engines/rmmv.md) | [Yuka System](docs/wiki/engines/yuka.md) |
+| [Custom Maid 3D 2](docs/wiki/engines/cm3d2.md) | [Majiro](docs/wiki/engines/majiro.md) | [RPG Maker XP / VX / VX Ace](docs/wiki/engines/rgss.md) | [Yuuki!Novel](docs/wiki/engines/yuuki.md) |
+| [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) |  | [RScript](docs/wiki/engines/rscript.md) |  |
 
 ## Try CrySirror
 

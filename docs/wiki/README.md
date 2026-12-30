@@ -54,6 +54,7 @@ compatibility ratings.
 | [CatSystem2](engines/catsystem2.md) | `catsystem2` |
 | [Circus](engines/circus.md) | `circus` |
 | [CMVS / CVNS](engines/cmvs.md) | `cmvs` |
+| [Comic Maker](engines/comicmaker.md) | `comicmaker` |
 | [Cyberworks](engines/cyberworks.md) | `cyberworks` |
 | [EntisGLS / Entis GDS 1](engines/entisgls.md) | `entisgls`, `entisgds` |
 | [ExHibit](engines/exhibit.md) | `exhibit` |

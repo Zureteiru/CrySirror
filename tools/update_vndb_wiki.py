@@ -22,6 +22,7 @@ ENGINES = {
     "circus": ["adv32"],
     "cmvs": ["CMVS", "CVNS"],
     "cocos2d": ["Cocos2d"],
+    "comicmaker": ["Comic Maker", "Comic Maker 2", "Comic Maker 3"],
     "entisgls": ["EntisGLS"],
     "exhibit": ["ExHibit"],
     "flash": ["Flash Player"],

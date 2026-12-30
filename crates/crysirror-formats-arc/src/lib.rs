@@ -7,6 +7,7 @@ pub mod lilim_animation;
 pub mod ald_catalog;
 pub mod alice_message_log;
 pub mod cmvs_image;
+mod comicmaker;
 pub mod qnt;
 mod common;
 mod cyberworks;
@@ -32,6 +33,7 @@ mod xp3;
 pub use images::{image_format_ids, register_images};
 pub use nscripter::{FilenameEncoding, Nscripter};
 pub use simple::{BgiArc, MajiroArc};
+pub use comicmaker::{LIBRARY as CM3_LIBRARY, cm3_files, cm3_save, has_cm3};
 pub use whale::{whale_hash, whale_scripts};
 pub use xp3::Xp3;
 

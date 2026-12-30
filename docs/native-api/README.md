@@ -28,6 +28,7 @@ Each reference contains the native ABI, dispatch/return and wait contracts, shar
 | Artemis / pf8 | [artemis](artemis.md) | 218 | 6 |
 | Bishop / BSXX | [bishop](bishop.md) | 638 | — |
 | Pasture (Prison / cabi) | [pasture](pasture.md) | — | — |
+| Interactive Comic Maker | [comicmaker](comicmaker.md) | 17 (1 and 2), 25 (3) | — |
 | Macromedia Director | [director](director.md) | D4–D10 Score and Lingo subset | — |
 | Yuuki!Novel | [yuuki](yuuki.md) | 22 (v7), 23 (v8), 27 (v9) | — |
 | YU-RIS / ERIS | [yuris](yuris.md) | Unknown | — |

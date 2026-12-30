@@ -2821,6 +2821,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-comicmaker"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "encoding_rs",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-compat"
 version = "0.2.0"
 dependencies = [
@@ -3387,6 +3404,7 @@ dependencies = [
  "crysirror-cmvs-integrated",
  "crysirror-cmvs-native",
  "crysirror-cocos2d",
+ "crysirror-comicmaker",
  "crysirror-core",
  "crysirror-cyberworks",
  "crysirror-director",

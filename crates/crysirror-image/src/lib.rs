@@ -587,6 +587,7 @@ pub mod piecewise_resample;
 
 pub mod progress_curve;
 
+pub mod mag;
 pub mod masked_pair;
 
 pub mod bmp_encode;

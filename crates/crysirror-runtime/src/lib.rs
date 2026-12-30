@@ -2,6 +2,7 @@
 //! Shared desktop runtime. Native engine adapters are registered explicitly.
 #![forbid(unsafe_code)]
 pub mod assets;
+pub mod classic;
 pub mod csv;
 pub mod frame;
 pub mod layer_presenter;

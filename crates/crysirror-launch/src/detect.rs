@@ -55,6 +55,7 @@ mod leaf;
 mod illusion;
 mod livemaker;
 mod azsystem;
+mod comicmaker;
 mod lucifen;
 mod kaguya;
 mod propeller;
@@ -353,6 +354,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = yuka::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = lucifen::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = azsystem::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = comicmaker::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = nexas::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}

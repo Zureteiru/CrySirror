@@ -130,6 +130,7 @@ members = [
     "crates/crysirror-nexas",
     "crates/crysirror-lucifen",
     "crates/crysirror-azsystem",
+    "crates/crysirror-comicmaker",
     "crates/crysirror-kaguya",
     "crates/crysirror-propeller",
     "crates/crysirror-whale",
@@ -172,6 +173,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 crysirror-lucifen = { path = "crates/crysirror-lucifen" }
 crysirror-azsystem = { path = "crates/crysirror-azsystem" }
+crysirror-comicmaker = { path = "crates/crysirror-comicmaker" }
 crysirror-kaguya = { path = "crates/crysirror-kaguya" }
 crysirror-propeller = { path = "crates/crysirror-propeller" }
 crysirror-whale = { path = "crates/crysirror-whale" }

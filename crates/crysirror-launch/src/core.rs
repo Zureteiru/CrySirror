@@ -89,6 +89,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_yuka::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "azsystem"))]
     crysirror_azsystem::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "comicmaker"))]
+    crysirror_comicmaker::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "lucifen"))]
     crysirror_lucifen::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "sugarpot"))]
