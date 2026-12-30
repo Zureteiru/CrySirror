@@ -65,6 +65,7 @@ ENGINES = {
     "wolf": ["Wolf RPG Editor"],
     "yuka": ["Yuka System"],
     "yuris": ["YU-RIS"],
+    "yuuki": ["Yuuki! Novel"],
 }
 
 

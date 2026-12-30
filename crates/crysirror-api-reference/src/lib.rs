@@ -1575,6 +1575,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("tmrhiro", config("crates/crysirror-tmrhiro/src/lib.rs")),
             ("cyberworks", config("crates/crysirror-cyberworks/src/lib.rs")),
             ("yuka", config("crates/crysirror-yuka/src/lib.rs")),
+            ("yuuki", config("crates/crysirror-yuuki/src/lib.rs")),
             ("lucifen", config("crates/crysirror-lucifen/src/lib.rs")),
             ("azsystem", config("crates/crysirror-azsystem/src/lib.rs")),
             ("nexas", config("crates/crysirror-nexas/src/adapter.rs")),

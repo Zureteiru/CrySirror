@@ -63,6 +63,7 @@ mod cyberworks;
 mod cyberworks_legacy;
 mod cyberworks_loose;
 mod yuka;
+mod yuuki;
 mod yuris;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -362,6 +363,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = bishop::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = pasture::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = livemaker::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = yuuki::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = yuris::detect(dir, &name)? { return Ok(plan); }
     if let Some(plan) = luca::detect(dir, &names, explicit_exe, &name)? { return Ok(plan); }
     if let Some(plan) = mages::detect(dir, &names, &name)? { return Ok(plan); }

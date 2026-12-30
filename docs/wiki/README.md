@@ -95,6 +95,7 @@ compatibility ratings.
 | [WillPlus / AdvHD](engines/willplus.md) | `willplus` |
 | [Yuka System](engines/yuka.md) | `yuka` |
 | [YU-RIS / ERIS](engines/yuris.md) | `yuris` |
+| [Yuuki!Novel](engines/yuuki.md) | `yuuki` |
 
 ## Reading game status
 

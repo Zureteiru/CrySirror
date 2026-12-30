@@ -265,6 +265,27 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     }
     if (kind == 1001) {
         if (p >= 1.0) { return current; }
+        if (option(2) >= 2.0) {
+            // PercentRule works on stored colour bytes, with no filtering of
+            // the rule at output scales other than the native resolution.
+            let size = textureDimensions(mask_tex);
+            let coord = min(vec2<u32>(uv * vec2<f32>(size)), size - vec2<u32>(1u));
+            let texel = textureLoad(mask_tex, vec2<i32>(coord), 0).rgb;
+            let split = option(2) == 2.0;
+            let mask = round(select(texel.bbb, texel, split) * 255.0);
+            // The blue-channel path writes every other scanline. Rebuild
+            // the untouched field from the prior tick, even after frame skips.
+            let previous = !split && (coord.y & 1u) != u32(option(1));
+            if (previous && option(5) == 0.0) { return next; }
+            let delta = vec3<f32>(select(option(0), option(4), previous)) - mask;
+            let width = option(3);
+            let ramp = floor(max(vec3<f32>(width) - delta, vec3<f32>(0.0)) * 256.0 / max(width, 1.0));
+            let old_weight = select(ramp, vec3<f32>(255.0), delta <= vec3<f32>(0.0));
+            let a = round(next.rgb * 255.0) * old_weight;
+            let b = round(current.rgb * 255.0) * (vec3<f32>(256.0) - old_weight);
+            let rgb = select(floor((a+b)/256.0), floor(a/256.0)+floor(b/256.0), split);
+            return vec4<f32>(rgb / 255.0, 1.0);
+        }
         let rule = round(textureSample(mask_tex, mask_smp, uv).r * 255.0);
         let level = select(rule, 255.0 - rule, option(1) != 0.0);
         let phase = option(0);

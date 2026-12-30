@@ -109,28 +109,39 @@ float4 alpha_over(float4 dst_, float4 src)
     return float4((((src.xyz * src.w) + ((dst_.xyz * dst_.w) * (1.0 - src.w))) / (_e8).xxx), _e8);
 }
 
+int2 naga_f2u32(float2 value) {
+    return int2(clamp(value, 0.0, 2147483500.0));
+}
+
+int naga_f2u32(float value) {
+    return int(clamp(value, 0.0, 2147483500.0));
+}
+
+
 float4 affected_color(float2 uv, float2 random_center)
 {
     bool local = (bool)0;
     bool local_1 = (bool)0;
     bool local_2 = (bool)0;
-    float2 src_1 = (float2)0;
     bool local_3 = (bool)0;
+    bool local_4 = (bool)0;
+    float2 src_1 = (float2)0;
+    bool local_5 = (bool)0;
     float2 off = (0.0).xx;
     float r = (float)0;
     float2 src_2 = (float2)0;
     float a = (float)0;
     float2 q = (float2)0;
     bool ok = true;
-    bool local_4 = (bool)0;
+    bool local_6 = (bool)0;
     bool base_is_current = false;
     float2 center_ = (0.5).xx;
     float2 muv = (float2)0;
     float mask_value = 1.0;
-    bool local_5 = (bool)0;
-    bool local_6 = (bool)0;
     bool local_7 = (bool)0;
     bool local_8 = (bool)0;
+    bool local_9 = (bool)0;
+    bool local_10 = (bool)0;
 
     float _e4 = wipe.kind_progress.y;
     float4 _e10 = tex2D(current_tex,uv);
@@ -138,17 +149,51 @@ float4 affected_color(float2 uv, float2 random_center)
     if ((clamp(_e4, 0.0, 1.0) >= 1.0)) {
         return _e10;
     }
-    float4 _e18 = tex2D(mask_tex,uv);
-    float _e22 = round((_e18.x * 255.0));
-    const float _e26 = option(int(1));
-    float _e29 = ((_e26 != 0.0) ? (255.0 - _e22) : _e22);
-    const float _e31 = option(int(0));
-    const float _e33 = option(int(2));
-    if ((_e33 == 0.0)) {
-        return ((_e31 >= _e29) ? _e10 : _e13);
+    const float _e17 = option(int(2));
+    if ((_e17 >= 2.0)) {
+        int2 _e21 = int2(cg_size_mask_tex.xy);
+        int2 _e28 = min(naga_f2u32((uv * float2(_e21))), (_e21 - (1).xx));
+        float4 _e32 = cg_load(mask_tex,int3(int2(_e28), int(0)),cg_size_mask_tex);
+        float3 _e33 = _e32.xyz;
+        const float _e35 = option(int(2));
+        bool _e37 = (_e35 == 2.0);
+        if (!(_e37)) {
+            const float _e50 = option(int(1));
+            local = ((_e28.y & 1) != naga_f2u32(_e50));
+        } else {
+            local = false;
+        }
+        bool _e54 = local;
+        if (_e54) {
+            const float _e58 = option(int(5));
+            local_1 = (_e58 == 0.0);
+        } else {
+            local_1 = false;
+        }
+        bool _e62 = local_1;
+        if (_e62) {
+            return _e13;
+        }
+        const float _e64 = option(int(0));
+        const float _e66 = option(int(4));
+        float3 _e69 = (((_e54 ? _e66 : _e64)).xxx - round(((_e37 ? _e33 : _e33.zzz) * 255.0)));
+        const float _e71 = option(int(3));
+        float3 _e89 = ((_e69 <= (0.0).xxx) ? (255.0).xxx : floor(((max(((_e71).xxx - _e69), (0.0).xxx) * 256.0) / (max(_e71, 1.0)).xxx)));
+        float3 _e94 = (round((_e13.xyz * 255.0)) * _e89);
+        float3 _e102 = (round((_e10.xyz * 255.0)) * ((256.0).xxx - _e89));
+        return float4(((_e37 ? (floor((_e94 / (256.0).xxx)) + floor((_e102 / (256.0).xxx))) : floor(((_e94 + _e102) / (256.0).xxx))) / (255.0).xxx), 1.0);
     }
-    float3 _e47 = round((_e13.xyz * 255.0));
-    return float4(((_e47 + floor((((round((_e10.xyz * 255.0)) - _e47) * clamp(((_e31 + _e29) - 256.0), 0.0, 255.0)) / (256.0).xxx))) / (255.0).xxx), 1.0);
+    float4 _e125 = tex2D(mask_tex,uv);
+    float _e129 = round((_e125.x * 255.0));
+    const float _e133 = option(int(1));
+    float _e136 = ((_e133 != 0.0) ? (255.0 - _e129) : _e129);
+    const float _e138 = option(int(0));
+    const float _e140 = option(int(2));
+    if ((_e140 == 0.0)) {
+        return ((_e138 >= _e136) ? _e10 : _e13);
+    }
+    float3 _e154 = round((_e13.xyz * 255.0));
+    return float4(((_e154 + floor((((round((_e10.xyz * 255.0)) - _e154) * clamp(((_e138 + _e136) - 256.0), 0.0, 255.0)) / (256.0).xxx))) / (255.0).xxx), 1.0);
 }
 
 float4 main(FragmentInput_fs_main fragmentinput_fs_main) : COLOR
