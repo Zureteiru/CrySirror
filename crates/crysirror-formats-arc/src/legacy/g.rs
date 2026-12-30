@@ -2,6 +2,7 @@ use super::*;
 mod images;
 mod keyed;
 mod pickle;
+mod whale_catalog;
 pub(crate) static FORMATS: &[Legacy] = &[
     Legacy {
         id: "will/pnap",

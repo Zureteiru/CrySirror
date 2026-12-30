@@ -493,6 +493,7 @@ impl Wvc1Decoder {
 }
 
 enum VideoCodecDecoder {
+    Wmv1(crate::Wmv1Decoder),
     Wmv12(Wmv2Decoder),
     Wmv3(Wmv3Decoder),
     Wvc1(Wvc1Decoder),
@@ -506,6 +507,7 @@ impl VideoCodecDecoder {
         pts_ms: u32,
     ) -> Result<Option<YuvFrame>> {
         match self {
+            Self::Wmv1(d) => d.decode_frame_owned(payload),
             Self::Wmv12(d) => d.decode_frame_owned(payload, is_key),
             Self::Wmv3(d) => d.decode_frame_owned(payload, is_key, pts_ms),
             Self::Wvc1(d) => d.decode_frame_owned(payload, is_key, pts_ms),
@@ -869,7 +871,12 @@ impl<R: Read + Seek> AsfWmv2Decoder<R> {
         let four_cc = std::str::from_utf8(&video_info.codec_four_cc)
             .unwrap_or("")
             .to_uppercase();
-        let decoder = if four_cc == "WMV3" {
+        let decoder = if four_cc == "WMV1" {
+            VideoCodecDecoder::Wmv1(crate::Wmv1Decoder::new(
+                video_info.width,
+                video_info.height,
+            ))
+        } else if four_cc == "WMV3" {
             VideoCodecDecoder::Wmv3(Wmv3Decoder::new(
                 video_info.width,
                 video_info.height,

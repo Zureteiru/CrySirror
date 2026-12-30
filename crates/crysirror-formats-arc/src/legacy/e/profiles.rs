@@ -552,42 +552,31 @@ pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     }
     checked_rows(s, cx, rows)
 }
-fn number(c: &mut Cursor<'_>) -> Result<u64> {
-    let mut n = 0u64;
-    for _ in 0..8 {
-        let b = c.u8()?;
-        n = n.checked_mul(10).context("Cyberworks decimal overflow")?;
-        if b != 255 {
-            n = n
-                .checked_add((b ^ 127) as u64)
-                .context("Cyberworks decimal overflow")?;
-        }
-    }
-    Ok(n)
-}
+mod cyber_movie;
+mod cyber_index;
+mod cyber_audio;
+mod cyber_picture;
+mod media;
+
+use crate::cyberworks::{Directory, directory, number, record_header};
+
 pub(super) fn appendix(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let h = window(s, cx, 0)?;
     let mut c = Cursor::new(&h);
     let n = c.le32()? as usize;
     c.take(n.checked_mul(2).context("Appendix name length")?)?;
-    let orig = number(&mut c)?;
-    let comp = number(&mut c)?;
+    let orig = number(&mut c, 8)?;
+    let comp = number(&mut c, 8)?;
     let at = c.at as u64;
     let table = lzss_index(&index(s, cx, at, comp)?, orig, cx, false)?;
     let base = at + comp;
     cyber_rows(s, cx, &table, Some(base))
 }
 pub(super) fn cyber_dat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let h = bytes(s, 0, 16, 16)?;
-    let mut c = Cursor::new(&h);
-    let orig = number(&mut c)?;
-    let comp = number(&mut c)?;
-    ensure!(
-        comp == length(s)? - 16,
-        "Cyberworks DAT compressed index extent"
-    );
-    let table = lzss_index(&index(s, cx, 16, comp)?, orig, cx, false)?;
-    cyber_rows(s, cx, &table, None)
+    match directory(s, cx)? {
+        Directory::Binary(table) => cyber_rows(s, cx, &table, None),
+        Directory::Old(table) => cyber_index::old_rows(cx, &table),
+    }
 }
 fn cyber_rows(
     s: &dyn AssetReader,
@@ -615,29 +604,99 @@ fn cyber_rows(
     } else {
         Vec::new()
     };
+    let ordinary = base.is_none() && options(cx, id)?["ordinary_media"].as_bool() == Some(true);
+    let mixed = ordinary && media::mixed(t, cx)?;
+    // A caller profile keeps precedence over the recovered picture layout.
+    let mut bank = (ordinary && options(cx, id)?["image"].is_null())
+        .then(cyber_picture::Bank::default);
+    let mut cipher = cyber_audio::Cipher::new(options(cx, id).unwrap_or(&serde_json::Value::Null));
+    let mut native_pictures = Vec::new();
     while c.left() > 0 {
         limits(cx, rows.len() + 1)?;
-        ensure!(
-            c.le32()? == if base.is_some() { 24 } else { 23 },
-            "Cyberworks entry size"
-        );
-        let file_id = c.le32()?;
-        let orig = c.le32()? as u64;
-        let comp = c.le32()? as u64;
-        let off = c.le32()? as u64;
-        let kind = c.take(2)?.to_vec();
-        c.take(4)?;
+        let entry = record_header(&mut c, base.is_some())?;
+        let file_id = entry.file_id;
+        let orig = entry.size;
+        let comp = entry.stored_size;
+        let off = entry.offset;
+        let mut kind = entry.kind.to_vec();
         let dep = if base.is_some() {
-            c.take(2)?;
             None
         } else {
-            let dep = c.u8()? as usize;
-            Some(deps.get(dep).context("Cyberworks data file id")?.clone())
+            if entry.width < 23 {
+                if !kind[1].is_ascii_graphic() {
+                    kind.pop();
+                }
+
+            }
+            Some(
+                deps.get(usize::from(entry.volume))
+                    .context("Cyberworks data file id")?
+                    .clone(),
+            )
         };
         let at = base.unwrap_or(0) + off;
         let reader = dep.as_deref().unwrap_or(s);
         range(length(reader)?, at, comp)?;
         ensure!(orig <= cx.limits.max_entry_size, "Cyberworks output limit");
+        if let Some(volume)=&dep {
+            let audio=matches!(kind.as_slice(), b"j0" | b"k0" | b"u0" | b"j" | b"k");
+            if audio {
+                let plain=cyber_audio::plain_audio(volume.clone(),at,orig,comp,cx)?;
+                if plain.is_some() || mixed {
+                    let mut metadata = serde_json::json!({
+                        "file_id": file_id, "native_type": std::str::from_utf8(&kind)?
+                    });
+                    let plain = match plain {
+                        None => {
+                            // Only some titles store the loop before the music.
+                            let mut found = None;
+                            for prefix in if kind == b"u0" { [12, 0].as_slice() } else { &[0] } {
+                                found = cipher.member(volume.clone(), &entry, *prefix, cx)?;
+                                if found.is_some() {
+                                    break;
+                                }
+                            }
+                            found.map(|(size, plan, header)| {
+                                if let (Ok(start), Ok(end)) = (le32(&header, 0), le32(&header, 4)) {
+                                    metadata["loop"] = serde_json::json!([start, end]);
+                                }
+                                (size, plan)
+                            })
+                        }
+                        plain => plain,
+                    };
+                    let (size, plan) = plain.unwrap_or_else(|| {
+                        metadata["unsupported_audio"] = true.into();
+                        (orig, Plan::Unsupported("Cyberworks audio member requires an unavailable format profile"))
+                    });
+                    rows.push(Row::packed(format!("{file_id}.dat"), 0, 0, size, plan).meta(metadata));
+                    continue;
+                }
+                ensure!(entry.width>=23, "unsupported Cyberworks short audio type");
+            }
+            let picture = matches!(kind.as_slice(), b"b" | b"b\0" | b"b0" | b"n0" | b"o0");
+            if picture && let Some(bank) = &mut bank {
+                native_pictures.push((rows.len(), bank.add(cx, volume.clone(), &entry, false)?));
+            }
+            if picture && (mixed || bank.is_some()) {
+                let (size,plan)=media::picture(cx,volume.clone(),at,orig,comp)?;
+                let native=std::str::from_utf8(&kind)?.trim_end_matches('\0');
+                rows.push(Row::packed(format!("{file_id}.png"),0,0,size,plan)
+                    .meta(serde_json::json!({"file_id":file_id,"native_type":native})));
+                continue;
+            }
+        }
+        if let Some(volume) = &dep
+            && matches!(kind.as_slice(), b"b" | b"b\0")
+        {
+            let input = crysirror_resource::subrange(volume.clone(), at, comp)?;
+            let (size, plan) = cyber_index::plain_picture(cx, input, orig, comp)?;
+            rows.push(
+                Row::packed(format!("{file_id}.png"), 0, 0, size, plan)
+                    .meta(serde_json::json!({"file_id":file_id,"native_type":"b"})),
+            );
+            continue;
+        }
         let source = dep.clone();
         let image = matches!(kind.as_slice(), b"b0" | b"n0" | b"o0");
         let native = if image {
@@ -700,6 +759,9 @@ fn cyber_rows(
                         .context("Cyberworks image profile missing")?,
                 )?);
             }
+            if kind == b"y0" {
+                cyber_movie::decipher(&mut d);
+            }
             if kind == b"w0" {
                 d = d.get(5..).context("short Cyberworks w0")?.to_vec();
             }
@@ -726,6 +788,15 @@ fn cyber_rows(
             Row::packed(path, offset, stored, output_size, plan)
                 .meta(serde_json::json!({"file_id":file_id,"native_type":native_kind})),
         );
+    }
+    if let Some(bank) = bank {
+        let pictures = bank.finish(cyber_audio::uses_direct3d(cx)?);
+        for (row, picture) in native_pictures {
+            if let Some((size, plan)) = pictures.plan(picture, cx) {
+                rows[row].size = size;
+                rows[row].plan = plan;
+            }
+        }
     }
     checked_rows(s, cx, rows)
 }

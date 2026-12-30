@@ -159,12 +159,10 @@ pub fn offscreen(
         };
         rt.host.publish_input_sources(input.sources_at(frame,frame_input))?;
         // Developer diagnostic: the window close button, without a window.
-        if close_frame == Some(frame) {
-            if let app::Core::Plain(rt) = &mut core {
-                if !rt.request_close() {
-                    break;
-                }
-            }
+        // Mounted projects also own native sessions through Core::Scripted.
+        // Deliver the same close event as the windowed host for both paths.
+        if close_frame == Some(frame) && !runtime(&mut core)?.request_close() {
+            break;
         }
         // Unpaced runs tick far faster than wall time: let a starting media
         // resource deliver its first frame and audio track (bounded) so the

@@ -2,7 +2,7 @@
 
 ## Engine detection
 
-CrySirror checks `Arc01.dat` and `Arc04.dat` for a scenario named `0.dat` with type `a0` and validates its command stream.
+CrySirror looks for a startup script of type `a0` in paired files such as `Arc01.dat` and `Arc04.dat`, `data.01` and `data.04`, or `dSch.dat` and `dSc.dat`. It also checks numbered scripts such as `000000.a0`. The startup script distinguishes the 2005 and 2018 command formats.
 
 ## Game compatibility
 
@@ -95,4 +95,4 @@ CrySirror checks `Arc01.dat` and `Arc04.dat` for a scenario named `0.dat` with t
 
 ## References
 
-[Game catalog sources](../README.md#vndb-catalog)
+[Cyberworks guide](../../../crates/crysirror-cyberworks/README.md)

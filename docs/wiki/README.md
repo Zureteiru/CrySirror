@@ -90,6 +90,7 @@ compatibility ratings. Ratings for engines in development refer to local builds.
 | [Tmr-Hiro ADV System](engines/tmrhiro.md) | `tmrhiro` |
 | [TyranoScript](engines/tyrano.md) | `tyrano` |
 | [Visual Novel Maker](engines/vnm.md) | `vnm` |
+| [Whale](engines/whale.md) | `whale` |
 | [WillPlus / AdvHD](engines/willplus.md) | `willplus` |
 | [Yuka System](engines/yuka.md) | `yuka` |
 | [YU-RIS / ERIS](engines/yuris.md) | `yuris` |

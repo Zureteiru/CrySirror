@@ -18,6 +18,7 @@ pub mod mpeg_probe;
 pub mod omv;
 pub mod asf;
 pub mod theora;
+mod thor;
 pub mod webm;
 pub mod flv;
 mod i420;
@@ -104,6 +105,11 @@ pub fn sniff(bytes: &[u8]) -> Result<Container> {
     }
     if matches!(bytes.get(..4), Some(b"CMV3" | b"CMV5" | b"CMV6" | b"CMV7" | b"CMV8" | b"CMV9")) {
         return Ok(Container::Cmv);
+    }
+    if bytes.starts_with(b"THOR") {
+        let offset = usize::try_from(thor::split(bytes, bytes.len() as u64)?)?;
+        ensure!(bytes[offset..].starts_with(b"OggS"), "THOR video track");
+        return Ok(Container::Ogg);
     }
     if bytes.starts_with(b"OggS") {
         return Ok(Container::Ogg);
@@ -247,7 +253,11 @@ impl TheoraStream {
             fps,
         )
     }
-    fn ogg(bytes: Vec<u8>) -> Result<Self> {
+    fn ogg(mut bytes: Vec<u8>) -> Result<Self> {
+        if bytes.starts_with(b"THOR") {
+            let offset = usize::try_from(thor::split(&bytes, bytes.len() as u64)?)?;
+            bytes.drain(..offset);
+        }
         // Plain Theora is the YUV variant (2) at Theora's picture size.
         Self::open(bytes, Container::Ogg, None, 2, None)
     }

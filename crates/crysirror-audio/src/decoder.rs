@@ -19,6 +19,7 @@ use symphonia::core::{
 };
 
 mod output;
+mod wma;
 use crysirror_core::service::{AssetReader, AudioDecodePolicy};
 pub use symphonia::core::io::MediaSource;
 
@@ -30,7 +31,7 @@ pub const MAX_CLIP_FRAMES: usize = 4_194_304;
 /// codec, not a container: Ogg may carry several different codecs.
 pub fn codec_supported(codec: &str) -> bool {
     let codec = match codec {
-        "adx" | "tcwf" => return true,
+        "adx" | "tcwf" | "wmav1" | "wmav2" | "wmapro" | "wmalossless" => return true,
         "opus" => symphonia::core::codecs::CODEC_TYPE_OPUS,
         "vorbis" => symphonia::core::codecs::CODEC_TYPE_VORBIS,
         "ms-adpcm" => symphonia::core::codecs::CODEC_TYPE_ADPCM_MS,
@@ -164,7 +165,7 @@ pub fn open_memory(bytes: Arc<[u8]>, extension: Option<&str>) -> Result<Box<dyn 
         let payload: Arc<[u8]> = Arc::from(&bytes[start as usize..(start + len) as usize]);
         return Ok(Box::new(Stream::from_bytes(payload, Some("ogg"))?));
     }
-    if crate::wave_box::WaveBoxInfo::parse(&bytes).is_some() {
+    if wma::is_asf(&bytes) || crate::wave_box::WaveBoxInfo::parse(&bytes).is_some() {
         return open_asset(Arc::new(crysirror_core::service::MemoryAssetReader(bytes)),extension);
     }
     if crate::adx::is(&bytes) {
@@ -216,6 +217,9 @@ pub fn open_reader(
             count += n;
         }
         reader.seek(SeekFrom::Start(start))?;
+        if count == 4 && prefix == wmv_decoder::asf::GUID_ASF_HEADER.0[..4] {
+            return wma::open_reader(reader);
+        }
         if crate::adx::is(&prefix[..count]) {
             return crate::adx::open(reader);
         }
@@ -809,6 +813,9 @@ pub fn open_asset(
     while count<header.len() {
         let n=reader.read_at(count as u64,&mut header[count..])?;
         if n==0{break;}ensure!(n<=header.len()-count,"invalid audio header read");count+=n;
+    }
+    if wma::is_asf(&header[..count]) {
+        return wma::open(reader);
     }
     if let Some(info)=crate::wave_box::WaveBoxInfo::parse(&header[..count]) {
         return crate::wave_box::open(reader,info);

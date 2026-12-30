@@ -248,6 +248,39 @@ fn whale_plain_obfuscated_and_compressed_profiles() {
         keys.insert(cx.client, "whale/dat.game_key", b"synthetic".to_vec())
             .unwrap();
         cx.keys = keys;
+        if kind != 2 {
+            let mut registry = FormatRegistry::default();
+            crysirror_formats_arc::register(&mut registry).unwrap();
+            let mut missing = cx.clone();
+            missing.parameters.insert(
+                "whale/dat".into(),
+                serde_json::json!({"file_names":[]}),
+            );
+            let source = memory(d.clone());
+            assert!(registry.open(source.clone(), Some("whale/dat"), &missing).is_err());
+            let unavailable = serde_json::json!([format!("{hash:016x}")]);
+            missing.parameters.get_mut("whale/dat").unwrap()["unavailable_entries"] =
+                unavailable.clone();
+            let (_, partial) = registry.open(source, Some("whale/dat"), &missing).unwrap();
+            assert!(partial.entries().is_empty());
+            // A known path takes precedence even if the catalog also flags its ID.
+            cx.parameters.get_mut("whale/dat").unwrap()["unavailable_entries"] = unavailable;
+        }
+        // Long path catalogs stay in the client VFS, never in a 1 MiB profile.
+        if kind != 2 {
+            let mut companion = cx.clone();
+            companion.parameters.insert(
+                "whale/dat".into(), serde_json::json!({"catalog":"whale.lst"}),
+            );
+            companion.resolver = Some(Arc::new(|path: &str| {
+                assert_eq!(path, "whale.lst");
+                let mut rows = b"demo\na.txt\n".to_vec();
+                rows.extend("assets/repeated-name.png\n".repeat(50000).as_bytes());
+                Ok(memory(rows))
+            }));
+            let entries = extract("whale/dat", d.clone(), &companion);
+            assert_eq!(entries[0], ("a.txt".into(), plain.to_vec()));
+        }
         let o = extract("whale/dat", d, &cx);
         assert_eq!(o[0], ("a.txt".into(), plain.to_vec()));
     }

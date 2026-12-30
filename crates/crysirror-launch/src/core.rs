@@ -71,8 +71,12 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_entisgls::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "nexas"))]
     crysirror_nexas::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "whale"))]
+    crysirror_whale::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "tmrhiro"))]
     crysirror_tmrhiro::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "cyberworks"))]
+    crysirror_cyberworks::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "yuka"))]
     crysirror_yuka::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "azsystem"))]
@@ -312,6 +316,15 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
         let mut engine = crysirror_engine::App::new(rt, "game")?;
         engine.init()?;
         let cx = engine.context();
+        if plan.engine == "Whale" && let Some(profile) = plan.profiles.get("whale") {
+            use crysirror_core::service::HostServices;
+            let state = cx.state()?;
+            let client = crysirror_core::state::ClientId(1);
+            let storage = state.runtime.host.storage(client)?;
+            if let Some(keys) = crate::whale::configure(storage.as_ref(), client, profile)? {
+                state.resources.keys = keys;
+            }
+        }
         if plan.engine=="N2System" {
             use crysirror_core::service::HostServices;
             let state=cx.state()?;

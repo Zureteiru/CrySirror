@@ -89,8 +89,32 @@ pub(super) fn whale(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>>
     let n = le32(&bytes(s, 0, 4, 4)?, 0)? ^ 0x26aca46e;
     limits(cx, n as usize)?;
     let table = bytes(s, 4, n as u64 * 21, cx.limits.max_index_size)?;
+    let supplied = options(cx, "whale/dat");
+    let catalog;
+    let metadata = if let Some(path) = supplied.and_then(|o| o.get("catalog").or_else(|| o.get("path_list"))) {
+        let source = cx.open_dependency(path.as_str().context("Whale catalog path")?)?;
+        let raw = crysirror_resource::read_all(source.as_ref(), 8 << 20)?;
+        catalog = super::whale_catalog::catalog(&raw, supplied.is_some_and(|o| o.get("catalog").is_some()))?;
+        Some(&catalog)
+    } else {
+        supplied
+    };
+    // A partial filename catalog can explicitly identify unavailable rows.
+    // Never invent a virtual path or expose their bytes under another name.
+    let mut unavailable = std::collections::BTreeSet::new();
+    if let Some(items) = metadata
+        .and_then(|v| v.get("unavailable_entries"))
+        .and_then(|v| v.as_array())
+    {
+        ensure!(items.len() <= cx.limits.max_entries, "Whale catalog entry limit");
+        for item in items {
+            let id = item.as_str().context("Whale catalog entry")?;
+            ensure!(id.len() == 16, "Whale catalog entry length");
+            unavailable.insert(u64::from_str_radix(id, 16)?);
+        }
+    }
     let mut names = BTreeMap::new();
-    if let Some(list) = options(cx, "whale/dat")
+    if let Some(list) = metadata
         .and_then(|v| v.get("file_names"))
         .and_then(|v| v.as_array())
     {
@@ -114,6 +138,9 @@ pub(super) fn whale(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>>
         );
         let name = names.get(&hash).cloned();
         if kind != 2 {
+            if name.is_none() && unavailable.contains(&hash) {
+                continue;
+            }
             let raw = name
                 .as_ref()
                 .with_context(|| format!("Whale filename profile missing for hash {hash:016x}"))?;

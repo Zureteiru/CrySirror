@@ -3082,6 +3082,8 @@ pub struct MacroblockDecoder {
     wmv2_cbpc: VlcTable,
     /// WMV2 reference frame (single-reference; no B-frame support)
     wmv2_ref: Option<YuvFrame>,
+    /// Level and direction replacing the next intra DC prediction (WMV1).
+    wmv1_dc: Option<(i32, i32)>,
     // ── WMV2/MSMPEG4 (upstream-aligned) VLCs / state ─────────────────────────
     wmv2_mb_i_vlc: VlcTree,
     wmv2_dc_vlc: [[VlcTree; 2]; 2], // [dc_table_index][is_chroma]
@@ -3237,6 +3239,7 @@ impl MacroblockDecoder {
             wmv2_cbpy: wmv2_cbpy_vlc(),
             wmv2_cbpc: wmv2_cbpc_p_vlc(),
             wmv2_ref: None,
+            wmv1_dc: None,
 
             // upstream-aligned WMV2/MSMPEG4 state
             wmv2_mb_i_vlc,
@@ -6527,10 +6530,13 @@ impl MacroblockDecoder {
 
         // DC diff VLC + sign, predictor in DC level domain.
         let diff = self.wmv2_decode_dc_diff(br, !is_luma);
-        let (pred_level, dir) = self.wmv2_dc_pred.predict(mb_row, mb_col, blk, dc_scale);
+        let forced = self.wmv1_dc.take();
+        let (pred_level, dir) =
+            forced.unwrap_or_else(|| self.wmv2_dc_pred.predict(mb_row, mb_col, blk, dc_scale));
         let level = pred_level + diff;
         self.wmv2_dc_pred
             .store(mb_row, mb_col, blk, level * dc_scale);
+        let level = if forced.is_some() { level.max(0) } else { level };
 
         let mut block = [0i16; 64];
         block[0] = level as i16;
@@ -7421,3 +7427,6 @@ impl MacroblockDecoder {
         Ok(())
     }
 }
+
+#[path = "wmv1.rs"]
+pub mod wmv1;

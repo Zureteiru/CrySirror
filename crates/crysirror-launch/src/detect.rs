@@ -56,7 +56,11 @@ mod illusion;
 mod livemaker;
 mod azsystem;
 mod lucifen;
+mod whale;
 mod tmrhiro;
+mod cyberworks;
+mod cyberworks_legacy;
+mod cyberworks_loose;
 mod yuka;
 mod yuris;
 use anyhow::{bail, ensure, Context, Result};
@@ -336,7 +340,10 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = qlie::detect(dir,&names,&name,explicit_exe)? {return Ok(plan);}
     if let Some(plan) = minori::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = entisgls::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = whale::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = tmrhiro::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = cyberworks::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = cyberworks_loose::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = yuka::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = lucifen::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = azsystem::detect(dir, &names, &name)? { return Ok(plan); }

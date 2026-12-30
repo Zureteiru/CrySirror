@@ -235,6 +235,7 @@ enum Codec {
     I420,
     Yv12,
     Cinepak,
+    Wmv1,
     Wmv2,
     Wmv3,
     Wvc1,
@@ -258,6 +259,7 @@ impl Codec {
             b"MP42" => Self::Microsoft(MsVersion::V2),
             b"DIV3" | b"DIV4" | b"DIV5" | b"DIV6" | b"MP43" | b"MPG3" | b"DVX3" | b"AP41"
             | b"COL1" => Self::Microsoft(MsVersion::V3),
+            b"WMV1" => Self::Wmv1,
             b"WMV2" => Self::Wmv2,
             b"WMV3" => Self::Wmv3,
             b"WVC1" => Self::Wvc1,
@@ -290,6 +292,7 @@ impl Codec {
             Self::I420 => "i420",
             Self::Yv12 => "yv12",
             Self::Cinepak => "cinepak",
+            Self::Wmv1 => "wmv1",
             Self::Wmv2 => "wmv2",
             Self::Wmv3 => "wmv3",
             Self::Wvc1 => "wvc1",
@@ -303,6 +306,7 @@ enum Pictures {
     Mjpeg,
     Mpeg4(Box<Visual>),
     Microsoft(Box<Microsoft>),
+    Wmv1(Box<wmv_decoder::Wmv1Decoder>),
     Wmv2(Box<wmv_decoder::Wmv2Decoder>),
     Wmv3(Box<wmv_decoder::Wmv3Decoder>),
     Wvc1(Box<wmv_decoder::Wvc1Decoder>),
@@ -323,6 +327,7 @@ impl Pictures {
             Codec::Mjpeg => Self::Mjpeg,
             Codec::Microsoft(version) => Self::Microsoft(Box::new(Microsoft::new(version, size)?)),
             Codec::Mpeg4 => Self::Mpeg4(Box::new(Visual::new(extra, size)?)),
+            Codec::Wmv1 => Self::Wmv1(Box::new(wmv_decoder::Wmv1Decoder::new(w, h))),
             Codec::Wmv2 => Self::Wmv2(Box::new(wmv_decoder::Wmv2Decoder::new(w, h, extra))),
             Codec::Wmv3 => Self::Wmv3(Box::new(wmv_decoder::Wmv3Decoder::new(w, h, extra)?)),
             Codec::Wvc1 => Self::Wvc1(Box::new(wmv_decoder::Wvc1Decoder::new(w, h, extra)?)),
@@ -368,6 +373,7 @@ impl Pictures {
                 );
                 return Ok(Some(pixels));
             }
+            Self::Wmv1(dec) => dec.decode_frame_owned(&bytes)?,
             Self::Wmv2(dec) => dec.decode_frame_owned(&bytes, false)?,
             Self::Wmv3(dec) => dec.decode_frame_owned(&bytes, false, u32::try_from(pts)?)?,
             Self::Wvc1(dec) => dec.decode_frame_owned(&bytes, false, u32::try_from(pts)?)?,

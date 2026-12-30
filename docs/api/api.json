@@ -116,6 +116,26 @@
       ]
     },
     {
+      "adapter": "whale",
+      "config": [
+        {
+          "doc": "Startup script under the asset root or a client-scoped DAT mount.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Logical coordinates for the scene and input.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        },
+        {
+          "doc": "Number of client-scoped DAT mounts, zero for loose scripts.",
+          "name": "volumes",
+          "rust_type": "usize"
+        }
+      ]
+    },
+    {
       "adapter": "tmrhiro",
       "config": [
         {
@@ -132,6 +152,141 @@
           "doc": "Profile name substitutions in alpha, beta and gamma order.",
           "name": "default_names",
           "rust_type": "[String; 3]"
+        }
+      ]
+    },
+    {
+      "adapter": "cyberworks",
+      "config": [
+        {
+          "doc": "Script ABI. Empty selects 2018. Only an explicit 2005 profile reads uncounted S strings.",
+          "name": "profile",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Mounted directory of a0 scenario records indexed by numeric file ID.",
+          "name": "scripts",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Optional asset-relative paths for numeric .a0 scenes or typed DAT members. When supplied, scene changes never fall back to guessed DAT names.",
+          "name": "script_paths",
+          "rust_type": "std::collections::BTreeMap<i32, String>"
+        },
+        {
+          "doc": "Optional mounted directory of ordinary audio members.",
+          "name": "audio",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Optional volume detection failure, reported only when requested.",
+          "name": "audio_error",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Ordered archive IDs for mixed picture, voice, effects and music banks.",
+          "name": "media_ids",
+          "rust_type": "std::collections::BTreeMap<String, Vec<u32>>"
+        },
+        {
+          "doc": "Dialogue and slot captions are XORed with their length (2018 ABI).",
+          "name": "ciphered_text",
+          "rust_type": "bool"
+        },
+        {
+          "doc": "First and last loop frame of each packed music cue. Two zeros repeat the whole stream.",
+          "name": "music_loops",
+          "rust_type": "Vec<[u32; 2]>"
+        },
+        {
+          "doc": "Indexed k0 file IDs with no supported media profile, for one-shot M#46.",
+          "name": "unavailable_effects",
+          "rust_type": "std::collections::BTreeSet<u32>"
+        },
+        {
+          "doc": "External h0 assets, indexed in native music cue order.",
+          "name": "music_paths",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Paths by native DirectShow movie ID. Empty when no mapping is known.",
+          "name": "movies",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Looping y0 movies shown by layers, in native order.",
+          "name": "layer_movies",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Source f0 file IDs in native layer order.",
+          "name": "layers",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "2005 c0 animation file IDs in native bank order, under the picture root.",
+          "name": "sprites",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Drawing orders omitted by M#47, loaded from the l0 table.",
+          "name": "masked_orders",
+          "rust_type": "Vec<i32>"
+        },
+        {
+          "doc": "Static integer grids in table, row, column order for M#137.",
+          "name": "grids",
+          "rust_type": "Vec<Vec<Vec<i32>>>"
+        },
+        {
+          "doc": "Optional file ID of the x0 scene-selection table.",
+          "name": "gallery",
+          "rust_type": "Option<u32>"
+        },
+        {
+          "doc": "Source e0 file IDs in native button group order.",
+          "name": "panels",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Source r0 file IDs in native motion order.",
+          "name": "curves",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Source m0 file IDs in native timeline order.",
+          "name": "timelines",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Optional mounted directory of numeric PNG members.",
+          "name": "pictures",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Optional volume detection failure, reported only when requested.",
+          "name": "picture_error",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Highest resettable variable address and number of retained positive slots.",
+          "name": "variable_banks",
+          "rust_type": "Option<[i32; 2]>"
+        },
+        {
+          "doc": "v0 callback arguments in archive order, as (kind, value) pairs.",
+          "name": "callback_args",
+          "rust_type": "Vec<[i32; 2]>"
+        },
+        {
+          "doc": "Adventure text x, y, width, height and font size in logical pixels.",
+          "name": "message_layout",
+          "rust_type": "Option<[u32; 5]>"
+        },
+        {
+          "doc": "Logical width and height of the game view.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
         }
       ]
     },
@@ -32501,7 +32656,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "9a11e6e2282add28",
+  "fingerprint": "147622cf1dd136f0",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {
