@@ -59,6 +59,7 @@ ENGINES = {
     "tyrano": ["TyranoScript"],
     "unity": ["Unity"],
     "vnm": ["Visual Novel Maker"],
+    "kaguya": ["KaGuYa"],
     "whale": ["Whale"],
     "willplus": ["ADV Player HD", "AdvHD"],
     "wolf": ["Wolf RPG Editor"],

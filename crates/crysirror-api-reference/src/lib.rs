@@ -1570,6 +1570,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("bgi", config("crates/crysirror-bgi-integrated/src/adapter.rs")),
             ("entisgds", config("crates/crysirror-entisgls/src/gds.rs")),
             ("entisgls", config("crates/crysirror-entisgls/src/adapter.rs")),
+            ("kaguya", config("crates/crysirror-kaguya/src/lib.rs")),
             ("whale", config("crates/crysirror-whale/src/lib.rs")),
             ("tmrhiro", config("crates/crysirror-tmrhiro/src/lib.rs")),
             ("cyberworks", config("crates/crysirror-cyberworks/src/lib.rs")),

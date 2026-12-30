@@ -116,6 +116,46 @@
       ]
     },
     {
+      "adapter": "kaguya",
+      "config": [
+        {
+          "doc": "Startup script inside the mounted SCR volume.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Adv05 filename table path.",
+          "name": "names",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Adv05 message table path.",
+          "name": "text",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Initial family and given names for the Adv05 name editor.",
+          "name": "defaults",
+          "rust_type": "[String; 2]"
+        },
+        {
+          "doc": "SCR 5.1 parameter file path.",
+          "name": "params",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "SCR 5.1 message database path.",
+          "name": "messages",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "SCR 5.1 logical width and height. Adv05 uses 640 by 480.",
+          "name": "canvas",
+          "rust_type": "Option<[i32; 2]>"
+        }
+      ]
+    },
+    {
       "adapter": "whale",
       "config": [
         {
@@ -32656,7 +32696,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "147622cf1dd136f0",
+  "fingerprint": "5614f8b5f0381c39",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

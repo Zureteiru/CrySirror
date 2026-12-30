@@ -3256,6 +3256,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-kaguya"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "encoding_rs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-kid"
 version = "0.2.0"
 dependencies = [
@@ -3362,6 +3378,7 @@ dependencies = [
  "crysirror-flash",
  "crysirror-formats-arc",
  "crysirror-illusion",
+ "crysirror-kaguya",
  "crysirror-kid",
  "crysirror-krkr",
  "crysirror-leaf",

@@ -58,6 +58,7 @@ compatibility ratings. Ratings for engines in development refer to local builds.
 | [EntisGLS / Entis GDS 1](engines/entisgls.md) | `entisgls`, `entisgds` |
 | [ExHibit](engines/exhibit.md) | `exhibit` |
 | [Flash](engines/flash.md) | `flash` |
+| [KaGuYa](engines/kaguya.md) | `kaguya` |
 | [KID](engines/kid.md) | `kid` |
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |
 | [Leaf](engines/leaf.md) | `leaf` |

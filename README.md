@@ -67,7 +67,7 @@ to check detection rules and game compatibility in the [Engine Wiki](docs/wiki/R
 | [Custom Maid 3D 2](docs/wiki/engines/cm3d2.md) | [minori](docs/wiki/engines/minori.md) | [RScript](docs/wiki/engines/rscript.md) | [Yuka System](docs/wiki/engines/yuka.md) |
 | [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) |  |  |  |
 
-**In development** · [AZ System](docs/wiki/engines/azsystem.md) · [Cyberworks](docs/wiki/engines/cyberworks.md) · [Lucifen](docs/wiki/engines/lucifen.md) · [Whale](docs/wiki/engines/whale.md)
+**In development** · [AZ System](docs/wiki/engines/azsystem.md) · [Cyberworks](docs/wiki/engines/cyberworks.md) · [KaGuYa](docs/wiki/engines/kaguya.md) · [Lucifen](docs/wiki/engines/lucifen.md) · [Whale](docs/wiki/engines/whale.md)
 
 ## Try CrySirror
 

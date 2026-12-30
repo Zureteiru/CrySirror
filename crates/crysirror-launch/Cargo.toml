@@ -14,6 +14,7 @@ smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bg
 [dependencies]
 crysirror-lucifen.workspace = true
 crysirror-azsystem.workspace = true
+crysirror-kaguya.workspace = true
 crysirror-whale.workspace = true
 crysirror-tmrhiro.workspace = true
 crysirror-cyberworks.workspace = true
