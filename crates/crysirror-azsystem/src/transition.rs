@@ -48,6 +48,11 @@ impl Request {
     pub fn wants_mask(&self) -> bool {
         (19..=21).contains(&self.kind)
     }
+    /// ASB 45, transition 18. Win32 1.00 at 0x410a56 doubles the second
+    /// operand (flash count) and 0x410a69 loads the third as a picture ID.
+    pub fn flash_picture(&self) -> Option<i32> {
+        (self.kind == 18).then_some(self.speed)
+    }
 }
 
 /// A gray picture whose levels say at which step a pixel changes.
@@ -110,7 +115,7 @@ impl Transition {
             10..=13 => W / 16 + 16,
             14 => 16,
             15 => 9,
-            18 => request.effect * 2,
+            18 => request.effect.wrapping_mul(2),
             19..=21 => 254 / request.speed + 1 + 254 / request.rate + 1,
             22 => request.rings.iter().map(Ring::end).max().unwrap_or(0),
             _ => return None,
@@ -162,6 +167,11 @@ impl Transition {
         let interval = self.request.interval.max(0) as u64;
         while self.next <= now && self.step < self.end() {
             self.step += 1;
+            // The flash timer at 0x411dc1 rearms from the actual update time.
+            if self.request.kind == 18 {
+                self.next = now + interval;
+                break;
+            }
             self.next += interval;
             if interval == 0 || !(2..=4).contains(&self.request.kind) {
                 break;
@@ -281,6 +291,8 @@ impl Transition {
                 }
                 scene.push(over);
             }
+            // The old screen stays visible until the first timer tick.
+            18 if step == 0 => {}
             18 => {
                 if step & 1 == 0 {
                     scene = self.new.clone();
@@ -317,5 +329,44 @@ impl Transition {
             _ => scene = self.new.clone(),
         }
         scene
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flash_uses_the_count_and_alternates_with_the_named_picture() {
+        let mut request = Request::new(18, [40, 2, 4956, 0]);
+        assert_eq!(request.flash_picture(), Some(4956));
+        let picture = json!({"picture": 4956});
+        request.picture = Some(picture.clone());
+        let old = vec![json!("old")];
+        let new = vec![json!("new")];
+        let mut turn = Transition::new(request, old.clone(), new.clone(), 0).unwrap();
+        let mut random = || 0;
+        assert!(turn.advance(39, &mut random));
+        assert_eq!(turn.frame(), old);
+        for (time, flash) in [(48, true), (80, true), (88, false), (128, true), (168, false)] {
+            assert!(turn.advance(time, &mut random));
+            if flash {
+                assert_eq!(turn.frame(), vec![gray(0), picture.clone()]);
+            } else {
+                assert_eq!(turn.frame(), new);
+            }
+        }
+        assert!(!turn.advance(208, &mut random));
+    }
+
+    #[test]
+    fn single_flash_uses_black_for_a_missing_picture_and_can_be_skipped() {
+        let request = Request::new(18, [33, 1, 4951, 0]);
+        let mut turn = Transition::new(request, vec![], vec![json!("new")], 0).unwrap();
+        assert!(turn.advance(33, &mut || 0));
+        assert_eq!(turn.frame(), vec![gray(0)]);
+        turn.finish();
+        assert!(!turn.advance(34, &mut || 0));
+        assert!(Request::new(2, [40, 2, 4956, 0]).flash_picture().is_none());
     }
 }

@@ -911,9 +911,8 @@ impl Adv {
                     })
                     .collect();
             }
-        } else if kind == 18 {
-            request.picture = w.numbered(request.effect)?.map(|picture| Art::picture(&picture).json([0; 2], 255));
-            request.effect = request.speed;
+        } else if let Some(number) = request.flash_picture() {
+            request.picture = w.numbered(number)?.map(|picture| Art::picture(&picture).json([0; 2], 255));
         }
         self.load(w)?;
         if !w.data.on(at::KEEP_TEXT) {
