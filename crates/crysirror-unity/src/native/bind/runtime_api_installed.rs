@@ -470,6 +470,27 @@ public struct OffsetJob : IAnimationJob {
   public void ProcessAnimation(AnimationStream stream) {
     Vector3 p = handle.GetLocalPosition(stream);
     handle.SetLocalPosition(stream, p + new Vector3(offset, 0f, 0f));
+    var q = new Quaternion(0f, 0f, 1f, 0f);
+    var identity = new Quaternion(0f, 0f, 0f, 1f);
+    var ignored = new Vector3(41f, 42f, 43f);
+    handle.SetGlobalTR(stream, ignored, q, true);
+    if (handle.GetLocalPosition(stream).x != p.x + offset ||
+        handle.GetLocalRotation(stream).z != 1f ||
+        !handle.GetPositionReadMask(stream) || !handle.GetRotationReadMask(stream))
+        throw new System.Exception("masked global write");
+    handle.SetLocalTRS(stream, ignored, identity, new Vector3(2f, 3f, 4f), true);
+    if (handle.GetLocalPosition(stream).x != p.x + offset ||
+        handle.GetLocalRotation(stream).z != 1f ||
+        handle.GetLocalScale(stream).y != 3f || !handle.GetScaleReadMask(stream))
+        throw new System.Exception("masked local write");
+    handle.SetGlobalTR(stream, ignored, identity, false);
+    if (handle.GetLocalPosition(stream).x != 41f ||
+        handle.GetLocalRotation(stream).w != 1f || handle.GetLocalScale(stream).y != 3f)
+        throw new System.Exception("unmasked global write");
+    handle.SetLocalTRS(stream, p + new Vector3(offset, 0f, 0f),
+                       identity, new Vector3(1f, 1f, 1f), false);
+    if (handle.GetLocalScale(stream).y != 1f)
+        throw new System.Exception("unmasked local write");
   }
 }
 public static class JobProbe {

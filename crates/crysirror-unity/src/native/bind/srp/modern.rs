@@ -447,23 +447,37 @@ pub(super) enum RendererList {
     Draw(DrawRequest, super::prepare::Preparation),
     Shadows(isize, usize, super::prepare::Preparation),
     Skybox(i32),
-    /// Overlays the player composes itself, and editor overlays.
+    UiOverlay(crate::native::render::OverlaySnapshot),
+    /// Explicit UI subsets and editor overlays.
     Overlay,
 }
 
 fn new_list(e: &Engine, vm: &mut Runtime, out: &Value, list: RendererList) -> R<Option<Value>> {
+    let ty = struct_type(vm, out)?;
+    let name = vm.type_name(&ty)?;
+    if !matches!(name.as_str(), "UnityEngine.Rendering.RendererList" | "UnityEngine.Rendering.RendererUtils.RendererList") {
+        return Err(host("invalid RendererList output type"));
+    }
     let kind = matches!(list, RendererList::Shadows(..));
     let (index, frame) = {
-        let mut g = e.gfx()?;
-        g.srp.lists.push(list);
-        (g.srp.lists.len() as i32 - 1, g.srp.epoch)
+        let g = e.gfx()?;
+        let index = i32::try_from(g.srp.lists.len()).map_err(|_| host("RendererList index overflow"))?;
+        (index, g.srp.epoch)
     };
-    let ty = struct_type(vm, out)?;
     let mut fields = vec![("context", Value::NativeInt(frame)), ("index", Value::I32(index)), ("frame", Value::I32(frame as i32))];
     if has_field(vm, &ty, "type")? {
         fields.push(("type", Value::I32(i32::from(kind))));
     }
-    put_fields(vm, out, &fields)?;
+    // Build the complete value before publishing an index. A bad byref or
+    // unknown layout must not leave a hidden list in the live context.
+    let value = named(e, vm, &name, &fields)?;
+    let mut g = e.gfx()?;
+    if !g.srp.running || g.srp.epoch != frame || g.srp.lists.len() != index as usize {
+        return Err(host("RendererList context changed during creation"));
+    }
+    g.srp.lists.try_reserve(1).map_err(|_| host("RendererList storage"))?;
+    put(vm, out, value)?;
+    g.srp.lists.push(list);
     Ok(None)
 }
 
@@ -472,11 +486,18 @@ fn list(e: &Engine, vm: &mut Runtime, handle: &Value) -> R<Option<RendererList>>
     let handle = deref(vm, handle)?;
     let epoch = member(vm, &handle, "context")?.as_native_int()?;
     let index = member(vm, &handle, "index")?.as_i32()?;
-    let g = e.gfx()?;
-    if epoch == 0 || epoch != g.srp.epoch || !g.srp.running {
+    let frame = member(vm, &handle, "frame")?.as_i32()?;
+    if epoch == 0 || frame != epoch as i32 {
         return Ok(None);
     }
-    Ok(usize::try_from(index).ok().and_then(|i| g.srp.lists.get(i)).cloned())
+    let ty = struct_type(vm, &handle)?;
+    let kind = has_field(vm, &ty, "type")?.then(|| member(vm, &handle, "type")?.as_i32()).transpose()?;
+    let g = e.gfx()?;
+    if epoch != g.srp.epoch || !g.srp.running {
+        return Ok(None);
+    }
+    let row = usize::try_from(index).ok().and_then(|i| g.srp.lists.get(i));
+    Ok(row.filter(|row| kind.is_none_or(|k| k == i32::from(matches!(row, RendererList::Shadows(..))))).cloned())
 }
 
 pub(crate) fn capture_list(e: &Engine, vm: &mut Runtime, handle: &Value) -> R<Option<Queued2019>> {
@@ -484,6 +505,7 @@ pub(crate) fn capture_list(e: &Engine, vm: &mut Runtime, handle: &Value) -> R<Op
         RendererList::Draw(request, job) => Queued2019::ListDraw(request, job),
         RendererList::Shadows(key, light, job) => Queued2019::ListShadows(key, light, job),
         RendererList::Skybox(cam) => Queued2019::Skybox(cam),
+        RendererList::UiOverlay(groups) => Queued2019::UiOverlay(groups),
         RendererList::Overlay => return Ok(None),
     }))
 }
@@ -521,7 +543,7 @@ fn prepare_lists(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> 
         let (key, filter, work) = match list(e, vm, &value)? {
             Some(RendererList::Draw(request,job)) => (request.handle, prepare::Filter::Draw(request),job),
             Some(RendererList::Shadows(key, light,job)) => (key, prepare::Filter::Shadow(light),job),
-            Some(RendererList::Skybox(_) | RendererList::Overlay) => continue,
+            Some(RendererList::Skybox(_) | RendererList::UiOverlay(_) | RendererList::Overlay) => continue,
             None => return Err(host("invalid or expired RendererList")),
         };
         jobs.push((work,e.gfx()?.srp.get(key)?.objects.clone(),filter));
@@ -543,7 +565,10 @@ fn prepare_lists(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> 
     Ok(None)
 }
 
+mod ui_overlay;
+
 fn renderer_lists(vm: &mut Runtime, e: &Shared) {
+    ui_overlay::install(vm, e);
     on(vm, e, CTX, &["CreateRendererList_Internal_Injected"], 10, true, |e, vm, a| {
         let request = draw_request(e, vm, &a[..9])?;
         new_list(e, vm, &a[9], RendererList::Draw(request, Default::default()))
@@ -571,6 +596,10 @@ fn renderer_lists(vm: &mut Runtime, e: &Shared) {
     on(vm, e, CTX, &["PrepareRendererListsAsync_Internal_Injected"], 2, true, prepare_lists);
     // Invalid -2, empty 0, populated 1.
     on(vm, e, CTX, &["QueryRendererListStatus_Internal_Injected"], 2, true, |e, vm, a| {
+        let context = member(vm, &a[0], "m_Ptr")?.as_native_int()?;
+        if context != member(vm, &a[1], "context")?.as_native_int()? {
+            return Ok(Some(Value::I32(-2)));
+        }
         Ok(Some(Value::I32(match list(e, vm, &a[1])? {
             None => -2,
             Some(RendererList::Draw(r, job)) => match job.status()? {
@@ -582,6 +611,7 @@ fn renderer_lists(vm: &mut Runtime, e: &Shared) {
                 None => i32::from(e.gfx()?.srp.get(key)?.caster_bounds(light).is_some()),
             },
             Some(RendererList::Skybox(_)) => 1,
+            Some(RendererList::UiOverlay(groups)) => i32::from(!groups.is_empty()),
             Some(RendererList::Overlay) => 0,
         })))
     });
@@ -608,15 +638,12 @@ fn install_2020(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    // The player composes overlay canvases itself; wireframe overlays and
-    // geometry for the Scene view exist only in the editor.
-    for name in ["DrawUIOverlay_Internal_Injected", "DrawWireOverlay_Impl_Injected"] {
-        on(vm, e, CTX, &[name], 2, true, |e, vm, a| {
-            context::valid_2019(e, vm, &a[0])?;
-            context::camera_id(e, &a[1])?;
-            Ok(None)
-        });
-    }
+    // Wireframe overlays only exist in the editor.
+    on(vm, e, CTX, &["DrawWireOverlay_Impl_Injected"], 2, true, |e, vm, a| {
+        context::valid_2019(e, vm, &a[0])?;
+        context::camera_id(e, &a[1])?;
+        Ok(None)
+    });
     on(vm, e, CTX, &["EmitGeometryForCamera"], 1, true, |e, _, a| {
         context::camera_id(e, &a[0])?;
         Ok(None)

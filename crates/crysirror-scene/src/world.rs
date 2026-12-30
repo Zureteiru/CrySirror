@@ -202,6 +202,14 @@ pub struct EntitySpec {
     /// Per entity, not a new copy of the material or of the skinned mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diffuse_probe: Option<Box<[[f32; 3]; 9]>>,
+    /// Interpolated baked visibility by RGBA shadowmask channel, in [0, 1].
+    /// One is fully visible. Independent of the diffuse probe coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_occlusion: Option<[f32; 4]>,
+    /// Optional object and rendering layer masks. Local lights and receivers
+    /// must overlap on both masks. Legacy entities participate in every layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_layers: Option<[u32; 2]>,
     /// Local light (ADR 0018).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<crate::components::LightSpec>,
@@ -428,6 +436,12 @@ pub enum WorldCommand {
     SetDiffuseProbe {
         id: u32,
         probe: Option<Box<[[f32; 3]; 9]>>,
+    },
+    /// Update or clear the receiver's baked visibility without replacing its mesh.
+    SetProbeOcclusion {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occlusion: Option<[f32; 4]>,
     },
     SetLight {
         id: u32,
@@ -779,6 +793,7 @@ impl World {
                         | WorldCommand::SetProgram { id, .. }
                         | WorldCommand::SetProgramUniforms { id, .. }
                         | WorldCommand::SetDiffuseProbe { id, .. }
+                        | WorldCommand::SetProbeOcclusion { id, .. }
                         | WorldCommand::SetLight { id, .. }
                         | WorldCommand::SetReflectionProbe { id, .. }
                         | WorldCommand::SetIrradianceVolume { id, .. } => *id,
@@ -839,6 +854,7 @@ impl World {
                             }
                         }
                         WorldCommand::SetDiffuseProbe { probe, .. } => spec.diffuse_probe = probe.clone(),
+                        WorldCommand::SetProbeOcclusion { occlusion, .. } => spec.probe_occlusion = *occlusion,
                         WorldCommand::SetLight { light, .. } => spec.light = light.clone(),
                         WorldCommand::SetReflectionProbe { probe, .. } => {
                             spec.reflection_probe = probe.clone()
@@ -949,6 +965,9 @@ impl World {
                 }
                 if let Some(sh) = &e.spec.diffuse_probe {
                     ensure!(sh.iter().flatten().all(|x| x.is_finite()), "non-finite diffuse probe");
+                }
+                if let Some(mask) = &e.spec.probe_occlusion {
+                    ensure!(mask.iter().all(|v| (0.0..=1.0).contains(v)), "invalid probe occlusion");
                 }
                 if let Some(l) = &e.spec.light {
                     l.validate()?;

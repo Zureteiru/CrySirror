@@ -29,19 +29,10 @@ fn posed(cols: Vec<Collider2>, mine: &[i32], from: (Vec2, f32), to: (Vec2, f32))
         .collect()
 }
 
-/// Drop hits on colliders the caster ignores (`Physics2D.IgnoreCollision`).
-fn unignored(e: &Engine, mine: &[i32], hits: Vec<Hit2>) -> R<Vec<Hit2>> {
-    let mut out = Vec::with_capacity(hits.len());
-    for h in hits {
-        let mut skip = false;
-        for &m in mine {
-            skip |= ignored(e, m, h.collider)?;
-        }
-        if !skip {
-            out.push(h);
-        }
-    }
-    Ok(out)
+/// Check the explicit pair exclusions before reducing the hits per target.
+fn checked_cast(e: &Engine, cols: &[Collider2], mine: &[i32], f: &Filter, dir: Vec2, max: f32, siblings: bool) -> R<Vec<Hit2>> {
+    let slot = sim(e)?;
+    Ok(self_cast_with_pairs(cols, mine, f, dir, max, siblings, slot.as_ref().map(|s| &s.ignored)))
 }
 
 /// The pose a body or collider currently has, and its colliders.
@@ -66,14 +57,6 @@ fn pose(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<(Vec2, f32)> {
     Ok((e.layouts.vec2(vm, &a[0])?, f32_arg(&a[1])?.to_radians()))
 }
 
-fn overlaps_out(e: &Engine, vm: &mut Runtime, out: Out, ids: &[i32], target: &Value) -> R<Option<Value>> {
-    if out == Out::Native {
-        return collider_buffer(e, vm, target, ids);
-    }
-    let values = collider_values(e, ids)?;
-    if out == Out::List { list(vm, target, values) } else { fill_buffer(vm, &crate::native::math::deref(vm, target)?, values) }
-}
-
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     casts(vm, e);
     overlaps(vm, e);
@@ -81,22 +64,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 fn casts(vm: &mut Runtime, e: &Shared) {
-    // 2023.2 Linux has list overloads without the later ignore-collision
-    // switch. Resolve each short overload from its managed signature. In
-    // particular, the ContactFilter2D immediately follows distance.
-    if e.unity_version.starts_with("2023.2.") {
-        short_list_casts(vm, e);
-    }
+    list_casts::install(vm, e);
     // (name, at a given pose, with a contact filter, output) after the
     // receiver: [position, angle], direction, distance, then flags and the
     // filter, results last.
     for (name, posed_form, filtered, out) in [
         ("CastArray_Internal", false, false, Out::Buffer),
-        ("CastList_Internal", false, false, Out::List),
         ("CastFilteredArray_Internal", false, true, Out::Buffer),
-        ("CastFilteredList_Internal", false, true, Out::List),
-        ("CastFrom_Internal", true, false, Out::List),
-        ("CastFromFiltered_Internal", true, true, Out::List),
         ("CastFilteredNativeArray_Internal", false, true, Out::Native),
         ("CastFromNativeArrayFiltered_Internal", true, true, Out::Native),
     ] {
@@ -108,17 +82,17 @@ fn casts(vm: &mut Runtime, e: &Shared) {
             let a = &a[1 + lead..];
             let (dir, max, check) = (e.layouts.vec2(vm, &a[0])?, f32_arg(&a[1])?, bool_arg(&a[2])?);
             let f = if filtered { filter(e, vm, &a[3])? } else { default_filter(e)? };
-            let hits = self_cast(&posed(colliders(e)?, &mine, now, at), &mine, &f, dir, max, true);
-            let hits = if check { unignored(e, &mine, hits)? } else { hits };
+            let cols = posed(colliders(e)?, &mine, now, at);
+            let hits = if check {
+                checked_cast(e, &cols, &mine, &f, dir, max, true)?
+            } else {
+                self_cast(&cols, &mine, &f, dir, max, true)
+            };
             hits_out(e, vm, out, hits, a.last())
         });
     }
     for (name, posed_form, filtered, out) in [
         ("CastArray_Internal", false, true, Out::Buffer),
-        ("CastListFiltered_Internal", false, true, Out::List),
-        ("CastList_Internal", false, false, Out::List),
-        ("CastFrom_Internal", true, false, Out::List),
-        ("CastFromFiltered_Internal", true, true, Out::List),
         ("CastNativeArrayFiltered_Internal", false, true, Out::Native),
         ("CastFromNativeArrayFiltered_Internal", true, true, Out::Native),
     ] {
@@ -131,46 +105,20 @@ fn casts(vm: &mut Runtime, e: &Shared) {
             let (dir, max) = (e.layouts.vec2(vm, &a[0])?, f32_arg(&a[1])?);
             let f = if filtered { filter(e, vm, &a[2])? } else { default_filter(e)? };
             let (siblings, check) = (bool_arg(&a[2 + filters])?, bool_arg(&a[3 + filters])?);
-            let hits = self_cast(&posed(colliders(e)?, &mine, now, at), &mine, &f, dir, max, siblings);
-            let hits = if check { unignored(e, &mine, hits)? } else { hits };
+            let cols = posed(colliders(e)?, &mine, now, at);
+            let hits = if check {
+                checked_cast(e, &cols, &mine, &f, dir, max, siblings)?
+            } else {
+                self_cast(&cols, &mine, &f, dir, max, siblings)
+            };
             hits_out(e, vm, out, hits, a.last())
         });
     }
-    on(vm, e, S2, &["LinecastList_Internal"], 5, true, |e, vm, a| run_query(e, vm, Shape::Line, Out::List, &a[1..]));
+    on(vm, e, S2, &["LinecastList_Internal"], 5, true, |e, vm, a| run_query(e, vm, Shape::Line, false, Out::List, &a[1..]));
 }
 
-fn short_list_casts(vm: &mut Runtime, e: &Shared) {
-    for (owner, name, posed_form, filtered) in [
-        (RB, "CastFrom_Internal", true, false),
-        (RB, "CastFromFiltered_Internal", true, true),
-        (C2, "CastList_Internal", false, false),
-        (C2, "CastListFiltered_Internal", false, true),
-        (C2, "CastFrom_Internal", true, false),
-        (C2, "CastFromFiltered_Internal", true, true),
-    ] {
-        let body = owner == RB;
-        let lead = if posed_form { 2 } else { 0 };
-        let arity = lead + 3 + usize::from(filtered) + usize::from(!body);
-        let Ok(ty) = e.managed_type(vm, owner) else { continue };
-        if vm.find_method(ty.assembly, owner, name, arity).is_err() {
-            continue;
-        }
-        on(vm, e, owner, &[name], arity, false, move |e, vm, a| {
-            let (mine, now) = subject(e, &a[0], body)?;
-            let mut cols = colliders(e)?;
-            if posed_form {
-                cols = posed(cols, &mine, now, pose(e, vm, &a[1..])?);
-            }
-            let a = &a[1 + lead..];
-            let dir = e.layouts.vec2(vm, &a[0])?;
-            let distance = f32_arg(&a[1])?;
-            let f = if filtered { filter(e, vm, &a[2])? } else { default_filter(e)? };
-            let siblings = body || bool_arg(&a[2 + usize::from(filtered)])?;
-            let hits = self_cast(&cols, &mine, &f, dir, distance, siblings);
-            hits_out(e, vm, Out::List, hits, a.last())
-        });
-    }
-}
+#[path = "release2023/list_casts.rs"]
+mod list_casts;
 
 #[cfg(test)]
 #[path = "release2023/cast_tests.rs"]
@@ -201,7 +149,7 @@ fn overlaps(vm: &mut Runtime, e: &Shared) {
             let at = if posed_form { pose(e, vm, poses)? } else { now };
             let f = if filtered { filter(e, vm, &a[a.len() - 2])? } else { default_filter(e)? };
             let ids = overlap_of(&posed(colliders(e)?, &mine, now, at), &mine, &f);
-            overlaps_out(e, vm, out, &ids, &a[a.len() - 1])
+            overlaps_out(e, vm, out, &ids, a.last())
         });
     }
     let attached = |e: &Engine, this: &Value, triggers: bool| -> R<Vec<i32>> {
@@ -214,7 +162,7 @@ fn overlaps(vm: &mut Runtime, e: &Shared) {
     for (name, out) in [("GetAttachedCollidersArray_Internal", Out::Buffer), ("GetAttachedCollidersList_Internal", Out::List)] {
         on(vm, e, RB, &[name], 2, false, move |e, vm, a| {
             let ids = attached(e, &a[0], bool_arg(&a[2])?)?;
-            overlaps_out(e, vm, out, &ids, &a[1])
+            overlaps_out(e, vm, out, &ids, Some(&a[1]))
         });
     }
     on(vm, e, RB, &["GetAttachedCollidersPhysicsBuffer_Internal"], 2, false, move |e, vm, a| {
@@ -336,7 +284,7 @@ fn slide(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
             return Ok((Vec2::ZERO, None));
         }
         let dir = step / length;
-        let hits = unignored(e, &mine, self_cast(&cols, &mine, &f, dir, length + SLIDE_GAP, true))?;
+        let hits = checked_cast(e, &cols, &mine, &f, dir, length + SLIDE_GAP, true)?;
         // A surface the motion leaves does not stop it.
         let hit = hits.into_iter().find(|h| h.normal.dot(dir) < -EPSILON);
         let travelled = hit.as_ref().map_or(length, |h| (h.distance - SLIDE_GAP).clamp(0., length));

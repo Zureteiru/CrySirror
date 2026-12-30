@@ -270,7 +270,7 @@ fn decode_reader(mut reader: image::io::Reader<Cursor<&[u8]>>) -> Result<ImageSu
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
     reader.limits(limits);
-    let image = reader.decode()?.to_rgba8();
+    let image = reader.decode()?.into_rgba8();
     let surface = ImageSurface {
         width: image.width(),
         height: image.height(),
@@ -359,6 +359,36 @@ impl DecoderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_png_borrows_checked_rgba_without_changing_pixels() -> Result<()> {
+        let rgba = [0, 3, 7, 0, 9, 13, 23, 255, 32, 17, 26, 42, 86, 82, 11, 128];
+        let encoded = encode_png_quick_pixels(2, 2, &rgba)?;
+        assert_eq!(decode_standard(&encoded)?.rgba, rgba);
+        assert!(encode_png_quick_pixels(2, 2, &rgba[..15]).is_err());
+        assert!(encode_png_quick_pixels(2, 1, &rgba).is_err());
+        assert!(encode_png_quick_pixels(0, 0, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn standard_png_preserves_rgba_and_expands_rgb() -> Result<()> {
+        let source = ImageSurface {
+            width: 2,
+            height: 1,
+            rgba: vec![13, 42, 163, 0, 99, 73, 5, 179],
+        };
+        let png = encode_png_quick(&source)?;
+        let decoded = decode_standard(&png)?;
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgba, source.rgba);
+        assert!(decode_standard(&png[..png.len() / 2]).is_err());
+
+        let rgb = encode_png_channels(&source, PngChannels::Rgb)?;
+        assert_eq!(decode_standard(&rgb)?.rgba, [13, 42, 163, 255, 99, 73, 5, 255]);
+        Ok(())
+    }
+
     #[test]
     fn invalid_surfaces_and_unknown_formats_fail() {
         assert!(rgba_len(u32::MAX, 2).is_err());
@@ -491,15 +521,17 @@ pub fn encode_tga(surface: &ImageSurface) -> Result<Vec<u8>> {
 /// `Up` row filter instead of per-row adaptive filter selection, trading a
 /// slightly larger file for several times less encoding work.
 pub fn encode_png_quick(surface: &ImageSurface) -> Result<Vec<u8>> {
+    encode_png_quick_pixels(surface.width, surface.height, &surface.rgba)
+}
+
+/// As `encode_png_quick`, borrowing the original immutable RGBA8 backing.
+pub fn encode_png_quick_pixels(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    surface.validate()?;
+    ensure!(rgba_len(width, height)? == rgba.len(), "RGBA length mismatch");
     let mut out = Vec::new();
     PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Up).write_image(
-        &surface.rgba,
-        surface.width,
-        surface.height,
-        image::ColorType::Rgba8.into(),
+        rgba, width, height, image::ColorType::Rgba8.into(),
     )?;
     Ok(out)
 }

@@ -1416,6 +1416,18 @@ impl Runtime {
                     fields.push(field);
                 }
                 count(*instructions, self)?;
+                // newobj constructs value types in a rooted temporary local.
+                // Keep byrefs into the heap, native views and statics on their
+                // checked paths, including any write barriers and quotas.
+                if let Value::ByRef(ManagedByRef::Local { frame, index }) = &args[0]
+                    && let Some(Value::Struct(record)) = self.frame(*frame)?.locals.get(*index)
+                    && !record.ty.is_builtin()
+                    && self.assembly(record.ty.assembly)?.type_def(record.ty.token)?.flags & 0x18 == 0x10
+                    && let Some(result) = initializers::overlay_stores(self, record, &fields, stores, &args[1..])
+                {
+                    self.frame_mut(*frame)?.locals[*index] = result;
+                    return Ok(Some(None));
+                }
                 for ((source, _), field) in stores.iter().zip(fields) {
                     let value = match source {
                         Source::Arg(arg) => args[usize::from(*arg)].clone(),

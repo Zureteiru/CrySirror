@@ -296,6 +296,10 @@ pub fn offscreen(
         eprintln!("offline native mix: ticks={first}:{last} samples={} stereo_rate=48000 device_opened=false",pcm_out.len());
     }
     let stats = app::capture_existing(&mut materializer, rt, font, output)?;
+    if let Some(path) = std::env::var_os("CRYSIRROR_HEADLESS_POSE_CROSSINGS") {
+        let report = rt.generated_pose_crossings()?;
+        std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
     println!(
         "{}",
         serde_json::json!({"output":output, "gpu":adapter, "stats":stats,

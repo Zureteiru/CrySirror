@@ -14,9 +14,10 @@ impl Runtime {
                 .flags
                 & 0x18
                 == 0x10
-            && !self.type_contains_references(&record.ty, &mut HashSet::default())?
+            && (self.cil_layouts.contains_key(&record.ty)
+                || !self.type_contains_references(&record.ty, &mut HashSet::default())?)
         {
-            let layout = self.reference_free_value_layout(&record.ty)?;
+            let layout = self.cil_layout(&record.ty)?;
             let NativeValueKind::Fields(fields) = &layout.kind else {
                 return Err(invalid("explicit value layout"));
             };

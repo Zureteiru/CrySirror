@@ -16,6 +16,57 @@ fn curve_path(t: &Value) -> R<&'static str> {
     usize::try_from(t.as_i32()?).ok().and_then(|i| CURVES.get(i)).copied().ok_or_else(|| host("AudioSourceCurveType out of range"))
 }
 
+pub(super) fn override_value(f: &managed::Fields, path: &str) -> Option<f32> {
+    props::num(props::field(f, path).or_else(|| f.get(path))).map(|v| v as f32)
+}
+
+fn assign_curve(e: &Engine, vm: &mut Runtime, args: &[Value]) -> R<Option<Value>> {
+    let id = e.world()?.id(&args[0])?;
+    let path = curve_path(&args[1])?;
+    if args[2].is_null() {
+        return Ok(None);
+    }
+    let Value::NativeInt(ptr) = vm.get_field(args[2].as_object()?, "m_Ptr")? else {
+        return Err(host("AudioSource curve has no native pointer"));
+    };
+    let super::super::values::NativeValue::Curve(mut curve) = e.native_get(ptr)? else {
+        return Err(host("AudioSource expected an AnimationCurve"));
+    };
+    // UnityEngine.AudioSource.SetCustomCurve rescales the stored copy to
+    // [0,1], preserving its shape over maxDistance. Slopes are dy / dx.
+    if let (Some(first), Some(last)) = (curve.keys.first(), curve.keys.last()) {
+        let start = first.time;
+        let width = last.time - start;
+        if width.is_finite() && width > 0. {
+            for key in &mut curve.keys {
+                key.time = (key.time - start) / width;
+                key.in_tangent *= width;
+                key.out_tangent *= width;
+            }
+        }
+    }
+    let fields = super::super::particles::curve_fields(&curve);
+    let stale = match path {
+        "panLevelCustomCurve" => Some("spatialBlend"),
+        "spreadCustomCurve" => Some("spread"),
+        "reverbZoneMixCustomCurve" => Some("reverbZoneMix"),
+        _ => None,
+    };
+    props::update_fields(e, id, |f| {
+        props::set_field(f, path, managed::Value::Struct(fields));
+        if let Some(key) = stale {
+            let old_key = format!("crysirror.{key}");
+            f.0.retain(|(k, _)| k != &old_key);
+            if let Some((_, managed::Value::Struct(old))) =
+                f.0.iter_mut().find(|(k, _)| k == "crysirror")
+            {
+                old.0.retain(|(k, _)| k != key);
+            }
+        }
+    })?;
+    Ok(None)
+}
+
 fn source_curves(vm: &mut Runtime, e: &Shared) {
     const AS: &str = "UnityEngine.AudioSource";
     // Spatial blend, spread (degrees) and reverb mix: a script value, else
@@ -24,7 +75,7 @@ fn source_curves(vm: &mut Runtime, e: &Shared) {
         on(vm, e, AS, &[&format!("get_{prop}")], 0, false, move |e, _, a| {
             let id = e.world()?.id(&a[0])?;
             let (f, _) = props::component_fields(e, id)?;
-            let v = f.float(key).map(|v| v as f32).or_else(|| f.fields(curve).and_then(|c| crate::particles::curve(c, 0.)).map(|v| v * scale)).unwrap_or(default);
+            let v = override_value(&f, key).or_else(|| f.fields(curve).and_then(|c| crate::particles::curve(c, 0.)).map(|v| v * scale)).unwrap_or(default);
             Ok(Some(Value::F32(v)))
         });
         on(vm, e, AS, &[&format!("set_{prop}")], 1, false, move |e, _, a| {
@@ -42,22 +93,8 @@ fn source_curves(vm: &mut Runtime, e: &Shared) {
         let id = e.world()?.id(&a[0])?;
         Ok(Some(super::super::lines::curve_object(e, vm, id, curve_path(&a[1])?)?))
     });
-    on(vm, e, AS, &["SetCustomCurve"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let path = curve_path(&a[1])?;
-        super::super::lines::store_curve(e, vm, id, path, &a[2])?;
-        // A curve replaces an explicit constant of the same property.
-        let key = match path { "panLevelCustomCurve" => Some("crysirror.spatialBlend"), "spreadCustomCurve" => Some("crysirror.spread"), "reverbZoneMixCustomCurve" => Some("crysirror.reverbZoneMix"), _ => None };
-        if let Some(key) = key {
-            props::update_fields(e, id, |f| f.0.retain(|(k, _)| k != key))?;
-        }
-        Ok(None)
-    });
-    on(vm, e, AS, &["SetCustomCurveHelper"], 3, true, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        super::super::lines::store_curve(e, vm, id, curve_path(&a[1])?, &a[2])?;
-        Ok(None)
-    });
+    on(vm, e, AS, &["SetCustomCurve"], 2, false, assign_curve);
+    on(vm, e, AS, &["SetCustomCurveHelper"], 3, true, assign_curve);
     // 2017.4 obsolete volume properties: kept, without effect.
     props::table(vm, e, AS, &[
         ("minVolume", "crysirror.minVolume", props::P::Float(0.0)),

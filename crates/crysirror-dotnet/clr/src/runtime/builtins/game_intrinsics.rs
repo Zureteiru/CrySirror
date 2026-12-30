@@ -323,6 +323,8 @@ pub(super) fn call(
         | ("System.Object", "ReferenceEquals", false, [Object, Object], Bool) => {
             vm.object_call(e, args)
         }
+        ("System.Delegate" | "System.MulticastDelegate", "GetHashCode", true, [], I4)
+            if sig.generic_arity == 0 && e.method_args.is_empty() => vm.delegate_call(e, args),
         ("System.String", "get_Length", true, [], I4)
         | ("System.String", "get_Chars", true, [I4], Char)
         | ("System.String", "Substring", true, [I4] | [I4, I4], String)

@@ -197,16 +197,17 @@ pub(super) fn native_step(e: &Engine, vm: &mut Runtime, phase: &str, system: &st
             lifecycle::run_coroutines(e, vm, lifecycle::CoroutinePhase::Fixed)?;
             super::runtime::native_events::legacy_end_phase(e, vm, 8)
         }
+        ("PreUpdate", "AIUpdate") => super::nav_settings::pre_update(e, vm),
         ("PreUpdate", "UpdateVideo") => super::video::frame(e, vm),
         ("Update", "ScriptRunBehaviourUpdate") => {
             lifecycle::run_starts(e, vm)?;
-            lifecycle::broadcast(e, vm, "Update")
+            lifecycle::broadcast(e, vm, "Update")?;
+            super::physics2d::update(e, vm)
         }
         ("Update", "ScriptRunDelayedDynamicFrameRate") => {
             lifecycle::run_invokes(e, vm)?;
             lifecycle::run_coroutines(e, vm, lifecycle::CoroutinePhase::Update)
         }
-        ("PreLateUpdate", "AIUpdatePostScript") => super::nav_settings::agent_frame(e, e.clock()?.delta),
         ("PreLateUpdate", "DirectorUpdateAnimationBegin") => {
             super::playables::frame(e, vm)?;
             super::indirect::frame(e)?;
@@ -224,6 +225,7 @@ pub(super) fn native_step(e: &Engine, vm: &mut Runtime, phase: &str, system: &st
             lifecycle::broadcast(e, vm, "LateUpdate")?;
             super::runtime::native_events::legacy_end_phase(e, vm, 16)
         }
+        ("PreLateUpdate", "ConstraintManagerUpdate") => super::animation::constraints_frame(e, vm),
         ("PostLateUpdate", "PlayerUpdateCanvases") => {
             super::runtime::native_events::phase(e, vm, 4)?;
             lifecycle::will_render_canvases(e, vm)
@@ -283,6 +285,7 @@ pub(crate) fn run_entries(
     fn walk(
         e: &Engine, vm: &mut Runtime, entries: &[Entry], at: &mut usize,
         phase: &str, depth: usize,
+        timer: &mut crate::native::session::FrameProfile,
         dispatch: &mut dyn FnMut(usize, &mut Runtime) -> R<bool>,
     ) -> R<()> {
         if depth > 128 { return Err(host("PlayerLoop nesting limit")); }
@@ -291,14 +294,30 @@ pub(crate) fn run_entries(
         let end = (index + 1 + en.children.max(0) as usize).min(entries.len());
         let phase = if depth == 1 { en.name.as_str() } else { phase };
         let mut step = || {
+            if (phase, en.name.as_str()) == ("PreUpdate", "AIUpdate") {
+                timer.stage("early");
+            }
             if let Some(d) = &en.delegate {
                 invoke_delegate(e, vm, &Value::Object(d.object()))?;
             } else if !dispatch(index, vm)? && depth >= 2 && en.update_fn != 0 {
                 native_step(e, vm, phase, &en.name)?;
             }
+            super::animation::pose_trace::player_step(e, index, phase, &en.name, en.delegate.is_some());
+            // Only tag established phases, never a caller-supplied type name.
+            match (phase, en.name.as_str()) {
+                ("PreUpdate", "UpdateVideo") => timer.stage("video"),
+                ("Update", "ScriptRunBehaviourUpdate") => timer.stage("update"),
+                ("Update", "ScriptRunDelayedDynamicFrameRate") => timer.stage("delayed"),
+                ("PreUpdate", "AIUpdate") => timer.stage("navigation"),
+                ("PreLateUpdate", "DirectorUpdateAnimationBegin") => timer.stage("animation"),
+                ("PreLateUpdate", "DirectorUpdateAnimationEnd") => timer.stage("stream"),
+                ("PreLateUpdate", "ScriptRunBehaviourLateUpdate") => timer.stage("late"),
+                ("PostLateUpdate", "PlayerUpdateCanvases") => timer.stage("canvas"),
+                _ => {}
+            }
             let mut pos = index + 1;
             while pos < end {
-                walk(e, vm, entries, &mut pos, phase, depth + 1, dispatch)?;
+                walk(e, vm, entries, &mut pos, phase, depth + 1, timer, dispatch)?;
             }
             Ok(())
         };
@@ -310,10 +329,12 @@ pub(crate) fn run_entries(
         *at = end;
         Ok(())
     }
+    let mut timer = crate::native::session::FrameProfile::start(|| e.clock().map_or(-1, |c| c.frame as i32), "loop");
     let mut at = 0;
     while at < entries.len() {
-        walk(e, vm, entries, &mut at, "", 0, dispatch)?;
+        walk(e, vm, entries, &mut at, "", 0, &mut timer, dispatch)?;
     }
+    timer.stage("end");
     Ok(())
 }
 
@@ -364,6 +385,11 @@ fn original_player_loop_phases_round_trip() -> anyhow::Result<()> {
         i += 1 + entries[i].children as usize;
     }
     assert_eq!(i, entries.len());
+    let pre = entries.iter().position(|e| e.name == "PreLateUpdate").unwrap();
+    let systems = &entries[pre + 1..=pre + entries[pre].children as usize];
+    let step = |name: &str| systems.iter().position(|e| e.name == name && e.update_fn != 0).unwrap();
+    assert!(step("DirectorUpdateAnimationEnd") < step("ScriptRunBehaviourLateUpdate"));
+    assert!(step("ScriptRunBehaviourLateUpdate") < step("ConstraintManagerUpdate"));
     if matches!(version.split('.').next(), Some("2020" | "2021" | "2022" | "2023" | "6000")) {
         assert_eq!(roots, PHASES);
         assert_eq!(entries[2].name, "WaitForLastPresentationAndUpdateTime");

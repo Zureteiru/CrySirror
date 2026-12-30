@@ -15,6 +15,8 @@ use crysirror_guest_x64::{
     il2cpp::{FieldInfo, Il2Cpp, MethodInfo},
 };
 use std::collections::HashMap;
+mod boot_files;
+pub(super) use boot_files::BootFiles;
 
 /// ECMA-335 public-key token of `mscorlib` so `crysirror-clr` resolves
 /// framework references against its built-in intrinsic core library.
@@ -643,10 +645,20 @@ fn il2cpp_type_to_sig(
     Ok(sig)
 }
 
+#[cfg(test)]
+pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res<MetadataMap> {
+    reflect(m, guest, vm, None)
+}
+
 /// Inspects every non-BCL image loaded in `guest`, synthesizes matching
 /// metadata-only CLR assemblies, loads them into `vm`, and returns the map
 /// connecting CLR tokens back to guest `Il2CppClass*` and `MethodInfo*`.
-pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res<MetadataMap> {
+fn reflect(
+    m: &mut Machine,
+    guest: &Il2Cpp,
+    vm: &mut Runtime,
+    literals: Option<&crysirror_il2cpp::metadata::EnumLiterals<'_>>,
+) -> Res<MetadataMap> {
     let mut map = MetadataMap::default();
     let header_size = guest.object_header_size(m)? as u32;
 
@@ -825,6 +837,7 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
             }
             let explicit_layout = rc.flags & 0x18 == 0x10;
             let mut field_tokens = Vec::new();
+            let field_start = refs.assembly.fields.len();
             let mut saw_enum_value = false;
             let mut declared_params = None;
             for f in &rc.fields {
@@ -902,6 +915,12 @@ pub(super) fn populate(m: &mut Machine, guest: &Il2Cpp, vm: &mut Runtime) -> Res
                     rva: None,
                 });
                 field_tokens.push(field_token);
+            }
+            if rc.is_enum && saw_enum_value
+                && let Some(index) = literals
+                && let Some(name) = map.class_names.get(&rc.ptr)
+            {
+                index.project(asm_name, name, type_token, &mut refs.assembly.fields[field_start..]);
             }
             if rc.is_enum && !saw_enum_value {
                 let field_token = 0x0400_0001 + refs.assembly.fields.len() as u32;

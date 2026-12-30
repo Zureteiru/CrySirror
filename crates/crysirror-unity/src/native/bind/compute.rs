@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! ComputeBuffer and ComputeShader. Buffers keep their elements on the CPU
 //! so SetData/GetData/CopyCount round-trip. SM5 buffer kernels can execute
-//! on the CPU, with typed texture loads/stores and group barriers. Sampling and device-specific programs still
-//! require a full backend, so supportsComputeShaders remains false.
+//! on the CPU with typed texture loads/stores, explicit-LOD sampling and
+//! group barriers. This subset cannot advertise general compute support.
 use super::{on, props};
 use crate::managed;
 use crate::native::{Engine, R, Shared, gfx::BufferRange, host, math::{f32_arg, put}};
@@ -18,6 +18,12 @@ const GB: &str = "UnityEngine.GraphicsBuffer";
 const CS: &str = "UnityEngine.ComputeShader";
 
 pub(super) mod modern;
+pub(super) mod recorded;
+pub(super) mod constant;
+mod native_upload;
+mod write_map;
+#[cfg(test)]
+mod buffer_tests;
 
 /// Storage belongs to the CLR domain and participates in its native
 /// allocation limit. Handles in managed fields are never storage addresses.
@@ -28,10 +34,40 @@ pub(crate) struct Buffer {
     kind: i32,
     base: usize,
     counter: u32,
-    counted: bool,
+    uav: BufferUav,
     /// `GraphicsBuffer.UsageFlags` or `ComputeBufferMode`.
     usage: i32,
+    mapping: Option<write_map::Mapping>,
     owner: Owner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferUav {
+    Ordinary,
+    Counted,
+    Indirect,
+}
+
+impl BufferUav {
+    // CoreModule 2023.1.22f1 fields 1271..1279 and 1214..1223. The two
+    // IndirectArguments literals agree, but Raw/Append/Counter do not.
+    // Only the plain indirect view is established for typed DX11 writes.
+    fn compute(kind: i32) -> Self {
+        match kind {
+            0x100 => Self::Indirect,
+            k if k & (2 | 4) != 0 => Self::Counted,
+            _ => Self::Ordinary,
+        }
+    }
+
+    fn graphics(target: i32) -> Self {
+        // CopySource and CopyDestination are orthogonal to the shader view.
+        match target & !(4 | 8) {
+            0x100 => Self::Indirect,
+            t if t & (64 | 128) != 0 => Self::Counted,
+            _ => Self::Ordinary,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,13 +86,13 @@ static NEXT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::ne
 pub(super) fn mesh_view(e: &Engine, base: usize, count: usize, stride: usize, kind: i32,
     mesh: (i32, Option<i32>, u64)) -> R<isize> {
     let p = NEXT.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
-    buffers(e)?.insert(p, Buffer { count, stride, kind, base, counter: 0, counted: false, usage: 0, owner: Owner::Mesh(mesh.0, mesh.1, mesh.2) });
+    buffers(e)?.insert(p, Buffer { count, stride, kind, base, counter: 0, uav: BufferUav::Ordinary, usage: 0, mapping: None, owner: Owner::Mesh(mesh.0, mesh.1, mesh.2) });
     Ok(p)
 }
 
 pub(crate) fn skin_view(e: &Engine, base: usize, count: usize, stride: usize, kind: i32) -> R<isize> {
     let p = NEXT.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
-    buffers(e)?.insert(p, Buffer { count, stride, kind, base, counter: 0, counted: false, usage: 0, owner: Owner::Skin });
+    buffers(e)?.insert(p, Buffer { count, stride, kind, base, counter: 0, uav: BufferUav::Ordinary, usage: 0, mapping: None, owner: Owner::Skin });
     Ok(p)
 }
 
@@ -73,27 +109,71 @@ fn written(e: &Engine, vm: &mut Runtime, b: Buffer) -> R<()> {
 }
 
 pub(super) fn new_buffer(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, kind: i32) -> R<isize> {
-    // ComputeBufferType.Append and Counter. Raw is bit 0.
-    allocate_buffer(e, vm, count, stride, kind, kind & (2 | 4) != 0)
+    allocate_compute(e, vm, count, stride, kind, 0)
 }
 
 fn new_graphics_buffer(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, target: i32) -> R<isize> {
-    // GraphicsBuffer.Target uses a separate set of flags. In particular
-    // Index (2) and CopySource (4) do not imply a UAV counter.
-    allocate_buffer(e, vm, count, stride, target, target & (64 | 128) != 0)
+    allocate_graphics(e, vm, count, stride, target, 0)
 }
 
-fn allocate_buffer(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, kind: i32, counted: bool) -> R<isize> {
-    if count <= 0 || stride <= 0 || stride % 4 != 0 {
-        return Err(host(format!("ComputeBuffer count {count} stride {stride} is invalid")));
+fn allocate_compute(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, kind: i32, usage: i32) -> R<isize> {
+    if stride % 4 != 0 {
+        return Err(host("ComputeBuffer stride must be a multiple of four"));
+    }
+    allocate_buffer(e, vm, count, stride, kind, BufferUav::compute(kind), usage)
+}
+
+fn allocate_graphics(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, target: i32, usage: i32) -> R<isize> {
+    // GraphicsBuffer.InternalInitialization and IsVertexIndexOrCopyOnly:
+    // Vertex | Index | CopySource | CopyDestination can store packed data.
+    if target & 2 != 0 && !matches!(stride, 2 | 4) {
+        return Err(host("GraphicsBuffer indices must be 16 or 32 bits"));
+    }
+    if target & !15 != 0 && stride % 4 != 0 {
+        return Err(host("GraphicsBuffer shader stride must be a multiple of four"));
+    }
+    if usage & 1 != 0 && target & 8 != 0 {
+        return Err(host("LockBufferForWrite is incompatible with CopyDestination"));
+    }
+    allocate_buffer(e, vm, count, stride, target, BufferUav::graphics(target), usage)
+}
+
+fn allocate_buffer(e: &Engine, vm: &mut Runtime, count: i32, stride: i32, kind: i32, uav: BufferUav, usage: i32) -> R<isize> {
+    if count <= 0 || stride <= 0 {
+        return Err(host(format!("buffer count {count} stride {stride} is invalid")));
     }
     let bytes = (count as usize).checked_mul(stride as usize)
         .filter(|n| *n <= i32::MAX as usize).ok_or_else(|| host("ComputeBuffer size overflow"))?;
     let mut table = buffers(e)?;
     let p = NEXT.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
     let base = vm.allocate_domain_storage(bytes, 16)?;
-    table.insert(p, Buffer { count: count as usize, stride: stride as usize, kind, base, counter: 0, counted, usage: 0, owner: Owner::Standalone });
+    table.insert(p, Buffer { count: count as usize, stride: stride as usize, kind, base, counter: 0, uav, usage, mapping: None, owner: Owner::Standalone });
     Ok(p)
+}
+
+// The CoreModule constructor either passes the object to a void icall or
+// stores the returned native int in m_Ptr. Only the latter can carry a mode,
+// which managed BeginWrite checks through get_usage before mapping storage.
+fn init_compute(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    match a {
+        [Value::Object(obj), count, stride, kind] => {
+            let p = new_buffer(e, vm, count.as_i32()?, stride.as_i32()?, kind.as_i32()?)?;
+            if let Err(err) = vm.set_field(*obj, "m_Ptr", Value::NativeInt(p)) {
+                write_map::release(e, vm, p)?;
+                return Err(err);
+            }
+            Ok(None)
+        }
+        [count, stride, kind] => {
+            let p = new_buffer(e, vm, count.as_i32()?, stride.as_i32()?, kind.as_i32()?)?;
+            Ok(Some(Value::NativeInt(p)))
+        }
+        [count, stride, kind, usage] => {
+            let p = allocate_compute(e, vm, count.as_i32()?, stride.as_i32()?, kind.as_i32()?, usage.as_i32()?)?;
+            Ok(Some(Value::NativeInt(p)))
+        }
+        _ => Err(host("unsupported ComputeBuffer.InitBuffer arguments")),
+    }
 }
 
 fn index(a: &Value) -> R<usize> {
@@ -185,6 +265,7 @@ fn transfer(e: &Engine, vm: &mut Runtime, a: &[Value], upload: bool) -> R<Option
 }
 
 fn transfer_range(index: usize, count: usize, width: usize) -> R<(usize, usize)> {
+    if width == 0 { return Err(host("zero buffer transfer element width")); }
     let bytes = |n: usize| n.checked_mul(width).ok_or_else(|| host("buffer transfer overflow"));
     Ok((bytes(index)?, bytes(count)?))
 }
@@ -219,8 +300,43 @@ fn ptr(vm: &mut Runtime, this: &Value) -> R<isize> {
     }
 }
 
+fn require_counter(b: &Buffer) -> R<()> {
+    if b.uav != BufferUav::Counted {
+        return Err(host("buffer has no append or counter storage"));
+    }
+    Ok(())
+}
+
+// CommandBuffer resolves these operations at submission time, so a prior
+// dispatch or counter write on the same list is visible to the copy.
+pub(super) fn set_counter(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    let p = ptr(vm, &a[0])?;
+    let value = a[1].as_i32()? as u32;
+    let mut table = buffers(e)?;
+    let b = table.get_mut(&p).ok_or_else(|| host("released counter buffer"))?;
+    require_counter(b)?;
+    b.counter = value;
+    Ok(None)
+}
+
+fn counter_copy(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<(Buffer, Buffer, usize)> {
+    let [src, dst, offset] = a else { return Err(host("counter copy arguments")); };
+    let from = lookup(e, vm, src)?;
+    let to = lookup(e, vm, dst)?;
+    require_counter(&from)?;
+    let dst = range(to, index(offset)?, 4)?;
+    Ok((from, to, dst))
+}
+
+pub(super) fn copy_counter(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    let (from, to, dst) = counter_copy(e, vm, a)?;
+    vm.write_native(dst, &from.counter.to_le_bytes())?;
+    written(e, vm, to)?;
+    Ok(None)
+}
+
 pub(crate) mod kernel;
-mod execute;
+pub(super) mod execute;
 pub(crate) mod textures;
 
 /// Keep mutable parameters separate from the shared compiled asset.
@@ -230,16 +346,46 @@ pub(super) fn param(e: &Engine, this: &Value, key: String, v: managed::Value) ->
     Ok(())
 }
 
+// The monolithic engine passes System.String directly on older property
+// calls. Resolve through the same table as Shader.PropertyToID, including
+// kernel-local resources and both names of SetTextureFromGlobal.
+pub(super) fn property_id(e: &Engine, vm: &Runtime, value: &Value) -> R<i32> {
+    match value {
+        Value::I32(id) => Ok(*id),
+        _ => {
+            let name = crate::native::text(vm, value)?;
+            Ok(e.gfx()?.property_id(&name))
+        }
+    }
+}
+
+fn texture_args<'a>(e: &Engine, vm: &Runtime, a: &'a [Value], global: bool) -> R<std::borrow::Cow<'a, [Value]>> {
+    let mut args = std::borrow::Cow::Borrowed(a);
+    for i in 2..=if global { 3 } else { 2 } {
+        if !matches!(a[i], Value::I32(_)) {
+            args.to_mut()[i] = Value::I32(property_id(e, vm, &a[i])?);
+        }
+    }
+    Ok(args)
+}
+
 pub(super) fn bind_buffer(e:&Engine,vm:&mut Runtime,a:&[Value])->R<Option<Value>> {
     let id=binding_id(e,vm,&a[3])?;
-    param(e,&a[0],format!("{}.{}",a[1].as_i32()?,a[2].as_i32()?),managed::Value::Int(id as i64))?;
+    if id == 0 && !a[3].is_null() {
+        return Err(host("released compute buffer binding"));
+    }
+    param(e,&a[0],format!("{}.{}",index(&a[1])?,property_id(e, vm, &a[2])?),managed::Value::Int(id as i64))?;
     Ok(None)
 }
 
 pub(super) fn bind_constant(e:&Engine,vm:&mut Runtime,a:&[Value])->R<Option<Value>> {
     let shader=e.world()?.id(&a[0])?;
     let key=(shader,a[1].as_i32()?);
-    let range=constant_range(e,vm,&a[2],&a[3],&a[4])?;
+    let range = if e.world()?.obj(shader)?.class == 72 {
+        constant::binding(e,vm,&a[2],&a[3],&a[4])?
+    } else {
+        constant_range(e,vm,&a[2],&a[3],&a[4])?
+    };
     if range.buffer==0 { e.gfx()?.compute_constants.remove(&key); }
     else { e.gfx()?.compute_constants.insert(key,range); }
     Ok(None)
@@ -274,28 +420,18 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     // ---- ComputeBuffer ----
-    on(vm, e, CB, &["InitBuffer"], 4, true, |e, vm, a| {
-        if matches!(a[0], Value::Object(_)) {
-            // 2017.4/2018.x: InitBuffer(buffer, count, stride, type) sets m_Ptr.
-            let p = new_buffer(e, vm, a[1].as_i32()?, a[2].as_i32()?, a[3].as_i32()?)?;
-            if let Err(err) = vm.set_field(a[0].as_object()?, "m_Ptr", Value::NativeInt(p)) {
-                if let Some(b) = buffers(e)?.remove(&p) { vm.release_domain_storage(b.base)?; }
-                return Err(err);
-            }
-            return Ok(None);
-        }
-        Ok(Some(Value::NativeInt(new_buffer(e, vm, a[0].as_i32()?, a[1].as_i32()?, a[2].as_i32()?)?)))
-    });
+    for arity in [3, 4] {
+        on(vm, e, CB, &["InitBuffer"], arity, true, init_compute);
+    }
     on(vm, e, CB, &["DestroyBuffer"], 1, true, |e, vm, a| {
         if let Value::NativeInt(p) = vm.get_field(a[0].as_object()?, "m_Ptr")? {
-            if let Some(b) = buffers(e)?.remove(&p) { vm.release_domain_storage(b.base)?; }
-            e.gfx()?.material_buffers.retain(|_, ptr| *ptr != p);
+            write_map::release(e, vm, p)?;
         }
         vm.set_field(a[0].as_object()?, "m_Ptr", Value::NativeInt(0))?;
         Ok(None)
     });
-    on(vm, e, CB, &["get_count"], 0, false, |e, vm, a| { let p = ptr(vm, &a[0])?; Ok(Some(Value::I32(buffers(e)?.get(&p).map_or(0, |b| b.count) as i32))) });
-    on(vm, e, CB, &["get_stride"], 0, false, |e, vm, a| { let p = ptr(vm, &a[0])?; Ok(Some(Value::I32(buffers(e)?.get(&p).map_or(0, |b| b.stride) as i32))) });
+    on(vm, e, CB, &["get_count"], 0, false, |e, vm, a| Ok(Some(Value::I32(lookup(e, vm, &a[0])?.count as i32))));
+    on(vm, e, CB, &["get_stride"], 0, false, |e, vm, a| Ok(Some(Value::I32(lookup(e, vm, &a[0])?.stride as i32))));
     on(vm, e, CB, &["IsValid"], 0, false, |e, vm, a| {
         let valid = matches!(vm.get_field(a[0].as_object()?, "m_Ptr")?, Value::NativeInt(p) if p != 0 && buffers(e).is_ok_and(|b| b.contains_key(&p)));
         Ok(Some(Value::I32(i32::from(valid))))
@@ -304,35 +440,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, owner, &["InternalSetData"], 5, false, |e, vm, a| transfer(e, vm, a, true));
     }
     on(vm, e, CB, &["InternalGetData"], 5, false, |e, vm, a| transfer(e, vm, a, false));
-    on(vm, e, CB, &["SetCounterValue"], 1, false, |e, vm, a| {
-        let p = ptr(vm, &a[0])?;
-        let v = a[1].as_i32()? as u32;
-        if let Some(b) = buffers(e)?.get_mut(&p) { b.counter = v; }
-        Ok(None)
-    });
-    // CopyCount writes the append/counter value as a uint at dstOffsetBytes.
-    on(vm, e, CB, &["CopyCount"], 3, true, |e, vm, a| {
-        let (src, dst) = (ptr(vm, &a[0])?, ptr(vm, &a[1])?);
-        let offset = index(&a[2])?;
-        let g = buffers(e)?;
-        let counter = g.get(&src).filter(|b| b.counted).map_or(0, |b| b.counter);
-        let b = *g.get(&dst).ok_or_else(|| host("ComputeBuffer handle"))?;
-        vm.write_native(range(b, offset, 4)?, &counter.to_le_bytes())?;
-        Ok(None)
-    });
+    on(vm, e, CB, &["SetCounterValue"], 1, false, set_counter);
+    on(vm, e, CB, &["CopyCount"], 3, true, copy_counter);
     for owner in [CB, GB] {
-        on(vm, e, owner, &["InternalSetNativeData"], 5, false, |e, vm, a| {
-            let b = lookup(e, vm, &a[0])?;
-            let count = index(&a[4])?;
-            let width = index(&a[5])?;
-            let (from, size) = transfer_range(index(&a[2])?, count, width)?;
-            let (to, _) = transfer_range(index(&a[3])?, count, width)?;
-            let dest = range(b, to, size)?;
-            let src = (a[1].as_native_int()? as usize).checked_add(from).ok_or_else(|| host("native buffer offset overflow"))?;
-            vm.move_guest_memory(dest, src, size)?;
-            if size != 0 { written(e, vm, b)?; }
-            Ok(None)
-        });
+        on(vm, e, owner, &["InternalSetNativeData"], 5, false, native_upload::apply);
         // No native graphics buffer object is exposed.
         on(vm, e, owner, &["GetNativeBufferPtr"], 0, false, |_, _, _| Ok(Some(Value::NativeInt(0))));
     }
@@ -342,15 +453,18 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, GB, &["InitBuffer"], 3, true, |e, vm, a| Ok(Some(Value::NativeInt(new_graphics_buffer(e, vm, a[1].as_i32()?, a[2].as_i32()?, a[0].as_i32()?)?))));
     on(vm, e, GB, &["DestroyBuffer"], 1, true, |e, vm, a| {
         if let Value::NativeInt(p) = vm.get_field(a[0].as_object()?, "m_Ptr")? {
-            if let Some(b) = buffers(e)?.remove(&p) && matches!(b.owner, Owner::Standalone) { vm.release_domain_storage(b.base)?; }
+            write_map::release(e, vm, p)?;
         }
         vm.set_field(a[0].as_object()?, "m_Ptr", Value::NativeInt(0))?;
         Ok(None)
     });
-    on(vm, e, GB, &["get_count"], 0, false, |e, vm, a| { let p = ptr(vm, &a[0])?; Ok(Some(Value::I32(buffers(e)?.get(&p).map_or(0, |b| b.count) as i32))) });
-    on(vm, e, GB, &["get_stride"], 0, false, |e, vm, a| { let p = ptr(vm, &a[0])?; Ok(Some(Value::I32(buffers(e)?.get(&p).map_or(0, |b| b.stride) as i32))) });
-    on(vm, e, CB, &["INTERNAL_CALL_GetNativeBufferPtr"], 2, true, |_, vm, a| {
-        let p = ptr(vm, &a[0])?;
+    on(vm, e, GB, &["get_count"], 0, false, |e, vm, a| Ok(Some(Value::I32(lookup(e, vm, &a[0])?.count as i32))));
+    on(vm, e, GB, &["get_stride"], 0, false, |e, vm, a| Ok(Some(Value::I32(lookup(e, vm, &a[0])?.stride as i32))));
+    on(vm, e, CB, &["INTERNAL_CALL_GetNativeBufferPtr"], 2, true, |e, vm, a| {
+        let p = binding_id(e, vm, &a[0])?;
+        if p == 0 {
+            return Err(host("released ComputeBuffer handle"));
+        }
         put(vm, &a[1], Value::NativeInt(p))?;
         Ok(None)
     });
@@ -358,6 +472,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern::install(vm, e);
 
     // ---- ComputeShader ----
+    on(vm, e, CS, &["IsSupported"], 1, false, |e, _, a| {
+        let id = e.world()?.id(&a[0])?;
+        let supported = execute::supported(e, id, a[1].as_i32()?)?;
+        Ok(Some(Value::I32(i32::from(supported))))
+    });
     on(vm, e, CS, &["FindKernel"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let name = crate::native::text(vm, &a[1])?;
@@ -383,14 +502,14 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     install_parameters(vm, e, CS);
     on(vm, e, CS, &["SetBuffer"], 3, false, bind_buffer);
     for (name, arity) in [("SetTexture",3), ("SetTexture",4), ("SetRenderTexture",5)] {
-        on(vm, e, CS, &[name], arity, false, |e, _, a| {
+        on(vm, e, CS, &[name], arity, false, |e, vm, a| {
             let texture=e.world()?.try_id(&a[3]);
-            textures::set(e,a,texture)?;
+            textures::set(e, &texture_args(e, vm, a, false)?, texture)?;
             Ok(None)
         });
     }
-    on(vm, e, CS, &["SetTextureFromGlobal"], 3, false, |e, _, a| {
-        textures::set_global(e,a)?;
+    on(vm, e, CS, &["SetTextureFromGlobal"], 3, false, |e, vm, a| {
+        textures::set_global(e, &texture_args(e, vm, a, true)?)?;
         Ok(None)
     });
     on(vm, e, CS, &["Dispatch"], 4, false, dispatch);
@@ -447,8 +566,8 @@ pub(super) fn fill_indices_2017(
 
 /// Both programmable stages own a per-asset constant sheet.
 pub(super) fn install_parameters(vm: &mut Runtime, e: &Shared, ty: &str) {
-    on(vm, e, ty, &["SetFloat"], 2, false, |e, _, a| param(e, &a[0], a[1].as_i32()?.to_string(), managed::Value::Float(f64::from(f32_arg(&a[2])?))).map(|_| None));
-    on(vm, e, ty, &["SetInt"], 2, false, |e, _, a| param(e, &a[0], a[1].as_i32()?.to_string(), managed::Value::Int(i64::from(a[2].as_i32()?))).map(|_| None));
+    on(vm, e, ty, &["SetFloat"], 2, false, |e, vm, a| param(e, &a[0], property_id(e, vm, &a[1])?.to_string(), managed::Value::Float(f64::from(f32_arg(&a[2])?))).map(|_| None));
+    on(vm, e, ty, &["SetInt"], 2, false, |e, vm, a| param(e, &a[0], property_id(e, vm, &a[1])?.to_string(), managed::Value::Int(i64::from(a[2].as_i32()?))).map(|_| None));
     for (names, arity, vector, is_static) in [
         (&["SetVector_Injected"][..], 2usize, true, false), (&["INTERNAL_CALL_SetVector"], 3, true, true),
         (&["SetMatrix_Injected"], 2, false, false), (&["INTERNAL_CALL_SetMatrix"], 3, false, true),
@@ -456,37 +575,73 @@ pub(super) fn install_parameters(vm: &mut Runtime, e: &Shared, ty: &str) {
         if ty != CS && is_static { continue; }
         on(vm, e, ty, names, arity, is_static, move |e, vm, a| {
             let v = if vector { e.layouts.vec4(vm, &a[2])?.to_array().to_vec() } else { e.layouts.mat4(vm, &a[2])?.to_cols_array().to_vec() };
-            param(e, &a[0], a[1].as_i32()?.to_string(), managed::Value::Floats(v))?;
+            param(e, &a[0], property_id(e, vm, &a[1])?.to_string(), managed::Value::Floats(v))?;
             Ok(None)
         });
     }
     for name in ["Internal_SetFloats", "SetFloatArray", "Internal_SetInts", "SetIntArray", "SetVectorArray", "SetMatrixArray"] {
+        let kind = match name {
+            "Internal_SetInts" | "SetIntArray" => ArrayKind::Ints,
+            "SetVectorArray" if ty == CS => ArrayKind::Vectors,
+            "SetMatrixArray" if ty == CS => ArrayKind::Matrices,
+            _ => ArrayKind::Floats,
+        };
         on(vm, e, ty, &[name], 2, false, move |e, vm, a| {
-            if matches!(name, "Internal_SetInts" | "SetIntArray") {
-                let mut raw=Vec::new();
-                if !a[2].is_null() {
-                    for v in vm.array_values(&a[2])? { raw.extend_from_slice(&v.as_i32()?.to_le_bytes()); }
-                }
-                param(e, &a[0], a[1].as_i32()?.to_string(), managed::Value::Bytes(raw))?;
-                return Ok(None);
-            }
-            let mut flat = Vec::new();
-            if !a[2].is_null() {
-                for v in vm.array_values(&a[2])? {
-                    match v {
-                        Value::Struct(ref sv) => {
-                            let name = vm.type_name(&sv.ty)?;
-                            flat.extend(e.layouts.read(vm, &name, &v)?);
-                        }
-                        Value::I32(i) => flat.push(i as f32),
-                        other => flat.push(f32_arg(&other)?),
-                    }
-                }
-            }
-            param(e, &a[0], a[1].as_i32()?.to_string(), managed::Value::Floats(flat))?;
+            let value = parameter_array(e, vm, &a[2], kind)?;
+            param(e, &a[0], property_id(e, vm, &a[1])?.to_string(), value)?;
             Ok(None)
         });
     }
+}
+
+#[derive(Clone, Copy)]
+enum ArrayKind {
+    Floats,
+    Ints,
+    Vectors,
+    Matrices,
+}
+
+// Direct setters and deferred commands must preserve the same 32-bit
+// integer payloads. Floating-point conversion would round large integers.
+fn parameter_array(e: &Engine, vm: &mut Runtime, array: &Value, kind: ArrayKind) -> R<managed::Value> {
+    let values = match array {
+        Value::Null => Vec::new(),
+        Value::Struct(_) => super::renamed6000::elements(vm, array)?,
+        _ => vm.array_values(array)?,
+    };
+    // Struct arrays retain element boundaries. A float2[] still receives
+    // one Vector4 per element; flattening here would read .zw as the next .xy.
+    if matches!(kind, ArrayKind::Vectors | ArrayKind::Matrices) {
+        let mut elements = Vec::with_capacity(values.len());
+        for v in values {
+            let lanes = match kind {
+                ArrayKind::Vectors => e.layouts.vec4(vm, &v)?.to_array().to_vec(),
+                _ => e.layouts.mat4(vm, &v)?.to_cols_array().to_vec(),
+            };
+            elements.push(managed::Value::Floats(lanes));
+        }
+        return Ok(managed::Value::Array(elements));
+    }
+    if matches!(kind, ArrayKind::Ints) {
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            raw.extend_from_slice(&v.as_i32()?.to_le_bytes());
+        }
+        return Ok(managed::Value::Bytes(raw));
+    }
+    let mut flat = Vec::new();
+    for value in values {
+        match value {
+            Value::Struct(ref sv) => {
+                let name = vm.type_name(&sv.ty)?;
+                flat.extend(e.layouts.read(vm, &name, &value)?);
+            }
+            Value::I32(i) => flat.push(i as f32),
+            other => flat.push(f32_arg(&other)?),
+        }
+    }
+    Ok(managed::Value::Floats(flat))
 }
 
 pub(super) fn live_handle(e:&Engine, handle:u32)->R<isize> {

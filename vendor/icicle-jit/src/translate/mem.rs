@@ -150,7 +150,9 @@ fn check_perm(trans: &mut Translator, host_addr: Value, size: u8, perm: u8, inva
     let ty = sized_int(size);
     let value = trans.builder.ins().load(
         ty,
-        MemFlags::trusted().with_alias_region(Some(AliasRegion::Heap)),
+        // Permission bytes have the same alignment as the guest access.
+        // The inline path admits unaligned loads within a page.
+        MemFlags::new().with_notrap().with_alias_region(Some(AliasRegion::Heap)),
         host_addr,
         perm_offset,
     );
@@ -287,9 +289,16 @@ pub(super) fn load_ram(trans: &mut Translator, guest_addr: pcode::Value, output:
 }
 
 fn load_fallback(trans: &mut Translator, output: pcode::VarNode, guest_addr: Value) -> Value {
+    // A slow read may invoke an MMU callback and change the mappings.
+    // Never infer a host address from the result of such a read.
+    if let Some((_, _, span)) = trans.vm_ptr.1.read_page {
+        let zero = trans.builder.ins().iconst(types::I64, 0);
+        trans.builder.def_var(span, zero);
+    }
     // Flush PC to memory to allow any memory hooks to have the correct value.
     trans.flush_current_pc();
 
+    trans.vm_ptr.spill_loop_state(&mut trans.builder);
     let func = trans.symbols.mmu.load(output.size);
     let value = if output.size == 16 {
         let stack_slot =
@@ -308,6 +317,7 @@ fn load_fallback(trans: &mut Translator, output: pcode::VarNode, guest_addr: Val
         }
     };
 
+    trans.vm_ptr.reload_loop_fuel(&mut trans.builder);
     let block = trans.maybe_exit_jit(None);
     trans.builder.set_cold_block(block);
     value
@@ -397,6 +407,9 @@ fn store_fallback(trans: &mut Translator, size: u8, guest_addr: Value, value: Va
     // Flush PC to memory to allow any memory hooks to have the correct value.
     trans.flush_current_pc();
 
+    // Hooks and failing stores must see the same architectural registers
+    // as an ordinary block exit. Inline RAM stores need no spill.
+    trans.vm_ptr.spill_loop_state(&mut trans.builder);
     let func = trans.symbols.mmu.store(size);
     if size == 16 {
         // There is no standardized C calling convention for 128 bit integers, so we split the value
@@ -413,6 +426,7 @@ fn store_fallback(trans: &mut Translator, size: u8, guest_addr: Value, value: Va
         let args = [trans.vm_ptr.0, guest_addr, value];
         trans.builder.ins().call(func, &args);
     }
+    trans.vm_ptr.reload_loop_fuel(&mut trans.builder);
     let block = trans.maybe_exit_jit(None);
     trans.builder.set_cold_block(block);
 }
@@ -429,15 +443,46 @@ fn try_inline_access(
         return try_inline_access_const(trans, guest_addr, size, kind, fallback_block);
     }
     const ALLOW_UNALIGNED_SAME_PAGE_LOADS: bool = true;
-    if ALLOW_UNALIGNED_SAME_PAGE_LOADS {
-        check_same_page(trans, guest_addr_val, size, trans.ctx.page_size, fallback_block);
-    }
-    else {
-        check_alignment(trans, guest_addr_val, size, fallback_block);
-    }
+    let check_range = |trans: &mut Translator| {
+        if ALLOW_UNALIGNED_SAME_PAGE_LOADS {
+            check_same_page(trans, guest_addr_val, size, trans.ctx.page_size, fallback_block);
+        } else {
+            check_alignment(trans, guest_addr_val, size, fallback_block);
+        }
+    };
 
-    // Translate the guest address to a host address.
-    let guest_to_host_offset = tlb_lookup(trans, guest_addr_val, kind, fallback_block);
+    // One statically sized read in a joined region. An unsigned difference
+    // from the aligned base bounds *all* bytes of the load in a single test.
+    // Addresses below base wrap to a value outside the page (even for the
+    // last guest page). A miss still takes the regular page and TLB checks.
+    let guest_to_host_offset = if let (true, AccessKind::Load, Some((page, offset, span))) =
+        (ALLOW_UNALIGNED_SAME_PAGE_LOADS, kind, trans.vm_ptr.1.read_page)
+    {
+        let prev = trans.builder.use_var(page);
+        let valid = trans.builder.use_var(span);
+        let distance = trans.builder.ins().isub(guest_addr_val, prev);
+        let hit = trans.builder.ins().icmp(IntCC::UnsignedLessThan, distance, valid);
+        let ready = trans.builder.create_block();
+        let lookup = trans.builder.create_block();
+        trans.builder.ins().brif(hit, ready, &[], lookup, &[]);
+        trans.builder.switch_to_block(lookup);
+        trans.builder.seal_block(lookup);
+        check_range(trans);
+        let fresh = tlb_lookup(trans, guest_addr_val, kind, fallback_block);
+        let page_size = trans.ctx.page_size as i64;
+        let addr_page = trans.builder.ins().band_imm(guest_addr_val, -page_size);
+        let starts = trans.builder.ins().iconst(types::I64, page_size - i64::from(size) + 1);
+        trans.builder.def_var(span, starts);
+        trans.builder.def_var(page, addr_page);
+        trans.builder.def_var(offset, fresh);
+        trans.builder.ins().jump(ready, &[]);
+        trans.builder.switch_to_block(ready);
+        trans.builder.seal_block(ready);
+        trans.builder.use_var(offset)
+    } else {
+        check_range(trans);
+        tlb_lookup(trans, guest_addr_val, kind, fallback_block)
+    };
     let host_addr = trans.builder.ins().iadd(guest_addr_val, guest_to_host_offset);
 
     check_perm(trans, host_addr, size, kind.perm(), fallback_block);

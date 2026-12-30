@@ -10,6 +10,7 @@ pub(crate) mod bind;
 pub(crate) mod classes;
 pub(crate) mod gfx;
 pub(crate) mod lifecycle;
+mod light_color;
 pub(crate) mod loader;
 pub(crate) mod math;
 pub(crate) mod render;
@@ -66,6 +67,7 @@ pub(crate) struct Clock {
     pub level_load_time: f64,
     pub fixed_delta: f32,
     pub realtime: f64,
+    pub realtime_delta: f64,
     pub maximum_delta: f32,
     pub maximum_particle_delta: Option<f32>,
     pub capture_rate: i32,
@@ -109,6 +111,7 @@ pub(crate) struct Engine {
     pub lifecycle: Mutex<lifecycle::Schedule>,
     pub clock: Mutex<Clock>,
     pub types: Mutex<HashMap<String, TypeHandle>>,
+    serialized_fields: Mutex<serial::FieldMaps>,
     pub messages: Mutex<crysirror_dotnet::clr::fast_hash::HashMap<(TypeHandle, String), Option<MethodHandle>>>,
     pub log: Mutex<Vec<String>>,
     pub natives: Mutex<(HashMap<isize, bind::values::NativeValue>, isize)>,
@@ -141,6 +144,7 @@ pub(crate) struct Engine {
     pub(crate) tasks: Mutex<bind::tasks::Tasks>,
     pub command_buffers: Mutex<bind::commandbuffer::Buffers>,
     pub animators: Mutex<bind::animation::Animators>,
+    pub animation_streams: Mutex<bind::animation::stream::State>,
     pub animated: Mutex<bind::animation::BoundRoots>,
     pub bound_properties: Mutex<bind::animation::BoundProperties>,
     /// Serialized paths and defaults of the bound properties by class.
@@ -337,10 +341,49 @@ impl Drop for TempScope<'_> {
         if let Ok(mut t) = self.0.temp.lock() {
             t.0 = t.0.saturating_sub(1);
             if t.0 == 0 {
-                t.1.clear();
+                // Bulk deserialization can root hundreds of thousands of
+                // objects. Do not retain that high-water mark for every frame.
+                if t.1.capacity() > TEMP_ROOT_REUSE_BYTES / std::mem::size_of::<crysirror_dotnet::clr::heap::RootedObject>() {
+                    t.1 = Vec::new();
+                } else {
+                    t.1.clear();
+                }
             }
         }
     }
+}
+
+const TEMP_ROOT_REUSE_BYTES: usize = 1024 * 1024;
+
+#[test]
+fn temp_roots_release_bulk_storage_only_after_outer_scope() -> anyhow::Result<()> {
+    use crysirror_dotnet::clr::heap::RootedObject;
+    let e = session::empty_engine("2019.4.9f1", [64, 64]);
+    let mut vm = Runtime::new();
+    let value = vm.string("alive")?;
+    let retain = || e.keep(&vm, &Value::Object(value));
+    let outer = e.scope();
+    retain()?;
+    {
+        let _inner = e.scope();
+        retain()?;
+        e.temp.lock().unwrap().1.reserve(TEMP_ROOT_REUSE_BYTES / size_of::<RootedObject>());
+    }
+    {
+        let roots = e.temp.lock().unwrap();
+        assert_eq!(roots.1.len(), 2);
+        assert!(roots.1.iter().all(|r| r.object() == value));
+    }
+    drop(outer);
+    assert_eq!(e.temp.lock().unwrap().1.capacity(), 0);
+    let small = e.scope();
+    retain()?;
+    let cap = e.temp.lock().unwrap().1.capacity();
+    drop(small);
+    let roots = e.temp.lock().unwrap();
+    assert!(roots.1.is_empty());
+    assert_eq!(roots.1.capacity(), cap);
+    Ok(())
 }
 
 mod shader_program;

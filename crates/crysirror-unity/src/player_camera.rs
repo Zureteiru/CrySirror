@@ -327,6 +327,96 @@ mod tests {
     }
 
     #[test]
+    fn stripped_format_17_cameras_keep_release_specific_tails() -> Result<()> {
+        for (version, size) in [
+            ("2017.1.5f1", 117),
+            ("2017.2.5f1", 116),
+            ("2017.3.1f1", 120),
+        ] {
+            let mut raw = record(0, size);
+            // The byte at 106 changed meaning when dynamic resolution was added.
+            raw[106] = 1;
+            if size == 117 {
+                raw[116] = 1;
+            }
+            let file = stripped_scene(version, &raw)?;
+            let entry = file.object(3).context("Camera")?;
+            let f = fields(&file, entry, &TreeRegistry::default())?;
+            assert_eq!(f.bool("m_StereoMirrorMode"), (size == 117).then_some(true));
+            assert_eq!(
+                f.bool("m_AllowDynamicResolution"),
+                (size == 120).then_some(true)
+            );
+            assert_eq!(f.bool("m_ForceIntoRT"), Some(size != 120));
+            let cam = Camera::read(&f)?;
+            assert_eq!((cam.owner, cam.depth, cam.clear_flags), (1, -7., 2));
+            assert!(cam.primary && cam.enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn neighboring_scene_components_use_their_release_layouts() -> Result<()> {
+        for version in ["2017.1.5f1", "2017.2.5f1", "2017.3.1f1"] {
+            let layouts = crate::layouts::for_version(version);
+            let light_size = if version == "2017.3.1f1" { 160 } else { 152 };
+            for (class, size) in [
+                (23, 120),
+                (33, 24),
+                (45, 28),
+                (81, 16),
+                (95, 56),
+                (108, light_size),
+                (137, 176),
+            ] {
+                let mut trees = layouts.iter().filter(|(id, _)| *id == class);
+                let tree = &trees.next().context("missing scene layout")?.1;
+                assert!(trees.next().is_none());
+                // Empty material, bone and weight arrays isolate the fixed fields.
+                let mut bytes = vec![0; size];
+                bytes[4..12].copy_from_slice(&7i64.to_le_bytes());
+                match class {
+                    23 | 137 => {
+                        bytes[if version == "2017.1.5f1" { 15 } else { 16 }] = 2;
+                        bytes[106..108].copy_from_slice(&(-9i16).to_le_bytes());
+                    }
+                    33 | 45 => bytes[size - 8..].copy_from_slice(&42i64.to_le_bytes()),
+                    81 => bytes[12] = 1,
+                    95 => bytes[53] = 1,
+                    108 => bytes[size - 8..size - 4].copy_from_slice(&5200f32.to_le_bytes()),
+                    _ => unreachable!(),
+                }
+                let fields = tree
+                    .decode(&bytes)
+                    .with_context(|| format!("{version} class {class}"))?;
+                assert_eq!(fields.pptr("m_GameObject").unwrap().path_id, 7);
+                match class {
+                    23 | 137 => {
+                        assert_eq!(fields.int("m_MotionVectors"), Some(2));
+                        assert_eq!(fields.int("m_SortingOrder"), Some(-9));
+                    }
+                    33 => assert_eq!(fields.pptr("m_Mesh").unwrap().path_id, 42),
+                    45 => assert_eq!(fields.pptr("m_CustomSkybox").unwrap().path_id, 42),
+                    81 => assert_eq!(fields.bool("m_Enabled"), Some(true)),
+                    95 => assert_eq!(
+                        fields.bool("m_AllowConstantClipSamplingOptimization"),
+                        Some(true)
+                    ),
+                    108 => assert_eq!(fields.float("m_ColorTemperature"), Some(5200.0)),
+                    _ => unreachable!(),
+                }
+                // Some components end in up to three optional alignment bytes.
+                // Remove a whole word to truncate an actual field.
+                assert!(
+                    tree.decode(&bytes[..size - 4]).is_err(),
+                    "{version} class {class} accepted a truncated record"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn issue_45_stripped_2017_3_draws_primary_viewport() -> Result<()> {
         let clear = |version, raw: &[u8]| -> Result<DisplayClears> {
             let file = stripped_scene(version, raw)?;

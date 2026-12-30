@@ -15,6 +15,8 @@ use crysirror_dotnet::clr::{Error, Runtime, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+pub(crate) mod lightmaps;
+
 /// Write named fields of the struct an out/ref argument designates.
 pub(crate) fn put_fields(vm: &mut Runtime, out: &Value, values: &[(&str, Value)]) -> R<()> {
     let Value::ByRef(r) = out else { return Err(host("struct output is not a reference")) };
@@ -168,42 +170,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[0], v)?;
         Ok(None)
     });
-    // LightmapSettings.lightmaps: kept as the serialized m_Lightmaps list.
-    on(vm, e, "UnityEngine.LightmapSettings", &["set_lightmaps"], 1, true, |e, vm, a| {
-        let items = if a[0].is_null() { Vec::new() } else { vm.array_values(&a[0])? };
-        let mut list = Vec::with_capacity(items.len());
-        for item in items {
-            let mut entry = managed::Fields::default();
-            for (src, dst) in [("m_Light", "m_Lightmap"), ("m_Dir", "m_DirLightmap"), ("m_ShadowMask", "m_ShadowMask")] {
-                let v = if item.is_null() { Value::Null } else { vm.get_field(item.as_object()?, src).unwrap_or(Value::Null) };
-                let id = e.world()?.try_id(&v);
-                props::set_field(&mut entry, dst, managed::Value::PPtr(id.map_or(crate::PPtr::default(), |t| crate::PPtr { file_id: props::INSTANCE_FILE, path_id: i64::from(t) })));
-            }
-            list.push(managed::Value::Struct(entry));
-        }
-        super::auto::store(e, "UnityEngine.LightmapSettings", None, "m_Lightmaps", managed::Value::Array(list))?;
-        Ok(None)
-    });
-    on(vm, e, "UnityEngine.LightmapSettings", &["get_lightmaps"], 0, true, |e, vm, _| {
-        let (f, file) = super::auto::static_fields(e, "UnityEngine.LightmapSettings")?;
-        let entries = match f.get("m_Lightmaps") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() };
-        let ty = e.managed_type(vm, "UnityEngine.LightmapData")?;
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let managed::Value::Struct(entry) = entry else { continue };
-            let obj = vm.new_object(&ty)?;
-            for (src, dst) in [("m_Lightmap", "m_Light"), ("m_DirLightmap", "m_Dir"), ("m_ShadowMask", "m_ShadowMask")] {
-                let v = match entry.get(src) {
-                    Some(managed::Value::PPtr(p)) if p.file_id == props::INSTANCE_FILE => e.world()?.wrapper_opt(Some(p.path_id as i32)),
-                    Some(managed::Value::PPtr(p)) if p.path_id != 0 => match file { Some(file) => crate::native::loader::load_pptr(e, vm, file, *p)?, None => Value::Null },
-                    _ => Value::Null,
-                };
-                let _ = vm.set_field(obj, dst, v);
-            }
-            out.push(Value::Object(obj));
-        }
-        Ok(Some(Value::Object(vm.new_array(ty, out)?)))
-    });
+    lightmaps::install(vm, e);
     // ---- XR: no device in the standalone player ----
     const XRS: &str = "UnityEngine.XR.XRSettings";
     on(vm, e, XRS, &["get_enabled"], 0, true, |_, _, _| Ok(boolean(false)));

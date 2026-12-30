@@ -187,7 +187,6 @@ fn original_renderer_list_preparation() -> anyhow::Result<()> {
     use crysirror_dotnet::clr::{Runtime, Value, value::ManagedByRef};
     use glam::{Mat4, Vec3};
     const CTX: &str = "UnityEngine.Rendering.ScriptableRenderContext";
-    const ROW: &str = "UnityEngine.Rendering.RendererList";
     let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
     let mut vm = Runtime::with_game_config(Default::default());
     for name in [
@@ -206,11 +205,18 @@ fn original_renderer_list_preparation() -> anyhow::Result<()> {
     let e = session::empty_engine_for_target(
         &std::env::var("UNITY_FRAMEWORK_VERSION")?,
         [640, 360],
-        Some(24),
+        Some(bind::x64_framework_target()?),
     );
     bind::install(&mut vm, &e);
     let ty = e.managed_type(&vm, CTX)?;
-    let row = e.managed_type(&vm, ROW)?;
+    let row_name = [
+        "UnityEngine.Rendering.RendererList",
+        "UnityEngine.Rendering.RendererUtils.RendererList",
+    ]
+    .into_iter()
+    .find(|name| vm.find_type(ty.assembly, name).is_ok())
+    .ok_or_else(|| anyhow::anyhow!("missing RendererList definition"))?;
+    let row = e.managed_type(&vm, row_name)?;
     let context = named(&e, &mut vm, CTX, &[("m_Ptr", Value::NativeInt(17))])?;
     let boxed = vm.box_value(context, &ty)?.as_object()?;
     let _root = vm.root(boxed)?;
@@ -263,7 +269,7 @@ fn original_renderer_list_preparation() -> anyhow::Result<()> {
             handles.push(named(
                 &e,
                 &mut vm,
-                ROW,
+                row_name,
                 &[
                     ("context", Value::NativeInt(17)),
                     ("frame", Value::I32(17)),
@@ -274,6 +280,30 @@ fn original_renderer_list_preparation() -> anyhow::Result<()> {
     }
     let prep = vm.find_method(ty.assembly, CTX, "PrepareRendererListsAsync", 1)?;
     let query = vm.find_method(ty.assembly, CTX, "QueryRendererListStatus", 1)?;
+    // A stale frame must not borrow this frame's object at the same index.
+    let stale = named(
+        &e,
+        &mut vm,
+        row_name,
+        &[
+            ("context", Value::NativeInt(17)),
+            ("frame", Value::I32(16)),
+            ("index", Value::I32(0)),
+        ],
+    )?;
+    assert_eq!(
+        vm.invoke(query.clone(), &[ctx.clone(), stale.clone()])?,
+        Some(Value::I32(-2))
+    );
+    assert!(super::modern::capture_list(&e, &mut vm, &stale).is_err());
+    let other = named(&e, &mut vm, CTX, &[("m_Ptr", Value::NativeInt(18))])?;
+    let boxed_other = vm.box_value(other, &ty)?.as_object()?;
+    let _other_root = vm.root(boxed_other)?;
+    let foreign = Value::ByRef(ManagedByRef::Boxed(boxed_other));
+    assert_eq!(
+        vm.invoke(query.clone(), &[foreign, handles[0].clone()])?,
+        Some(Value::I32(-2))
+    );
     let list = vm.new_list(&lt, handles.clone())?;
     vm.invoke(prep, &[ctx.clone(), Value::Object(list)])?;
     for (i, h) in handles.iter().enumerate() {

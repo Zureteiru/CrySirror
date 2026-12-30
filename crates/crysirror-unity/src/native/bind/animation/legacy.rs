@@ -21,28 +21,14 @@ fn predates_mecanim(e: &Engine) -> bool {
 pub(super) fn sample_clip(e:&Engine, vm:&mut Runtime, go:i32, cl:i32, time:f32, mode:i32) -> R<()> {
             let legacy=props::with_fields(e,cl,|f,_| f.bool("m_Legacy").unwrap_or_else(|| predates_mecanim(e)))?;
             if !legacy {
-                let src = {
-                    let w = e.world()?;
-                    match &w.obj(cl)?.kind {
-                        Kind::Asset(asset) => asset.source,
-                        _ => None,
-                    }
-                };
-                let mut types = Vec::new();
-                let mut clip = if let Some(src)=src {
-                    read_clip(&mut *e.files()?,src,&mut HashMap::new(),&mut types)?
-                } else {
-                    let mut clip = props::with_fields(e,cl,|f,_| Clip::decode(f))?.map_err(anyhow_err)?;
-                    slots::intern(&mut *e.files()?, None, &mut clip);
-                    clip
-                };
+                let sample = sampled::for_sample(e, cl)?;
+                let clip = &sample.clip;
                 let t = wrapped(
                     time - clip.start,
                     clip.duration(),
                     if mode == 0 && clip.looping { 2 } else { mode },
                 );
-                clip.looping = false;
-                pose::apply(e, vm, go, &types, &clip.bound_pose(t))?;
+                pose::apply(e, vm, go, &sample.types, &clip.bound_pose_with_loop(t, false))?;
                 return Ok(());
             }
             let c = data(e, cl)?;

@@ -84,6 +84,23 @@ fn of_texture(e: &Engine, id: i32) -> R<Output> {
     Ok(Output::Texture(id))
 }
 
+// The three-field RenderTargetIdentifier has no dedicated tags for
+// RenderTexture and named RTs. Its constructors use None plus a populated
+// instance ID, or None plus a property ID (including property zero).
+// Later layouts carry buffer and subresource fields and have explicit tags.
+fn target_kind(vm: &mut Runtime, v: &Value) -> R<i32> {
+    let kind = member(vm, v, "m_Type")?.as_i32()?;
+    if kind == 0 && matches!(v, Value::Struct(s) if s.fields.len() == 3) {
+        if member(vm, v, "m_InstanceID")?.as_i32()? != 0 {
+            return Ok(-2);
+        }
+        if member(vm, v, "m_NameID")?.as_i32()? != -1 {
+            return Ok(-4);
+        }
+    }
+    Ok(kind)
+}
+
 /// The output a `RenderTargetIdentifier` names.
 fn output(e: &Engine, vm: &mut Runtime, v: &Value) -> R<Output> {
     if matches!(v, Value::Object(_) | Value::Null) {
@@ -91,7 +108,7 @@ fn output(e: &Engine, vm: &mut Runtime, v: &Value) -> R<Output> {
         return id.map_or(Ok(Output::Internal), |id| of_texture(e, id));
     }
     // BuiltinRenderTextureType.
-    match member(vm, v, "m_Type")?.as_i32()? {
+    match target_kind(vm, v)? {
         -4 => {
             let name = e.gfx()?.property_name(member(vm, v, "m_NameID")?.as_i32()?);
             if let Some(output) = classify(&name) {
@@ -182,9 +199,10 @@ fn clear_stencil(e:&Engine,target:i32,value:u8)->R<()>{
         return Ok(());
     }
     rendertexture::ensure_pixels(e,target)?;
+    let samples=rendertexture::msaa::count(e,target)?;
     let mut g=e.gfx()?;
     let pixels=&g.textures[&target];
-    let len=pixels.width as usize*pixels.height as usize;
+    let len=rendertexture::sample_len(pixels.width, pixels.height, samples)?;
     let data=g.offscreen_stencil.entry(target).or_default();
     data.clear();
     data.try_reserve(len).map_err(|_|host("offscreen stencil allocation failed"))?;
@@ -193,15 +211,17 @@ fn clear_stencil(e:&Engine,target:i32,value:u8)->R<()>{
 }
 
 fn clear_depth(e: &Engine, target: i32, value: f32) -> R<()> {
-    if props::get_num(e,target,"m_Depth",0.)? <= 0. { return Ok(()); }
+    let format = rendertexture::msaa::Depth::target(e, target)?;
+    if format == rendertexture::msaa::Depth::Disabled { return Ok(()); }
     rendertexture::ensure_pixels(e, target)?;
+    let samples = rendertexture::msaa::count(e, target)?;
     let mut g = e.gfx()?;
     let pixels = &g.textures[&target];
-    let len = pixels.width as usize * pixels.height as usize;
+    let len = rendertexture::sample_len(pixels.width, pixels.height, samples)?;
     let depth = g.offscreen_depth.entry(target).or_default();
     depth.clear();
     depth.try_reserve(len).map_err(|_| host("offscreen depth allocation failed"))?;
-    depth.resize(len, value.clamp(0.,1.));
+    depth.resize(len, format.raster(value.clamp(0., 1.)));
     Ok(())
 }
 
@@ -242,20 +262,75 @@ fn blit_draw(e: &Engine, a: &[Value], block: Option<&MaterialData>, target: Outp
     copy(e, of_texture(e, source)?, target, material, scale.truncate().truncate(), Vec2::new(scale.z, scale.w))
 }
 
+/// CommandBuffer records the native call after the managed overloads have
+/// filled defaults. The 2017/18 and 2023.2+ calls both take 11 arguments,
+/// but only the former passes RenderTextureReadWrite before antiAliasing.
+fn temporary_descriptor(version: &str, a: &[Value], camera: [f32; 4], linear: bool) -> R<Vec<(&'static str, i64)>> {
+    let release = super::release(version);
+    let legacy = release < (2019, 1);
+    let separate_depth = release >= (2023, 2);
+    let at = |i: usize, default| -> R<i32> { Ok(a.get(i).map(Value::as_i32).transpose()?.unwrap_or(default)) };
+    // Negative sizes are fractions of the camera's pixels.
+    let size = |v: i32, full: f32| if v < 0 { (full as i64 / -i64::from(v)).max(1) } else { i64::from(v.max(1)) };
+    let format = a[if separate_depth { 4 } else { 5 }].as_i32()?;
+    let sample_arg = if legacy { 7 } else { 6 };
+    let samples = at(sample_arg, 1)?.max(1);
+    let random_write = at(sample_arg + 1, 0)? != 0;
+    let srgb = if legacy {
+        let read_write = at(6, 0)?;
+        matches!(format, 0 | 7 | 20) && (read_write == 2 || (read_write == 0 && linear))
+    } else {
+        format_utility::traits(format).is_some_and(|t| t.srgb)
+    };
+    let mut descriptor = vec![
+        ("m_Width", size(a[1].as_i32()?, camera[2])), ("m_Height", size(a[2].as_i32()?, camera[3])),
+        (if legacy { "m_Format" } else { "m_GraphicsFormat" }, i64::from(format)),
+        ("m_AntiAliasing", i64::from(samples)), ("m_VolumeDepth", 1), ("m_Dimension", 2),
+        ("m_Flags", 2 | (i64::from(srgb) << 2) | (i64::from(random_write) << 4)),
+    ];
+    if separate_depth {
+        descriptor.push(("m_DepthStencilFormat", i64::from(a[5].as_i32()?)));
+    } else {
+        descriptor.push(("m_Depth", i64::from(a[3].as_i32()?)));
+    }
+    Ok(descriptor)
+}
+
+#[test]
+fn temporary_command_distinguishes_legacy_read_write_and_modern_depth_format() -> R<()> {
+    for (version, args, expected) in [
+        ("2018.4.0f1", &[1, -2, 24, 16, 0, 7, 1, 4, 0, 0, 0][..], [4, 2, 7, 16]),
+        ("2019.4.0f1", &[1, -2, 24, 24, 0, 4, 2, 0, 0, 0], [2, 6, 4, 24]),
+        ("2023.1.0f1", &[1, -2, 24, 0, 0, 8, 1, 1, 0, 0], [1, 18, 8, 0]),
+        ("6000.0.0f1", &[1, -2, 24, 0, 8, 92, 8, 0, 0, 0, 0], [8, 2, 8, 92]),
+    ] {
+        let a: Vec<_> = args.iter().copied().map(Value::I32).collect();
+        let d = temporary_descriptor(version, &a, [0., 0., 64., 48.], true)?;
+        let get = |name| d.iter().find(|(k, _)| *k == name).unwrap().1;
+        assert_eq!((get("m_Width"), get("m_Height")), (32, 24));
+        let fmt = if version.starts_with("2018") { "m_Format" } else { "m_GraphicsFormat" };
+        let depth = if version.starts_with("6000") { "m_DepthStencilFormat" } else { "m_Depth" };
+        assert_eq!([get("m_AntiAliasing"), get("m_Flags"), get(fmt), get(depth)], expected);
+    }
+    Ok(())
+}
+
 /// Apply a target, blit or draw command. `false`: not one of these.
+#[cfg(test)]
 pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str, a: &[Value], rows: &[Vec<Value>], block: Option<&MaterialData>) -> R<bool> {
+    execute_scoped(e, vm, name, a, rows, block, &Default::default())
+}
+
+pub(in crate::native::bind) fn execute_scoped(
+    e: &Engine, vm: &mut Runtime, name: &str, a: &[Value], rows: &[Vec<Value>],
+    block: Option<&MaterialData>, shadow_modes: &std::collections::HashMap<i32, i32>,
+) -> R<bool> {
     match name {
         "GetTemporaryRT" if a.len() >= 6 => {
             let key = e.gfx()?.property_name(a[0].as_i32()?);
-            // Negative sizes are fractions of the camera's pixels.
             let camera = e.gfx()?.gl.viewport;
-            let size = |v: i32, full: f32| if v < 0 { (full as i64 / -i64::from(v)).max(1) } else { i64::from(v.max(1)) };
-            // From 2023.2 two formats replace the depth bits.
-            let depth = if a.len() >= 11 { format_utility::depth_stencil_bits(a[5].as_i32()?).0 } else { a[3].as_i32()? };
-            let descriptor = vec![
-                ("m_Width", size(a[1].as_i32()?, camera[2])), ("m_Height", size(a[2].as_i32()?, camera[3])),
-                ("m_Depth", depth.into()), ("m_Format", 0), ("m_AntiAliasing", 1), ("m_VolumeDepth", 1), ("m_Dimension", 2),
-            ];
+            let linear = e.settings()?.quality.color_space == 1;
+            let descriptor = temporary_descriptor(&e.unity_version, a, camera, linear)?;
             release(e, &key)?;
             e.gfx()?.srp.temporaries.insert(key, Temporary { descriptor, texture: None });
         }
@@ -366,6 +441,11 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
             let mut g = e.gfx()?;
             *(if name == "SetViewMatrix" { &mut g.gl.model_view } else { &mut g.gl.projection }) = m;
         }
+        "Internal_ResolveAntiAliasedSurface" if a.len() == 2 => {
+            let source = e.world()?.id(&a[0])?;
+            let target = if a[1].is_null() { None } else { Some(e.world()?.id(&a[1])?) };
+            rendertexture::msaa::resolve_to(e, source, target)?;
+        }
         "Internal_GenerateMips" => {
             if let Output::Texture(id) = output(e, vm, &a[0])? {
                 rendertexture::generate_mips(e, id)?;
@@ -406,9 +486,32 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
             g.gl.projection = projection;
         }
         "Blit_Texture" | "Blit_Identifier" => {
-            let (from, to) = (output(e, vm, &a[0])?, output(e, vm, &a[1])?);
+            let (scale, offset) = match a {
+                // Unity 5.x has no scale or offset arguments.
+                [_, _, _, _] => (Vec2::ONE, Vec2::ZERO),
+                [_, _, _, _, scale, offset, ..] => (e.layouts.vec2(vm, scale)?, e.layouts.vec2(vm, offset)?),
+                _ => return Err(host("invalid CommandBuffer.Blit signature")),
+            };
+            let to = output(e, vm, &a[1])?;
             let material = e.world()?.try_id(&a[2]);
-            let (scale, offset) = (e.layouts.vec2(vm, &a[4])?, e.layouts.vec2(vm, &a[5])?);
+            if let Output::Texture(dst) = to
+                && let Some(src) = global_texture(e, vm, &a[0])?
+                && { let w = e.world()?; rendertexture::is_render_texture(w.obj(src)?.class) }
+            {
+                let raw = match shadow_modes.get(&src) {
+                    Some(&mode) => mode == 1,
+                    None => crate::native::bind::props::get_num(e, src, "m_ShadowSamplingMode", 0.)? == 1.,
+                };
+                if raw {
+                    if material.is_some() {
+                        return Err(host("custom raw shadow Blit shaders are not supported"));
+                    }
+                    select(e, to)?;
+                    crate::native::bind::compute::textures::shadow::blit(e, src, dst, scale, offset)?;
+                    return Ok(true);
+                }
+            }
+            let from = output(e, vm, &a[0])?;
             // Blit leaves its destination bound.
             select(e, to)?;
             copy(e, from, to, material, scale, offset)?;
@@ -493,6 +596,20 @@ pub(in crate::native::bind) fn execute(e: &Engine, vm: &mut Runtime, name: &str,
 
 /// The texture a `SetGlobalTexture` command publishes, if the project owns it.
 pub(in crate::native::bind) fn global_texture(e: &Engine, vm: &mut Runtime, v: &Value) -> R<Option<i32>> {
+    // A concrete SRV is not a draw destination. Depth/shadow formats and
+    // a project texture named like a pipeline attachment are still readable.
+    // Keep name-only and builtin identifiers on the normal SRP path below.
+    if matches!(v, Value::Object(_) | Value::Null) {
+        return Ok(e.world()?.try_id(v));
+    }
+    if matches!(target_kind(vm, v)?, -2 | -1) {
+        let instance = entity_ids::field(vm, v, &["m_InstanceID", "m_EntityId"])?;
+        if instance == 0 {
+            return Ok(None);
+        }
+        return e.world()?.generation_from_instance_id(instance)
+            .map(Some).ok_or_else(crate::native::world::destroyed);
+    }
     Ok(match output(e, vm, v)? {
         Output::Texture(id) => Some(id),
         _ => None,

@@ -11,7 +11,7 @@ use placement::{Output, Patch};
 const METHOD: &str = "ComputeDetailInstanceTransforms";
 const TRANSFORM: &str = "UnityEngine.DetailInstanceTransform";
 
-fn patch(e: &Engine, id: i32, d: &Data, x: i32, y: i32, layer: i32) -> R<Option<Patch>> {
+fn patch(e: &Engine, id: i32, d: &Data, x: i32, y: i32, layer: i32, old: bool) -> R<Option<Patch>> {
     let (count, per) = if let Some(res) = d.detail_resolution {
         res
     } else {
@@ -36,13 +36,7 @@ fn patch(e: &Engine, id: i32, d: &Data, x: i32, y: i32, layer: i32) -> R<Option<
         }
         let per = per as usize;
         let Some((order, plane)) = props::with_fields(e, id, |f, _| {
-            serialized::extract(
-                f,
-                index as usize,
-                layer as u8,
-                per,
-                e.unity_version == "2021.3.45f2",
-            )
+            serialized::extract(f, index as usize, layer as u8, per, old)
         })??
         else {
             return Ok(None);
@@ -54,6 +48,7 @@ fn patch(e: &Engine, id: i32, d: &Data, x: i32, y: i32, layer: i32) -> R<Option<
             .map(|(i, n)| (i % per, i / per, n))
             .collect();
         return Ok((!cells.is_empty()).then_some(Patch {
+            old,
             count: count as usize,
             per,
             x: start_x / per,
@@ -82,6 +77,7 @@ fn patch(e: &Engine, id: i32, d: &Data, x: i32, y: i32, layer: i32) -> R<Option<
         }
     }
     Ok((!nonzero.is_empty()).then_some(Patch {
+        old,
         count: count as usize,
         per: per as usize,
         x: start_x / per as usize,
@@ -104,6 +100,100 @@ pub(super) fn install(
     ) else {
         return;
     };
+    // TerrainModule 2021.2–2022.1 stores numberOfObjects and lacks the
+    // density, jitter and alignment fields introduced with DetailScatterMode.
+    let old = vm.find_type(asm, ENUM).is_err();
+    let Ok(proto) = vm.find_type(asm, "UnityEngine.DetailPrototype") else {
+        return;
+    };
+    let Ok(fields) = vm.instance_fields(&proto) else {
+        return;
+    };
+    for field in [
+        "m_Density",
+        "m_UseDensityScaling",
+        "m_PositionJitter",
+        "m_AlignToGround",
+    ] {
+        if fields.iter().any(|f| {
+            vm.assembly(f.assembly)
+                .and_then(|m| m.field(f.token))
+                .is_ok_and(|f| f.name == field)
+        }) == old
+        {
+            return;
+        }
+    }
+    // The return payload is a flat array of these six consecutive floats.
+    let Ok(fields) = vm.instance_fields(&item) else {
+        return;
+    };
+    let names = ["posX", "posY", "posZ", "scaleXZ", "scaleY", "rotationY"];
+    if fields.len() != names.len()
+        || !fields.iter().zip(names).all(|(f, name)| {
+            vm.assembly(f.assembly)
+                .and_then(|m| m.field(f.token))
+                .is_ok_and(|f| f.name == name && f.ty == TypeSig::R4)
+        })
+    {
+        return;
+    }
+    // 2023.1 receives a pointer but still returns a managed array.
+    // 2023.2 instead publishes an owned BlittableArrayWrapper by reference.
+    let injected = "ComputeDetailInstanceTransforms_Injected";
+    let (name, n, modern) = if vm.find_method(asm, TD, injected, 7).is_ok() {
+        (injected, 7, true)
+    } else if vm.find_method(asm, TD, injected, 6).is_ok() {
+        (injected, 6, true)
+    } else {
+        (METHOD, 5, false)
+    };
+    let Ok(method) = vm
+        .find_method(asm, TD, name, n)
+        .and_then(|h| vm.assembly(asm)?.method(h.token))
+        .cloned()
+    else {
+        return;
+    };
+    if method.owner != owner.token {
+        return;
+    }
+    let mut params = Vec::new();
+    if modern {
+        params.push(TypeSig::I);
+    }
+    params.extend([TypeSig::I4, TypeSig::I4, TypeSig::I4, TypeSig::R4]);
+    let mut out = |i: usize, expected: &crysirror_dotnet::clr::TypeHandle| {
+        let ty @ TypeSig::ByRef(inner) = method.signature.params.get(i)? else {
+            return None;
+        };
+        (vm.signature_type(asm, inner, &[], &[]).ok().as_ref() == Some(expected))
+            .then(|| ty.clone())
+    };
+    let Some(bounds_arg) = out(params.len(), &bounds) else {
+        return;
+    };
+    params.push(bounds_arg);
+    let (arrays, ret) = if n == 7 {
+        let Some(capsule) = arrays else { return };
+        let Some(array_arg) = out(6, &capsule.ty) else {
+            return;
+        };
+        params.push(array_arg);
+        (Some(capsule.clone()), TypeSig::Void)
+    } else {
+        (
+            None,
+            TypeSig::SzArray(Box::new(TypeSig::ValueType(item.token))),
+        )
+    };
+    if !(if modern {
+        mono6::matches_call(&method, &params, &ret)
+    } else {
+        instance_call(&method, &params, &ret)
+    }) {
+        return;
+    }
     on(
         vm,
         e,
@@ -116,16 +206,6 @@ pub(super) fn install(
             Ok(Some(Value::I32(load(e, id)?.width as i32)))
         },
     );
-    let modern = arrays.is_some();
-    let (name, n) = if modern {
-        ("ComputeDetailInstanceTransforms_Injected", 7)
-    } else {
-        (METHOD, 5)
-    };
-    if vm.find_method(asm, TD, name, n).is_err() {
-        return;
-    }
-    let arrays = arrays.cloned();
     let engine = e.clone();
     vm.bind_named(TD, name, n, modern, move |vm, a| {
         let id = if modern {
@@ -139,7 +219,7 @@ pub(super) fn install(
         let layer = a[3].as_i32()?;
         let density = a[4].as_f32()?;
         let d = load(&engine, id)?;
-        let output = if let Some(patch) = patch(&engine, id, &d, x, y, layer)? {
+        let output = if let Some(patch) = patch(&engine, id, &d, x, y, layer, old)? {
             patch.place(&engine, vm, id, layer as usize, density, &d)?
         } else {
             Output::default()
@@ -170,7 +250,7 @@ pub(super) fn install(
 }
 
 #[test]
-#[ignore = "requires original Linux Mono TerrainModule and CoreModule"]
+#[ignore = "requires original desktop Mono TerrainModule and CoreModule"]
 fn original_terrain_transform_patches() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use Value::I32 as I;
@@ -194,7 +274,7 @@ fn original_terrain_transform_patches() -> anyhow::Result<()> {
             vm.load_assembly(&fs::read(path)?)?;
         }
     }
-    let e = session::empty_engine_for_target(&version, [64, 64], Some(24));
+    let e = session::empty_engine_for_target(&version, [64, 64], Some(framework_target()?));
     bind::install(&mut vm, &e);
     let td = e.managed_type(&vm, TD)?;
     let obj = vm.new_object(&td)?;
@@ -212,7 +292,27 @@ fn original_terrain_transform_patches() -> anyhow::Result<()> {
         a.extend_from_slice(params);
         vm.invoke(m, &a)
     };
-    let old = version == "2021.3.45f2";
+    let old = vm.find_type(td.assembly, ENUM).is_err();
+    let (entry, arity, injected) = if vm
+        .find_method(td.assembly, TD, METHOD, 5)
+        .and_then(|m| vm.assembly(td.assembly)?.method(m.token))?
+        .body
+        .is_none()
+    {
+        (METHOD, 5, false)
+    } else {
+        let entry = "ComputeDetailInstanceTransforms_Injected";
+        let arity = if vm.find_method(td.assembly, TD, entry, 6).is_ok() {
+            6
+        } else {
+            7
+        };
+        (entry, arity, true)
+    };
+    assert!(
+        vm.has_any_binding(TD, entry, arity, injected),
+        "{version}: {entry}/{arity}"
+    );
     if !old {
         call(&mut vm, "SetDetailScatterMode", &[I(1)])?;
     }
@@ -229,9 +329,9 @@ fn original_terrain_transform_patches() -> anyhow::Result<()> {
         &[I(7), I(8), I(0), Value::Object(layer)],
     )?;
     let d = load(&e, id)?;
-    assert!(patch(&e, id, &d, 0, 1, 0)?.is_some());
-    assert!(patch(&e, id, &d, 1, 1, 0)?.is_some());
-    assert!(patch(&e, id, &d, 0, 0, 0)?.is_none());
+    assert!(patch(&e, id, &d, 0, 1, 0, old)?.is_some());
+    assert!(patch(&e, id, &d, 1, 1, 0, old)?.is_some());
+    assert!(patch(&e, id, &d, 0, 0, 0, old)?.is_none());
     let ty = e.managed_type(&vm, "UnityEngine.Bounds")?;
     let blank = vm.default_value(&ty)?;
     let array = vm.new_array(ty, vec![blank.clone()])?;

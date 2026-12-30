@@ -17,6 +17,8 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 pub(crate) mod pass;
 pub(crate) mod sorting_2017;
 pub(super) mod culling_2017;
+mod layers;
+pub(crate) use layers::LayerCulling;
 mod legacy3_coordinates;
 mod legacy_pick_55;
 pub(super) use legacy_pick_55::pick as legacy_pick;
@@ -30,6 +32,9 @@ mod modern_oblique;
 mod modern_registry;
 mod modern_space;
 mod modern_surface;
+mod projection;
+mod stereo;
+mod viewport;
 
 type Convert = fn(&View, Vec3) -> Vec3;
 struct Conversion {
@@ -81,14 +86,19 @@ const CONVERSIONS: [Conversion; 6] = [
     },
 ];
 
-fn ray_from_screen(e: &Engine, vm: &mut Runtime, id: i32, v: &View, mut s: Vec2, out: &Value, viewport: bool) -> R<Option<Value>> {
-    if viewport {
-        s = Vec2::new(v.pixel[0] + s.x * v.pixel[2], v.pixel[1] + s.y * v.pixel[3]);
-    }
+pub(super) fn screen_ray(e: &Engine, id: i32, v: &View, s: Vec2) -> R<(Vec3, Vec3)> {
     let near = props::get_num(e, id, "near clip plane", 0.3)? as f32;
     let origin = v.screen_to_world(Vec3::new(s.x, s.y, near));
     let far = v.screen_to_world(Vec3::new(s.x, s.y, near + 1.0));
     let dir = (far - origin).normalize_or_zero();
+    Ok((origin, dir))
+}
+
+fn ray_from_screen(e: &Engine, vm: &mut Runtime, id: i32, v: &View, mut s: Vec2, out: &Value, viewport: bool) -> R<Option<Value>> {
+    if viewport {
+        s = Vec2::new(v.pixel[0] + s.x * v.pixel[2], v.pixel[1] + s.y * v.pixel[3]);
+    }
+    let (origin, dir) = screen_ray(e, id, v, s)?;
     let o = e.layouts.new_vec3(vm, origin)?;
     let d = e.layouts.new_vec3(vm, dir)?;
     let layout = e.layouts.get(vm, "UnityEngine.Ray")?;
@@ -118,13 +128,9 @@ pub(crate) fn cameras(e: &Engine) -> R<Vec<i32>> {
         if !c.enabled || !w.active_in_hierarchy(c.go) || w.go(c.go).is_ok_and(|g| g.scene == crate::native::loader::ASSET_SCENE) {
             continue;
         }
-        let depth = props::floats(props::field(&c.fields, "m_Depth"), 1).map_or_else(
-            || match c.fields.get("m_Depth") {
-                Some(crate::managed::Value::Float(f)) => *f as f32,
-                _ => 0.0,
-            },
-            |v| v[0],
-        );
+        let depth = c.fields.float("m_Depth").map(|n| n as f32)
+            .or_else(|| c.fields.components("m_Depth")?.first().copied())
+            .unwrap_or(0.);
         out.push((depth, id));
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -188,46 +194,7 @@ pub(super) fn do_clear(e: &Engine, vm: &mut Runtime, camera: i32) -> R<()> {
 }
 
 pub(crate) fn view(e: &Engine, id: i32) -> R<View> {
-    let (target, exact_surface) = {
-        let gfx = e.gfx()?;
-        let active = gfx.active_render_texture
-            .filter(|_| gfx.cameras.current == Some(id))
-            .and_then(|t| gfx.textures.get(&t))
-            .map(|p| (p.width, p.height));
-        (active, gfx.cameras.exact_surface_geometry)
-    };
-    if exact_surface {
-        let extent = match target {
-            Some((w, h)) => Vec2::new(w as f32, h as f32),
-            None => modern_surface::target_extent(e, id)?,
-        };
-        return modern_surface::view_on_extent(e, id, extent);
-    }
-    if let Some((w, h)) = target {
-        return view_in(e, id, [0., 0., w as f32, h as f32]);
-    }
-    // A script can query projection/aspect after assigning targetTexture,
-    // before the camera has ever rendered into it.
-    let reference = props::with_fields(e, id, |f, _| f.pptr("m_TargetTexture"))?;
-    if let Some(ptr) = reference.filter(|p| p.file_id == props::INSTANCE_FILE)
-        && let Ok(rt) = i32::try_from(ptr.path_id)
-        && let Ok((width, height)) =
-            props::with_fields(e, rt, |f, _| (f.int("m_Width"), f.int("m_Height")))
-        && let (Some(w), Some(h)) = (width, height)
-        && w > 0
-        && h > 0
-    {
-        return view_in(e, id, [0., 0., w as f32, h as f32]);
-    }
-    let screen = screen_size(e);
-    let rect = props::get_floats(e, id, "m_NormalizedViewPortRect", &[0.0, 0.0, 1.0, 1.0])?;
-    let pixel = [
-        rect[0] * screen.x,
-        rect[1] * screen.y,
-        rect[2] * screen.x,
-        rect[3] * screen.y,
-    ];
-    view_in(e, id, pixel)
+    viewport::on_extent(e, id, viewport::extent(e, id)?)
 }
 
 pub(super) fn view_in(e: &Engine, id: i32, pixel: [f32; 4]) -> R<View> {
@@ -238,11 +205,7 @@ pub(super) fn view_in(e: &Engine, id: i32, pixel: [f32; 4]) -> R<View> {
 /// same calibrated aspect as the managed Camera and culling consumer.
 pub(super) fn view_on_render_texture(e: &Engine, id: i32, extent: [u32; 2]) -> R<View> {
     let extent = Vec2::new(extent[0] as f32, extent[1] as f32);
-    if e.gfx()?.cameras.exact_surface_geometry {
-        modern_surface::view_on_extent(e, id, extent)
-    } else {
-        view_in(e, id, [0.0, 0.0, extent.x, extent.y])
-    }
+    viewport::on_extent(e, id, extent)
 }
 
 fn view_with_aspect(e: &Engine, id: i32, pixel: [f32; 4], automatic_aspect: f32, exact_lens: bool) -> R<View> {
@@ -290,14 +253,7 @@ impl View {
     pub fn screen_to_world(&self, s: Vec3) -> Vec3 {
         let ndc_x = (s.x - self.pixel[0]) / self.pixel[2] * 2.0 - 1.0;
         let ndc_y = (s.y - self.pixel[1]) / self.pixel[3] * 2.0 - 1.0;
-        // A camera-space point at distance z along the view direction.
-        let inv = self.projection.inverse();
-        let near = inv * Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
-        let far = inv * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
-        let (near, far) = (near.truncate() / near.w, far.truncate() / far.w);
-        let dir = far - near;
-        let t = if dir.z.abs() < 1e-12 { 0.0 } else { (-s.z - near.z) / dir.z };
-        let cam = near + dir * t;
+        let cam = projection::at_depth(self.projection, ndc_x, ndc_y, s.z);
         self.world_to_camera.inverse().transform_point3(cam)
     }
 }
@@ -333,6 +289,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     legacy_pick_55::install(vm, e);
     sorting_2017::install(vm, e);
     culling_2017::install(vm, e);
+    layers::install(vm, e);
     legacy3_coordinates::install(vm, e);
     table(vm, e, C, &[
         ("fieldOfView", "field of view", P::Float(60.0)),
@@ -358,7 +315,6 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         ("sensorSize", "m_SensorSize", P::Vec2([36.0, 24.0])),
         ("stereoTargetEye", "m_StereoTargetEye", P::Int(3)),
         ("eventMask", "crysirror.eventMask", P::Mask(-1)),
-        ("layerCullSpherical", "crysirror.layerCullSpherical", P::Bool(false)),
         ("forceIntoRenderTexture", "m_ForceIntoRT", P::Bool(false)),
         ("useJitteredProjectionMatrixForTransparentRendering", "crysirror.jitter", P::Bool(true)),
         ("opaqueSortMode", "crysirror.opaqueSortMode", P::Int(0)),
@@ -375,29 +331,15 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, C, &["GetAllCamerasCount", "get_allCamerasCount"], 0, true, |e, _, _| Ok(Some(Value::I32(cameras(e)?.len() as i32))));
     on(vm, e, C, &["GetAllCamerasImpl", "GetAllCameras"], 1, true, |e, vm, a| {
-        let all = cameras(e)?;
-        let wrappers: Vec<Value> = { let w = e.world()?; all.iter().filter_map(|&c| w.wrapper(c).ok()).collect() };
-        let crysirror_dotnet::clr::value::ObjectData::Array { elements, .. } = vm.heap.get_mut(a[0].as_object()?)? else {
-            return Err(crate::native::host("cameras array"));
-        };
-        let n = wrappers.len().min(elements.len());
-        elements.write_range(0, &wrappers[..n])?;
-        Ok(Some(Value::I32(n as i32)))
+        let ty = e.managed_type(vm, C)?;
+        modern_registry::write_cameras(e, vm, &ty, &a[0])
     });
     on(vm, e, C, &["get_allCameras"], 0, true, |e, vm, _| {
-        let all = cameras(e)?;
-        let wrappers: Vec<Value> = { let w = e.world()?; all.iter().filter_map(|&c| w.wrapper(c).ok()).collect() };
+        let wrappers = modern_registry::active_wrappers(e, vm)?;
         let ty = e.managed_type(vm, C)?;
         Ok(Some(Value::Object(vm.new_array(ty, wrappers)?)))
     });
-    on(vm, e, C, &["get_pixelWidth", "get_scaledPixelWidth"], 0, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
-        Ok(Some(Value::I32(view(e, id)?.pixel[2].round() as i32)))
-    });
-    on(vm, e, C, &["get_pixelHeight", "get_scaledPixelHeight"], 0, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
-        Ok(Some(Value::I32(view(e, id)?.pixel[3].round() as i32)))
-    });
+    viewport::install_dimensions(vm, e);
     on(vm, e, C, &["INTERNAL_get_pixelRect", "get_pixelRect_Injected"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let p = view(e, id)?.pixel;
@@ -407,9 +349,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, C, &["INTERNAL_set_pixelRect", "set_pixelRect_Injected"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let r = e.layouts.rect(vm, &a[1])?;
-        let s = screen_size(e);
-        let n = vec![r[0] / s.x, r[1] / s.y, r[2] / s.x, r[3] / s.y];
-        props::update_fields(e, id, |f| props::set_field(f, "m_NormalizedViewPortRect", crate::managed::Value::Floats(n)))?;
+        viewport::set_pixel_rect(e, id, r)?;
         Ok(None)
     });
     on(vm, e, C, &["get_aspect"], 0, false, |e, _, a| {
@@ -489,54 +429,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         props::update_fields(e, id, |f| reset_override(f,"crysirror.culling"))?;
         Ok(None)
     });
-    // Camera-space frustum corners at distance z (+z forward): bottom-left,
-    // top-left, top-right, bottom-right of the viewport rectangle.
-    on(vm, e, C, &["CalculateFrustumCornersInternal_Injected"], 4, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let r = e.layouts.rect(vm, &a[1])?;
-        let z = f32_arg(&a[2])?;
-        let inv = view(e, id)?.projection.inverse();
-        let corner = |x: f32, y: f32| {
-            let (nx, ny) = (x * 2.0 - 1.0, y * 2.0 - 1.0);
-            let near = inv * Vec4::new(nx, ny, -1.0, 1.0);
-            let far = inv * Vec4::new(nx, ny, 1.0, 1.0);
-            let (near, far) = (near.truncate() / near.w, far.truncate() / far.w);
-            let dir = far - near;
-            let t = if dir.z.abs() < 1e-12 { 0.0 } else { (-z - near.z) / dir.z };
-            let p = near + dir * t;
-            Vec3::new(p.x, p.y, -p.z)
-        };
-        let corners = [corner(r[0], r[1]), corner(r[0], r[1] + r[3]), corner(r[0] + r[2], r[1] + r[3]), corner(r[0] + r[2], r[1])];
-        let out = match &a[4] {
-            Value::ByRef(b) => vm.read_byref(b)?,
-            v => v.clone(),
-        };
-        if out.is_null() {
-            return Err(host("CalculateFrustumCorners requires a Vector3[4] buffer"));
-        }
-        let array = out.as_object()?;
-        for (index, c) in corners.into_iter().enumerate() {
-            let v = e.layouts.new_vec3(vm, c)?;
-            vm.write_byref(&crysirror_dotnet::clr::value::ManagedByRef::ArrayElement { array, index }, v)?;
-        }
-        Ok(None)
-    });
-    // Without an XR device each eye is the mono camera offset by half the
-    // stereo separation along the camera x axis.
-    on(vm, e, C, &["GetStereoViewMatrix_Injected"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let sep = props::get_num(e, id, "m_StereoSeparation", 0.022)? as f32;
-        let side = if a[1].as_i32()? == 0 { 0.5 } else { -0.5 };
-        let m = Mat4::from_translation(Vec3::new(sep * side, 0.0, 0.0)) * view(e, id)?.world_to_camera;
-        e.layouts.put_mat4(vm, &a[2], m)?;
-        Ok(None)
-    });
-    on(vm, e, C, &["GetStereoProjectionMatrix_Injected"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let m = oblique(view(e,id)?.projection,e.layouts.vec4(vm,&a[1])?)?;
-        e.layouts.put_mat4(vm, &a[2], m)?;
-        Ok(None)
-    });
+    on(vm, e, C, &["CalculateFrustumCornersInternal_Injected"], 4, false, projection::frustum);
+    on(vm, e, C, &["INTERNAL_CALL_CalculateFrustumCornersInternal"], 5, true, projection::frustum);
+    stereo::install(vm, e);
     // Oblique near plane (Lengyel) from a camera-space clip plane.
     on(vm, e, C, &["INTERNAL_CALL_CalculateObliqueMatrix"], 3, true, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;

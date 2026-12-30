@@ -294,12 +294,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     }
     for arity in [3, 4] {
         // The fourth operand (5.6) asks for lightmap UV rescaling.
-        bind("CombineMeshes", arity, |e, vm, a| {
-            if a.get(4).map(bool_arg).transpose()? == Some(true) {
-                return Err(host("Mesh.CombineMeshes with lightmap data"));
-            }
-            combine(e, vm, a)
-        });
+        bind("CombineMeshes", arity, combine);
     }
     bind("SetVerticesInternal", 1, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;

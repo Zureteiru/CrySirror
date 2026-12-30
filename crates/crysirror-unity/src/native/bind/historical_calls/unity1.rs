@@ -223,6 +223,7 @@ fn scene_calls(vm: &mut Runtime, e: &Shared) {
                     let f = &c.fields;
                     if !c.enabled
                         || !w.active_in_hierarchy(c.go)
+                        || w.go(c.go)?.scene == crate::native::loader::ASSET_SCENE
                         || f.int("m_RenderMode") == Some(2)
                     {
                         continue;

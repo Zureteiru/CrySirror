@@ -2,6 +2,7 @@
 //! 2018.2 experimental scriptable pipeline. A render-loop epoch owns culls,
 //! mutable light maps, attachments and the submitted camera draw order.
 mod context;
+pub(crate) mod light_filter;
 #[cfg(test)]
 mod request_tests;
 mod modern;
@@ -39,9 +40,14 @@ pub(crate) struct Pipeline {
     /// may use the shared material renderer when HDRP cannot initialize.
     pub(crate) hd_material_view: bool,
     pub(crate) hd_perfect_lens: bool,
+    /// HDRP 10's ordered AfterPostProcess registrations. Only admitted
+    /// component types can participate in the material-view fallback.
+    pub(crate) hd_after_post: Vec<String>,
+    pub(crate) hd_post: HdPostSettings,
+    pub(crate) hd_light_layers: HdLightLayers,
     running: bool,
     serial: isize,
-    shadow: Option<(isize, usize, Mat4, Vec4)>,
+    shadow: Option<(isize, usize, shadows::Split)>,
     culls: BTreeMap<isize, Cull>,
     draws: context::Commands,
     pub(crate) submitted: context::Commands,
@@ -91,6 +97,7 @@ struct Light {
     range: f32,
     angle: f32,
     near: f32,
+    shadow_projection: Option<Mat4>,
     mask: u32,
 }
 struct Item {
@@ -210,6 +217,8 @@ pub(crate) fn run(e: &Engine, vm: &mut Runtime) -> R<()> {
         if g.srp.active {
             g.srp.active = false;
             g.srp.hd_material_view = false;
+            g.srp.hd_after_post.clear();
+            g.srp.hd_post = HdPostSettings::default();
             g.srp.submitted = Default::default();
             g.srp.culls.clear();
             if legacy56 {
@@ -231,16 +240,322 @@ pub(crate) fn run(e: &Engine, vm: &mut Runtime) -> R<()> {
     let name = vm.type_name(&ty)?;
     let perfect_lens = name == HD_ASSET && vm.get_field(pipe.as_object()?, "m_LensAttenuation")
         .and_then(|v| v.as_i32()).is_ok_and(|mode| mode == 1);
+    let (after_post, hd_post, light_layers) = if name == HD_ASSET {
+        let asset = pipe.as_object()?;
+        let post = HdPostSettings::read(vm, asset, ty.assembly);
+        (after_post_types(vm, asset)?, post, HdLightLayers::read(vm, asset, post))
+    } else {
+        Default::default()
+    };
     let serial = e.gfx()?.srp.serial;
     invoke_pipeline(e, vm, pipe, camera::cameras(e)?, modern)?;
     let mut g = e.gfx()?;
     let p = &mut g.srp;
+    p.hd_after_post = after_post;
+    p.hd_post = hd_post;
     p.hd_perfect_lens = perfect_lens;
+    p.hd_light_layers = light_layers;
     p.hd_material_view = needs_hd_material_view(&name, compute::GENERAL_COMPUTE, serial, p);
     Ok(())
 }
 
+fn after_post_types(vm: &mut Runtime, asset: crysirror_dotnet::clr::ObjectRef) -> R<Vec<String>> {
+    let Ok(list) = vm.get_field(asset, "afterPostProcessCustomPostProcesses") else {
+        // Different generations store these registrations in global settings.
+        return Ok(Vec::new());
+    };
+    if list.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in vm.list_values(list.as_object()?)? {
+        if entry.is_null() { continue; }
+        let registered = vm.get_string(entry.as_object()?)?;
+        let ty = registered.split(',').next().unwrap_or_default().trim();
+        if !ty.is_empty() {
+            names.push(ty.to_owned());
+        }
+    }
+    Ok(names)
+}
+
 const HD_ASSET: &str = "UnityEngine.Rendering.HighDefinition.HDRenderPipelineAsset";
+
+// HDRP's FrameSettings.aggregate applies a camera override mask to a
+// BitArray128. Keep a missing word unknown, never zero out all of its bits.
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameWords([Option<i64>; 2]);
+
+impl FrameWords {
+    fn read(vm: &Runtime, settings: &Value, field: &str) -> Option<Self> {
+        let bits = super::extras::get_field(vm, settings, field).ok()?;
+        Some(Self(["data1", "data2"].map(|name|
+            super::extras::get_field(vm, &bits, name).ok()?.as_i64().ok())))
+    }
+
+    fn flag(self, index: Option<u8>) -> Option<bool> {
+        let bit = index?;
+        let word = self.0.get(usize::from(bit / 64)).copied().flatten()?;
+        Some(word & (1i64 << (bit % 64)) != 0)
+    }
+
+    fn enabled(self, index: Option<u8>) -> bool {
+        self.flag(index).unwrap_or(true)
+    }
+
+    fn apply(&mut self, mask: Self, values: Self) {
+        for i in 0..2 {
+            if let (Some(base), Some(m), Some(v)) = (self.0[i], mask.0[i], values.0[i]) {
+                self.0[i] = Some((base & !m) | (v & m));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HdPostLayout {
+    post: Option<u8>,
+    custom: Option<u8>,
+    exposure: Option<u8>,
+    occlusion: Option<u8>,
+    antialiasing: Option<u8>,
+    bloom: Option<u8>,
+    vignette: Option<u8>,
+    grading: Option<u8>,
+    tone: Option<u8>,
+    light_layers: Option<u8>,
+}
+
+impl HdPostLayout {
+    // Fixture only. Runtime bit positions come exclusively from literal values.
+    #[cfg(test)]
+    const HDRP10: Self = Self {
+        post: Some(15), custom: Some(39), exposure: Some(32), occlusion: Some(24),
+        antialiasing: Some(91), bloom: Some(84), vignette: Some(87),
+        grading: Some(88), tone: Some(93), light_layers: Some(30),
+    };
+
+    fn read(vm: &Runtime, assembly: usize) -> Option<Self> {
+        Self::from_assembly(vm.assembly(assembly).ok()?)
+    }
+
+    fn from_assembly(asm: &crysirror_dotnet::clr::Assembly) -> Option<Self> {
+        use crysirror_dotnet::clr::metadata::Constant;
+        let token = asm.type_def_by_name("UnityEngine.Rendering.HighDefinition.FrameSettingsField")?;
+        let fields = &asm.type_def(token).ok()?.fields;
+        let mut layout = Self::default();
+        for &token in fields {
+            let field = asm.field(token).ok()?;
+            if field.flags & 0x50 != 0x50 { continue; }
+            let Some(constant) = &field.constant else { continue };
+            let bit = match constant {
+                Constant::I4(n) => u8::try_from(*n).ok(),
+                Constant::U4(n) => u8::try_from(*n).ok(),
+                _ => None,
+            }.filter(|&n| n < 128);
+            match field.name.as_str() {
+                "Postprocess" => layout.post = bit,
+                "CustomPostProcess" => layout.custom = bit,
+                "ExposureControl" => layout.exposure = bit,
+                "SSAO" => layout.occlusion = bit,
+                "Antialiasing" => layout.antialiasing = bit,
+                "Bloom" => layout.bloom = bit,
+                "Vignette" => layout.vignette = bit,
+                "ColorGrading" => layout.grading = bit,
+                "Tonemapping" => layout.tone = bit,
+                "LightLayers" => layout.light_layers = bit,
+                _ => {}
+            }
+        }
+        Some(layout)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HdPostSettings {
+    bits: FrameWords,
+    layout: HdPostLayout,
+}
+
+impl HdPostSettings {
+    fn read(vm: &mut Runtime, asset: crysirror_dotnet::clr::ObjectRef, assembly: usize) -> Self {
+        let bits = vm.get_field(asset, "m_RenderingPathDefaultCameraFrameSettings").ok()
+            .and_then(|s| FrameWords::read(vm, &s, "bitDatas")).unwrap_or_default();
+        Self { bits, layout: HdPostLayout::read(vm, assembly).unwrap_or_default() }
+    }
+
+    fn resolve(mut self, overrides: Option<(FrameWords, FrameWords)>) -> Self {
+        if let Some((mask, values)) = overrides {
+            self.bits.apply(mask, values);
+        }
+        self
+    }
+
+    pub(crate) fn camera(self, vm: &mut Runtime, data: crysirror_dotnet::clr::ObjectRef) -> Self {
+        let custom = vm.get_field(data, "customRenderingSettings")
+            .and_then(|v| v.as_i32()).is_ok_and(|v| v != 0);
+        if !custom {
+            return self;
+        }
+        let mask = vm.get_field(data, "renderingPathCustomFrameSettingsOverrideMask").ok()
+            .and_then(|s| FrameWords::read(vm, &s, "mask"));
+        let values = vm.get_field(data, "m_RenderingPathCustomFrameSettings").ok()
+            .and_then(|s| FrameWords::read(vm, &s, "bitDatas"));
+        self.resolve(mask.zip(values))
+    }
+
+    pub(crate) fn enabled(self) -> bool { self.bits.enabled(self.layout.post) }
+    pub(crate) fn custom(self) -> bool { self.enabled() && self.bits.enabled(self.layout.custom) }
+    pub(crate) fn antialiasing(self) -> bool { self.enabled() && self.bits.enabled(self.layout.antialiasing) }
+    pub(crate) fn bloom(self) -> bool { self.enabled() && self.bits.enabled(self.layout.bloom) }
+    pub(crate) fn vignette(self) -> bool { self.enabled() && self.bits.enabled(self.layout.vignette) }
+    pub(crate) fn grading(self) -> bool { self.enabled() && self.bits.enabled(self.layout.grading) }
+    pub(crate) fn tone(self) -> bool { self.enabled() && self.bits.enabled(self.layout.tone) }
+
+    // Camera exposure and ambient occlusion precede the post-processing branch.
+    pub(crate) fn exposure(self) -> bool { self.bits.enabled(self.layout.exposure) }
+    pub(crate) fn occlusion(self) -> bool { self.bits.enabled(self.layout.occlusion) }
+
+    #[cfg(test)]
+    pub(crate) fn hdrp10(low: i64, high: i64) -> Self {
+        Self { bits: FrameWords([Some(low), Some(high)]), layout: HdPostLayout::HDRP10 }
+    }
+}
+
+#[test]
+fn hd_post_uses_only_declared_literals_even_for_familiar_field_order() {
+    use crysirror_dotnet::clr::{Assembly, metadata::{Constant, FieldDef, TypeDef, TypeSig}};
+    let mut asm = Assembly::metadata_only("Pipeline");
+    let owner = 0x0200_0002;
+    for i in 0..84 {
+        let name = match i {
+            0 => "value__", 24 => "Postprocess", 25 => "CustomPostProcess",
+            30 => "Bloom", 33 => "Vignette", 34 => "ColorGrading",
+            35 => "Tonemapping", 38 => "Antialiasing", 39 => "AfterPostprocess",
+            54 => "SSAO", 64 => "LightLayers", 65 => "ExposureControl", 83 => "ProbeVolume",
+            _ => "",
+        };
+        asm.fields.push(FieldDef {
+            token: 0x0400_0001 + i, owner, constant: None, rva: None,
+            name: if name.is_empty() { format!("Other{i}") } else { name.into() },
+            flags: if i == 0 { 0x606 } else { 0x8056 },
+            ty: if i == 0 { TypeSig::I4 } else { TypeSig::ValueType(owner) },
+        });
+    }
+    asm.types.push(TypeDef {
+        token: owner, flags: 1, namespace: "UnityEngine.Rendering.HighDefinition".into(),
+        name: "FrameSettingsField".into(), extends: None, methods: vec![], interfaces: vec![],
+        fields: asm.fields.iter().map(|f| f.token).collect(),
+    });
+    let unknown = HdPostLayout::from_assembly(&asm).unwrap();
+    assert_eq!((unknown.post, unknown.bloom, unknown.light_layers), (None, None, None));
+    asm.fields[24].constant = Some(Constant::I4(63));
+    asm.fields[30].constant = Some(Constant::U4(64));
+    asm.fields[33].constant = Some(Constant::I4(-1));
+    asm.fields[34].constant = Some(Constant::I4(128));
+    asm.fields[64].constant = Some(Constant::I4(127));
+    let layout = HdPostLayout::from_assembly(&asm).unwrap();
+    let bits = FrameWords([Some(i64::MIN), Some(i64::MIN)]);
+    let settings = HdPostSettings { bits, layout };
+    assert!(settings.enabled() && !settings.bloom());
+    assert_eq!((layout.grading, layout.vignette), (None, None));
+    assert_eq!(bits.flag(layout.light_layers), Some(true));
+    assert_eq!(bits.flag(unknown.light_layers), None);
+}
+
+#[test]
+fn hd_post_camera_mask_overrides_only_selected_stages() {
+    let post = 1 << 15;
+    let custom = 1 << 39;
+    let words = |low| FrameWords([Some(low), None]);
+    let base = HdPostSettings::hdrp10(post | custom, -1);
+    assert!(base.resolve(None).custom());
+    let native_only = base.resolve(Some((words(custom), words(0))));
+    assert!(native_only.enabled() && !native_only.custom());
+    assert!(!native_only.resolve(Some((words(1 << 17), words(-1)))).custom());
+    assert!(native_only.resolve(Some((words(custom), words(custom)))).custom());
+    let off = base.resolve(Some((words(post), words(custom))));
+    assert!(!off.enabled() && !off.custom());
+    assert!(off.resolve(Some((words(post), words(post)))).custom());
+    let legacy = HdPostSettings::default().resolve(Some((words(-1), words(0))));
+    assert!(legacy.enabled() && legacy.custom());
+}
+
+#[test]
+fn hd_post_camera_high_word_independent_masks_and_unknown_layout() {
+    let base = HdPostSettings::hdrp10(-1, -1);
+    let mask = FrameWords([Some(1 << 32), Some((1 << 20) | (1 << 27) | (1 << 29))]);
+    let values = FrameWords([Some(0), Some(1 << 29)]);
+    let camera = base.resolve(Some((mask, values)));
+    assert!(!camera.exposure() && !camera.bloom() && !camera.antialiasing());
+    assert!(camera.occlusion() && camera.custom() && camera.vignette() && camera.grading() && camera.tone());
+    let missing = base.resolve(Some((mask, FrameWords([Some(0), None]))));
+    assert!(!missing.exposure() && missing.bloom() && missing.antialiasing());
+    let old = HdPostSettings { bits: FrameWords([Some(-1), None]), layout: HdPostLayout::HDRP10 };
+    assert!(old.bloom() && old.vignette() && old.antialiasing());
+    let unknown = HdPostSettings { layout: HdPostLayout::default(), ..HdPostSettings::hdrp10(0, 0) };
+    assert!(unknown.enabled() && unknown.bloom() && unknown.exposure());
+}
+
+// HDRP FrameSettings.AggregateFrameSettings: apply the per-camera override
+// before sanitizing against the pipeline asset. Preserve unknown layouts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HdLightLayers {
+    support: Option<bool>,
+    default_camera: Option<bool>,
+    index: Option<u8>,
+}
+
+impl HdLightLayers {
+    fn read(vm: &mut Runtime, asset: crysirror_dotnet::clr::ObjectRef, settings: HdPostSettings) -> Self {
+        let support = vm.get_field(asset, "m_RenderPipelineSettings").ok()
+            .and_then(|s| super::extras::get_field(vm, &s, "supportLightLayers").ok())
+            .and_then(|v| v.as_i32().ok()).map(|v| v != 0);
+        let index = settings.layout.light_layers;
+        Self { support, default_camera: settings.bits.flag(index), index }
+    }
+
+    fn flag(self, vm: &Runtime, settings: &Value, field: &str) -> Option<bool> {
+        FrameWords::read(vm, settings, field)?.flag(self.index)
+    }
+
+    fn resolve(self, custom: bool, overridden: bool, value: Option<bool>) -> Option<bool> {
+        if self.support == Some(false) { return Some(false); }
+        if custom && overridden { value } else { self.default_camera }
+    }
+
+    pub(crate) fn camera(self, e: &Engine, vm: &mut Runtime, camera: i32) -> R<Option<bool>> {
+        let w = e.world()?;
+        for &id in &w.go(w.owner(camera)?)?.components {
+            let o = w.obj(id)?;
+            if !matches!(&o.kind, Kind::Script(s) if s.enabled && !s.destroying)
+                || vm.type_name(&o.ty)? != "UnityEngine.Rendering.HighDefinition.HDAdditionalCameraData"
+            { continue; }
+            let obj = o.wrapper.object();
+            let custom = vm.get_field(obj, "customRenderingSettings")
+                .and_then(|v| v.as_i32()).is_ok_and(|v| v != 0);
+            let overridden = custom && vm.get_field(obj, "renderingPathCustomFrameSettingsOverrideMask")
+                .ok().and_then(|s| self.flag(vm, &s, "mask")) == Some(true);
+            let value = if overridden {
+                vm.get_field(obj, "m_RenderingPathCustomFrameSettings").ok()
+                    .and_then(|s| self.flag(vm, &s, "bitDatas"))
+            } else { None };
+            return Ok(self.resolve(custom, overridden, value));
+        }
+        Ok(self.resolve(false, false, None))
+    }
+}
+
+#[test]
+fn hd_light_layers_camera_override_obeys_asset_capability() {
+    let base = HdLightLayers { support: Some(true), default_camera: Some(false), index: Some(30) };
+    assert_eq!(base.resolve(false, true, Some(true)), Some(false));
+    assert_eq!(base.resolve(true, false, Some(true)), Some(false));
+    assert_eq!(base.resolve(true, true, Some(true)), Some(true));
+    let off = HdLightLayers { support: Some(false), ..base };
+    assert_eq!(off.resolve(true, true, Some(true)), Some(false));
+    assert_eq!(HdLightLayers::default().resolve(false, false, None), None);
+}
 
 fn needs_hd_material_view(name: &str, compute: bool, before: isize, p: &Pipeline) -> bool {
     // An intentionally empty custom pipeline, or a cull returning no objects,
@@ -458,7 +773,7 @@ pub(super) fn test(planes: &[Vec4], c: Vec3, b: Vec3) -> bool {
         .iter()
         .all(|v| v.dot(c.extend(1.)) + v.truncate().abs().dot(b) >= 0.)
 }
-fn mask(f: &crate::managed::Fields, name: &str) -> u32 {
+pub(super) fn mask(f: &crate::managed::Fields, name: &str) -> u32 {
     f.fields(name)
         .and_then(|m| m.int("m_Bits"))
         .or_else(|| f.int(name))
@@ -582,12 +897,7 @@ fn visible(e: &Engine, class: i32, layers: u32) -> R<Vec<i32>> {
             let Kind::Component(c) = &obj.kind else {
                 return false;
             };
-            c.enabled
-                && w.active_in_hierarchy(c.go)
-                && w.go(c.go).is_ok_and(|go| {
-                    go.scene != crate::native::loader::ASSET_SCENE
-                        && layers & (1u32.wrapping_shl(go.layer as u32)) != 0
-                })
+            light_filter::visible_mask(&w, class, c, layers).is_some()
         })
         .collect())
 }
@@ -616,6 +926,8 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
     let mut lights = vec![];
     let mut probes = vec![];
     if flags & 4 != 0 {
+        let linear = e.settings()?.quality.color_space == 1;
+        let light_color = crate::native::light_color::LightColor::read(e)?;
         for id in visible(e, 108, layers)? {
             let (f, _) = props::component_fields(e, id)?;
             let kind = f.int("m_Type").unwrap_or(2) as i32;
@@ -626,15 +938,7 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
                 continue;
             }
             let angle = f.float("m_SpotAngle").unwrap_or(30.) as f32;
-            let mut color = [1.; 4];
-            if let Some(c) = f.components("m_Color") {
-                for (v, a) in color.iter_mut().zip(c) {
-                    *v = a
-                }
-            }
-            for c in &mut color[..3] {
-                *c *= f.float("m_Intensity").unwrap_or(1.) as f32
-            }
+            let color = light_filter::final_color(&f, light_color, linear)?;
             let q = vp * pos.extend(1.);
             let rect = if kind == 1 || q.w.abs() <= range {
                 [0., 0., 1., 1.]
@@ -657,7 +961,8 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
                     matrix: matrix_w,
                     range,
                     angle,
-                    near: f.float("m_ShadowNearPlane").unwrap_or(0.2) as f32,
+                    near: shadows::near(&f),
+                    shadow_projection: shadows::projection(&f)?,
                     mask: mask(&f, "m_CullingMask"),
                 },
             });
@@ -667,27 +972,18 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
         for id in visible(e, 215, layers)? {
             let (f, _) = props::component_fields(e, id)?;
             let m = transform(e, id)?;
-            let center = m.transform_point3(
-                f.components("m_BoxOffset")
-                    .filter(|c| c.len() == 3)
-                    .map_or(Vec3::ZERO, |c| Vec3::from_slice(&c)),
-            );
-            let ext = f
-                .components("m_BoxSize")
-                .filter(|c| c.len() == 3)
-                .map_or(Vec3::splat(5.), |c| Vec3::from_slice(&c) * 0.5);
-            if !test(planes, center, ext) {
+            let (center, ext) = super::probes::bounds(&f, m)?;
+            if ext.min_element() <= 0. || !test(planes, center, ext) {
                 continue;
             }
-            let texture = props::object_id(e, vm, id, "m_CustomBakedTexture")?
-                .or(props::object_id(e, vm, id, "m_BakedTexture")?)
-                .unwrap_or(0);
+            let slot = super::probes::texture_slot(f.int("m_Mode").unwrap_or(0))?;
+            let texture = props::object_id(e, vm, id, slot)?.unwrap_or(0);
             probes.push(ProbeRow {
                 id,
                 texture,
                 matrix: m,
                 blend: f.float("m_BlendDistance").unwrap_or(1.) as f32,
-                intensity: f.float("m_Intensity").unwrap_or(1.) as f32,
+                intensity: super::probes::intensity(&f),
                 box_projection: f.bool("m_BoxProjection").unwrap_or(false),
                 probe: Probe { center, extents: ext, importance: f.int("m_Importance").unwrap_or(1) as i32 },
             });
@@ -843,6 +1139,7 @@ fn cull(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     Ok(None)
 }
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    shadows::install_light(vm, e);
     if camera::sorting_2017::active(e) {
         legacy2017::install(vm, e);
     }

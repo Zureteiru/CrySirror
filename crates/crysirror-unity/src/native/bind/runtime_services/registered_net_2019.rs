@@ -217,7 +217,7 @@ pub(super) fn install(
             );
             let code = if state == 0 {
                 0
-            } else if e.build_target == Some(24) && e.since(2020, 1) {
+            } else if matches!(e.build_target, Some(19 | 24)) && e.since(2020, 1) {
                 super::pages_2019::ErrorSlot::new(e, vm, &a[0])?.code(vm)?
             } else {
                 i32::from_ne_bytes(vm.read_native(state as usize, 4)?.try_into().unwrap())

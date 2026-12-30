@@ -147,6 +147,9 @@ pub(super) fn group_size(e: &Engine, id: i32, index: i32) -> R<[u32; 3]> {
 }
 
 #[cfg(test)]
+mod ms_stencil;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use Value::{Array, Int, String as Text, Struct};
@@ -234,6 +237,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inline_sampler_preserves_compare_address_and_filter() {
+        use super::super::execute::inline_sampler;
+        use crysirror_dxbc::compute::{AddressMode, Comparison, Filter};
+        let (s, cmp) = inline_sampler(0x155).unwrap();
+        assert!(matches!(s.filter, Filter::Bilinear));
+        assert!(matches!(s.u, AddressMode::Clamp));
+        assert_eq!(cmp, Some(Comparison::GreaterEqual));
+        assert!(inline_sampler(0x55).unwrap().1.is_none());
+        assert!(inline_sampler(0x103).is_err());
+        assert!(inline_sampler(0x255).is_err());
+        assert!(inline_sampler(-1).is_err());
+    }
+
+    #[test]
     #[ignore = "requires an installed D3D11 player with compute assets and isolated UNITY_QA_STATE"]
     fn original_compute_groups_match_dxbc() -> anyhow::Result<()> {
         use crate::native::assets::{Files, Source};
@@ -250,6 +267,12 @@ pub(crate) mod tests {
         let mut files = Files::new(storage.clone(), root, trees);
         let names = crate::native::trees::player_file_names(&*storage, root)?;
         let (mut assets, mut checked, mut decoded, mut selected) = (0, 0, 0, 0);
+        let mut dimensions_used = std::collections::BTreeMap::new();
+        let mut operations = std::collections::BTreeMap::new();
+        let mut rejected = std::collections::BTreeMap::new();
+        let mut supported = 0;
+        let (mut inline, mut comparisons) = (0, 0);
+        let (mut linked, mut linked_comparisons) = (0, 0);
         for name in names {
             let Ok(file) = files.player_file(&name) else {
                 continue;
@@ -266,12 +289,56 @@ pub(crate) mod tests {
                     path_id: obj.path_id,
                 })?;
                 let kernels = table(&f).expect("compute platform");
-                for k in kernels {
+                for (index, k) in kernels.iter().enumerate() {
                     let kernel = record(k).unwrap();
+                    let variants: Vec<_> = if let Some(map) = kernel.array("variantMap") {
+                        map.iter().filter_map(record).filter_map(|r| r.fields("second")).collect()
+                    } else if let Some(unique) = kernel.array("uniqueVariants") {
+                        unique.iter().filter_map(record).collect()
+                    } else {
+                        vec![kernel]
+                    };
+                    for variant in variants {
+                        let states = variant.array("builtinSamplers").unwrap_or_default();
+                        let associated = variant.array("textures").unwrap_or_default().iter()
+                            .filter_map(record)
+                            .filter_map(|r| u32::try_from(r.int("samplerBindPoint")?).ok())
+                            .collect::<Vec<_>>();
+                        if states.is_empty() && associated.is_empty() { continue; }
+                        let Some(Value::Bytes(code)) = variant.get("code") else { continue };
+                        for bytes in crate::native::shader_corpus_tests::containers(code) {
+                            let cs = crysirror_dxbc::Shader::parse(bytes)?;
+                            for &slot in &associated {
+                                let Some(decl) = cs.program.instructions.iter().find(|i| {
+                                    i.opcode == 90 && i.operands.first().is_some_and(|s| s.reg() == slot)
+                                }) else { continue };
+                                assert!(matches!(decl.controls, 0 | 1));
+                                linked += 1;
+                                linked_comparisons += usize::from(decl.controls == 1);
+                            }
+                            for row in states.iter().filter_map(record) {
+                                let slot = row.int("bindPoint").unwrap() as u32;
+                                let (_, compare) = super::super::execute::inline_sampler(row.int("sampler").unwrap()).unwrap();
+                                let Some(decl) = cs.program.instructions.iter().find(|i| {
+                                    i.opcode == 90 && i.operands[0].reg() == slot
+                                }) else { continue };
+                                assert_eq!(decl.controls, u32::from(compare.is_some()));
+                                inline += 1;
+                                comparisons += usize::from(compare.is_some());
+                            }
+                        }
+                    }
                     let Some(v) = select(kernel, &[], &[]) else {
                         continue;
                     };
                     selected += 1;
+                    match super::super::execute::load(&f, index, &[], &[]) {
+                        Err(e) => *rejected.entry(format!("table: {e}")).or_insert(0usize) += 1,
+                        Ok(k) => match crysirror_dxbc::compute::validate_kernel(&k.program) {
+                            Ok(()) => supported += 1,
+                            Err(e) => *rejected.entry(format!("DXBC: {e}")).or_insert(0usize) += 1,
+                        },
+                    }
                     let dims = dimensions(v).expect("positive workgroup size");
                     let Some(Value::Bytes(code)) = v.get("code") else {
                         continue;
@@ -282,6 +349,16 @@ pub(crate) mod tests {
                         };
                         decoded += 1;
                         assert_eq!(cs.program.stage, crysirror_dxbc::decode::Stage::Compute);
+                        let mut ops = std::collections::BTreeSet::new();
+                        let mut resources = std::collections::BTreeSet::new();
+                        for ins in &cs.program.instructions {
+                            ops.insert(ins.opcode);
+                            if matches!(ins.opcode, 88 | 156) {
+                                resources.insert((ins.opcode, ins.controls & 31));
+                            }
+                        }
+                        for op in ops { *operations.entry(op).or_insert(0usize) += 1; }
+                        for dim in resources { *dimensions_used.entry(dim).or_insert(0usize) += 1; }
                         for ins in cs.program.instructions.iter().filter(|i| i.opcode == 155) {
                             assert_eq!(ins.extra, dims);
                             checked += 1;
@@ -293,8 +370,14 @@ pub(crate) mod tests {
         eprintln!(
             "compute assets={assets} selected={selected} decoded={decoded} checked={checked}"
         );
+        eprintln!("static variant support {supported}/{selected}, rejected={rejected:?}");
+        assert_eq!(supported + rejected.values().sum::<usize>(), selected);
         assert!(checked > 0);
         assert_eq!(checked, decoded);
+        eprintln!("DXBC inline sampler declarations={inline} comparison={comparisons}");
+        eprintln!("DXBC texture sampler declarations={linked} comparison={linked_comparisons}");
+        eprintln!("kernels by declaration and dimension={dimensions_used:?}");
+        eprintln!("kernels by opcode={operations:?}");
         assert_eq!(decoded, selected);
         Ok(())
     }
@@ -351,6 +434,100 @@ pub(crate) mod tests {
             }
         }
         Ok(found)
+    }
+    #[test]
+    #[ignore = "installed original CoreModule"]
+    fn installed_command_buffer_counters_are_deferred() -> anyhow::Result<()> {
+        use super::super::{CB, GB, batch_range, new_buffer, new_graphics_buffer};
+        use crate::native::{bind, session};
+        use crysirror_dotnet::clr::{Runtime, Value as V};
+        let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+        let mut vm = Runtime::with_game_config(Default::default());
+        let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+        let e = session::empty_engine_for_target(
+            &std::env::var("UNITY_FRAMEWORK_VERSION")?,
+            [16, 16],
+            Some(24),
+        );
+        bind::install(&mut vm, &e);
+        let name = "UnityEngine.Rendering.CommandBuffer";
+        let cmd = vm.find_type(asm, name)?;
+        let uint = vm.builtin("System.UInt32");
+        let make = |vm: &mut Runtime, owner: &str, source: bool| -> anyhow::Result<_> {
+            let ty = vm.find_type(asm, owner)?;
+            let obj = vm.new_object(&ty)?;
+            let p = if owner == GB {
+                new_graphics_buffer(&e, vm, 3, 4, if source { 128 } else { 32 })?
+            } else {
+                new_buffer(&e, vm, 3, 4, if source { 4 } else { 1 })?
+            };
+            vm.set_field(obj, "m_Ptr", V::NativeInt(p))?;
+            Ok((ty, V::Object(obj), batch_range(&e, p as u32, 0, 0)?.0))
+        };
+        let owners = if vm.find_method(asm, GB, "CopyCountCC", 3).is_ok() {
+            vec![CB, GB]
+        } else {
+            vec![CB]
+        };
+        for &src in &owners {
+            for &dst in &owners {
+                let (source, from, _) = make(&mut vm, src, true)?;
+                let (dest, to, addr) = make(&mut vm, dst, false)?;
+                let list = V::Object(vm.new_object(&cmd)?);
+                vm.invoke(
+                    vm.find_method(asm, name, ".ctor", 0)?,
+                    std::slice::from_ref(&list),
+                )?;
+                let copy = vm.find_method_by_signature(
+                    &cmd,
+                    "CopyCounterValue",
+                    &[source.clone(), dest, uint.clone()],
+                )?;
+                let set = vm
+                    .find_method_by_signature(
+                        &cmd,
+                        "SetBufferCounterValue",
+                        &[source.clone(), uint.clone()],
+                    )
+                    .or_else(|_| {
+                        vm.find_method_by_signature(
+                            &cmd,
+                            "SetComputeBufferCounterValue",
+                            &[source, uint.clone()],
+                        )
+                    });
+                vm.fill_guest_memory(addr, 0xcc, 12)?;
+                let mut expected = [0xcc; 12];
+                vm.invoke(
+                    copy.clone(),
+                    &[list.clone(), from.clone(), to.clone(), V::I32(0)],
+                )?;
+                if let Ok(set) = set {
+                    vm.invoke(set, &[list.clone(), from.clone(), V::I32(-2)])?;
+                    vm.invoke(copy, &[list.clone(), from.clone(), to.clone(), V::I32(4)])?;
+                    expected[4..8].copy_from_slice(&(-2i32).to_le_bytes());
+                }
+                let write = vm.find_method(asm, src, "SetCounterValue", 1)?;
+                vm.invoke(write, &[from, V::I32(17)])?;
+                expected[..4].copy_from_slice(&17i32.to_le_bytes());
+                assert_eq!(vm.read_native(addr, 12)?, [0xcc; 12]);
+                vm.invoke_static(
+                    asm,
+                    "UnityEngine.Graphics",
+                    "ExecuteCommandBuffer",
+                    std::slice::from_ref(&list),
+                )?;
+                assert_eq!(vm.read_native(addr, 12)?, expected, "{src} -> {dst}");
+                vm.invoke(
+                    vm.find_method(asm, name, "Clear", 0)?,
+                    std::slice::from_ref(&list),
+                )?;
+                vm.fill_guest_memory(addr, 0xaa, 12)?;
+                bind::commandbuffer::execute(&e, &mut vm, &list)?;
+                assert_eq!(vm.read_native(addr, 12)?, [0xaa; 12]);
+            }
+        }
+        Ok(())
     }
     #[test]
     #[ignore = "original CPU buffer compute asset and UnityEngine.CoreModule.dll"]
@@ -453,7 +630,11 @@ pub(crate) mod tests {
                         &[c.clone(), s.clone(), V::I32(pid), V::I32(n)],
                     )?;
                 }
-                let buffer_cmd = vm.find_method(asm, cmd, "Internal_SetComputeBufferParam", 4)?;
+                let buffer_cmd = vm.find_method_by_signature(
+                    &cmd_ty,
+                    "SetComputeBufferParam",
+                    &[ty.clone(), int.clone(), int.clone(), cb.clone()],
+                )?;
                 for (key, value) in [("srcBuffer", dst.clone()), ("dstBuffer", counter.clone())] {
                     let pid = e.gfx()?.property_id(key);
                     vm.invoke(

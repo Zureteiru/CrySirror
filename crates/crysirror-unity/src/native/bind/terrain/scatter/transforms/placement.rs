@@ -62,6 +62,7 @@ pub(super) struct Output {
 }
 
 pub(super) struct Patch {
+    pub(super) old: bool,
     pub(super) count: usize,
     pub(super) per: usize,
     pub(super) x: usize,
@@ -80,7 +81,7 @@ impl Patch {
         density: f32,
         d: &Data,
     ) -> R<Output> {
-        let old = e.unity_version == "2021.3.45f2";
+        let old = self.old;
         let p = serialized::prototype(e, vm, id, layer, old)?;
         let _hold = vm.root(p)?;
         let scaled = old || vm.get_field(p, "m_UseDensityScaling")?.as_i32()? != 0;

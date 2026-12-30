@@ -499,6 +499,8 @@ mod tests {
             object_lights: Default::default(),
             wind: Vec::new(),
             points: vec![lights::test_light()],
+            shadowmask_mode: None,
+            shadow_distance: None,
             anisotropic: 1,
             soft_particles: false,
             scene: 0,
@@ -514,7 +516,7 @@ mod tests {
             directionals: {
                 let mut lights = super::super::super::Directionals::default();
                 lights.insert(u32::MAX, super::super::super::DirectionalLight {
-                    id: 1, forward: -Vec3::Y, color: Vec3::ONE, intensity: 1., shadow: None,
+                    id: 1, forward: -Vec3::Y, color: Vec3::ONE, intensity: 1., shadow: None, shadowmask_channel: None, shadowmask_non_lightmapped_only: false, direct_min_roughness: 0., filter: None,
                 });
                 lights
             },
@@ -541,8 +543,9 @@ mod tests {
             data,
             1,
             (0, 0),
+            None,
             false,
-            false,
+            None,
             super::super::PassChoice::Forward,
             Default::default(),
         )?

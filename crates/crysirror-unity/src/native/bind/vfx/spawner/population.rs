@@ -204,7 +204,7 @@ fn process(e: &Engine, vm: &mut Runtime, cam: i32) -> R<()> {
 }
 
 fn live_count(instance: &Instance) -> R<u32> {
-    if instance.graph.as_ref().is_some_and(|g| g.particles.iter().any(|p| p.gpu_count)) {
+    if instance.graph.as_ref().is_some_and(|g| g.particles.iter().any(|p| p.gpu_count && !instance.counts.contains_key(&p.index))) {
         return Err(host("VFX live count requires GPU kill/event readback"));
     }
     Ok(instance.counts.values().copied().fold(0u32, u32::wrapping_add))
@@ -236,8 +236,9 @@ pub(in crate::native::bind::vfx) fn install(vm: &mut Runtime, e: &Shared) {
     // 209a208 -> 3103a4 / 1f49e18 -> 1fd83ec).
     // 6000.7 Linux 190c490 still selects the first matching system,
     // then its instance slot in the shared batch, not the asset default.
-    if e.since(2021, 3) {
-        let method = if e.since(2022, 1) {
+    let windows = standalone::windows_abi(vm, e).is_some();
+    if e.since(2021, 3) || windows {
+        let method = if e.since(2022, 2) {
             "GetCurrentBoundsPadding_Injected"
         } else {
             "GetCurrentPadding_Injected"
@@ -285,7 +286,7 @@ pub(in crate::native::bind::vfx) fn install(vm: &mut Runtime, e: &Shared) {
     // UpdateRenderer(). Invalidate old visibility until the next cull.
     // 6000.7 Linux 1905f70 tears down the old data, creates and
     // initializes it again. Re-associate the slot with the rebuilt graph.
-    if e.since(2022, 3) {
+    if e.since(2022, 3) || (e.since(2022, 2) && windows) {
         on(
             vm,
             e,
@@ -496,17 +497,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Unity 2019.1 or 2019.2 Mono framework DLLs"]
+    #[ignore = "requires Unity 2018.3–2019.2 Mono framework DLLs"]
     fn original_experimental_population() -> anyhow::Result<()> {
         population_check(true,false)
     }
     #[test]
-    #[ignore = "requires 2021.3, 2022.3 or 2023.2 Mono VFXModule"]
+    #[ignore = "requires standalone Mono VFXModule 2021.2 onwards"]
     fn original_vfx_population_padding_and_recreation() -> anyhow::Result<()> {
         population_check(false,false)
     }
     #[test]
-    #[ignore = "requires original Linux Mono VFXModule 2021.3, 2022.3, 2023.2 or 6000"]
+    #[ignore = "requires original standalone Mono VFXModule 2021.2 onwards"]
     fn original_vfx_standalone_calls()->anyhow::Result<()>{
         population_check(false,true)
     }
@@ -530,11 +531,13 @@ mod tests {
                 vm.load_assembly(&std::fs::read(file)?)?;
             }
         }
-        let e = session::empty_engine_for_target(
-            &version,
-            [640, 360],
-            Some(if early { 19 } else { 24 }),
-        );
+        let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+            Ok("win64") => 19,
+            Ok("linux64") => 24,
+            Err(std::env::VarError::NotPresent) => if early {19} else {24},
+            _ => anyhow::bail!("unknown framework target"),
+        };
+        let e = session::empty_engine_for_target(&version, [640, 360], Some(target));
         bind::install(&mut vm, &e);
         let scene = e.world()?.new_scene("Buffers", "Buffers.unity", 0);
         e.world()?.scene_mut(scene).unwrap().loaded = true;
@@ -631,10 +634,10 @@ mod tests {
         bind::material::new_asset(&e, &mut vm, handle, 2058629509, "fx", f)?;
         let setter = vm.find_method(ty.assembly, fx, "set_visualEffectAsset", 1)?;
         vm.invoke(setter, &[obj.clone(), Value::Object(handle)])?;
-        let sim = vm.find_method(ty.assembly, fx, "Simulate", 2)?;
         let alive = vm.find_method(ty.assembly, fx, "get_aliveParticleCount", 0)?;
         if !early {
-            let method = if e.since(2022, 1) {
+            let sim = vm.find_method(ty.assembly, fx, "Simulate", 2)?;
+            let method = if e.since(2022, 2) {
                 "GetCurrentBoundsPadding"
             } else {
                 "GetCurrentPadding"
@@ -668,7 +671,7 @@ mod tests {
             if standalone_calls{
                 return standalone::check(&e,&mut vm,&ty,obj,a,handle);
             }
-            if !e.since(2022, 3) {
+            if !e.since(2022, 2) {
                 return Ok(());
             }
             let recreate = vm.find_method(ty.assembly, fx, "RecreateData", 0)?;
@@ -701,8 +704,19 @@ mod tests {
                 .to_string()
                 .contains("NullReferenceException")
         );
+        // 2018 exposes only paused single-stepping. Drive its original
+        // public method with the same fixed step used by the Simulate test.
+        let (step, args) = if version.starts_with("2018.") {
+            let pause = vm.find_method(ty.assembly, fx, "set_pause", 1)?;
+            vm.invoke(pause, &[obj.clone(), Value::I32(1)])?;
+            vm.invoke_static(ty.assembly, man, "set_fixedTimeStep", &[Value::F32(0.3)])?;
+            (vm.find_method(ty.assembly, fx, "AdvanceOneFrame", 0)?, vec![obj.clone()])
+        } else {
+            (vm.find_method(ty.assembly, fx, "Simulate", 2)?,
+             vec![obj.clone(), Value::F32(0.3), Value::I32(1)])
+        };
         for n in [1, 3, 4, 4] {
-            vm.invoke(sim.clone(), &[obj.clone(), Value::F32(0.3), Value::I32(1)])?;
+            vm.invoke(step.clone(), &args)?;
             process(&mut vm, a.clone())?;
             assert_eq!(
                 vm.invoke(alive.clone(), std::slice::from_ref(&obj))?,

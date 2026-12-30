@@ -10,6 +10,9 @@ use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+mod layer_mask;
+pub(crate) mod pixel_grid;
+
 pub(crate) type R<T> = Result<T, Error>;
 
 #[derive(Clone)]

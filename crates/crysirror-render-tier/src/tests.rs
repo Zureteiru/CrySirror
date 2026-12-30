@@ -15,6 +15,14 @@ const I: [[f32; 4]; 4] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], 
 
 fn light(key: u64, x: f32, shape: LightShape, shadows: bool) -> PbrLight {
     PbrLight {
+        shadow_strength: 1.,
+        shadow_rendering_mask: None,
+        shadow_frustum: None,
+        response: Default::default(),
+        projection: Default::default(),
+        attenuation_radius: 0.,
+        light_layers: [u32::MAX; 2],
+        area_luminance: false,
         key,
         position: [x, 0., 0.],
         direction: [0., 0., -1.],
@@ -89,6 +97,7 @@ fn heavy() -> PbrScene {
                 revision: 0,
                 source: None,
                 parallax: true,
+                influence: None,
             })
             .collect(),
         volumes: vec![PbrVolume {

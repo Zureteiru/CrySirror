@@ -28,14 +28,12 @@ impl Slot {
 impl GuestBridge {
     pub(super) fn invoke_with_refs(
         &self,
+        caller: &mut Runtime,
         method: u64,
         this: u64,
         args: &[InvokeArg<'_>],
         refs: &mut [Slot],
     ) -> Res<Outcome> {
-        if refs.is_empty() {
-            return self.invoke_guest_reentrant(method, this, args);
-        }
         let p = self
             .guest
             .prepare_invoke(&mut self.machine.borrow_mut(), method, this, args)?;
@@ -53,7 +51,7 @@ impl GuestBridge {
                     m.w64(argv + slot.index as u64 * 8, ptr)?;
                 }
             }
-            let raw = self.drive_guest_call(p.entry, &p.args)?;
+            let raw = self.drive_with_caller(p.entry, &p.args, Some(caller))?;
             let mut m = self.machine.borrow_mut();
             for slot in refs {
                 let ptr = m.r64(argv + slot.index as u64 * 8)?;

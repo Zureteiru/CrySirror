@@ -64,7 +64,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, PHYS, &["GetIgnoreCollision"], 2, true, |e, _, a| {
         let (c1, c2) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
-        Ok(boolean(super::ignored_pairs()?.contains(&(c1.min(c2), c1.max(c2)))))
+        Ok(boolean(super::pair_ignored(e, c1, c2)?))
     });
     for (name, write) in [
         ("IgnoreLayerCollision", true),
@@ -107,4 +107,17 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             },
         );
     }
+}
+
+#[test]
+fn ignored_pairs_are_symmetric_and_scoped_to_the_player() -> anyhow::Result<()> {
+    let first = crate::native::session::empty_engine("", [64, 64]);
+    let second = crate::native::session::empty_engine("", [64, 64]);
+    first.clock.lock().unwrap().fixed_delta = 0.02;
+    super::ignore_collision(&first, 13, 29, true)?;
+    assert!(super::pair_ignored(&first, 29, 13)?);
+    assert!(!super::pair_ignored(&second, 13, 29)?);
+    super::ignore_collision(&first, 29, 13, false)?;
+    assert!(!super::pair_ignored(&first, 13, 29)?);
+    Ok(())
 }

@@ -122,6 +122,11 @@ const INITIAL_LOOKUP_TABLE_VALUE: (u64, JitFunction) =
     (INVALID_JUMP_TARGET, runtime::bad_lookup_error);
 
 impl JIT {
+    /// Count SSA registers selected during code generation, including pending joins.
+    pub fn loop_registers(&self) -> u64 {
+        self.translator_ctx.loop_registers
+    }
+
     pub fn new(cpu: &icicle_cpu::Cpu) -> Self {
         let endianness = match cpu.arch.sleigh.big_endian {
             false => Endianness::Little,

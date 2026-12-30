@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux Mono Mesh.GetBlendShapeBufferRange and the PerShape buffer.
+//! Mono Mesh.GetBlendShapeBufferRange and the PerShape buffer.
 //! Unity 6000.0 ScriptReference/Rendering.BlendShapeBufferLayout.PerShape:
 //! ten contiguous 32-bit words, index first (serialized Mesh has it last).
 use super::*;
@@ -125,9 +125,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if e.unity_version != "2023.2.22f1" && !e.unity_version.starts_with("6000.") {
         return;
     }
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::super::modern_mono::core(vm, e) else {
         return;
     };
     let (Ok(ty), Ok(shape)) = (
@@ -136,7 +134,23 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     ) else {
         return;
     };
+    let Ok(module) = vm.assembly(asm) else { return };
+    let Ok(def) = module.type_def(shape.token) else { return };
+    let expected = [
+        ("m_FirstVertex", TypeSig::U4),
+        ("m_VertexCount", TypeSig::U4),
+        ("m_HasNormals", TypeSig::Bool),
+        ("m_HasTangents", TypeSig::Bool),
+    ];
+    if def.fields.len() != expected.len() || !def.fields.iter().zip(expected).all(|(&token, (name, ty))| {
+        module.field(token).is_ok_and(|f| f.name == name && f.ty == ty && f.flags & 0x10 == 0)
+    }) {
+        return;
+    }
     for name in [OFFSET, BUFFER] {
+        if name == BUFFER && !device::buffer_abi(vm, e, asm) {
+            continue;
+        }
         let mut params = vec![TypeSig::I, TypeSig::I4];
         let mut keys = vec!["System.IntPtr", "System.Int32"];
         let ret = if name == OFFSET {

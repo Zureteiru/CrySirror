@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! IMGUI text rectangle (Linux 6000.7: Internal_GetTextRectOffset and
 //! layout helper 0x19f3c00). This is the offset *before* glyph alignment.
-use super::{Engine, Runtime, STYLE, Shared, Value, on, padding, property, ptr};
+use super::{Engine, R, Runtime, STYLE, Shared, measure::Icon, on, padding, property, ptr};
 use glam::Vec2;
 
 #[derive(Clone, Copy)]
-struct Layout {
+pub(super) struct Layout {
     origin: Vec2,
     size: Vec2,
     offset: Vec2,
@@ -16,9 +16,41 @@ struct Layout {
     alignment: i32,
 }
 
+pub(in super::super) struct DrawRects {
+    pub image: Option<[f32; 4]>,
+    pub text: Option<[f32; 4]>,
+}
+
 impl Layout {
-    fn text_origin(self) -> Vec2 {
-        let Self {
+    pub(super) fn read(
+        e: &Engine,
+        vm: &mut Runtime,
+        style: isize,
+        [x, y, w, h]: [f32; 4],
+        [l, r, t, b]: [f32; 4],
+        Icon {
+            position,
+            image,
+            spacing,
+        }: Icon,
+        text: Vec2,
+    ) -> R<Self> {
+        let (alignment, offset) = {
+            let bags = e.bags()?;
+            (
+                property(&bags, style, "alignment").as_i32().unwrap_or(0),
+                property(&bags, style, "contentOffset"),
+            )
+        };
+        let offset = if offset.is_null() {
+            Vec2::ZERO
+        } else {
+            e.layouts.vec2(vm, &offset)?
+        };
+        // Align both edges separately in the player's single-pixel GUI space.
+        let origin = Vec2::new(x + l, y + t).round();
+        let size = Vec2::new(x + w - r, y + h - b).round() - origin;
+        Ok(Self {
             origin,
             size,
             offset,
@@ -27,17 +59,37 @@ impl Layout {
             spacing,
             position,
             alignment,
-        } = self;
-        let start = origin + offset;
-        let above = position == 1;
-        if position == 2 || !(0..=3).contains(&position) {
-            // ImageOnly produces no text rectangle.
-            return Vec2::ZERO;
-        }
-        if position == 3 || (!above && image.x <= 0.) {
-            return start;
-        }
-        let axis = usize::from(above);
+        })
+    }
+
+    pub(super) fn clip_rect(self, clip_offset: Vec2) -> [f32; 4] {
+        let pos = self.origin + self.offset + clip_offset;
+        [pos.x, pos.y, self.size.x.max(0.), self.size.y.max(0.)]
+    }
+
+    // ImageAbove already aligns the combined stack vertically. ImageLeft
+    // takes its share of the horizontal space before the line is aligned.
+    pub(super) fn line_origin(self, width: f32) -> Vec2 {
+        let origin = self.text_origin();
+        let reserved = origin.x - (self.origin.x + self.offset.x);
+        // The glyph generator floors centered axis offsets.
+        let align = |axis, room: f32| match axis {
+            1 => (room * 0.5).floor(),
+            2 => room,
+            _ => 0.,
+        };
+        let x = align(self.alignment % 3, (self.size.x - reserved).max(0.) - width);
+        let y = if self.position == 1 {
+            0.
+        } else {
+            align(self.alignment / 3, self.size.y.max(0.) - self.text.y)
+        };
+        origin + Vec2::new(x, y)
+    }
+
+    fn fit_icon(self) -> (Vec2, f32) {
+        let Self { size, image, text, spacing, position, .. } = self;
+        let axis = usize::from(position == 1);
         let gap = if image[axis] == 0. || text[axis] == 0. {
             0.
         } else {
@@ -51,6 +103,20 @@ impl Layout {
         } else {
             Vec2::ZERO
         };
+        (icon, gap)
+    }
+
+    fn text_origin(self) -> Vec2 {
+        let Self {origin, size, offset, image, text, position, alignment, ..} = self;
+        let start = origin + offset;
+        let above = position == 1;
+        if position == 2 || !(0..=3).contains(&position) {
+            return Vec2::ZERO;
+        }
+        if position == 3 || (!above && image.x <= 0.) {
+            return start;
+        }
+        let (icon, gap) = self.fit_icon();
         if above {
             let pivot = match alignment {
                 3..=5 => 0.5,
@@ -66,12 +132,43 @@ impl Layout {
             start + Vec2::X * (icon.x + gap)
         }
     }
+
+    pub(super) fn draw_rects(mut self, has_text: bool) -> DrawRects {
+        let only = self.position == 2 || !has_text;
+        if only {
+            self.text = Vec2::ZERO;
+        }
+        let start = self.origin + self.offset;
+        let (icon, gap) = self.fit_icon();
+        let origin = self.text_origin();
+        let image = (self.position != 3 && icon.min_element() > 0.).then(|| {
+            let center = start + (self.size - icon) * 0.5;
+            let pos = if only {
+                center
+            } else if self.position == 1 {
+                Vec2::new(center.x, origin.y - icon.y - gap)
+            } else {
+                Vec2::new(start.x, center.y)
+            };
+            [pos.x, pos.y, icon.x, icon.y]
+        });
+        let text = (!only).then(|| {
+            if self.position == 1 && self.image.y > 0. {
+                // ImageAbove already aligned the stack. Leave no excess
+                // height for the generator to apply a second vertical shift.
+                [origin.x, origin.y, self.size.x, self.text.y]
+            } else {
+                let x = origin.x;
+                [x, start.y, self.size.x - (x - start.x), self.size.y]
+            }
+        });
+        DrawRects { image, text }
+    }
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !e.since(2023, 2) {
-        return;
-    }
+    // The injected receiver may be GUIStyle or a marshalled pointer. The
+    // managed entry point takes the same Rect, GUIContent and Vector2 in both.
     on(
         vm,
         e,
@@ -81,51 +178,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         false,
         |e: &Engine, vm, a| {
             let style = ptr(vm, &a[0])?;
-            let [x, y, w, h] = e.layouts.rect(vm, &a[1])?;
-            let [l, r, t, b] = padding(e, style)?;
-            let (alignment, position, offset, spacing) = {
-                let bags = e.bags()?;
-                (
-                    property(&bags, style, "alignment").as_i32().unwrap_or(0),
-                    property(&bags, style, "imagePosition")
-                        .as_i32()
-                        .unwrap_or(0),
-                    property(&bags, style, "contentOffset"),
-                    property(&bags, style, "contentSpacing")
-                        .as_f32()
-                        .unwrap_or(1.),
-                )
-            };
-            let offset = if offset.is_null() {
-                Vec2::ZERO
-            } else {
-                e.layouts.vec2(vm, &offset)?
-            };
-            let mut image = Vec2::ZERO;
-            if position != 3
-                && let Value::Object(content) = a[2]
-            {
-                let tex = vm.get_field(content, "m_Image")?;
-                let id = e.world()?.try_id(&tex);
-                if let Some(id) = id {
-                    let (iw, ih) = crate::native::bind::material::texture_size(e, id)?;
-                    image = Vec2::new(iw as f32, ih as f32);
-                }
-            }
-            // Align both edges separately in the player's single-pixel GUI space.
-            let origin = Vec2::new(x + l, y + t).round();
-            let size = Vec2::new(x + w - r, y + h - b).round() - origin;
+            let rect = e.layouts.rect(vm, &a[1])?;
+            let pad = padding(e, style)?;
+            let icon = Icon::read(e, vm, style, &a[2], None)?;
             let text = e.layouts.vec2(vm, &a[3])?;
-            let layout = Layout {
-                origin,
-                size,
-                offset,
-                image,
-                text,
-                spacing,
-                position,
-                alignment,
-            };
+            let layout = Layout::read(e, vm, style, rect, pad, icon, text)?;
             Ok(Some(e.layouts.new_vec2(vm, layout.text_origin().round())?))
         },
     );
@@ -133,12 +190,35 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Value;
     use super::*;
     use crate::native::{bind, session};
     use std::{fs, path::PathBuf};
 
     #[test]
-    #[ignore = "requires 2023.2+ Linux Mono IMGUI and Core modules"]
+    fn scroll_moves_text_but_keeps_the_padded_viewport_fixed() {
+        let mut layout = Layout {
+            origin: Vec2::new(12., 24.),
+            size: Vec2::new(30., 11.),
+            offset: Vec2::new(2., -1.),
+            image: Vec2::ZERO,
+            text: Vec2::new(50., 11.),
+            spacing: 1.,
+            position: 3,
+            alignment: 0,
+        };
+        let scroll = Vec2::new(20., 3.);
+        let mask = layout.clip_rect(Vec2::ZERO);
+        assert_eq!(mask, [14., 23., 30., 11.]);
+        layout.offset -= scroll;
+        assert_eq!(layout.line_origin(50.), Vec2::new(-6., 20.));
+        assert_eq!(layout.clip_rect(scroll), mask);
+        layout.size.x = -2.;
+        assert_eq!(layout.clip_rect(scroll)[2], 0.);
+    }
+
+    #[test]
+    #[ignore = "requires Mono IMGUI with GUIStyle.Internal_GetTextRectOffset"]
     fn original_style_text_rect() -> anyhow::Result<()> {
         let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
         let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
@@ -218,8 +298,7 @@ mod tests {
         check(&mut vm, 1, 128., Vec2::new(15., 78.))?;
         check(&mut vm, 0, 128., Vec2::new(32., 26.))?;
         check(&mut vm, 0, 39., Vec2::new(22., 26.))?;
-        if e.since(6000, 5) {
-            let get = vm.find_method(gui, STYLE, "get_contentSpacing", 0)?;
+        if let Ok(get) = vm.find_method(gui, STYLE, "get_contentSpacing", 0) {
             assert_eq!(
                 vm.invoke(get, std::slice::from_ref(&style))?,
                 Some(Value::F32(1.))

@@ -24,7 +24,9 @@ fn original_mesh_vertex_upload_changes_real_stream_bytes_and_positions() -> anyh
     }
     let original = fs::read(dir.join("UnityEngine.CoreModule.dll"))?;
     let asm = vm.load_assembly(&original)?;
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     install(&mut vm, &wrong);
     assert!(!vm.has_any_binding(MESH, SET, 8, true));
     if matches!(version.as_str(), "6000.6.12f1" | "6000.7.0f1") {
@@ -32,11 +34,11 @@ fn original_mesh_vertex_upload_changes_real_stream_bytes_and_positions() -> anyh
         no_companion.load_assembly(&original)?;
         install(
             &mut no_companion,
-            &session::empty_engine_for_target(&version, [640, 480], Some(24)),
+            &session::empty_engine_for_target(&version, [640, 480], Some(target)),
         );
         assert!(!no_companion.has_any_binding(MESH, SET, 8, true));
     }
-    let e = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&version, [640, 480], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(MESH, SET, 8, true));
     let owner = vm.find_type(asm, MESH)?;
@@ -270,12 +272,14 @@ fn original_native_array_mesh_upload_uses_tracked_memory_until_dispose() -> anyh
     } else {
         core
     };
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     bind::install(&mut vm, &wrong);
     assert!(!vm.has_any_binding(UTIL, "FreeTracked", 2, true));
     assert!(!vm.has_any_binding(MESH, SET_TRACKED, 8, true));
 
-    let owner = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let owner = session::empty_engine_for_target(&version, [640, 480], Some(target));
     bind::install(&mut vm, &owner);
     assert!(vm.has_any_binding(UTIL, "FreeTracked", 2, true));
     assert!(vm.has_any_binding(MESH, SET_TRACKED, 8, true));

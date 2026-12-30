@@ -18,7 +18,37 @@ pub(in crate::player_il2cpp) struct Parked<'a> {
     caller: &'a mut Runtime,
 }
 
+/// A call that never crosses back into the engine should not copy an
+/// entire CLR domain twice. Hold an exclusive borrow until the first import.
+/// From then on the existing Parked guard restores it on every exit path.
+pub(super) struct Handoff<'a> {
+    slot: &'a RuntimeSlot,
+    caller: Option<&'a mut Runtime>,
+    guard: Option<Parked<'a>>,
+}
+
+impl Handoff<'_> {
+    pub(super) fn enter_host(&mut self) -> bool {
+        if let Some(caller) = self.caller.take() {
+            self.guard = self.slot.park(caller);
+            return self.guard.is_some();
+        }
+        true
+    }
+}
+
 impl RuntimeSlot {
+    pub(super) fn defer<'a>(&'a self, caller: Option<&'a mut Runtime>) -> Option<Handoff<'a>> {
+        if caller.is_some() && self.parked.borrow().is_some() {
+            return None;
+        }
+        Some(Handoff {
+            slot: self,
+            caller,
+            guard: None,
+        })
+    }
+
     pub(in crate::player_il2cpp) fn park<'a>(
         &'a self,
         caller: &'a mut Runtime,
@@ -74,6 +104,41 @@ mod tests {
 
     fn runtime() -> Runtime {
         Runtime::with_game_config(Default::default())
+    }
+
+    #[test]
+    fn import_free_calls_leave_runtime_in_place_and_callbacks_keep_one_lease() {
+        let slot = RuntimeSlot::default();
+        let mut caller = runtime();
+        let initial = Value::Object(caller.string("initial").unwrap());
+        let updated = Value::Object(caller.string("updated").unwrap());
+        caller
+            .set_app_domain_value("changes", initial.clone())
+            .unwrap();
+        {
+            let _guest = slot.defer(Some(&mut caller)).unwrap();
+            assert!(slot.with_host(|_| ()).is_none());
+        }
+        assert!(slot.spares.borrow().is_empty());
+        {
+            let mut outer = slot.defer(Some(&mut caller)).unwrap();
+            assert!(outer.enter_host());
+            assert!(slot.defer(Some(&mut runtime())).is_none());
+            assert!(outer.enter_host());
+            slot.with_host(|rt| {
+                let mut inner = slot.defer(Some(rt)).unwrap();
+                assert!(inner.enter_host());
+                slot.with_host(|vm| {
+                    assert_eq!(vm.app_domain_value("changes").unwrap(), initial);
+                    vm.set_app_domain_value("changes", updated.clone()).unwrap();
+                })
+                .unwrap();
+            })
+            .unwrap();
+            assert_eq!(slot.spares.borrow().len(), 1);
+        }
+        assert_eq!(caller.app_domain_value("changes").unwrap(), updated);
+        assert_eq!(slot.spares.borrow().len(), 2);
     }
 
     #[test]

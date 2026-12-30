@@ -29,6 +29,7 @@ pub(super) struct Declaration {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
+    Painter,
     Early2019,
     R2019,
     R2020,
@@ -90,6 +91,20 @@ pub(super) struct Decoded {
 }
 
 impl Declaration {
+    // Experimental UIRPainter writes already-transformed rectangles.
+    // The vertex has no clip id between TransformID and Flags.
+    pub fn painter(stride: usize) -> R<Self> {
+        if stride != 32 { return Err(host("expected a 32-byte UIRPainter.Vertex")); }
+        Ok(Self {
+            attributes: vec![
+                (POSITION, Format::Float, 3, 0), (COLOR, Format::Byte, 4, 12),
+                (UV, Format::Float, 2, 16), (UV + 1, Format::Float, 2, 24),
+            ],
+            stride,
+            form: Form::Painter,
+        })
+    }
+
     // 2019.1 and 2019.2 use float indices and flags at the same offsets
     // where 2019.3 begins packing page addresses. Both layouts are 36 bytes.
     pub fn legacy_2019(stride: usize) -> R<Self> {
@@ -195,8 +210,16 @@ impl Declaration {
         if self.form == Form::Packed {
             return self.packed(vertex);
         }
-        if self.form == Form::Early2019 {
-            let [transform, clip, flags] = self.floats::<3>(vertex, UV + 1)?;
+        if matches!(self.form, Form::Early2019 | Form::Painter) {
+            let [transform, clip, flags] = if self.form == Form::Painter {
+                let [transform, flags] = self.floats::<2>(vertex, UV + 1)?;
+                // Both are zero in the original UIRPainter. Later
+                // texture and mask encodings aren't part of this ABI.
+                if transform != 0. || flags != 0. { return None; }
+                [transform, -1., flags]
+            } else {
+                self.floats::<3>(vertex, UV + 1)?
+            };
             let index = |v: f32| (v.fract() == 0. && (0.0..=u16::MAX as f32).contains(&v))
                 .then_some(Entry::Id(v as u16));
             let position = Vec3::from(self.floats::<3>(vertex, POSITION)?);
@@ -216,7 +239,7 @@ impl Declaration {
                 kind,
                 transform: index(transform)?,
                 clip: index(clip),
-                mask: position.z > 0.99,
+                mask: self.form != Form::Painter && position.z > 0.99,
                 element: None, opacity: None, color: None, bold: false,
                 arc: None, texture: 0., gradient: 0,
             });
@@ -244,7 +267,7 @@ impl Declaration {
             gradient: 0,
         };
         match self.form {
-            Form::Early2019 => unreachable!("decoded float attributes above"),
+            Form::Early2019 | Form::Painter => unreachable!("decoded float attributes above"),
             Form::R2019 => out.kind = if ids[3] == 1 { Kind::Text } else { Kind::Textured { custom: false } },
             Form::R2020 => {
                 let opacity = self.bytes(vertex, UV + 3)?;

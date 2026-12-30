@@ -5,12 +5,13 @@
 use super::*;
 use crate::managed::Value as Field;
 use crate::native::{bind::{on, props}, math::{boolean, deref, f32_arg, put}, world::{ARTICULATION, Kind, World}};
-use crysirror_dotnet::clr::Value;
+use crysirror_dotnet::clr::{TypeHandle, Value, metadata::TypeSig};
 
 mod acceleration;
 mod inverse;
+mod loads;
 mod modern;
-pub(super) use acceleration::{StepState, publish_step, velocities};
+pub(super) use acceleration::{StepState, prepare_step, publish_step};
 #[cfg(test)]
 mod lts_tests;
 
@@ -43,16 +44,19 @@ fn freedoms(e: &Engine, id: i32) -> R<Vec<usize>> {
     props::with_fields(e, id, |f, _| joints::freedoms(f))
 }
 
-/// Joint positions or velocities along the freedoms of `id`.
-fn read(e: &Engine, vm: &mut Runtime, id: i32, velocity: bool) -> R<Vec<f32>> {
+/// Joint state along the freedoms of `id`.
+fn read(e: &Engine, vm: &mut Runtime, id: i32, what: What) -> R<Vec<f32>> {
     let axes = freedoms(e, id)?;
     if axes.is_empty() {
         return Ok(Vec::new());
     }
     joints::with_joints(e, vm, |sim| {
-        let Some(l) = sim.joints.get(&id) else { return Ok(vec![0.; axes.len()]) };
-        let state = sim.world.axis_joint_state(l.joint).map_err(anyhow_err)?;
-        let from = if velocity { state.velocity } else { state.position };
+        let l = sim.joints.get(&id).ok_or_else(|| host("inactive articulation link"))?;
+        let from = match what {
+            What::Force => l.reduced.as_ref().ok_or_else(|| host("missing joint cache"))?.force,
+            What::Position => sim.world.axis_joint_state(l.joint).map_err(anyhow_err)?.position,
+            What::Velocity => sim.world.axis_joint_state(l.joint).map_err(anyhow_err)?.velocity,
+        };
         Ok(axes.iter().map(|&i| from[i]).collect())
     })
 }
@@ -70,7 +74,7 @@ fn write(e: &Engine, vm: &mut Runtime, id: i32, what: What, values: &[f32]) -> R
         return Ok(());
     }
     let moved = joints::with_joints(e, vm, |sim| {
-        let Some(l) = sim.joints.get(&id) else { return Ok(None) };
+        let l = sim.joints.get_mut(&id).ok_or_else(|| host("inactive articulation link"))?;
         let ([own, parent], [frame, base]) = (l.ends, l.frames);
         let at = |h| sim.world.state(h).map_err(anyhow_err);
         let (own_state, parent_state) = (at(own)?, at(parent)?);
@@ -97,15 +101,8 @@ fn write(e: &Engine, vm: &mut Runtime, id: i32, what: What, values: &[f32]) -> R
                 Ok(None)
             }
             What::Force => {
-                let other = sim.bodies.iter().find(|(_, b)| b.handle == parent).map(|(&id, _)| id);
-                for (body, sign) in [(Some(id), 1.), (other, -1.)] {
-                    let Some(body) = body else { continue };
-                    for (vector, torque) in [(from.rotation * linear, false), (from.rotation * angular, true)] {
-                        if vector != Vec3::ZERO {
-                            sim.pending.push((body, Effort { vector: vector * sign, mode: 0, torque, position: (!torque).then_some(from.translation) }));
-                        }
-                    }
-                }
+                let state = l.reduced.as_mut().ok_or_else(|| host("missing joint cache"))?;
+                state.force = [linear.x, linear.y, linear.z, angular.x, angular.y, angular.z];
                 sim.world.wake(own).map_err(anyhow_err)?;
                 Ok(None)
             }
@@ -121,7 +118,7 @@ fn write(e: &Engine, vm: &mut Runtime, id: i32, what: What, values: &[f32]) -> R
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !e.since(2020, 1) {
+    if e.managed_type(vm, BODY).is_err() {
         return;
     }
     use props::P;
@@ -183,7 +180,28 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, BODY, &["GetClosestPoint_Injected"], 2, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let p = e.layouts.vec3(vm, &a[1])?;
-        let (closest, _) = access(e, vm, id, |w, b, _| w.closest_collider_bounds(b.handle, p).map_err(anyhow_err))?;
+        // SnapAnchorToClosestContact runs in the managed assembly. Its
+        // GetClosestPoint call projects the parent COM onto this link.
+        let closest = joints::with_joints(e, vm, |sim| {
+            let body = sim.bodies.get(&id).ok_or_else(|| host("inactive articulation body"))?;
+            let pose = sim.world.state(body.handle).map_err(anyhow_err)?.pose;
+            let mut best = None;
+            let mut distance = f32::INFINITY;
+            for collider in body.colliders.iter().filter(|c| c.enabled) {
+                let placed = joints::compose(pose, collider.local_pose);
+                let query = crysirror_physics::ShapeQuery::new(&collider.shape, placed).map_err(anyhow_err)?;
+                let point = query.closest_point(p);
+                let d = p.distance_squared(point);
+                if d < distance {
+                    distance = d;
+                    best = Some(point);
+                }
+            }
+            match best {
+                Some(point) => Ok(point),
+                None => sim.world.center_of_mass(body.handle).map_err(anyhow_err),
+            }
+        })?;
         e.layouts.put_vec3(vm, &a[2], closest)?;
         Ok(None)
     });
@@ -229,7 +247,7 @@ fn reduced(vm: &mut Runtime, e: &Shared) {
     ] {
         on(vm, e, BODY, &[&format!("get_{property}_Injected")], 1, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
-            let values = if what == What::Force { vec![0.; freedoms(e, id)?.len()] } else { read(e, vm, id, what == What::Velocity)? };
+            let values = read(e, vm, id, what)?;
             put_reduced(e, vm, &a[1], &values)?;
             Ok(None)
         });
@@ -244,7 +262,7 @@ fn reduced(vm: &mut Runtime, e: &Shared) {
             let all = { let w = e.world()?; links(&w, id)? };
             let mut out = Vec::new();
             for link in all {
-                let values = if what == What::Force { vec![0.; freedoms(e, link)?.len()] } else { read(e, vm, link, what == What::Velocity)? };
+                let values = read(e, vm, link, what)?;
                 out.extend(values.into_iter().map(Value::F32));
             }
             let count = out.len();
@@ -253,11 +271,18 @@ fn reduced(vm: &mut Runtime, e: &Shared) {
         });
         on(vm, e, BODY, &[&format!("Set{list}")], 1, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
-            let mut values = floats(vm, &a[1])?.into_iter();
+            let values = floats(vm, &a[1])?;
             let all = { let w = e.world()?; links(&w, id)? };
-            for link in all {
-                let own: Vec<f32> = values.by_ref().take(freedoms(e, link)?.len()).collect();
-                write(e, vm, link, what, &own)?;
+            let widths = all.iter().map(|&link| freedoms(e, link).map(|v| v.len())).collect::<R<Vec<_>>>()?;
+            let count: usize = widths.iter().sum();
+            if values.len() != count || !values.iter().all(|v| v.is_finite()) {
+                e.warn(format!("Set{list} expected {count} finite values, got {}", values.len()));
+                return Ok(None);
+            }
+            let mut offset = 0;
+            for (link, width) in all.into_iter().zip(widths) {
+                write(e, vm, link, what, &values[offset..offset + width])?;
+                offset += width;
             }
             Ok(None)
         });
@@ -344,11 +369,33 @@ fn drives(vm: &mut Runtime, e: &Shared) {
 const REDUCED: &str = "UnityEngine.ArticulationReducedSpace";
 
 /// `ArticulationReducedSpace { fixed float x[3]; int dofCount }`.
-fn put_reduced(e: &Engine, vm: &mut Runtime, out: &Value, values: &[f32]) -> R<()> {
+fn reduced_layout(e: &Engine, vm: &mut Runtime) -> R<TypeHandle> {
     let ty = e.managed_type(vm, REDUCED)?;
-    let size = vm.unmanaged_size(&ty)?.filter(|n| *n >= 16).ok_or_else(|| host("ArticulationReducedSpace layout"))?;
-    let mut image = vec![0; size];
-    for (slot, v) in image.chunks_exact_mut(4).zip(values.iter().take(3)) {
+    let fields = vm.instance_fields(&ty)?;
+    let [buffer, count] = fields.as_slice() else {
+        return Err(host("ArticulationReducedSpace fields"));
+    };
+    let module = vm.assembly(ty.assembly)?;
+    let x = module.field(buffer.token)?;
+    let n = module.field(count.token)?;
+    if x.name != "x" || !matches!(x.ty, TypeSig::ValueType(_))
+        || n.name != "dofCount" || n.ty != TypeSig::I4
+        || vm.unmanaged_size(&ty)? != Some(16)
+        || vm.field_native_offset(buffer)? != Some(0)
+        || vm.field_native_offset(count)? != Some(12)
+    {
+        return Err(host("ArticulationReducedSpace layout"));
+    }
+    Ok(ty)
+}
+
+fn put_reduced(e: &Engine, vm: &mut Runtime, out: &Value, values: &[f32]) -> R<()> {
+    let ty = reduced_layout(e, vm)?;
+    if values.len() > 3 {
+        return Err(host("too many articulation degrees of freedom"));
+    }
+    let mut image = [0; 16];
+    for (slot, v) in image.chunks_exact_mut(4).zip(values) {
         slot.copy_from_slice(&v.to_le_bytes());
     }
     image[12..16].copy_from_slice(&(values.len() as i32).to_le_bytes());
@@ -357,11 +404,14 @@ fn put_reduced(e: &Engine, vm: &mut Runtime, out: &Value, values: &[f32]) -> R<(
 }
 
 fn get_reduced(e: &Engine, vm: &mut Runtime, value: &Value) -> R<Vec<f32>> {
-    let ty = e.managed_type(vm, REDUCED)?;
+    let ty = reduced_layout(e, vm)?;
     let value = deref(vm, value)?;
     let image = vm.native_value_image(&ty, &value)?;
-    let count = image.get(12..16).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap())).clamp(0, 3) as usize;
-    Ok(image.chunks_exact(4).take(count).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+    let count = i32::from_le_bytes(image[12..16].try_into().unwrap());
+    if !(0..=3).contains(&count) {
+        return Err(host("invalid ArticulationReducedSpace.dofCount"));
+    }
+    Ok(image.chunks_exact(4).take(count as usize).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
 }
 
 /// Whether a link stays where it is: only an immovable root does.
@@ -378,53 +428,10 @@ struct LinkKinematics {
     pos: Vec3,
     rot: glam::Quat,
     mass: f32,
+    linear: Vec3,
+    angular: Vec3,
+    gravity_scale: f32,
     axes: Vec<usize>,
-}
-
-fn tree_kinematics(e: &Engine, id: i32) -> R<(bool, Vec<LinkKinematics>)> {
-    let (immovable_root, raw) = {
-        let w = e.world()?;
-        let all = links(&w, id)?;
-        let immovable_root = all
-            .first()
-            .is_some_and(|&r| kinematic(&w, r).unwrap_or(false));
-        let mut index_of = std::collections::HashMap::with_capacity(all.len());
-        for (i, &lid) in all.iter().enumerate() {
-            index_of.insert(lid, i);
-        }
-        let mut raw = Vec::with_capacity(all.len());
-        for &lid in &all {
-            let go = w.owner(lid)?;
-            let tr = w.transform_of(go)?;
-            let pos = w.world_position(tr)?;
-            let rot = w.world_rotation(tr)?;
-            let parent = joints::parent_link(&w, go)?.and_then(|p| index_of.get(&p).copied());
-            raw.push((lid, parent, pos, rot));
-        }
-        (immovable_root, raw)
-    };
-    let mut out = Vec::with_capacity(raw.len());
-    for (lid, parent, pos, rot) in raw {
-        let (mass, axes) = if parent.is_none() {
-            let m = props::get_num(e, lid, "m_Mass", 1.0).unwrap_or(1.0) as f32;
-            (m.max(1e-4), Vec::new())
-        } else {
-            let m = props::get_num(e, lid, "m_Mass", 1.0).unwrap_or(1.0) as f32;
-            let ax = props::with_fields(e, lid, |f, _| joints::freedoms(f))?;
-            (m.max(1e-4), ax)
-        };
-        out.push(LinkKinematics {
-            id: lid,
-            anchor: pos,
-            inertia: glam::Mat3::ZERO,
-            parent,
-            pos,
-            rot,
-            mass,
-            axes,
-        });
-    }
-    Ok((immovable_root, out))
 }
 
 fn is_ancestor(nodes: &[LinkKinematics], ancestor: usize, mut node: usize) -> bool {
@@ -516,22 +523,16 @@ fn dynamics_queries(vm: &mut Runtime, e: &Shared) {
     // 2020/21 allocate a missing matrixData natively (f488db/d360eb).
     // 2022.3 does this in its public wrapper, so keep that IL. All three
     // return rows * cols (f488ce/d360de/d1e61b), not the row count.
-    let lts = matches!(e.unity_version.as_str(), "2020.3.49f1" | "2021.3.45f2" | "2022.3.62f3");
     let internal = vm.assemblies().any(|(asm, _)| vm.find_method(asm, BODY, "GetDenseJacobian_Internal", 1).is_ok());
-    let solver = lts || modern::verified(vm,e);
     let names: &[&str] = if internal { &["GetDenseJacobian_Internal"] } else { &["GetDenseJacobian", "GetDenseJacobian_Injected"] };
     on(vm, e, BODY, names, 1, false, move |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let (immovable_root, nodes) = if solver {
-            inverse::solver_tree(e, vm, id)?
-        } else {
-            tree_kinematics(e, id)?
-        };
+        let (immovable_root, nodes) = inverse::solver_tree(e, vm, id)?;
         let (rows, cols, data) = compute_jacobian(immovable_root, &nodes);
         let jacobian = deref(vm, &a[1])?;
-        if !lts || !data.is_empty() {
+        if internal || !data.is_empty() {
             let list_val = crate::native::bind::extras::get_field(vm, &jacobian, "matrixData")?;
-            let list = if lts && !internal && list_val == Value::Null {
+            let list = if !internal && list_val == Value::Null {
                 let mut ty = vm.builtin("System.Collections.Generic.List`1");
                 ty.generic_args = vec![vm.builtin("System.Single")].into();
                 let obj = vm.new_object(&ty)?;
@@ -552,80 +553,13 @@ fn dynamics_queries(vm: &mut Runtime, e: &Shared) {
                 ("colsCount", Value::I32(cols as i32)),
             ],
         )?;
-        let count = if lts || internal { rows * cols } else { rows };
+        let count = rows * cols;
         Ok(Some(Value::I32(count as i32)))
     });
-    on(vm, e, BODY, &["GetJointGravityForces"], 1, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let (immovable_root, nodes) = tree_kinematics(e, id)?;
-        let (rows, cols, jac) = compute_jacobian(immovable_root, &nodes);
-        let gravity = physics_gravity(e);
-        let first_row_link = usize::from(immovable_root);
-        let mut forces = vec![0.0f32; cols];
-        if rows > 0 && cols > 0 {
-            for (r_idx, link_idx) in (first_row_link..nodes.len()).enumerate() {
-                let fg = gravity * nodes[link_idx].mass;
-                let row_base = r_idx * 6;
-                for c in 0..cols {
-                    // Generalized gravity torque resisting gravity: -J_v^T * (m * g)
-                    let jx = jac[row_base * cols + c];
-                    let jy = jac[(row_base + 1) * cols + c];
-                    let jz = jac[(row_base + 2) * cols + c];
-                    forces[c] -= jx * fg.x + jy * fg.y + jz * fg.z;
-                }
-            }
-        }
-        let count = forces.len();
-        vm.list_assign(a[1].as_object()?, forces.into_iter().map(Value::F32).collect())?;
-        Ok(Some(Value::I32(count as i32)))
-    });
-    if e.unity_version != "2022.3.62f3" && !modern::verified(vm,e) {
+    loads::install(vm, e);
+    if modern::receiver(vm, e, "get_driveForce_Injected", 1).is_none() {
         estimated_drive_forces(vm, e);
     }
-    for name in [
-        "GetJointCoriolisCentrifugalForces",
-        "GetJointForcesForVolume",
-    ] {
-        on(vm, e, BODY, &[name], 1, false, |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
-            let (_, nodes) = tree_kinematics(e, id)?;
-            let count: usize = nodes.iter().map(|n| n.axes.len()).sum();
-            vm.list_assign(a[1].as_object()?, vec![Value::F32(0.0); count])?;
-            Ok(Some(Value::I32(count as i32)))
-        });
-    }
-    on(vm, e, BODY, &["GetJointExternalForces"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let (_, nodes) = tree_kinematics(e, id)?;
-        let count: usize = nodes.iter().map(|n| n.axes.len()).sum();
-        vm.list_assign(a[1].as_object()?, vec![Value::F32(0.0); count])?;
-        Ok(Some(Value::I32(count as i32)))
-    });
-    on(vm, e, BODY, &["SnapAnchorToClosestContact", "MatchAnchors"], 0, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
-        let rel = {
-            let w = e.world()?;
-            let go = w.owner(id)?;
-            if let Some(parent) = joints::parent_link(&w, go)? {
-                let p_tr = w.transform_of(w.owner(parent)?)?;
-                let c_tr = w.transform_of(go)?;
-                let p_pos = w.world_position(p_tr)?;
-                let p_rot = w.world_rotation(p_tr)?;
-                let c_pos = w.world_position(c_tr)?;
-                let c_rot = w.world_rotation(c_tr)?;
-                Some((p_rot.inverse() * (c_pos - p_pos), p_rot.inverse() * c_rot))
-            } else {
-                None
-            }
-        };
-        if let Some((pos, rot)) = rel {
-            props::update_fields(e, id, |f| {
-                props::set_field(f, "m_ParentAnchorPosition", Field::Floats(pos.to_array().to_vec()));
-                props::set_field(f, "m_ParentAnchorRotation", Field::Floats(rot.to_array().to_vec()));
-            })?;
-        }
-        Ok(None)
-    });
 }
 
 fn estimated_drive_forces(vm: &mut Runtime, e: &Shared) {
@@ -638,8 +572,8 @@ fn estimated_drive_forces(vm: &mut Runtime, e: &Shared) {
             if axes.is_empty() {
                 continue;
             }
-            let pos = read(e, vm, link, false)?;
-            let vel = read(e, vm, link, true)?;
+            let pos = read(e, vm, link, What::Position)?;
+            let vel = read(e, vm, link, What::Velocity)?;
             for (idx, &axis) in axes.iter().enumerate() {
                 let (kp, kd, target, target_vel, limit) = props::with_fields(e, link, |f, _| {
                     let d = joints::drive_of(f, axis);

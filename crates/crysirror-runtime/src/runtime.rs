@@ -3392,7 +3392,7 @@ impl Runtime {
         self.native_restores.retire_unused_fonts(&self.host);
         let _outputs = self.profiler.span(profile_frame, "media.publish_audio");
         for (client, path, bytes) in std::mem::take(&mut self.host.generated) {
-            self.assets.register_generated(client, &path, bytes)?;
+            self.assets.register_host_generated(client, &path, bytes)?;
         }
         self.assets.purge_unreferenced_model_images();
         // Released generated models leave the cache once neither the live world
@@ -3928,7 +3928,7 @@ impl Runtime {
                 let new_image = path.ends_with(".png")
                     && !path.starts_with("__crysirror/tex-")
                     && self.assets.generated_for(client, &path)?.is_none();
-                self.assets.register_generated(client, &path, bytes)?;
+                self.assets.register_host_generated(client, &path, bytes)?;
                 if new_image {
                     inserted.push((client, path));
                 }

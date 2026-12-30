@@ -335,7 +335,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         },
     );
     for (field, lifetime) in [("batchEmptyLifetime", true), ("maxCapacity", false)] {
-        if !lifetime && !e.since(2023, 2) {
+        if !lifetime && !e.since(2023, 2)
+            && !(e.since(2023, 1) && population::standalone::windows_abi(vm,e).is_some()) {
             continue;
         }
         on(

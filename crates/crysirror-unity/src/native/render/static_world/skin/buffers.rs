@@ -135,6 +135,7 @@ pub(in crate::native::render::static_world) fn capture(
         source: source.clone(),
         rig: Rig {
             bones: rig.bones.clone(),
+            influences: rig.influences,
             ..Default::default()
         },
         animation: AnimationState {

@@ -15,6 +15,7 @@ use crysirror_dotnet::clr::{Error, TypeHandle, metadata::TypeSig};
 use std::{collections::BTreeMap, sync::Arc};
 
 mod archive;
+mod desktop;
 mod loading;
 pub(in crate::native::bind) use loading::{integrate_content, retire_content_scene};
 #[cfg(test)]
@@ -164,9 +165,11 @@ pub(super) fn install(
         module,
         modern: None,
     };
+    let windows = desktop::windows(vm, e, module);
     let verified = mono6::verified_linux_core(e, mvid);
     match e.unity_version.as_str() {
-        version if verified && (version == "2023.2.22f1" || version.starts_with("6000.")) => {
+        version if windows == Some(true)
+            || (verified && (version == "2023.2.22f1" || version.starts_with("6000."))) => {
             let (Some(alloc), Some(arrays), Ok(span)) =
                 (alloc, arrays, e.managed_type(vm, managed_utf16::SPAN))
             else {
@@ -182,25 +185,20 @@ pub(super) fn install(
                 archive::local,
             );
         }
-        "2020.3.49f1" | "2021.3.45f2" | "2022.3.62f3" | "2023.1.22f1" => {
+        // VirtualFileSystem predates ContentNamespace. Its public method
+        // remained an InternalCall through 2023.1, then became a C# wrapper.
+        _ if e.since(2020, 1) && !e.since(6000, 0) => {
             use TypeSig::{Bool, ByRef, String, U8};
-            let Some(sig) = bind::native_entry(vm, module, VFS, "GetLocalFileSystemName", 4) else {
-                return;
-            };
-            if sig.params
-                != [
-                    String,
-                    ByRef(Box::new(String)),
-                    ByRef(Box::new(U8)),
-                    ByRef(Box::new(U8)),
-                ]
-                || sig.return_type != Bool
+            let args = [String, ByRef(Box::new(String)), ByRef(Box::new(U8)), ByRef(Box::new(U8))];
+            if !vm.find_method(module, VFS, "GetLocalFileSystemName", 4)
+                .and_then(|h| vm.assembly(module)?.method(h.token))
+                .is_ok_and(|m| bind::matches_static_icall(m, &args, &Bool))
             {
                 return;
             }
             abi.bind(vm, e, VFS, "GetLocalFileSystemName", 4, archive::local);
-            if !(verified
-                || (e.unity_version == "2022.3.62f3"
+            if !(windows == Some(false) || verified
+                || (e.build_target == Some(24) && e.unity_version == "2022.3.62f3"
                     && mvid
                         == [
                             0x22, 0x28, 0xa8, 0xc3, 0xa5, 0x90, 0x81, 0x4e, 0x98, 0xee, 0xe7, 0x53,
@@ -292,7 +290,7 @@ pub(super) fn install(
         Ok(None)
     });
     archive::install(vm, e, &abi);
-    loading::install(vm, e, abi);
+    loading::install(vm, e, abi, windows.is_some());
 }
 
 pub(super) fn mounted(e: &Engine, path: &str) -> R<Arc<dyn AssetReader>> {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! UI Toolkit renderer (UIR) device calls, 2019.1–6000.7.
+//! UI Toolkit renderer (UIR) device calls, 2018.3–6000.7.
 //!
 //! - GPU buffers (2019.4: 2FA450/2FB160) are CPU byte stores filled by
 //!   `UpdateBufferRanges` from guest ranges {offsetFromWriteStart, size,
@@ -10,12 +10,13 @@
 //!   Vertices are decoded through the declaration of that release
 //!   (`vertex.rs`), shaded on the CPU up to the texture read and presented
 //!   below the screen-space canvases in submission order (`draw.rs`).
-//! - The 2019.1/2 device queues byte uploads until a draw, fence wait or
+//! - The 2018.3–2019.2 device queues byte uploads until a draw, fence wait or
 //!   frame boundary. Later devices apply uploads synchronously.
 //! - The player-loop callback updates and repaints the runtime panels once
 //!   per frame after cameras (2FB150 from the display loop 793A10);
 //!   device-reset notifications never fire because the device is never lost.
 mod device;
+mod early;
 #[cfg(test)]
 mod device_tests;
 mod draw;
@@ -173,10 +174,92 @@ fn read_i32(bytes: &[u8], at: usize) -> i32 {
     i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
+fn install_device(vm: &mut Runtime, e: &Shared, owner: &'static str) {
+    on(vm, e, owner, &["AllocateBuffer"], 3, true, |e, _, a| {
+        let count = usize::try_from(a[0].as_i32()?).map_err(|_| host("negative UIR buffer size"))?;
+        let stride = usize::try_from(a[1].as_i32()?).map_err(|_| host("negative UIR element stride"))?;
+        let size = count.checked_mul(stride).filter(|&s| s<=i32::MAX as usize)
+            .ok_or_else(||host("UIR buffer size overflow"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_|host("UIR buffer allocation failed"))?;
+        bytes.resize(size, 0);
+        let mut u = uir(e)?;
+        let id = u.handle();
+        u.buffers.insert(id, Arc::new(bytes));
+        Ok(Some(Value::NativeInt(id)))
+    });
+    on(vm, e, owner, &["FreeBuffer"], 1, true, |e, _, a| {
+        let mut device = uir(e)?;
+        device.sync()?;
+        device.buffers.remove(&a[0].as_native_int()?);
+        Ok(None)
+    });
+    on(vm, e, owner, &["UpdateBufferRanges"], 5, true, |e, vm, a| {
+        if !e.since(2019, 3) {
+            device::update(e, vm, a)?;
+            return Ok(None);
+        }
+        let id = a[0].as_native_int()?;
+        let (ranges, count) = (a[1].as_native_int()? as usize, count(&a[2])?);
+        let start = usize::try_from(a[3].as_i32()?).map_err(|_| host("negative UIR write offset"))?;
+        let raw = read_records(e, vm, ranges, count, 16)?;
+        for r in raw.chunks_exact(16) {
+            let offset = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
+            let size = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
+            let source = u64::from_le_bytes(r[8..16].try_into().unwrap()) as usize;
+            let mut u = uir(e)?;
+            let buffer = u.buffers.get_mut(&id).ok_or_else(|| host("released UIR buffer"))?;
+            let at = start.checked_add(offset).ok_or_else(|| host("UIR write overflow"))?;
+            let end = at.checked_add(size).filter(|&n| n <= buffer.len()).ok_or_else(|| host("UIR buffer update outside the buffer"))?;
+            let bytes = super::player_buffer::read(e, vm, source, size)?;
+            Arc::make_mut(buffer)[at..end].copy_from_slice(&bytes);
+        }
+        Ok(None)
+    });
+    on(vm, e, owner, &["DrawRanges"], 5, true, move |e, vm, a| {
+        let stride = count(&a[2])?;
+        let ranges = draw::ranges(e, vm, &a[3], &a[4])?;
+        let declaration = if e.since(2019, 3) {
+            vertex::Declaration::fixed_2019(stride)
+        } else {
+            uir(e)?.sync()?;
+            if owner == early::UTILITY { vertex::Declaration::painter(stride)? }
+            else { vertex::Declaration::legacy_2019(stride)? }
+        };
+        draw::submit(e, vm, a[0].as_native_int()?, a[1].as_native_int()?, &declaration, &ranges)?;
+        Ok(None)
+    });
+    on(vm, e, owner, &["SetScissorRect_Injected"], 1, true, |e, vm, a| {
+        let r = crate::native::math::deref(vm, &a[0])?;
+        let m = |n: &str| super::physics::member(vm, &r, n).and_then(|v| v.as_i32());
+        let rect = [m("m_XMin")?, m("m_YMin")?, m("m_Width")?, m("m_Height")?];
+        uir(e)?.scissor = Some(rect);
+        Ok(None)
+    });
+    on(vm, e, owner, &["DisableScissor"], 0, true, |e, _, _| {
+        uir(e)?.scissor = None;
+        Ok(None)
+    });
+    on(vm, e, owner, &["InsertCPUFence"], 0, true, |e, _, _| {
+        Ok(Some(Value::I32(uir(e)?.queue.insert() as i32)))
+    });
+    on(vm, e, owner, &["CPUFencePassed"], 1, true, |e, _, a| {
+        Ok(boolean(uir(e)?.queue.passed(a[0].as_i32()? as u32)))
+    });
+    on(vm, e, owner, &["SyncRenderThread"], 0, true, |e, _, _| {
+        uir(e)?.sync()?;
+        Ok(None)
+    });
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if !e.since(2019, 1) {
+        if early::compatible(vm, e).unwrap_or(false) {
+            install_device(vm, e, early::UTILITY);
+        }
         return;
     }
+    install_device(vm, e, UTIL);
     if e.since(2023, 1) {
         panel_renderer::install(vm, e);
         layout::install(vm, e);
@@ -206,47 +289,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         mesh::install(vm, e);
         painter::install(vm, e);
     }
-    on(vm, e, UTIL, &["AllocateBuffer"], 3, true, |e, _, a| {
-        let count = usize::try_from(a[0].as_i32()?).map_err(|_| host("negative UIR buffer size"))?;
-        let stride = usize::try_from(a[1].as_i32()?).map_err(|_| host("negative UIR element stride"))?;
-        let size = count.checked_mul(stride).filter(|&s| s<=i32::MAX as usize)
-            .ok_or_else(||host("UIR buffer size overflow"))?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_|host("UIR buffer allocation failed"))?;
-        bytes.resize(size, 0);
-        let mut u = uir(e)?;
-        let id = u.handle();
-        u.buffers.insert(id, Arc::new(bytes));
-        Ok(Some(Value::NativeInt(id)))
-    });
-    on(vm, e, UTIL, &["FreeBuffer"], 1, true, |e, _, a| {
-        let mut device = uir(e)?;
-        device.sync()?;
-        device.buffers.remove(&a[0].as_native_int()?);
-        Ok(None)
-    });
-    on(vm, e, UTIL, &["UpdateBufferRanges"], 5, true, |e, vm, a| {
-        if !e.since(2019, 3) {
-            device::update(e, vm, a)?;
-            return Ok(None);
-        }
-        let id = a[0].as_native_int()?;
-        let (ranges, count) = (a[1].as_native_int()? as usize, count(&a[2])?);
-        let start = usize::try_from(a[3].as_i32()?).map_err(|_| host("negative UIR write offset"))?;
-        let raw = read_records(e, vm, ranges, count, 16)?;
-        for r in raw.chunks_exact(16) {
-            let offset = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
-            let size = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
-            let source = u64::from_le_bytes(r[8..16].try_into().unwrap()) as usize;
-            let mut u = uir(e)?;
-            let buffer = u.buffers.get_mut(&id).ok_or_else(|| host("released UIR buffer"))?;
-            let at = start.checked_add(offset).ok_or_else(|| host("UIR write overflow"))?;
-            let end = at.checked_add(size).filter(|&n| n <= buffer.len()).ok_or_else(|| host("UIR buffer update outside the buffer"))?;
-            let bytes = super::player_buffer::read(e, vm, source, size)?;
-            Arc::make_mut(buffer)[at..end].copy_from_slice(&bytes);
-        }
-        Ok(None)
-    });
     // {source, destination, ranges of three 32-bit offsets/size, count, flags}.
     on(vm, e, UTIL, &["CopyBufferRanges"], 5, true, |e, vm, a| {
         let count = count(&a[3])?;
@@ -313,18 +355,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         u.declarations.insert(id, declaration);
         Ok(Some(Value::NativeInt(id)))
     });
-    on(vm, e, UTIL, &["DrawRanges"], 5, true, |e, vm, a| {
-        let stride = count(&a[2])?;
-        let ranges = draw::ranges(e, vm, &a[3], &a[4])?;
-        let declaration = if e.since(2019, 3) {
-            vertex::Declaration::fixed_2019(stride)
-        } else {
-            uir(e)?.sync()?;
-            vertex::Declaration::legacy_2019(stride)?
-        };
-        draw::submit(e, vm, a[0].as_native_int()?, a[1].as_native_int()?, &declaration, &ranges)?;
-        Ok(None)
-    });
     // 6000.7 adds why the ranges are drawn now.
     for arity in [6, 7] {
     on(vm, e, UTIL, &["DrawRanges"], arity, true, |e, vm, a| {
@@ -362,31 +392,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         e.layouts.put_mat4(vm, &a[0], super::graphics::gpu_projection(projection, target))?;
         Ok(None)
     });
-    on(vm, e, UTIL, &["SetScissorRect_Injected"], 1, true, |e, vm, a| {
-        let r = crate::native::math::deref(vm, &a[0])?;
-        let m = |n: &str| super::physics::member(vm, &r, n).and_then(|v| v.as_i32());
-        let rect = [m("m_XMin")?, m("m_YMin")?, m("m_Width")?, m("m_Height")?];
-        uir(e)?.scissor = Some(rect);
-        Ok(None)
-    });
-    on(vm, e, UTIL, &["DisableScissor"], 0, true, |e, _, _| {
-        uir(e)?.scissor = None;
-        Ok(None)
-    });
     on(vm, e, UTIL, &["IsScissorEnabled"], 0, true, |e, _, _| Ok(boolean(uir(e)?.scissor.is_some())));
-    on(vm, e, UTIL, &["InsertCPUFence"], 0, true, |e, _, _| {
-        Ok(Some(Value::I32(uir(e)?.queue.insert() as i32)))
-    });
-    on(vm, e, UTIL, &["CPUFencePassed"], 1, true, |e, _, a| {
-        Ok(boolean(uir(e)?.queue.passed(a[0].as_i32()? as u32)))
-    });
     let wait = if e.since(2019, 2) { "WaitForCPUFencePassed" } else { "WaitOnCPUFence" };
     on(vm, e, UTIL, &[wait], 1, true, |e, _, a| {
         uir(e)?.wait(a[0].as_i32()? as u32)?;
-        Ok(None)
-    });
-    on(vm, e, UTIL, &["SyncRenderThread"], 0, true, |e, _, _| {
-        uir(e)?.sync()?;
         Ok(None)
     });
     on(vm, e, UTIL, &["NotifyOfUIREvents"], 1, true, |e, vm, a| {

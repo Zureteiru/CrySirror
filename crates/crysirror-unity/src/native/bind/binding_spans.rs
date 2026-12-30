@@ -149,6 +149,35 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Option<Allocator> {
     }) {
         return None;
     }
+    let allocator = bind_allocator(vm, e);
+    core_string::install(vm, e, &allocator);
+    Some(allocator)
+}
+
+// An out string may be published only if its matching Free consumes our
+// storage. Validate both ends even on module layouts without a known MVID.
+pub(super) fn install_matching(vm: &mut Runtime, e: &Shared) -> Option<Allocator> {
+    use crysirror_dotnet::clr::metadata::TypeSig;
+    if super::props::mono6::conflicting_core_target(vm, e) {
+        return None;
+    }
+    let ptr = TypeSig::Ptr(Box::new(TypeSig::Void));
+    let supported = vm.assemblies().any(|(i, module)| {
+        if !matches!(module.name.as_str(), "UnityEngine.CoreModule" | "UnityEngine.ScriptingModule") {
+            return false;
+        }
+        let check = |name: &str, input: &TypeSig, output: &TypeSig| {
+            let Ok(method) = vm.find_method(i, ALLOC, name, 1) else {return false};
+            method.assembly == i && module.method(method.token).is_ok_and(|d|
+                super::matches_static_icall(d, std::slice::from_ref(input), output))
+        };
+        check("Free", &ptr, &TypeSig::Void)
+            && ["Malloc", "Malloc_Internal"].iter().any(|n| check(n, &TypeSig::I4, &ptr))
+    });
+    supported.then(|| bind_allocator(vm, e))
+}
+
+fn bind_allocator(vm: &mut Runtime, e: &Shared) -> Allocator {
     let allocator = Allocator::default();
     let malloc = allocator.clone();
     on(
@@ -171,6 +200,5 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Option<Allocator> {
         free.release(vm, a[0].as_native_int()? as usize)?;
         Ok(None)
     });
-    core_string::install(vm, e, &allocator);
-    Some(allocator)
+    allocator
 }

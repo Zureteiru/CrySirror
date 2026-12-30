@@ -115,6 +115,13 @@ impl State {
     pub(super) fn is_sparse(&self, id: i32) -> bool {
         self.sparse.contains_key(&id)
     }
+    /// A published native handle or either end of an alias can acquire
+    /// other readers independently of the UI presentation path.
+    pub(crate) fn standalone(&self, id: i32) -> bool {
+        !self.sparse.contains_key(&id) && !self.mapped.contains_key(&id)
+            && !self.aliases.contains_key(&id) && !self.aliases.values().any(|&backing| backing == id)
+            && !self.handles.values().any(|&backing| backing == id)
+    }
     fn handle(&mut self, id: i32) -> R<isize> {
         let id = self.resolve(id);
         if let Some((&key, _)) = self.handles.iter().find(|(_, v)| **v == id) {
@@ -426,6 +433,21 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ui_upload_excludes_native_views_and_both_ends_of_aliases() -> anyhow::Result<()> {
+        let mut state = State::default();
+        assert!(state.standalone(1));
+        state.aliases.insert(1, 2);
+        state.mapped.insert(3, (123, 4));
+        state.handle(4)?;
+        state.sparse.insert(5, Pages::new(128, 128, 1, 4)?);
+        for id in 1..=5 {
+            assert!(!state.standalone(id));
+        }
+        assert!(state.standalone(6));
+        Ok(())
+    }
+
     #[test]
     fn sparse_pages_are_clipped_flipped_and_unloaded() -> anyhow::Result<()> {
         let mut p = Pages::new(129, 130, -1, 4)?;

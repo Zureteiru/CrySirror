@@ -28,6 +28,22 @@ pub(crate) struct Volume {
     array: bool,
 }
 impl Volume {
+    pub(crate) fn capture_pixels(&self, side: usize) -> Option<Vec<Pixel>> {
+        if self.dims != [side, side, 6] || !self.array || !self.readable {
+            return None;
+        }
+        Some(self.edits[0].as_deref().cloned()
+            .unwrap_or_else(|| vec![self.convert([0; 4]); side * side * 6]))
+    }
+    pub(crate) fn publish_capture(&mut self, pixels: Vec<Pixel>) -> R<()> {
+        let old = self.edits.clone();
+        self.write(0, pixels)?;
+        if let Err(err) = self.apply(true, false) {
+            self.edits = old;
+            return Err(err);
+        }
+        Ok(())
+    }
     pub(crate) fn rendered_cube(side: i32, mips: i32, pixels: Vec<[u8; 4]>, auto: bool) -> R<Self> {
         let mut volume = Self::with_kind([side, side, 6], 4, mips, true)?;
         volume.write(0, pixels)?;
@@ -572,10 +588,11 @@ const CUBE_ARRAY: &str = "UnityEngine.CubemapArray";
 /// order +X, -X, +Y, -Y, +Z, -Z, as CubemapFace).
 pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
     seams::install(vm,e);
-    fn create(e: &Engine, vm: &mut Runtime, wrapper: &Value, size: i32, count: i32, format: i32, mips: i32, array: bool) -> R<()> {
+    fn create(e: &Engine, vm: &mut Runtime, wrapper: &Value, size: i32, count: i32, format: i32, mips: i32, array: bool, srgb: bool) -> R<()> {
+        if !(1..=341).contains(&count) { return Err(host("invalid cube count")); }
         let v = Volume::with_kind([size, size, 6 * count], format, mips, true)?;
         let mut f = Fields::default();
-        for (name, n) in [("m_Width", size), ("m_Height", size), ("m_CubemapCount", count), ("m_MipCount", v.published.len() as i32), ("m_TextureFormat", format)] {
+        for (name, n) in [("m_Width", size), ("m_Height", size), ("m_CubemapCount", count), ("m_ColorSpace", i32::from(srgb)), ("m_MipCount", v.published.len() as i32), ("m_TextureFormat", format)] {
             props::set_field(&mut f, name, Field::Int(i64::from(n)));
         }
         props::set_field(&mut f, "m_IsReadable", Field::Bool(true));
@@ -590,31 +607,31 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
         let size = a[1].as_i32()?;
         let format = a[2].as_i32()?;
         let mips = if bool_arg(&a[3])? { -1 } else { 1 };
-        create(e, vm, &a[0], size, 1, format, mips, false)?;
+        create(e, vm, &a[0], size, 1, format, mips, false, true)?;
         Ok(None)
     });
     on(vm, e, CUBE, &["Internal_Create"], 5, true, |e, vm, a| {
-        create(e, vm, &a[0], a[1].as_i32()?, 1, a[2].as_i32()?, if bool_arg(&a[3])? { -1 } else { 1 }, false)?;
+        create(e, vm, &a[0], a[1].as_i32()?, 1, a[2].as_i32()?, if bool_arg(&a[3])? { -1 } else { 1 }, false, true)?;
         Ok(None)
     });
     on(vm, e, CUBE, &["Internal_CreateImpl"], 5, true, |e, vm, a| {
-        create(e, vm, &a[0], a[1].as_i32()?, 1, graphics_format::texture_id(a[2].as_i32()?)?, mips(a[3].as_i32()?, -1), false)?;
+        create(e, vm, &a[0], a[1].as_i32()?, 1, graphics_format::texture_id(a[2].as_i32()?)?, mips(a[3].as_i32()?, -1), false, crate::native::bind::format_utility::need(a[2].as_i32()?)?.srgb)?;
         Ok(boolean(true))
     });
     on(vm, e, CUBE, &["Internal_CreateImpl"], 6, true, |e, vm, a| {
-        create(e, vm, &a[0], a[1].as_i32()?, 1, graphics_format::texture_id(a[3].as_i32()?)?, mips(a[4].as_i32()?, a[2].as_i32()?), false)?;
+        create(e, vm, &a[0], a[1].as_i32()?, 1, graphics_format::texture_id(a[3].as_i32()?)?, mips(a[4].as_i32()?, a[2].as_i32()?), false, crate::native::bind::format_utility::need(a[3].as_i32()?)?.srgb)?;
         Ok(boolean(true))
     });
     on(vm, e, CUBE_ARRAY, &["Internal_Create"], 6, true, |e, vm, a| {
-        create(e, vm, &a[0], a[1].as_i32()?, a[2].as_i32()?, a[3].as_i32()?, if bool_arg(&a[4])? { -1 } else { 1 }, true)?;
+        create(e, vm, &a[0], a[1].as_i32()?, a[2].as_i32()?, a[3].as_i32()?, if bool_arg(&a[4])? { -1 } else { 1 }, true, !bool_arg(&a[5])?)?;
         Ok(None)
     });
     on(vm, e, CUBE_ARRAY, &["Internal_CreateImpl"], 5, true, |e, vm, a| {
-        create(e, vm, &a[0], a[1].as_i32()?, a[2].as_i32()?, graphics_format::texture_id(a[3].as_i32()?)?, mips(a[4].as_i32()?, -1), true)?;
+        create(e, vm, &a[0], a[1].as_i32()?, a[2].as_i32()?, graphics_format::texture_id(a[3].as_i32()?)?, mips(a[4].as_i32()?, -1), true, crate::native::bind::format_utility::need(a[3].as_i32()?)?.srgb)?;
         Ok(boolean(true))
     });
     on(vm, e, CUBE_ARRAY, &["Internal_CreateImpl"], 6, true, |e, vm, a| {
-        create(e, vm, &a[0], a[1].as_i32()?, a[2].as_i32()?, graphics_format::texture_id(a[4].as_i32()?)?, mips(a[5].as_i32()?, a[3].as_i32()?), true)?;
+        create(e, vm, &a[0], a[1].as_i32()?, a[2].as_i32()?, graphics_format::texture_id(a[4].as_i32()?)?, mips(a[5].as_i32()?, a[3].as_i32()?), true, crate::native::bind::format_utility::need(a[4].as_i32()?)?.srgb)?;
         Ok(boolean(true))
     });
     for owner in [CUBE, CUBE_ARRAY] {
@@ -653,7 +670,8 @@ pub(super) fn install_cube(vm: &mut Runtime, e: &Shared) {
         if !(0..6).contains(&f) {
             return Err(host(format!("invalid CubemapFace {f}")));
         }
-        Ok(element * 6 + f)
+        element.checked_mul(6).and_then(|base| base.checked_add(f))
+            .ok_or_else(|| host("cubemap element overflow"))
     };
     let volume = |e: &Engine, vm: &mut Runtime, this: &Value| -> R<i32> {
         let id = pages::resolve(e, e.world()?.id(this)?)?;

@@ -17,6 +17,7 @@ pub(super) fn mask_depth(e: &Engine, args: &[Value]) -> R<Filter> {
         triggers: flag2d(e, "m_QueriesHitTriggers", true)?,
         mask: Some(mask.as_i32()? as u32),
         depth: Some((f32_arg(min_depth)?, f32_arg(max_depth)?, false)),
+        normal: None,
     })
 }
 
@@ -79,16 +80,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                     write_out(vm, &a[mask_at + 3], value)?;
                     Ok(None)
                 }
-                Results::NewArray | Results::ExistingArray => {
+                Results::ExistingArray => fill_hits(e, vm, &a[2], &hits),
+                Results::NewArray => {
                     let items = hits
                         .iter()
                         .map(|h| hit_value(e, vm, Some(h)))
                         .collect::<R<Vec<_>>>()?;
-                    if matches!(results, Results::ExistingArray) {
-                        fill_buffer(vm, &a[2], items)
-                    } else {
-                        array(e, vm, HIT, items)
-                    }
+                    array(e, vm, HIT, items)
                 }
             }
         });

@@ -154,6 +154,24 @@ fn original_framebuffer_api() -> anyhow::Result<()> {
             )?;
             assert_eq!(e.device_settings()?.paper_white, nits);
         }
+        const UTILS: &str = "UnityEngine.Diagnostics.Utils";
+        for (call, msg) in [
+            ("NativeWarning", "display warning"),
+            ("NativeError", "display error"),
+            ("NativeAssert", "release assertion"),
+        ] {
+            let value = e.string(&mut vm, msg)?.unwrap();
+            vm.invoke_static(core, UTILS, call, &[value])?;
+        }
+        {
+            let log = e.log.lock().unwrap();
+            assert!(log.iter().any(|s| s == "Debug.Warning: display warning"));
+            assert!(log.iter().any(|s| s == "Debug.Error: display error"));
+            assert!(!log.iter().any(|s| s.contains("release assertion")));
+        }
+        // This host turns a requested crash into a session error.
+        let err = vm.invoke_static(core, UTILS, "ForceCrash", &[Value::I32(2)]).unwrap_err();
+        assert!(err.to_string().contains("ForceCrash(Abort)"), "{err}");
     }
     Ok(())
 }

@@ -408,7 +408,8 @@ pub fn shade_ramp(part: &mut Part, ramp: &Ramp, arcs: &[[f32; 4]]) -> Result<()>
     Ok(())
 }
 
-fn gamma([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+/// Convert a linear vertex tint to the straight gamma RGBA expected by mesh programs.
+pub fn gamma([r, g, b, a]: [f32; 4]) -> [f32; 4] {
     let convert = |x: f32| if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.powf(1. / 2.4) - 0.055 };
     [convert(r), convert(g), convert(b), a]
 }

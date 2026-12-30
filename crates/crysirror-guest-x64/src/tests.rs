@@ -98,6 +98,171 @@ fn provided_imports_receive_arguments_and_may_call_back() {
 }
 
 #[test]
+fn an_existing_import_can_change_route_without_relinking_callers() {
+    for jit in [false, true] {
+        let (mut m, _) = machine(jit, &[0xc3]);
+        let at = m.stub("GetCurrentThreadId");
+        assert_eq!(m.call(at, &[]).unwrap(), 0x1000);
+        assert_eq!(m.intercept("GetCurrentThreadId"), at);
+        let mut frame = m.begin_call(at, &[]).unwrap();
+        assert_eq!(m.resume_call(&mut frame).unwrap(), Pause::Import("GetCurrentThreadId".into()));
+        m.complete_import(&mut frame, Ok(Out::Ret(55))).unwrap();
+        assert_eq!(m.resume_call(&mut frame).unwrap(), Pause::Returned(55));
+        m.end_call(frame);
+        for value in [32, 64] {
+            let replacement = std::sync::Arc::new(move |_: &mut Machine| Ok(Out::Ret(value)));
+            assert_eq!(m.provide("GetCurrentThreadId", replacement), at);
+            assert_eq!(m.stub("GetCurrentThreadId"), at);
+            assert_eq!(m.call(at, &[]).unwrap(), value);
+        }
+        let i = m.names.iter().position(|s| s == "GetCurrentThreadId").unwrap();
+        assert_eq!(m.calls[i], 4);
+    }
+}
+
+#[test]
+fn shared_import_name_survives_callback_replacement_reentry_and_stub_growth() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<SharedPause>();
+    const NAME: &str = "Test::Reentrant(System.Int32)";
+    for jit in [false, true] {
+        let (mut m, _) = machine(jit, &[0xc3]);
+        let stub = m.provide(NAME, Arc::new(|m| {
+            for i in 0..256 {
+                m.intercept(&format!("Test::Extra{i}"));
+            }
+            // Replace the very import being handled and reenter it before
+            // the outer host has completed its pending guest call.
+            let at = m.provide(NAME, Arc::new(|m| Ok(Out::Ret(m.arg(0)? + 10))));
+            let nested = m.call(at, &[31])?;
+            Ok(Out::Ret(nested + 1))
+        }));
+        let mut outer = m.begin_call(stub, &[7]).unwrap();
+        let SharedPause::Import(first) = m.resume_call_shared(&mut outer).unwrap() else {
+            panic!("expected an intercepted call");
+        };
+        assert_eq!(first.as_ref(), NAME);
+        let result = m.call_provided(&first).unwrap();
+        assert_eq!(first.as_ref(), NAME);
+        assert_eq!(m.arg(0).unwrap(), 7);
+        m.complete_import(&mut outer, result).unwrap();
+        assert_eq!(m.resume_call(&mut outer).unwrap(), Pause::Returned(42));
+        m.end_call(outer);
+
+        let mut next = m.begin_call(stub, &[1]).unwrap();
+        let SharedPause::Import(second) = m.resume_call_shared(&mut next).unwrap() else {
+            panic!("expected the replacement call");
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+        let result = m.call_provided(&second).unwrap();
+        m.complete_import(&mut next, result).unwrap();
+        assert_eq!(m.resume_call_shared(&mut next).unwrap(), SharedPause::Returned(11));
+        m.end_call(next);
+    }
+}
+
+#[test]
+fn shared_import_preserves_pending_errors_and_snapshots_public_names() {
+    for jit in [false, true] {
+        let (mut m, _) = machine(jit, &[0xc3]);
+        let stub = m.intercept("Test::A");
+        let i = m.names.iter().position(|s| s == "Test::A").unwrap();
+        let mut frame = m.begin_call(stub, &[]).unwrap();
+        let first = m.resume_call_shared(&mut frame).unwrap();
+        assert!(m.resume_call(&mut frame).unwrap_err().to_string().contains("still pending"));
+        m.names[i].replace_range(6.., "B");
+        assert_eq!(first, SharedPause::Import("Test::A".into()));
+        let error = m.complete_import(&mut frame, bad("host failed")).unwrap_err();
+        assert_eq!(error.to_string(), "host failed");
+        m.end_call(frame);
+        m.trace = true;
+        let mut frame = m.begin_call(stub, &[]).unwrap();
+        assert_eq!(m.resume_call_shared(&mut frame).unwrap(), SharedPause::Import("Test::B".into()));
+        m.complete_import(&mut frame, Ok(Out::Ret(55))).unwrap();
+        assert_eq!(m.resume_call(&mut frame).unwrap(), Pause::Returned(55));
+        m.end_call(frame);
+        assert_eq!(m.calls[i], 2);
+    }
+}
+
+#[test]
+fn prelinked_critical_sections_preserve_recursion_and_scheduler_waits() {
+    for jit in [false, true] {
+        let (mut m, _) = machine(jit, &[0xc3]);
+        let addr = m.alloc(48).unwrap();
+        let enter = m.stub("EnterCriticalSection");
+        let leave = m.stub("LeaveCriticalSection");
+        let attempt = m.stub("TryEnterCriticalSection");
+        assert_eq!(m.call(enter, &[addr]).unwrap(), 0);
+        assert_eq!(m.call(attempt, &[addr]).unwrap(), 1);
+        assert_eq!(m.locks[&addr], (0, 2));
+        m.call(leave, &[addr]).unwrap();
+        assert_eq!(m.locks[&addr], (0, 1));
+        m.call(leave, &[addr]).unwrap();
+        assert!(!m.locks.contains_key(&addr));
+
+        m.locks.insert(addr, (1, 1));
+        assert_eq!(m.call(attempt, &[addr]).unwrap(), 0);
+        m.set(10, addr);
+        let wait = match crate::win32::Builtin::resolve("EnterCriticalSection").invoke(&mut m).unwrap() {
+            Out::Wait(w) => w,
+            _ => panic!("contended enter must yield to the owner"),
+        };
+        assert_eq!(crate::win32::ready(&mut m, 0, &wait).unwrap(), None);
+        assert_eq!(m.locks.remove(&addr), Some((1, 1)));
+        assert_eq!(crate::win32::ready(&mut m, 0, &wait).unwrap(), Some(0));
+        assert_eq!(m.locks[&addr], (0, 1));
+    }
+}
+
+#[test]
+fn prelinked_srw_shared_readers_exclude_writers_and_release_waiters() {
+    for jit in [false, true] {
+        let (mut m, _) = machine(jit, &[0xc3]);
+        let addr = m.alloc(8).unwrap();
+        let read = m.stub("AcquireSRWLockShared");
+        let try_read = m.stub("TryAcquireSRWLockShared");
+        let try_write = m.stub("TryAcquireSRWLockExclusive");
+        let end_read = m.stub("ReleaseSRWLockShared");
+        let end_write = m.stub("ReleaseSRWLockExclusive");
+        m.call(read, &[addr]).unwrap();
+        assert_eq!(m.call(try_read, &[addr]).unwrap(), 1);
+        assert_eq!(m.call(try_write, &[addr]).unwrap(), 0);
+        m.call(end_read, &[addr]).unwrap();
+        m.set(10, addr);
+        let Out::Wait(writer) = crate::win32::Builtin::resolve("AcquireSRWLockExclusive")
+            .invoke(&mut m).unwrap() else { panic!("reader still active") };
+        assert_eq!(crate::win32::ready(&mut m, 0, &writer).unwrap(), None);
+        m.call(end_read, &[addr]).unwrap();
+        assert_eq!(crate::win32::ready(&mut m, 0, &writer).unwrap(), Some(0));
+        assert_eq!(m.call(try_read, &[addr]).unwrap(), 0);
+        m.call(end_write, &[addr]).unwrap();
+        assert_eq!(m.call(try_write, &[addr]).unwrap(), 1);
+        m.call(end_write, &[addr]).unwrap();
+    }
+}
+
+#[test]
+fn prelinked_thread_imports_still_observe_tls_and_clear_the_error() {
+    for jit in [false, true] {
+        let (mut m, _) = machine(jit, &[0xc3]);
+        let set = m.stub("TlsSetValue");
+        let get = m.stub("TlsGetValue");
+        let set_error = m.stub("SetLastError");
+        let get_error = m.stub("GetLastError");
+        let tid = m.stub("GetCurrentThreadId");
+        let base = m.stub("?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JXZ");
+        assert_eq!(m.call(tid, &[]).unwrap(), m.call(base, &[]).unwrap());
+        for value in [0xabcd_0123_1234_5678, 0] {
+            assert_eq!(m.call(set, &[3, value]).unwrap(), 1);
+            m.call(set_error, &[42]).unwrap();
+            assert_eq!(m.call(get, &[3]).unwrap(), value);
+            assert_eq!(m.call(get_error, &[]).unwrap(), 0);
+        }
+    }
+}
+
+#[test]
 fn unknown_imports_stop_with_their_name() {
     let (mut m, _) = machine(false, &[0xc3]);
     let stub = m.stub("NoSuchFunction");
@@ -1421,3 +1586,5 @@ fn guest_auto_selection_requires_an_amd64_pe32_plus_image() {
         assert!(!Machine::supports_image(&other));
     }
 }
+
+mod sse_convert;

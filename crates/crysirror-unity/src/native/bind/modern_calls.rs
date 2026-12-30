@@ -512,14 +512,6 @@ fn components(vm: &mut Runtime, e: &Shared) {
             q(vm, &[a[0].clone(), a[2].clone()])
         });
     }
-    // Unscaled is the older single-operand bake.
-    const SM: &str = "UnityEngine.SkinnedMeshRenderer";
-    alias(vm, e, (SM, "BakeMesh", 2, INSTANCE), (SM, "BakeMesh", 1, INSTANCE), |a| {
-        if bool_arg(&a[2])? {
-            return Err(host("SkinnedMeshRenderer.BakeMesh with useScale is not implemented"));
-        }
-        Ok(a[..2].to_vec())
-    });
     alias(vm, e, ("UnityEngine.Mesh", "get_bindposeCount", 0, INSTANCE), ("UnityEngine.Mesh", "GetBindposeCount", 0, INSTANCE), same);
     const TA: &str = "UnityEngine.TextAsset";
     alias(vm, e, (TA, "GetDataSize", 0, INSTANCE), (TA, "get_dataSize", 0, INSTANCE), same);
@@ -575,10 +567,4 @@ fn device(vm: &mut Runtime, e: &Shared) {
     for name in ["GetFoveatedRenderingCaps", "GetHDRDisplaySupportFlags"] {
         on(vm, e, "UnityEngine.SystemInfo", &[name], 0, STATIC, |_, _, _| Ok(Some(Value::I32(0))));
     }
-    // Raycast padding shrinks the rectangle from each side.
-    const RU: &str = "UnityEngine.RectTransformUtility";
-    on(vm, e, RU, &["PointInRectangle_Injected"], 4, STATIC, |e, vm, a| {
-        let pad = e.layouts.vec4(vm, &a[3])?;
-        Ok(boolean(super::ui::contains(e, vm, &a[1], &a[0], &a[2], pad.to_array())?))
-    });
 }

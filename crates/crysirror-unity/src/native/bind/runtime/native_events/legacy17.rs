@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Retail 2017.4 InputModule plus its opaque UnityEventQueueSystem identity.
-//! The three i32s and f64 in the packet header are not the 2018 ABI.
+//! Retail 2017.4 and 2018.1 InputModule. The three i32s and f64
+//! in the packet header precede the unrelated 2018.2 event format.
 use super::{super::*, HEADER, MAX_BYTES};
 use crate::native::math::{boolean, put};
 use crysirror_dotnet::clr::value::StructValue;
@@ -32,6 +32,59 @@ pub(super) fn enabled(e: &Engine) -> bool {
         e.unity_version.as_str(),
         "2017.4.24f1" | "5.6.2f1" | "5.6.7f1"
     )
+}
+
+pub(super) fn active(e: &Engine) -> R<bool> {
+    // The managed cctor sets the discovery flag before subscribing.
+    // A module selected by ABI therefore uses these hooks only after
+    // its own bindings activate this engine's queue.
+    Ok(enabled(e) || (!super::legacy19::enabled(e) && e.input()?.events.legacy17.activated))
+}
+
+/// The 2018.1 module shares the packed 2017 callbacks, even though its
+/// CoreModule has a different global queue getter. A size check alone
+/// cannot distinguish the newer 20-byte header.
+pub(super) fn packed_module(vm: &Runtime) -> bool {
+    use crysirror_dotnet::clr::metadata::TypeSig::{Bool, I, I4, R4, R8, String, ValueType, Void};
+    use crate::native::bind::matches_static_icall;
+    let Some((_, asm)) = vm.assemblies().find(|(_, m)| m.name == "UnityEngine.InputModule") else { return false };
+    let find = |name: &str| asm.type_def_by_name(name).and_then(|t| asm.type_def(t).ok());
+    let (Some(owner), Some(record), Some(kind), Some(mode), Some(device)) = (
+        find(TY), find("UnityEngineInternal.Input.NativeInputEvent"),
+        find("UnityEngineInternal.Input.NativeInputEventType"),
+        find("UnityEngineInternal.Input.NativeInputUpdateType"), find(DEVICE),
+    ) else { return false };
+    for (name, ty, at) in [
+        ("type", ValueType(kind.token), 0), ("sizeInBytes", I4, 4),
+        ("deviceId", I4, 8), ("time", R8, 12),
+    ] {
+        if !record.fields.iter().any(|&token| {
+            asm.field(token).is_ok_and(|f| f.name == name && f.ty == ty)
+                && asm.field_layouts.iter().any(|f| f.field == token && f.offset == at)
+        }) { return false; }
+    }
+    for (name, ty) in [("deviceId", I4), ("deviceDescriptor", String)] {
+        if !device.fields.iter().any(|&token| asm.field(token).is_ok_and(|f| f.name == name && f.ty == ty)) {
+            return false;
+        }
+    }
+    for (name, args, ret) in [
+        ("SendInput", vec![I], Void), ("SendOutput", vec![I4, I4, I4, I], Bool),
+        ("GetControlConfiguration", vec![I4, I4], String), ("get_zeroEventTime", vec![], R8),
+        ("set_hasDeviceDiscoveredCallback", vec![Bool], Void),
+        ("ReportNewInputDevice", vec![String], I4), ("SetPollingFrequencyInternal", vec![R4], Void),
+        ("ReportInputDeviceDisconnect", vec![I4], Void), ("ReportInputDeviceReconnect", vec![I4], Void),
+        ("SendEvents", vec![], Void), ("Update", vec![ValueType(mode.token)], Void),
+    ] {
+        if !owner.methods.iter().any(|&token| asm.method(token)
+            .is_ok_and(|m| m.name == name && matches_static_icall(m, &args, &ret))) { return false; }
+    }
+    [("NotifyEvents", vec![I4, I]), ("NotifyUpdate", vec![ValueType(mode.token)]),
+     ("NotifyDeviceDiscovered", vec![ValueType(device.token)])].iter().all(|(name, args)| {
+        owner.methods.iter().any(|&token| asm.method(token).is_ok_and(|m|
+            m.name == *name && m.body.is_some() && !m.signature.has_this
+                && m.signature.params == *args && m.signature.return_type == Void))
+    })
 }
 
 impl Events {
@@ -359,7 +412,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         },
     );
     if e.unity_version.starts_with("5.6.") {
-        install_queue(vm, e);
         on(vm, e, TY, &["get_enabled"], 0, true, |e, _, _| {
             Ok(boolean(activate_five(e)?))
         });
@@ -475,7 +527,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             .contains_key(&a[0].as_i32()?);
         Ok(boolean(false))
     });
-    install_queue(vm, e);
 }
 
 // The 5.2 and 5.3 players load the same process-global queue pointer
@@ -543,16 +594,43 @@ fn legacy_events_preserve_declared_byte_lengths() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires installed 2017.4.24f1 modules and fixtures/NativeEvents2017.cs"]
 fn ec2017_native_events() -> anyhow::Result<()> {
-    use crate::native::{bind, session};
     use std::{fs, path::PathBuf};
     let dir = PathBuf::from(std::env::var_os("UNITY_MODULES_2017").unwrap());
+    let probe = fs::read(std::env::var_os("UNITY_LEGACY_EVENT_PROBE").unwrap())?;
+    packed_events(&dir, "2017.4.24f1", &probe)
+}
+
+#[test]
+#[ignore = "requires packed InputModule, CoreModule, mcs and isolated UNITY_QA_STATE"]
+fn original_packed_input_module() -> anyhow::Result<()> {
+    use std::{fs, path::PathBuf, process::Command};
+    let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let output = PathBuf::from(std::env::var("UNITY_QA_STATE")?)
+        .join(format!("NativeEventsProbe-{}.dll", std::process::id()));
+    let status = Command::new("mcs")
+        .arg("-target:library")
+        .arg(format!("-out:{}", output.display()))
+        .arg(format!("-r:{}", dir.join("UnityEngine.CoreModule.dll").display()))
+        .arg(format!("-r:{}", dir.join("UnityEngine.InputModule.dll").display()))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/NativeEvents2017.cs"))
+        .status()?;
+    anyhow::ensure!(status.success(), "packed input fixture failed to compile");
+    let probe = fs::read(&output)?;
+    fs::remove_file(output)?;
+    packed_events(&dir, &version, &probe)
+}
+
+#[cfg(test)]
+fn packed_events(dir: &std::path::Path, version: &str, probe: &[u8]) -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use std::fs;
     let mut vm = Runtime::with_game_config(Default::default());
     let core = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
     let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.InputModule.dll"))?)?;
-    let probe = vm.load_assembly(&fs::read(
-        std::env::var_os("UNITY_LEGACY_EVENT_PROBE").unwrap(),
-    )?)?;
-    let e = session::empty_engine("2017.4.24f1", [640, 480]);
+    assert!(packed_module(&vm));
+    let probe = vm.load_assembly(probe)?;
+    let e = session::empty_engine_for_target(version, [640, 480], Some(19));
     bind::install(&mut vm, &e);
     vm.invoke_static(probe, "NativeEvents2017", "Install", &[])?;
     let read = |vm: &mut Runtime, field: &str| -> anyhow::Result<i32> {
@@ -649,9 +727,9 @@ fn ec2017_native_events() -> anyhow::Result<()> {
         Some(Value::I32(0))
     );
 
-    controller(&e, "QA Legacy Pad")?;
+    super::controller(&e, &mut vm, "QA Legacy Pad")?;
     assert_eq!(read(&mut vm, "DeviceId")?, -1);
-    phase(&e, &mut vm, 4)?;
+    super::phase(&e, &mut vm, 4)?;
     assert_eq!(read(&mut vm, "LastMode")?, 5);
     assert!(read(&mut vm, "DeviceId")? > id);
     let desc = vm

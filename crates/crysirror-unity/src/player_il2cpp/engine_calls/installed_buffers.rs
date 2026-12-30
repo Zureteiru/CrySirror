@@ -922,6 +922,38 @@ fn original_guest_ui_finalizers_inside_exports() -> Res<()> {
 
 #[test]
 #[ignore = "requires Win64 Unity 2020.3 IL2CPP CoreModule"]
+fn original_guest_field_cache_distinguishes_native_handles_and_object_identity() -> Res<()> {
+    use crate::native::serial::serialized_fields;
+    let (mut vm, b, _) = super::super::installed::boot()?;
+    let curve = find(&vm, "UnityEngine.AnimationCurve").unwrap();
+    let transform = find(&vm, "UnityEngine.Transform").unwrap();
+    for _ in 0..2 {
+        assert_eq!(b.pointer_field(&mut vm, &curve), Some("m_Ptr"));
+        assert_eq!(b.pointer_field(&mut vm, &transform), None);
+    }
+    let cached = b.pointer_fields.borrow();
+    assert_eq!(cached[&curve], Some("m_Ptr"));
+    assert_eq!(cached[&transform], None);
+    drop(cached);
+    let layout = clr(serialized_fields(&b.engine, &mut vm, &curve))?;
+    let second = clr(serialized_fields(&b.engine, &mut vm, &curve))?;
+    assert!(Arc::ptr_eq(&layout, &second));
+    let derived = clr(serialized_fields(&b.engine, &mut vm, &transform))?;
+    assert!(!Arc::ptr_eq(&layout, &derived));
+    assert!(derived.contains_key("m_CachedPtr"));
+    assert!(!derived.contains_key("m_Ptr"));
+    let field = &layout["m_Ptr"];
+    for handle in [37, 73] {
+        let o = clr(vm.new_object(&curve))?;
+        clr(vm.set_field(o, "m_Ptr", Value::NativeInt(handle)))?;
+        let r = ManagedByRef::Field { object: o, field: field.clone().into() };
+        assert_eq!(clr(vm.read_byref(&r))?, Value::NativeInt(handle));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Win64 Unity 2020.3 IL2CPP CoreModule"]
 fn original_guest_frame_collects_temporary_mirrors() -> Res<()> {
     let (mut vm, b, _) = super::super::installed::boot()?;
     let _guard = ActiveGuard::enter(&b);
@@ -1098,6 +1130,219 @@ fn installed_compute_mip_groups() -> Res<()> {
         for layer in layers {
             assert_eq!(layer, want);
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "installed Win64 UnityEngine.CoreModule and IL2CPP image"]
+fn original_guest_behaviour_transfer_matches_boxed_calls() -> Res<()> {
+    use crate::native::{bind::core, world::{Kind, Script}};
+    const METHOD: &str = "UnityEngine.Behaviour::get_isActiveAndEnabled";
+    const SIG: &str = "UnityEngine.Behaviour::get_isActiveAndEnabled()";
+    let (mut vm, b, _) = super::super::installed::boot()?;
+    let _guard = ActiveGuard::enter(&b);
+    let parent = clr(core::create_game_object(&b.engine, &mut vm, None, "Parent", false))?;
+    let child = clr(core::create_game_object(&b.engine, &mut vm, None, "Child", false))?;
+    let ty = clr(b.engine.managed_type(&vm, "UnityEngine.Camera"))?;
+    let id = clr(core::add_component(&b.engine, &mut vm, child, &ty))?;
+    let (parent_tr, child_tr, camera, transform) = {
+        let w = clr(b.engine.world())?;
+        let tr = clr(w.transform_of(child))?;
+        (clr(w.transform_of(parent))?, tr, clr(w.wrapper(id))?, clr(w.wrapper(tr))?)
+    };
+    let raw = b.receiver_to_guest(&mut vm, &camera)?;
+    let wrong = b.receiver_to_guest(&mut vm, &transform)?;
+    let transfer = b.handlers.borrow()[SIG].transform.expect("Behaviour transfer");
+    let direct = |ptr| -> Res<Option<u64>> {
+        b.machine.borrow_mut().set(10, ptr);
+        Ok(match transfer.invoke(&b)? {
+            Some(Out::Ret(value)) => Some(value),
+            None => None,
+            _ => panic!("unexpected scheduler action"),
+        })
+    };
+    let check = |vm: &mut Runtime, expected: u64| -> Res<()> {
+        assert_eq!(invoke(&b, vm, METHOD, &[raw])?, expected);
+        assert_eq!(direct(raw)?, Some(expected));
+        assert!(matches!(b.dispatch_import(SIG)?, Out::Ret(v) if v == expected));
+        Ok(())
+    };
+    check(&mut vm, 1)?;
+    for enabled in [false, true] {
+        {
+            let mut w = clr(b.engine.world())?;
+            let Kind::Component(c) = &mut clr(w.obj_mut(id))?.kind else { unreachable!() };
+            c.enabled = enabled;
+        }
+        check(&mut vm, u64::from(enabled))?;
+    }
+    {
+        let mut w = clr(b.engine.world())?;
+        clr(w.go_mut(parent))?.active_self = false;
+        clr(w.set_parent(child_tr, Some(parent_tr), false))?;
+    }
+    check(&mut vm, 0)?;
+    clr(clr(b.engine.world())?.set_parent(child_tr, None, false))?;
+    check(&mut vm, 1)?;
+    {
+        let w = clr(b.engine.world())?;
+        // The legacy getter can run before the first OnEnable callback.
+        let script = Kind::Script(Script { go: Some(child), enabled: true, ..Default::default() });
+        assert_eq!(core::legacy_behaviour_active(&w, &script), Some(true));
+    }
+    assert_eq!(direct(0)?, None);
+    assert_eq!(direct(wrong)?, None);
+    clr(clr(b.engine.world())?.forget(&mut vm, id))?;
+    assert_eq!(direct(raw)?, None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "installed Win64 UnityEngine.CoreModule and IL2CPP image"]
+fn original_guest_hierarchy_transfers_match_boxed_calls() -> Res<()> {
+    use crate::native::bind::core::create_game_object;
+    let (mut vm, b, _) = super::super::installed::boot()?;
+    let _guard = ActiveGuard::enter(&b);
+    let mut tree = Vec::new();
+    for name in ["Parent", "Hidden", "Child"] {
+        let go = clr(create_game_object(&b.engine, &mut vm, None, name, false))?;
+        let (id, obj) = {
+            let w = clr(b.engine.world())?;
+            let id = clr(w.transform_of(go))?;
+            (id, clr(w.wrapper(id))?)
+        };
+        tree.push((go, id, b.receiver_to_guest(&mut vm, &obj)?));
+    }
+    let [(_, p, raw), (_, first, first_raw), (go, last, last_raw)] = tree[..] else { unreachable!() };
+    {
+        let mut w = clr(b.engine.world())?;
+        clr(w.set_parent(first, Some(p), false))?;
+        clr(w.set_parent(last, Some(p), false))?;
+    }
+    let count = "UnityEngine.Transform::get_childCount";
+    let child = "UnityEngine.Transform::GetChild";
+    let name = "UnityEngine.Object::GetName";
+    let direct = |method: &str, a: u64, b_arg: u64| -> Res<Option<u64>> {
+        let handlers = b.handlers.borrow();
+        let call = handlers.values().find(|c| c.signature.split('(').next() == Some(method)).unwrap();
+        {
+            let mut m = b.machine.borrow_mut();
+            m.set(10, a);
+            m.set(2, b_arg);
+        }
+        Ok(match call.transform.expect("expected a validated transfer").invoke(&b)? {
+            Some(Out::Ret(v)) => Some(v),
+            None => None,
+            _ => panic!("unexpected scheduler action"),
+        })
+    };
+    for (hidden, expected, n) in [(false,first_raw,2), (true,last_raw,1)] {
+        if hidden { clr(b.engine.world())?.hidden_bones.insert(first,p); }
+        assert_eq!(direct(count, raw, 0)?, Some(n));
+        assert_eq!(invoke(&b, &mut vm, count, &[raw])?, n);
+        assert_eq!(direct(child, raw, 0)?, Some(expected));
+        assert_eq!(invoke(&b, &mut vm, child, &[raw,0])?, expected);
+        assert_eq!(direct(child, raw, n)?, None);
+        assert_eq!(direct(child, raw, u64::MAX)?, None);
+    }
+    for new_name in ["Child", "新名\0🙂", ""] {
+        clr(clr(b.engine.world())?.obj_mut(go))?.name = new_name.into();
+        let boxed = invoke(&b, &mut vm, name, &[last_raw])?;
+        let read = |vm: &mut Runtime, ptr| -> Res<_> {
+            let v = text::read(&mut b.machine.borrow_mut(), vm, ptr)?;
+            clr(vm.string_value(&v))
+        };
+        let expected = read(&mut vm, boxed)?;
+        assert_eq!(expected.as_slice(), new_name.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(read(&mut vm, direct(name,last_raw,0)?.unwrap())?, expected);
+    }
+    assert_eq!(direct(name,0,0)?, None);
+    eprintln!("verified guest hierarchy, filtered indexing, bounds and UTF-16 renames");
+    Ok(())
+}
+
+#[test]
+#[ignore = "installed Win64 UnityEngine.CoreModule and IL2CPP image"]
+fn original_guest_transform_transfers_match_boxed_calls() -> Res<()> {
+    use crate::native::bind::core::create_game_object;
+    use glam::{Quat, Vec3};
+    let (mut vm, b, _) = super::super::installed::boot()?;
+    let _guard = ActiveGuard::enter(&b);
+    let parent = clr(create_game_object(&b.engine, &mut vm, None, "Parent", false))?;
+    let child = clr(create_game_object(&b.engine, &mut vm, None, "Child", false))?;
+    let (id, obj) = {
+        let mut w = clr(b.engine.world())?;
+        let parent = clr(w.transform_of(parent))?;
+        let tr = clr(w.transform_of(child))?;
+        clr(w.set_parent(tr, Some(parent), false))?;
+        clr(w.set_local_position(parent, Vec3::new(3., 4., 5.)))?;
+        clr(w.set_local_rotation(parent, Quat::from_rotation_y(0.82)))?;
+        clr(w.tr_mut(parent))?.scale = Vec3::new(-2., 1.5, 0.25);
+        w.mark_scale_changed(parent);
+        clr(w.set_local_position(tr, Vec3::new(0.5, -1., 3.)))?;
+        clr(w.set_local_rotation(tr, Quat::from_rotation_x(-0.41)))?;
+        (tr, clr(w.wrapper(tr))?)
+    };
+    let raw = b.receiver_to_guest(&mut vm, &obj)?;
+    let buf = b.machine.borrow_mut().alloc(96)?;
+    let (a, dest) = (buf + 3, buf + 50);
+    let source = [0.4f32, -2.5, 3.25, -0.75].map(f32::to_le_bytes);
+    let handlers = b.handlers.borrow();
+    let mut checked = Vec::new();
+    for c in handlers.values().filter(|c| c.transform.is_some() && matches!(c.result, Shape::Void)) {
+        if checked.contains(&c.signature) { continue; }
+        let name = c.signature.split_once('(').unwrap().0;
+        let n = if c.signature.contains("Quaternion") { 16 } else { 12 };
+        let map = c.shapes.len() == 3;
+        let setter = name.contains("::set_");
+        let args = if map { vec![raw, a, dest] } else { vec![raw, a] };
+        let reset = || -> Res<()> {
+            let mut m = b.machine.borrow_mut();
+            m.write(buf, &[0x61; 96])?;
+            m.write(a, source.as_flattened())?;
+            for (reg, arg) in [10, 2, 8].into_iter().zip(&args) {
+                m.set(reg, *arg);
+            }
+            Ok(())
+        };
+        let state = || -> Res<_> {
+            let w = clr(b.engine.world())?;
+            Ok((clr(w.local_position(id))?, clr(w.tr(id))?.rotation))
+        };
+        reset()?;
+        let before = state()?;
+        invoke(&b, &mut vm, name, &args)?;
+        let expected = state()?;
+        let bytes = b.machine.borrow_mut().read(buf, 96)?;
+        if setter {
+            let mut w = clr(b.engine.world())?;
+            clr(w.set_local_position(id, before.0))?;
+            // Restore the exact input bits. Calling the public setter here
+            // normalizes twice and can change an unrelated channel by one ULP
+            // when this case follows a quaternion setter in the handler map.
+            clr(w.tr_mut(id))?.rotation = before.1;
+            w.mark_rotation_changed(id);
+        }
+        reset()?;
+        assert_eq!(state()?, before, "input state for {name}");
+        assert!(matches!(c.transform.unwrap().invoke(&b)?, Some(Out::Ret(0))), "{name}");
+        assert_eq!(b.machine.borrow_mut().read(buf, 96)?, bytes, "{name}");
+        assert_eq!(state()?, expected, "{name}");
+        if map {
+            reset()?;
+            b.machine.borrow_mut().set(8, a);
+            assert!(c.transform.unwrap().invoke(&b)?.is_some());
+            assert_eq!(b.machine.borrow_mut().read(a, n)?, bytes[50..50+n], "{name}");
+        }
+        b.machine.borrow_mut().set(10, 0);
+        assert!(c.transform.unwrap().invoke(&b)?.is_none());
+        checked.push(c.signature.clone());
+    }
+    checked.sort();
+    eprintln!("verified {} Transform transfers {checked:?}", checked.len());
+    for required in ["get_position_Injected", "get_lossyScale_Injected", "TransformPoint_Injected", "set_localRotation_Injected"] {
+        assert!(checked.iter().any(|s| s.starts_with(&format!("UnityEngine.Transform::{required}("))), "{required}");
     }
     Ok(())
 }

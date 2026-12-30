@@ -15,6 +15,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(test)]
+fn test_target() -> anyhow::Result<i32> {
+    match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => Ok(19),
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => Ok(24),
+        _ => anyhow::bail!("expected win64 or linux64 hierarchy modules"),
+    }
+}
+
 const OWNER: &str = "Unity.Hierarchy.Hierarchy";
 const NODE: &str = "Unity.Hierarchy.HierarchyNode";
 
@@ -312,9 +321,17 @@ pub(super) fn install(
     allocator: Option<&Allocator>,
     arrays: Option<&super::mesh::ArrayCapsule>,
 ) {
-    if !vm.assemblies().any(|(_, a)| {
+    // Windows and Linux use the same hierarchy records, but the CoreModule
+    // build identities differ. Check ownership and layout before sharing the
+    // tree implementation. Never infer a platform from pointer width alone.
+    let linux = vm.assemblies().any(|(_, a)| {
         a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) {
+    });
+    let windows = e.build_target == Some(19)
+        && !mono6::conflicting_core_target(vm, e)
+        && vm.assemblies().any(|(_, a)| a.name == "UnityEngine.CoreModule")
+        && (e.unity_version == "2023.2.22f1" || e.unity_version.starts_with("6000."));
+    if !linux && !windows {
         return;
     }
     let Some(asm) = vm
@@ -329,18 +346,27 @@ pub(super) fn install(
     if vm.unmanaged_size(&node).ok() != Some(Some(8)) {
         return;
     }
-    // Linux 2023.2.22f1 has a separate managed owner handshake instead
-    // of the Unity 6 constructor with borrowed root and version pointers.
-    let split_owner = e.unity_version == "2023.2.22f1"
-        && vm.assembly(asm).is_ok_and(|m| {
-            m.module_version_id
-                == [
-                    0x1d, 0xb4, 0x5a, 0x4b, 0x66, 0x5a, 0x45, 0x44, 0x87, 0x5e, 0xf7, 0x1a, 0xff,
-                    0xd8, 0xa2, 0x8b,
-                ]
-        });
-    let trees = Arc::new(Mutex::new(HashMap::<usize, Tree>::new()));
+    // 2023.2 binds the managed owner separately. Unity 6 borrows pointers
+    // to the root and version during Create. Mixing these ABIs loses ownership.
     use TypeSig::{Bool, ByRef, I, I4, ValueType, Void};
+    let has = |name: &str, params: &[TypeSig], result: TypeSig| {
+        vm.find_method(asm, OWNER, name, params.len())
+            .and_then(|m| vm.assembly(asm)?.method(m.token))
+            .is_ok_and(|d| d.owner == ty.token && mono6::matches_call(d, params, &result))
+    };
+    let split_owner = e.unity_version == "2023.2.22f1";
+    let pointer = ByRef(Box::new(I));
+    let compatible = if split_owner {
+        has("Internal_Create", &[], I)
+            && has("Internal_Destroy", &[I], Void)
+            && has("Internal_BindScriptingObject_Injected", &[I, TypeSig::Class(ty.token)], Void)
+    } else {
+        has("Create", &[I, pointer.clone(), pointer], I) && has("Destroy", &[I], Void)
+    };
+    if !compatible || !has("get_Count_Injected", &[I], I4) {
+        return;
+    }
+    let trees = Arc::new(Mutex::new(HashMap::<usize, Tree>::new()));
     types::install(vm, &node, &trees, split_owner, arrays);
     commands::install(vm, &node, &trees, arrays, split_owner);
     bulk::install(vm, &ty, &node, &trees, arrays);
@@ -807,7 +833,7 @@ fn original_hierarchy_tree() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.HierarchyCoreModule.dll"))?)?;
-    let engine = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let engine = session::empty_engine_for_target(&version, [320, 180], Some(crate::native::bind::hierarchy::test_target()?));
     bind::install(&mut vm, &engine);
     let ty = vm.find_type(asm, OWNER)?;
     let obj = vm.new_object(&ty)?;

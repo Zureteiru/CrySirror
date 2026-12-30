@@ -6,7 +6,10 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum Input {
-    Buffer(Option<(i32, i32)>),
+    Buffer {
+        handle: isize,
+        slice: Option<(i32, i32)>,
+    },
     Texture {
         mip: i32,
         region: Option<[i32; 6]>,
@@ -51,8 +54,14 @@ impl Recorded {
             return Err(host("readback command argument count"));
         }
         let input = match kind {
-            "1" | "8" => Input::Buffer(None),
-            "2" | "9" => Input::Buffer(Some((args[1].as_i32()?, args[2].as_i32()?))),
+            "1" | "8" | "2" | "9" => Input::Buffer {
+                handle: compute::binding_id(e, vm, &args[0])?,
+                slice: if matches!(kind, "2" | "9") {
+                    Some((args[1].as_i32()?, args[2].as_i32()?))
+                } else {
+                    None
+                },
+            },
             _ => Input::Texture {
                 mip: if kind == "3" { 0 } else { args[1].as_i32()? },
                 region: if matches!(kind, "6" | "7") {
@@ -99,8 +108,14 @@ impl Recorded {
             return complete(e, vm, None);
         };
         let src = match t.input {
-            Input::Buffer(slice) => {
-                compute::readback_range(e, vm, &args[0], slice)?.map(|(p, n)| Source::Buffer(p, n))
+            Input::Buffer { handle, slice } => {
+                // An expired source still completes an error request, including
+                // its callback. Never sample a replacement through a reused wrapper.
+                if handle == 0 || compute::binding_id(e, vm, &args[0])? != handle {
+                    None
+                } else {
+                    compute::readback_range(e, vm, &args[0], slice)?.map(|(p, n)| Source::Buffer(p, n))
+                }
             }
             Input::Texture {
                 mip,
@@ -125,14 +140,13 @@ impl Recorded {
             }
         };
         let mut q = requests(e)?;
-        let h = q
-            .next
-            .checked_add(1)
-            .ok_or_else(|| host("readback handle overflow"))?;
+        let h = q.issue()?;
         let mut r = stage(vm, src, t.destination)?;
         r.callback = t.callback;
-        q.next = h;
         q.live.insert(h, r);
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod ownership;

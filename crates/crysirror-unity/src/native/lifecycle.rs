@@ -5,6 +5,7 @@
 //! deferred destruction. Guest exceptions in messages are logged and the
 //! frame continues, as in the player; host capability errors propagate.
 use super::{Engine, R, host, loader::Pending, world::Kind};
+use super::bind::animation::pose_trace;
 use crysirror_dotnet::clr::{
     Error, MethodHandle, ObjectRef, Runtime, TypeHandle, Value, heap::RootedObject,
 };
@@ -343,9 +344,21 @@ pub(crate) fn run_starts(engine: &Engine, vm: &mut Runtime) -> R<()> {
 
 pub(crate) fn broadcast(engine: &Engine, vm: &mut Runtime, name: &str) -> R<()> {
     let _update = super::bind::core::modern_object_immediate::update_scope(engine, name);
+    let trace = matches!(name, "FixedUpdate" | "Update" | "LateUpdate") && pose_trace::active();
+    if trace {
+        let phase = match name {
+            "FixedUpdate" => "before_fixed",
+            "Update" => "before_update",
+            _ => "before_late",
+        };
+        pose_trace::stage(engine, phase, 0);
+    }
     for id in receivers(engine, vm, name)? {
         if receives(engine, id)? {
             send(engine, vm, id, name)?;
+            if trace {
+                pose_trace::callback(engine, vm, name, id);
+            }
         }
     }
     Ok(())
@@ -532,7 +545,16 @@ fn resume(engine: &Engine, vm: &mut Runtime, id: u64) -> R<()> {
     else {
         return Ok(());
     };
+    let trace = pose_trace::active();
+    if trace {
+        // A coroutine can be started inside Update. Separate changes that
+        // precede MoveNext from changes made while the enumerator runs.
+        pose_trace::callback(engine, vm, "before_coroutine", owner);
+    }
     let next = step(engine, vm, e)?;
+    if trace {
+        pose_trace::callback(engine, vm, "coroutine", owner);
+    }
     let wait = match next {
         None => None,
         Some(v) => Some(wait_for(engine, vm, owner, v)?),
@@ -658,7 +680,14 @@ pub(crate) fn run_invokes(engine: &Engine, vm: &mut Runtime) -> R<()> {
     };
     for (owner, method) in due {
         if engine.world()?.obj(owner).is_ok() {
+            let trace = pose_trace::active();
+            if trace {
+                pose_trace::callback(engine, vm, "before_invoke", owner);
+            }
             send(engine, vm, owner, &method)?;
+            if trace {
+                pose_trace::callback(engine, vm, "invoke", owner);
+            }
         }
     }
     Ok(())
@@ -683,9 +712,17 @@ fn destroy_script(engine: &Engine, vm: &mut Runtime, s: i32) -> R<()> {
     if enable_called {
         set_script(engine, s, |x| x.enable_called = false)?;
         send(engine, vm, s, "OnDisable")?;
+        if live_destruction::detached(engine, s)? {
+            set_script(engine, s, |x| x.destroying = false)?;
+            return refresh(engine, vm, &[s]);
+        }
     }
     if awoken {
         send(engine, vm, s, "OnDestroy")?;
+        if live_destruction::detached(engine, s)? {
+            set_script(engine, s, |x| x.destroying = false)?;
+            return refresh(engine, vm, &[s]);
+        }
     }
     raise_cancellation(engine, vm, s)?;
     stop_coroutines(engine, s, None)?;
@@ -743,22 +780,31 @@ pub(crate) fn destroy_now(engine: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
     release_hierarchy(engine, vm, id, false)
 }
 
+mod live_destruction;
+
 fn release_hierarchy(engine: &Engine, vm: &mut Runtime, id: i32, explicit: bool) -> R<()> {
     use super::bind::core::modern_destruction607;
     use super::world::Destruction607;
     let active = modern_destruction607::active(vm, engine);
-    let exact_tree = {
+    if !active && live_destruction::in_callback(engine, id)? {
+        return Ok(());
+    }
+    let (exact_tree, live_tree) = {
         let w = engine.world()?;
         let Ok(o) = w.obj(id) else { return Ok(()) };
         if w.destruction607.get(&id) == Some(&Destruction607::Mark) {
             return Ok(());
         }
-        active && explicit && matches!(&o.kind, Kind::GameObject(g)
-            if w.scene(g.scene).is_some_and(|s| s.loaded))
+        let exact = active && explicit && matches!(&o.kind, Kind::GameObject(g)
+            if w.scene(g.scene).is_some_and(|s| s.loaded));
+        (exact, !active && matches!(&o.kind, Kind::GameObject(_)))
     };
     let targets = if exact_tree {
         engine.world()?.retire_legacy_views(id);
         explicit_targets607(engine, vm, id)?
+    } else if live_tree {
+        engine.world()?.retire_legacy_views(id);
+        live_destruction::targets(engine, id, |script| destroy_script(engine, vm, script))?
     } else {
         let (targets, scripts) = {
             let mut w = engine.world()?;
@@ -834,6 +880,7 @@ fn release_hierarchy(engine: &Engine, vm: &mut Runtime, id: i32, explicit: bool)
                     gfx.forget_asset(view, mesh.class);
                 }
                 gfx.canvas_depths.remove(&t);
+                gfx.canvas_positions.remove(&t);
             }
             engine.gfx()?.forget_asset(t, o.class);
             match o.class {
@@ -845,7 +892,7 @@ fn release_hierarchy(engine: &Engine, vm: &mut Runtime, id: i32, explicit: bool)
                 }
                 super::bind::sprite_shape::CLASS => {engine.gfx()?.shapes.remove(&t);}
                 super::bind::tilemap::CLASS_TILEMAP => engine.gfx()?.tilemaps.forget(t),
-                198 | 330 => super::bind::particles::forget(engine, t)?,
+                198 | 330 => super::bind::particles::forget(engine, vm, t)?,
                 81 => { engine.audio()?.listener_velocity.remove(&t); }
                 240 | 241 => { engine.audio()?.forget_mixer(t); }
                 super::bind::audio::CLASS_AUDIO_CLIP => { engine.audio()?.forget_clip(t); }
@@ -898,13 +945,32 @@ pub(crate) fn will_render_canvases(engine: &Engine, vm: &mut Runtime) -> R<()> {
         }
         return super::bind::ui::refresh_canvas_depths(engine);
     };
-    let method = {
+    // Follow the installed Canvas event pair. Older UI modules have only
+    // the second callback. ForceUpdateCanvases raises its own events in IL.
+    let callbacks = {
         let asm = vm.assembly(ty.assembly)?;
         let def = asm.type_def(ty.token)?;
-        def.methods.iter().copied().find(|&t| asm.method(t).is_ok_and(|m| m.name == "SendWillRenderCanvases" && !m.signature.has_this))
+        let mut callbacks = [None, None];
+        for &token in &def.methods {
+            let method = asm.method(token)?;
+            if method.signature.has_this || !method.signature.params.is_empty() {
+                continue;
+            }
+            match method.name.as_str() {
+                "SendPreWillRenderCanvases" => callbacks[0] = Some(token),
+                "SendWillRenderCanvases" => callbacks[1] = Some(token),
+                _ => {}
+            }
+        }
+        callbacks
     };
-    if let Some(t) = method {
-        guarded(engine, vm, "Canvas.SendWillRenderCanvases", |vm| vm.invoke(MethodHandle::new(ty.assembly, t), &[]))?;
+    for (token, label) in callbacks.into_iter().zip([
+        "Canvas.SendPreWillRenderCanvases",
+        "Canvas.SendWillRenderCanvases",
+    ]) {
+        if let Some(t) = token {
+            guarded(engine, vm, label, |vm| vm.invoke(MethodHandle::new(ty.assembly, t), &[]))?;
+        }
     }
     super::bind::ui::drive_root_canvases(engine, vm)?;
     super::bind::ui::refresh_canvas_depths(engine)?;
@@ -913,17 +979,22 @@ pub(crate) fn will_render_canvases(engine: &Engine, vm: &mut Runtime) -> R<()> {
 
 /// One player frame after the clock was advanced.
 pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
+    let _pose_trace = pose_trace::begin(engine);
+    let mut timer = super::session::FrameProfile::start(|| engine.clock().map_or(-1, |c| c.frame as i32), "lifecycle");
     let _scope = engine.scope();
     super::bind::physics2d::low_level::watchers::automatic(engine, vm, 1)?;
     super::bind::readback::frame(engine, vm)?;
     super::bind::audio::activate_sources(engine, vm)?;
     super::bind::tilemap::present::frame(engine, vm)?;
     if super::bind::playerloop::run(engine, vm)? {
+        timer.stage("custom");
         super::bind::imgui::on_gui(engine, vm)?;
         run_coroutines(engine, vm, CoroutinePhase::End)?;
         run_destroys(engine, vm)?;
         super::bind::object_dispatcher::frame(engine)?;
         coroutine_report(engine, vm)?;
+        pose_trace::stage(engine, "frame_end", 0);
+        timer.stage("end");
         return Ok(());
     }
     run_starts(engine, vm)?;
@@ -943,26 +1014,36 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
     })?;
     super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::Update)?;
     super::bind::runtime::native_events::phase(engine, vm, 1)?;
+    timer.stage("early");
+    super::bind::nav_settings::pre_update(engine, vm)?;
+    pose_trace::stage(engine, "after_navigation", 0);
+    timer.stage("navigation");
     broadcast(engine, vm, "Update")?;
+    super::bind::physics2d::update(engine, vm)?;
     super::bind::playables::system_stage(engine, vm, 2)?;
     run_invokes(engine, vm)?;
     run_coroutines(engine, vm, CoroutinePhase::Update)?;
     run_starts(engine, vm)?;
     super::bind::physics2d::low_level::run_phase(engine, vm, super::bind::physics2d::low_level::Phase::Late)?;
-    super::bind::nav_settings::agent_frame(engine, engine.clock()?.delta)?;
+    timer.stage("update");
     super::bind::playables::frame(engine, vm)?;
     super::bind::indirect::frame(engine)?;
     super::bind::video::frame(engine, vm)?;
     super::bind::vfx::spawner::frame(engine, vm)?;
     super::bind::culling::frame(engine, vm)?;
+    timer.stage("playables");
     super::bind::animation::frame(engine, vm)?;
     super::bind::animation::stream::frame(engine, vm)?;
     super::bind::playables::system_stage(engine, vm, 4)?;
+    timer.stage("animation");
     broadcast(engine, vm, "LateUpdate")?;
+    timer.stage("late");
     super::bind::runtime::native_events::legacy_end_phase(engine, vm, 16)?;
+    super::bind::animation::constraints_frame(engine, vm)?;
     super::bind::playables::system_stage(engine, vm, 5)?;
     super::bind::particles::collision::frame(engine, vm)?;
     super::bind::cloth::frame(engine, vm)?;
+    super::bind::lines::frame(engine)?;
     super::bind::runtime::native_events::phase(engine, vm, 4)?;
     will_render_canvases(engine, vm)?;
     super::bind::imgui::on_gui(engine, vm)?;
@@ -970,6 +1051,8 @@ pub(crate) fn frame(engine: &Engine, vm: &mut Runtime) -> R<()> {
     run_destroys(engine, vm)?;
     super::bind::object_dispatcher::frame(engine)?;
     coroutine_report(engine, vm)?;
+    pose_trace::stage(engine, "frame_end", 0);
+    timer.stage("end");
     Ok(())
 }
 
@@ -997,7 +1080,12 @@ pub(crate) fn coroutine_report(engine: &Engine, vm: &mut Runtime) -> R<()> {
             (c.id, c.owner, c.enumerator.object(), wait)
         })
         .collect();
-    let mut out = format!("time {:.2}\n", engine.clock()?.time);
+    // Scaled time can stay fixed while the engine continues presenting.
+    let mut out = {
+        let clock = engine.clock()?;
+        format!("time {:.2}\nframe {} unscaled {:.4} scale {}\n",
+            clock.time, clock.frame, clock.unscaled_time, clock.time_scale)
+    };
     for (id, owner, en, wait) in rows {
         let ty = vm.runtime_type(&Value::Object(en)).ok().and_then(|t| vm.type_name(&t).ok()).unwrap_or_default();
         let who = {

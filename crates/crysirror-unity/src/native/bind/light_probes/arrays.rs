@@ -5,6 +5,10 @@ use super::*;
 use crate::managed::Value as Field;
 use crysirror_dotnet::clr::TypeHandle;
 
+#[cfg(test)]
+#[path = "query_tests.rs"]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Ray,
@@ -149,10 +153,7 @@ impl Row {
                         );
                     }
                 }
-                for x in props::floats(f.get("matrix"), 12)
-                    .filter(|x| x.len() == 12)
-                    .ok_or_else(bad)?
-                {
+                for x in super::cell_matrix(f).ok_or_else(bad)? {
                     b.extend(x.to_ne_bytes());
                 }
                 if n > 80 {
@@ -174,15 +175,15 @@ impl Row {
                 }
             }
             Occlusion => {
-                let at = |k: &str, i| props::num(array(f, k).get(i)).ok_or_else(bad);
+                let lights = array(f, "m_ProbeOcclusionLightIndex");
                 for i in 0..4 {
-                    b.extend((at("m_ProbeOcclusionLightIndex", i)? as i32).to_ne_bytes());
+                    b.extend((props::num(lights.get(i)).ok_or_else(bad)? as i32).to_ne_bytes());
                 }
                 for i in 0..4 {
-                    b.extend((at("m_Occlusion", i)? as f32).to_ne_bytes());
+                    b.extend(occlusion_value(f, i).ok_or_else(bad)?.to_ne_bytes());
                 }
                 for i in 0..4 {
-                    b.push(at("m_OcclusionMaskChannel", i)? as i8 as u8);
+                    b.push(occlusion_channel(f, i).ok_or_else(bad)? as u8);
                 }
             }
             Ray => unreachable!(),

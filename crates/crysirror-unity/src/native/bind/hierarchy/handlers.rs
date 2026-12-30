@@ -424,7 +424,7 @@ mod tests {
             }
         }
         let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.HierarchyCoreModule.dll"))?)?;
-        let engine = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        let engine = session::empty_engine_for_target(&version, [320, 180], Some(crate::native::bind::hierarchy::test_target()?));
         bind::install(&mut vm, &engine);
         Ok((vm, asm, version == "2023.2.22f1"))
     }
@@ -609,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "original Linux Mono Unity 2023.2/6000.x and HierarchyNodeTypeProbe.cs"]
+    #[ignore = "original Win64 or Linux Mono Unity 2023.2/6000.x and HierarchyNodeTypeProbe.cs"]
     fn original_hierarchy_handler_registration() -> anyhow::Result<()> {
         let (mut vm, asm, split) = setup()?;
         let probe = vm.load_assembly(&fs::read(env::var("UNITY_HIERARCHY_PROBE")?)?)?;
@@ -701,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "original Linux Mono Unity 2023.2/6000.x hierarchy modules"]
+    #[ignore = "original Win64 or Linux Mono Unity 2023.2/6000.x hierarchy modules"]
     fn original_hierarchy_helper_identity() -> anyhow::Result<()> {
         let (mut vm, asm, _) = setup()?;
         let tree = fresh(&mut vm, asm, OWNER, &[])?;

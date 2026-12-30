@@ -9,6 +9,7 @@ use crate::native::{Engine, R, Shared, host, math::{bool_arg, boolean, deref, pu
 use crysirror_dotnet::clr::{Runtime, Value};
 
 mod ray;
+pub(super) mod compute_space;
 
 const GLOBAL: &str = "UnityEngine.Rendering.GlobalKeyword";
 const LOCAL: &str = "UnityEngine.Rendering.LocalKeyword";
@@ -65,8 +66,7 @@ fn index_value(index: Option<usize>) -> Option<Value> {
     Some(Value::I32(index.map_or(-1, |i| i as i32)))
 }
 
-/// The keywords a Shader declares. Compute kernels are not executed, so a
-/// ComputeShader has the keywords scripts enabled on it.
+/// Declared names are stable even when the enabled set changes.
 fn space(e: &Engine, id: i32) -> R<Vec<String>> {
     let class = e.world()?.obj(id)?.class;
     if class == crate::native::classes::RAY_TRACING_SHADER {
@@ -75,7 +75,10 @@ fn space(e: &Engine, id: i32) -> R<Vec<String>> {
     if class == material::CLASS_SHADER {
         return Ok(material::shader_info(e, id)?.keywords.clone());
     }
-    Ok(e.gfx()?.compute_keywords.get(&id).cloned().unwrap_or_default())
+    if class == 72 {
+        return compute_space::declared(e, id);
+    }
+    Err(host("unknown shader keyword space owner"))
 }
 
 fn space_id(vm: &mut Runtime, v: &Value) -> R<i32> {
@@ -266,9 +269,15 @@ fn split(vm: &mut Runtime, e: &Shared) {
     // `m_KeywordFlags` is not part of the decoded shader form; a player
     // build keeps multi_compile and shader_feature variants alike.
     on(vm, e, LOCAL, &["IsDynamic_Injected"], 1, true, |e, vm, a| {
+        if let Some(flag) = compute_space::flag(e, vm, &a[0], true)? {
+            return Ok(boolean(flag));
+        }
         Ok(boolean(ray::flag(e, vm, &a[0], "dynamicKeywords")?.unwrap_or(false)))
     });
     on(vm, e, LOCAL, &["IsOverridable_Injected"], 1, true, |e, vm, a| {
+        if let Some(flag) = compute_space::flag(e, vm, &a[0], false)? {
+            return Ok(boolean(flag));
+        }
         if let Some(flag) = ray::flag(e, vm, &a[0], "globalKeywords")? {
             return Ok(boolean(flag));
         }
@@ -310,37 +319,46 @@ fn split(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, COMPUTE, &["GetEnabledKeywords"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        locals(e, vm, id, None)
+        let enabled = e.gfx()?.compute_keywords.get(&id).cloned().unwrap_or_default();
+        locals(e, vm, id, Some(&enabled))
     });
-    for (name, enable) in [("EnableLocalKeyword_Injected", true), ("DisableLocalKeyword_Injected", false)] {
-        on(vm, e, COMPUTE, &[name], 1, false, move |e, vm, a| {
+    for (name, action) in [
+        ("EnableLocalKeyword_Injected", Some(true)),
+        ("DisableLocalKeyword_Injected", Some(false)),
+        ("SetLocalKeyword_Injected", None),
+    ] {
+        let arity = if action.is_some() { 1 } else { 2 };
+        on(vm, e, COMPUTE, &[name], arity, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
-            let v = deref(vm, &a[1])?;
-            let name = member(vm, &v, "m_Name")?;
-            set_compute(e, id, text(vm, &name)?, enable)?;
+            let key = compute_space::resolve(e, vm, id, &a[1])?
+                .ok_or_else(|| host("invalid ComputeShader local keyword"))?;
+            let enabled = match action {
+                Some(value) => value,
+                None => bool_arg(&a[2])?,
+            };
+            set_compute(e, id, key, enabled)?;
             Ok(None)
         });
     }
-    on(vm, e, COMPUTE, &["SetLocalKeyword_Injected"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let v = deref(vm, &a[1])?;
-        let name = member(vm, &v, "m_Name")?;
-        set_compute(e, id, text(vm, &name)?, bool_arg(&a[2])?)?;
-        Ok(None)
-    });
     on(vm, e, COMPUTE, &["IsLocalKeywordEnabled_Injected"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let v = deref(vm, &a[1])?;
-        let name = member(vm, &v, "m_Name")?;
-        let name = text(vm, &name)?;
-        Ok(boolean(space(e, id)?.contains(&name)))
+        let key = compute_space::resolve(e, vm, id, &a[1])?;
+        let g = e.gfx()?;
+        Ok(boolean(key.is_some_and(|k| g.compute_keywords.get(&id).is_some_and(|v| v.contains(&k)))))
     });
     on(vm, e, COMPUTE, &["SetEnabledKeywords"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let mut names = Vec::new();
-        for v in vm.array_values(&a[1])? {
-            let name = member(vm, &v, "m_Name")?;
-            names.push(text(vm, &name)?);
+        if !a[1].is_null() {
+            let all = compute_space::declared(e, id)?;
+            let mut seen = std::collections::HashSet::new();
+            for v in vm.array_values(&a[1])? {
+                let name = compute_space::resolve_in(vm, id, &all, &v)?
+                    .ok_or_else(|| host("invalid ComputeShader local keyword"))?;
+                if seen.insert(name.clone()) {
+                    names.push(name);
+                }
+            }
         }
         e.gfx()?.compute_keywords.insert(id, names);
         Ok(None)

@@ -97,8 +97,9 @@ pub(crate) fn draw_particles(
         &mesh,
         i32::MIN,
         (0, 0),
+        None,
         false,
-        false,
+        None,
         PassChoice::Forward,
         Default::default(),
     )?

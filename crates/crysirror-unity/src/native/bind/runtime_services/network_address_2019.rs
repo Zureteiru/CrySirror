@@ -12,7 +12,7 @@ fn ptr(v: &Value) -> R<usize> {
 }
 
 fn read_state(e: &super::Engine, vm: &mut Runtime, state: usize) -> R<bool> {
-    if e.build_target == Some(24) && e.since(2020, 1) {
+    if matches!(e.build_target, Some(19 | 24)) && e.since(2020, 1) {
         return super::pages_2019::ErrorSlot::new(e, vm, &Value::NativeInt(state as isize))?
             .failed(vm);
     }
@@ -21,7 +21,7 @@ fn read_state(e: &super::Engine, vm: &mut Runtime, state: usize) -> R<bool> {
 }
 
 fn error(e: &super::Engine, vm: &mut Runtime, state: usize, code: u32) -> R<()> {
-    if e.build_target == Some(24) && e.since(2020, 1) {
+    if matches!(e.build_target, Some(19 | 24)) && e.since(2020, 1) {
         return super::pages_2019::ErrorSlot::new(e, vm, &Value::NativeInt(state as isize))?
             .fail(vm, code as i32);
     }
@@ -122,7 +122,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if !e.since(2019, 1) {
         return;
     }
-    let len = if e.build_target == Some(24) && e.since(2020, 1) {
+    let len = if matches!(e.build_target, Some(19 | 24)) && e.since(2020, 1) {
         let ty = vm
             .assemblies()
             .find(|(_, a)| a.name == "UnityEngine.CoreModule")

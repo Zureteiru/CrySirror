@@ -3,13 +3,29 @@
 //! The fourth coordinate is the sample clock. Expiry looks ahead one
 //! endpoint so a partly visible segment survives until its newer end dies.
 use super::*;
-use glam::Vec3;
+use crysirror_vfx::Particle;
+use glam::{Mat4, Vec3};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Row {
+    Live(u64),
+    // Indexed by the slot in the previous snapshot. A new particle may
+    // reuse its predecessor's random seed without inheriting the old strip.
+    Detached(usize),
+}
+
+struct Track {
+    particle: Particle,
+    life: f32,
+}
 
 #[derive(Default)]
 pub(crate) struct History {
     pub(super) data: Arc<Data>,
     pub(super) last: Option<f64>,
-    ids: Vec<u64>,
+    ids: Vec<Row>,
+    tracks: Vec<Track>,
 }
 
 impl Data {
@@ -152,7 +168,7 @@ pub(super) fn random(seed: u32) -> f32 {
 }
 
 impl History {
-    fn align(&mut self, ids: Vec<u64>, capacity: usize) -> R<&mut Data> {
+    fn align(&mut self, ids: Vec<Row>, capacity: usize) -> R<&mut Data> {
         let data = Arc::make_mut(&mut self.data);
         data.reserve(capacity.max(ids.len()), 4)?;
         // SetTrails initially addresses current particles by slot. Subsequent
@@ -195,8 +211,9 @@ impl History {
 
 #[test]
 fn wrapped_history_follows_surviving_particle() -> R<()> {
+    use Row::Live;
     let mut h = History::default();
-    let data = h.align(vec![10, 20], 2)?;
+    let data = h.align(vec![Live(10), Live(20)], 2)?;
     for i in 1..=6 {
         let x = i as f32;
         data.step(1, Vec3::X * x, x, 2., 0., true)?;
@@ -206,9 +223,9 @@ fn wrapped_history_follows_surviving_particle() -> R<()> {
     data.step(1, Vec3::X * 7., 7., 10., 0., true)?;
     assert_eq!(data.stride, 8);
     assert_eq!(data.positions[0], [0., 1., 0., 6.]);
-    let data = h.align(vec![30, 10, 20], 3)?;
+    let data = h.align(vec![Live(30), Live(10), Live(20)], 3)?;
     assert_eq!(data.counts, [0, 1, 5]);
-    let data = h.align(vec![20], 1)?;
+    let data = h.align(vec![Live(20)], 1)?;
     assert_eq!(data.counts, [5, 0, 0]);
     assert_eq!(
         data.positions[..5].iter().map(|p| p[0]).collect::<Vec<_>>(),
@@ -354,6 +371,7 @@ impl History {
             data: Arc::new(data),
             last: Some(now),
             ids: vec![],
+            tracks: vec![],
         }
     }
 }
@@ -364,12 +382,39 @@ pub(in crate::native::bind::particles) fn sample(e: &Engine, vm: &mut Runtime, i
         && module.bool("enabled") == Some(true)
         && module.int("mode").unwrap_or(0) == 0
     {
-        advance(e, id, module)?;
+        sample_module(e, vm, id, &fields, module)?;
     }
     Ok(())
 }
 
+/// Script calls can precede the first draw, or run with no renderer at all.
+pub(super) fn sample_module(
+    e: &Engine,
+    vm: &mut Runtime,
+    id: i32,
+    fields: &Fields,
+    module: &Fields,
+) -> R<()> {
+    collision::advance(e, vm, id)?;
+    let frame = particle_io_frame(e, vm, id)?;
+    advance_in_frame(e, id, module, &frame, Some(fields))
+}
+
+/// The renderer has already published this frame and advanced collisions.
 pub(crate) fn advance(e: &Engine, id: i32, module: &Fields) -> R<()> {
+    if let Some(frame) = published_frame(e, id)? {
+        advance_in_frame(e, id, module, &frame, None)?;
+    }
+    Ok(())
+}
+
+pub(in crate::native::bind::particles) fn advance_in_frame(
+    e: &Engine,
+    id: i32,
+    module: &Fields,
+    frame: &Published,
+    fields: Option<&Fields>,
+) -> R<()> {
     let now = elapsed(e, id)?;
     if !now.is_finite()
         || e.particles()?
@@ -379,10 +424,36 @@ pub(crate) fn advance(e: &Engine, id: i32, module: &Fields) -> R<()> {
     {
         return Ok(());
     }
-    let Some(frame) = published_frame(e, id)? else {
-        return Ok(());
+    let rows = if let Some(fields) = fields {
+        let size = module.bool("sizeAffectsWidth") != Some(false)
+            || module.bool("sizeAffectsLifetime") == Some(true);
+        let color = module.bool("inheritParticleColor") != Some(false);
+        current::rows(e, id, frame, fields, color, size)?
+    } else if let Some((_, rows)) = explicit(e, id)? {
+        rows
+    } else {
+        let scripted = {
+            let mut state = e.particles()?;
+            if let Some(sim) = state.scripted.get_mut(&id) {
+                sim.step(now, e.clock()?.particle_delta())?;
+                Some(sim.draw())
+            } else {
+                None
+            }
+        };
+        match scripted {
+            Some(rows) => rows,
+            None => live(e, id)?,
+        }
     };
-    let rows = live(e, id)?;
+    // The script simulation may still be using its emission frame after
+    // the GameObject moves. World-space points use the transform at the
+    // instant of sampling, while earlier points stay where they were.
+    let world = if frame.local && module.bool("worldSpace") == Some(true) {
+        Some(frame.unity)
+    } else {
+        None
+    };
     let mut state = e.particles()?;
     let h = state.trails.entry(id).or_default();
     if h.last.is_some_and(|t| t > now) {
@@ -391,34 +462,88 @@ pub(crate) fn advance(e: &Engine, id: i32, module: &Fields) -> R<()> {
     if rows.is_empty() && h.ids.is_empty() {
         return Ok(());
     }
-    let distance = module.float("minVertexDistance").unwrap_or(0.2) as f32;
-    let ratio = module.float("ratio").unwrap_or(1.) as f32;
-    let world = frame.local && module.bool("worldSpace").unwrap_or(false);
-    let by_size = module.bool("sizeAffectsLifetime").unwrap_or(false);
-    let curve = module.fields("lifetime").map(crate::particles::MinMax);
-    let data = h.align(rows.iter().map(|p| p.id).collect(), rows.len())?;
-    for (i, p) in rows.iter().enumerate() {
-        let mut xyz = unity_point(&frame, Vec3::from(p.position), true);
-        if world {
-            xyz = frame.unity.transform_point3(xyz);
-        }
-        let t = if p.lifetime > 0. {
-            (p.age / p.lifetime).clamp(0., 1.)
-        } else {
-            1.
-        };
-        let scale = if by_size { p.size[0] } else { 1. };
-        let [a, b] = curve.as_ref().map_or([1.; 2], |c| c.range(t));
-        let factor = a + (b - a) * random(p.id as u32);
-        data.step(
-            i,
-            xyz,
-            now as f32,
-            p.lifetime * factor * scale,
-            distance,
-            selected(p.id as u32, ratio),
-        )?;
-    }
+    h.update(module, frame, world, rows, now)?;
     h.last = Some(now);
     Ok(())
 }
+
+impl History {
+    pub(super) fn particles(&self) -> impl Iterator<Item = &Particle> {
+        self.tracks.iter().map(|t| &t.particle)
+    }
+
+    fn update(
+        &mut self,
+        module: &Fields,
+        frame: &Published,
+        world: Option<Mat4>,
+        rows: Vec<Particle>,
+        now: f64,
+    ) -> R<()> {
+        let distance = module.float("minVertexDistance").unwrap_or(0.2) as f32;
+        let ratio = module.float("ratio").unwrap_or(1.) as f32;
+        let by_size = module.bool("sizeAffectsLifetime").unwrap_or(false);
+        let curve = module.fields("lifetime").map(crate::particles::MinMax);
+        let mut ids: Vec<_> = rows.iter().map(|p| Row::Live(p.id)).collect();
+        let live_count = ids.len();
+        let mut tracks: Vec<_> = rows
+            .into_iter()
+            .map(|particle| {
+                let t = if particle.lifetime > 0. {
+                    (particle.age / particle.lifetime).clamp(0., 1.)
+                } else {
+                    1.
+                };
+                let scale = if by_size { particle.size[0] } else { 1. };
+                let [a, b] = curve.as_ref().map_or([1.; 2], |c| c.range(t));
+                let factor = a + (b - a) * random(particle.id as u32);
+                let life = particle.lifetime * factor * scale;
+                Track { particle, life }
+            })
+            .collect();
+
+        // The per-particle mode has an independent lifetime for each
+        // recorded point. Detached strips continue to expire but never
+        // receive a new head. Keep live rows first for GetParticles.
+        if module.bool("dieWithParticles") == Some(false) && !self.tracks.is_empty() {
+            let active: HashSet<_> = ids.iter().copied().collect();
+            let data = Arc::make_mut(&mut self.data);
+            for (i, track) in self.tracks.iter().enumerate() {
+                if active.contains(&self.ids[i]) {
+                    continue;
+                }
+                data.step(i, Vec3::ZERO, now as f32, track.life, distance, false)?;
+                self.ids[i] = Row::Detached(i);
+                if data.counts[i] > 0 {
+                    ids.push(self.ids[i]);
+                    tracks.push(Track {
+                        particle: track.particle.clone(),
+                        life: track.life,
+                    });
+                }
+            }
+        }
+
+        let data = self.align(ids, live_count)?;
+        for (i, track) in tracks.iter().take(live_count).enumerate() {
+            let p = &track.particle;
+            let mut xyz = unity_point(frame, Vec3::from(p.position), true);
+            if let Some(world) = world {
+                xyz = world.transform_point3(xyz);
+            }
+            data.step(
+                i,
+                xyz,
+                now as f32,
+                track.life,
+                distance,
+                selected(p.id as u32, ratio),
+            )?;
+        }
+        self.tracks = tracks;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

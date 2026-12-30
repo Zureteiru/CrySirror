@@ -12,6 +12,20 @@ use std::sync::Arc;
 
 const MESH: &str = "UnityEngine.Mesh";
 
+/// All three buffer families use the public GraphicsBuffer wrapper and
+/// dispose through its native handle. Keep the Win64 check local to Mesh.
+pub(super) fn buffer_abi(vm: &Runtime, e: &Engine, asm: usize) -> bool {
+    if super::super::modern_mono::core(vm, e) != Some(asm) {
+        return false;
+    }
+    let (Ok(module), Ok(ty)) = (vm.assembly(asm), vm.find_type(asm, "UnityEngine.GraphicsBuffer")) else {
+        return false;
+    };
+    module.type_def(ty.token).is_ok_and(|d| d.fields.iter()
+        .filter_map(|&id| module.field(id).ok())
+        .any(|f| f.name == "m_Ptr" && f.ty == TypeSig::I && f.flags & 0x10 == 0))
+}
+
 pub(crate) fn draw_mesh(e: &Engine, id: i32) -> R<Arc<MeshData>> {
     let gfx = e.gfx()?;
     if let Some(cpu) = gfx.meshes.get(&id) {
@@ -119,12 +133,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 params.push(TypeSig::I4);
                 names.push("System.Int32");
             }
-            if !vm.assembly(asm).is_ok_and(|a| {
-                mono6::verified_linux_core(e, a.module_version_id)
-                    && a.method(m.token).is_ok_and(|d| {
-                        d.owner == ty.token && mono6::matches_call(d, &params, &TypeSig::I)
-                    })
-            }) {
+            if !buffer_abi(vm, e, asm)
+                || !vm.assembly(asm).and_then(|a| a.method(m.token)).is_ok_and(|d| {
+                    d.owner == ty.token && mono6::matches_call(d, &params, &TypeSig::I)
+                })
+            {
                 continue;
             }
             let engine = e.clone();

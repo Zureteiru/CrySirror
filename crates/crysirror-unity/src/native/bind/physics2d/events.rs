@@ -6,27 +6,49 @@ use super::*;
 use crysirror_physics::{ContactPhase, ContactPoint, ContactTracker};
 
 #[derive(Clone, Copy)]
+pub(super) struct Velocity {
+    linear: Vec2,
+    angular: f32,
+    center: Vec2,
+}
+
+impl Velocity {
+    fn at(self, point: Vec2) -> Vec2 {
+        self.linear + self.angular * (point - self.center).perp()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Side {
     collider: i32,
     body: Option<i32>,
-    velocity: Vec2,
+    motion: Option<Velocity>,
 }
 
+#[derive(Clone)]
 pub(super) struct Event {
     phase: ContactPhase,
-    sensor: bool,
+    pub(super) sensor: bool,
     sides: [Side; 2],
     /// Normals point toward `sides[0]`.
-    points: Vec<ContactPoint>,
+    pub(super) points: Arc<[ContactPoint]>,
 }
 
-pub(super) type Motion = BTreeMap<i32, Vec2>;
+pub(super) type Motion = BTreeMap<i32, Velocity>;
 
 pub(super) fn motion(s: &Sim) -> R<Motion> {
     s.bodies
         .iter()
         .filter(|(_, b)| b.desc.kind != BodyKind::Fixed)
-        .map(|(&id, b)| Ok((id, s.world.state(b.handle).map_err(anyhow_err)?.linear_velocity.truncate())))
+        .map(|(&id, b)| {
+            let state = s.world.state(b.handle).map_err(anyhow_err)?;
+            let center = s.world.center_of_mass(b.handle).map_err(anyhow_err)?.truncate();
+            Ok((id, Velocity {
+                linear: state.linear_velocity.truncate(),
+                angular: state.angular_velocity.z,
+                center,
+            }))
+        })
         .collect()
 }
 
@@ -37,38 +59,87 @@ fn awake(s: &Sim, body: Option<i32>) -> R<bool> {
     }
 }
 
+// A collider can be disabled and re-enabled between two solver steps.
+// Remember the broken lifetime so the tracker cannot turn a fresh Enter
+// into a Stay. Keep only the ownership of the retired pair, never its points.
+pub(super) fn retire_inactive(w: &World, s: &mut Sim) {
+    let current = |side: &Side| {
+        active_collider(w, side.collider)
+            && side.body.is_none_or(|id| body_simulated(w, id))
+            && w.owner(side.collider).and_then(|go| w.transform_of(go))
+                .and_then(|tr| owning_body(w, tr)).is_ok_and(|body| body == side.body)
+    };
+    let mut retained: Option<Vec<Event>> = None;
+    for (i, event) in s.last_contacts.iter().enumerate() {
+        if event.sides.iter().all(&current) {
+            if let Some(keep) = &mut retained {
+                keep.push(event.clone());
+            }
+        } else {
+            retained.get_or_insert_with(|| s.last_contacts[..i].to_vec());
+            let tags = (event.collider(0) as u32, event.collider(1) as u32);
+            s.retired_contacts.insert((tags, event.sensor), Event {
+                phase: ContactPhase::Exit,
+                points: Arc::from([]),
+                ..event.clone()
+            });
+        }
+    }
+    if let Some(keep) = retained {
+        s.last_contacts = keep.into();
+    }
+}
+
 pub(super) fn collect(e: &Engine, vm: &mut Runtime, s: &mut Sim, motion: &Motion) -> R<Vec<Event>> {
     let mut tracker: ContactTracker = std::mem::take(&mut s.contacts);
     let transitions = tracker.advance(&s.world);
     s.contacts = tracker;
-    if transitions.is_empty() {
+    // Queries must see the same solved manifold as callbacks, including
+    // sleeping contacts and pairs with no managed message listeners.
+    let mut live = Vec::new();
+    if transitions.is_empty() && s.retired_contacts.is_empty() {
+        s.last_contacts = Arc::from([]);
         return Ok(Vec::new());
     }
     let names = |sensor| [ContactPhase::Enter, ContactPhase::Stay, ContactPhase::Exit].map(|p| contacts::message(p, sensor, true));
     let triggers = contacts::listening(e, vm, &names(true))?;
     let collisions = contacts::listening(e, vm, &names(false))?;
     let exits_on_disable = flag2d(e, "m_CallbacksOnDisable", true)?;
-    let mut out = Vec::new();
-    for t in transitions {
-        if !(if t.sensor { triggers } else { collisions }) {
-            continue;
-        }
+    let retired = std::mem::take(&mut s.retired_contacts);
+    let mut changes = Vec::new();
+    if exits_on_disable {
+        changes.extend(retired.values().cloned());
+    }
+    for mut t in transitions {
         if t.phase == ContactPhase::Exit && !exits_on_disable && !(s.world.has_tag(t.tags.0) && s.world.has_tag(t.tags.1)) {
             continue;
         }
-        let side = |tag: u32, key: BodyKey| {
-            let (collider, owner) = (tag as i32, key.id as i32);
-            Side { collider, body: (owner != collider).then_some(owner), velocity: motion.get(&owner).copied().unwrap_or_default() }
-        };
-        let sides = [side(t.tags.0, t.keys.0), side(t.tags.1, t.keys.1)];
+        if retired.contains_key(&(t.tags, t.sensor)) {
+            if t.phase == ContactPhase::Exit {
+                continue;
+            }
+            t.phase = ContactPhase::Enter;
+        }
+        let event = Event::from_transition(&s.world, &t, motion);
+        if event.phase != ContactPhase::Exit {
+            live.push(event.clone());
+        }
+        changes.push(event);
+    }
+    let mut out = Vec::new();
+    for event in changes {
+        let sides = event.sides;
+        if !(if event.sensor { triggers } else { collisions }) {
+            continue;
+        }
         // Two static colliders never raise events, and sleeping bodies stop
         // reporting that they stay in contact.
         if sides.iter().all(|x| x.body.is_none())
-            || t.phase == ContactPhase::Stay && !awake(s, sides[0].body)? && !awake(s, sides[1].body)?
+            || event.phase == ContactPhase::Stay && !awake(s, sides[0].body)? && !awake(s, sides[1].body)?
         {
             continue;
         }
-        let name = contacts::message(t.phase, t.sensor, true);
+        let name = contacts::message(event.phase, event.sensor, true);
         let mut wanted = false;
         for side in &sides {
             for go in targets(e, side)? {
@@ -76,10 +147,10 @@ pub(super) fn collect(e: &Engine, vm: &mut Runtime, s: &mut Sim, motion: &Motion
             }
         }
         if wanted {
-            let points = flatten(t.shapes.iter().flat_map(|p| s.world.contact_points(p)));
-            out.push(Event { phase: t.phase, sensor: t.sensor, sides, points });
+            out.push(event);
         }
     }
+    s.last_contacts = live.into();
     Ok(out)
 }
 
@@ -146,18 +217,34 @@ pub(super) fn dispatch(e: &Engine, vm: &mut Runtime, events: Vec<Event>) -> R<()
     Ok(())
 }
 
-/// The `Collision2D` seen by side `me`: `collider` is the incoming one.
-fn collision(e: &Engine, vm: &mut Runtime, ev: &Event, me: usize) -> R<Value> {
-    const POINT: &str = "UnityEngine.ContactPoint2D";
-    let (this, other) = (ev.sides[me], ev.sides[1 - me]);
-    let flip = if me == 0 { 1.0 } else { -1.0 };
-    let relative = other.velocity - this.velocity;
-    let mut points = Vec::with_capacity(ev.points.len());
-    for p in &ev.points {
-        points.push(fill(e, vm, POINT, vec![
-            ("m_Point", Field::Vec2(p.point.truncate())),
-            ("m_Normal", Field::Vec2(p.normal.truncate() * flip)),
-            ("m_RelativeVelocity", Field::Vec2(relative)),
+impl Event {
+    pub(super) fn from_transition(world: &PhysicsWorld, t: &crysirror_physics::Transition, motion: &Motion) -> Self {
+        let side = |tag: u32, key: BodyKey| {
+            let (collider, owner) = (tag as i32, key.id as i32);
+            Side { collider, body: (owner != collider).then_some(owner), motion: motion.get(&owner).copied() }
+        };
+        let sides = [side(t.tags.0, t.keys.0), side(t.tags.1, t.keys.1)];
+        let points = flatten(t.shapes.iter().flat_map(|p| world.contact_points(p)));
+        Self { phase: t.phase, sensor: t.sensor, sides, points: points.into() }
+    }
+
+    pub(super) fn collider(&self, side: usize) -> i32 {
+        self.sides[side].collider
+    }
+
+    pub(super) fn normal(&self, me: usize, point: &ContactPoint) -> Vec2 {
+        let n = point.normal.truncate();
+        if me == 0 { n } else { -n }
+    }
+
+    pub(super) fn point(&self, e: &Engine, vm: &mut Runtime, me: usize, p: &ContactPoint) -> R<Value> {
+        let (this, other) = (self.sides[me], self.sides[1 - me]);
+        let point = p.point.truncate();
+        let velocity = |side: Side| side.motion.map_or(Vec2::ZERO, |v| v.at(point));
+        fill(e, vm, "UnityEngine.ContactPoint2D", vec![
+            ("m_Point", Field::Vec2(point)),
+            ("m_Normal", Field::Vec2(self.normal(me, p))),
+            ("m_RelativeVelocity", Field::Vec2(velocity(other) - velocity(this))),
             ("m_Separation", Field::F32(p.separation)),
             ("m_NormalImpulse", Field::F32(p.normal_impulse)),
             ("m_TangentImpulse", Field::F32(p.tangent_impulse)),
@@ -166,8 +253,17 @@ fn collision(e: &Engine, vm: &mut Runtime, ev: &Event, me: usize) -> R<Value> {
             ("m_Rigidbody", Field::Object(other.body)),
             ("m_OtherRigidbody", Field::Object(this.body)),
             ("m_Enabled", Field::Bool(true)),
-        ])?);
+        ])
     }
+}
+
+/// The `Collision2D` seen by side `me`: `collider` is the incoming one.
+fn collision(e: &Engine, vm: &mut Runtime, ev: &Event, me: usize) -> R<Value> {
+    const POINT: &str = "UnityEngine.ContactPoint2D";
+    let (this, other) = (ev.sides[me], ev.sides[1 - me]);
+    let linear = |side: Side| side.motion.map_or(Vec2::ZERO, |v| v.linear);
+    let relative = linear(other) - linear(this);
+    let points = ev.points.iter().map(|p| ev.point(e, vm, me, p)).collect::<R<Vec<_>>>()?;
     let count = points.len() as i32;
     let element = e.managed_type(vm, POINT)?;
     let array = vm.new_array(element, points)?;

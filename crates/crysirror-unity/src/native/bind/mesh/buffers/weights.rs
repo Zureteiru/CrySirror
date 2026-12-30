@@ -60,6 +60,13 @@ pub(crate) fn restore(data: &mut MeshData, f: &managed::Fields) -> R<()> {
 
 fn apply_packed(data: &mut MeshData, words: Vec<u32>) -> R<()> {
     let n = data.positions.len();
+    validate_packed(n, &words)?;
+    let skin = Arc::make_mut(data.skin.get_or_insert_with(Default::default));
+    publish_packed(skin, n, words);
+    Ok(())
+}
+
+pub(in crate::native::bind::mesh) fn validate_packed(n: usize, words: &[u32]) -> R<()> {
     if words.len() <= n
         || words[0] as usize != n + 1
         || words[n] as usize != words.len()
@@ -71,10 +78,13 @@ fn apply_packed(data: &mut MeshData, words: Vec<u32>) -> R<()> {
             "Mesh variable influence offsets do not cover the vertex table",
         ));
     }
-    let skin = Arc::make_mut(data.skin.get_or_insert_with(Default::default));
-    (skin.weights, skin.joints) = (0..n).map(|i| unpack::<4>(packed_row(&words, i))).unzip();
-    skin.packed_weights = words.into();
     Ok(())
+}
+
+fn publish_packed(skin: &mut MeshSkin, n: usize, words: Vec<u32>) {
+    (skin.weights, skin.joints) = (0..n).map(|i| unpack::<4>(packed_row(&words, i))).unzip();
+    skin.weight_layout = None;
+    skin.packed_weights = words.into();
 }
 
 pub(super) fn dimension(e: &Engine, id: i32, data: &MeshData) -> R<i32> {
@@ -190,12 +200,13 @@ pub(super) fn acquire(e: &Engine, vm: &mut Runtime, id: i32, requested: i32) -> 
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::super::modern_mono::core(vm, e) else {
         return;
     };
     let Ok(ty) = vm.find_type(asm, M) else { return };
+    if !super::super::modern_skin_rig::record_layout(vm, asm, "UnityEngine.BoneWeight1") {
+        return;
+    }
     let upload = "InternalSetBoneWeights_Injected";
     if vm
         .find_method(asm, M, upload, 5)
@@ -268,6 +279,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             },
         );
     }
+    if !device::buffer_abi(vm, e, asm) {
+        return;
+    }
     for (name, get_layout) in [
         ("GetBoneWeightBufferLayoutInternal_Injected", true),
         ("GetBoneWeightBufferImpl_Injected", false),
@@ -303,10 +317,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 
 // 6000.7 Linux player InternalSetBoneWeights at 0x2d034b0, variable
 // table encoder at 0x266a530. Validate every row before replacing the mesh.
-fn set_weights(e: &Engine, vm: &mut Runtime, id: i32, args: &[Value]) -> R<()> {
+pub(super) fn set_weights(e: &Engine, vm: &mut Runtime, id: i32, args: &[Value]) -> R<()> {
     let count = args[1].as_i32()?;
     let n = args[3].as_i32()?;
-    let data = mesh(e, id)?;
+    let vertices = mesh(e, id)?.positions.len();
     if count == 0 {
         update(e, id, |m| {
             if let Some(s) = &mut m.skin {
@@ -319,7 +333,7 @@ fn set_weights(e: &Engine, vm: &mut Runtime, id: i32, args: &[Value]) -> R<()> {
         })?;
         return Ok(());
     }
-    if count as usize != data.positions.len() {
+    if count as usize != vertices {
         e.warn("Mesh.SetBoneWeights requires one count per vertex");
         return Ok(());
     }
@@ -331,11 +345,11 @@ fn set_weights(e: &Engine, vm: &mut Runtime, id: i32, args: &[Value]) -> R<()> {
     let max = counts.iter().copied().max().unwrap_or(0);
     let bytes = native_bytes(vm, &args[2], 0, n, 8)?;
     let mut input = bytes.chunks_exact(8);
-    let mut next = (*data).clone();
-    let mut words = vec![0u32; counts.len() + 1];
+    let mut words = if max > 4 { vec![0u32; counts.len() + 1] } else { Vec::new() };
     let mut fixed = Vec::new();
+    let mut row = Vec::with_capacity(max as usize);
     for (i, &len) in counts.iter().enumerate() {
-        let mut row = Vec::with_capacity(usize::from(len));
+        row.clear();
         for bytes in input.by_ref().take(len as usize) {
             let w = f32::from_le_bytes(bytes[..4].try_into().unwrap());
             let bone = i32::from_le_bytes(bytes[4..].try_into().unwrap());
@@ -348,7 +362,7 @@ fn set_weights(e: &Engine, vm: &mut Runtime, id: i32, args: &[Value]) -> R<()> {
         if max <= 4 {
             let mut w = [0.; 4];
             let mut b = [0u16; 4];
-            for (k, (weight, joint)) in row.into_iter().enumerate() {
+            for (k, &(weight, joint)) in row.iter().enumerate() {
                 w[k] = weight;
                 b[k] = joint;
             }
@@ -364,30 +378,36 @@ fn set_weights(e: &Engine, vm: &mut Runtime, id: i32, args: &[Value]) -> R<()> {
                 return Ok(());
             }
             let scale = 1. / sum;
-            let mut remaining = 65535i32;
-            for (weight, joint) in row {
-                let q = (weight * scale * 65535. + 0.5) as u32;
+            // 2019.4 Win64 0x6ec853 / 6000.7 Linux 0x266aa35: each
+            // rounded weight is capped before subtraction. Only a positive
+            // remainder is added to the first influence (0x6ec879/0x266aa95).
+            let mut remaining = 65535u32;
+            for &(weight, joint) in &row {
+                let q = ((weight * scale * 65535. + 0.5) as u32).min(remaining);
                 if q == 0 {
                     break;
                 }
-                remaining -= q as i32;
+                remaining -= q;
                 words.push(q << 16 | u32::from(joint));
             }
             let start = words[i] as usize;
-            words[start] = words[start].wrapping_add((remaining as u32) << 16);
+            words[start] += remaining << 16;
         }
     }
     if max > 4 {
         words[counts.len()] = words.len() as u32;
-        apply_packed(&mut next, words)?;
-    } else {
-        let s = Arc::make_mut(next.skin.get_or_insert_with(Default::default));
+        validate_packed(vertices, &words)?;
+    }
+    update(e, id, |m| {
+        let s = Arc::make_mut(m.skin.get_or_insert_with(Default::default));
+        if max > 4 {
+            publish_packed(s, vertices, words);
+            return;
+        }
         s.packed_weights = Default::default();
         s.weight_layout = Some(i32::from(max.next_power_of_two()));
         (s.weights, s.joints) = fixed.into_iter().unzip();
-    }
-    e.gfx()?.store_mesh(id, next);
-    Ok(())
+    })
 }
 
 #[cfg(test)]

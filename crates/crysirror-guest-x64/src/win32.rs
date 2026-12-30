@@ -203,7 +203,99 @@ fn locale(k: u32) -> Option<&'static str> {
         _ => return None,
     })
 }
+/// Hot imports share the same ABI and scheduler as the named dispatcher.
+/// Decode the import name once and only fetch registers actually consumed.
+#[derive(Clone)]
+pub(super) enum Builtin {
+    ThreadId,
+    TlsGet,
+    AcquireSrw { shared: bool, try_only: bool },
+    ReleaseSrw { shared: bool },
+    Enter { try_only: bool },
+    Leave,
+    // Keep the name alive if a nested guest call grows the stub table.
+    Named(std::rc::Rc<str>),
+}
+
+impl Builtin {
+    pub(super) fn resolve(name: &str) -> Self {
+        match name {
+            "GetCurrentThreadId" | "?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JXZ" => Self::ThreadId,
+            "TlsGetValue" | "FlsGetValue" => Self::TlsGet,
+            "AcquireSRWLockShared" | "AcquireSRWLockExclusive"
+            | "TryAcquireSRWLockShared" | "TryAcquireSRWLockExclusive" => Self::AcquireSrw {
+                shared: name.ends_with("Shared"),
+                try_only: name.starts_with("Try"),
+            },
+            "ReleaseSRWLockShared" | "ReleaseSRWLockExclusive" => Self::ReleaseSrw {
+                shared: name.ends_with("Shared"),
+            },
+            "EnterCriticalSection" => Self::Enter { try_only: false },
+            "TryEnterCriticalSection" => Self::Enter { try_only: true },
+            "LeaveCriticalSection" => Self::Leave,
+            _ => Self::Named(name.into()),
+        }
+    }
+
+    pub(super) fn invoke(self, m: &mut Machine) -> Res<Out> {
+        use std::collections::hash_map::Entry;
+        let me = m.current;
+        match self {
+            Self::ThreadId => Ok(Out::Ret(0x1000 + 4 * me as u64)),
+            Self::TlsGet => {
+                let slot = m.arg(0)? & 0xff;
+                let value = m.r64(m.threads[me].teb + 0x1480 + 8 * slot)?;
+                m.threads[me].error = 0;
+                Ok(Out::Ret(value))
+            }
+            Self::AcquireSrw { shared, try_only } => {
+                let w = Wait::Srw(m.arg(0)?, shared);
+                let held = ready(m, me, &w)?.is_some();
+                if try_only {
+                    Ok(Out::Ret(u64::from(held)))
+                } else if held {
+                    Ok(Out::Ret(0))
+                } else {
+                    wait(m, w, u64::MAX)
+                }
+            }
+            Self::ReleaseSrw { shared } => {
+                let addr = m.arg(0)?;
+                if !shared {
+                    m.srw.remove(&addr);
+                } else if let Some(count) = m.srw.get_mut(&addr) {
+                    *count -= 1;
+                }
+                Ok(Out::Ret(0))
+            }
+            Self::Enter { try_only } => {
+                let addr = m.arg(0)?;
+                match m.locks.entry(addr) {
+                    Entry::Vacant(slot) => { slot.insert((me, 1)); }
+                    Entry::Occupied(mut slot) if slot.get().0 == me => slot.get_mut().1 += 1,
+                    Entry::Occupied(_) if try_only => return Ok(Out::Ret(0)),
+                    Entry::Occupied(_) => return wait(m, Wait::Critical(addr), u64::MAX),
+                }
+                Ok(Out::Ret(u64::from(try_only)))
+            }
+            Self::Leave => {
+                let addr = m.arg(0)?;
+                if let Entry::Occupied(mut slot) = m.locks.entry(addr) {
+                    slot.get_mut().1 -= 1;
+                    if slot.get().1 == 0 { slot.remove(); }
+                }
+                Ok(Out::Ret(0))
+            }
+            Self::Named(name) => call_named(m, &name),
+        }
+    }
+}
+
 pub fn call(m: &mut Machine, name: &str) -> Res<Out> {
+    Builtin::resolve(name).invoke(m)
+}
+
+fn call_named(m: &mut Machine, name: &str) -> Res<Out> {
     let (a, b, c, d) = (m.arg(0)?, m.arg(1)?, m.arg(2)?, m.arg(3)?);
     let me = m.current;
     macro_rules! ret {
@@ -231,11 +323,9 @@ pub fn call(m: &mut Machine, name: &str) -> Res<Out> {
             m.threads[me].error_mode = mode;
             ret!(1)
         }
-        "GetCurrentThreadId" => ret!(0x1000 + 4 * me),
         "GetCurrentProcessId" => ret!(0x800),
         "GetCurrentProcess" => ret!(u64::MAX),
         "GetCurrentThread" => ret!(u64::MAX - 1),
-        "?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JXZ" => ret!(0x1000 + 4 * me),
         "QueryPerformanceCounter" => {
             m.w64(a, (m.boot_time.elapsed().as_nanos() / 100) as u64)?;
             ret!(1)
@@ -551,12 +641,6 @@ pub fn call(m: &mut Machine, name: &str) -> Res<Out> {
             ret!(m.tls.len() - 1)
         }
         "TlsFree" | "FlsFree" => ret!(1),
-        "TlsGetValue" | "FlsGetValue" => {
-            let t = m.threads[me].teb;
-            let v = m.r64(t + 0x1480 + 8 * (a & 0xff))?;
-            m.threads[me].error = 0;
-            ret!(v)
-        }
         "TlsSetValue" | "FlsSetValue" => {
             let t = m.threads[me].teb;
             m.w64(t + 0x1480 + 8 * (a & 0xff), b)?;
@@ -698,58 +782,6 @@ pub fn call(m: &mut Machine, name: &str) -> Res<Out> {
         | "InitializeConditionVariable" => ret!(1),
         "DeleteCriticalSection" => {
             m.locks.remove(&a);
-            ret!(0)
-        }
-        "EnterCriticalSection" => match m.locks.get_mut(&a) {
-            None => {
-                m.locks.insert(a, (me, 1));
-                ret!(0)
-            }
-            Some((o, n)) if *o == me => {
-                *n += 1;
-                ret!(0)
-            }
-            _ => wait(m, Wait::Critical(a), u64::MAX),
-        },
-        "TryEnterCriticalSection" => match m.locks.get_mut(&a) {
-            None => {
-                m.locks.insert(a, (me, 1));
-                ret!(1)
-            }
-            Some((o, n)) if *o == me => {
-                *n += 1;
-                ret!(1)
-            }
-            _ => ret!(0),
-        },
-        "LeaveCriticalSection" => {
-            if let Some((_, n)) = m.locks.get_mut(&a) {
-                *n -= 1;
-                if *n == 0 {
-                    m.locks.remove(&a);
-                }
-            }
-            ret!(0)
-        }
-        "AcquireSRWLockExclusive" | "AcquireSRWLockShared" => {
-            let w = Wait::Srw(a, name.ends_with("Shared"));
-            match ready(m, me, &w)? {
-                Some(_) => ret!(0),
-                None => wait(m, w, u64::MAX),
-            }
-        }
-        "TryAcquireSRWLockExclusive" | "TryAcquireSRWLockShared" => {
-            let w = Wait::Srw(a, name.ends_with("Shared"));
-            ret!(ready(m, me, &w)?.is_some())
-        }
-        "ReleaseSRWLockExclusive" => {
-            m.srw.remove(&a);
-            ret!(0)
-        }
-        "ReleaseSRWLockShared" => {
-            if let Some(v) = m.srw.get_mut(&a) {
-                *v -= 1;
-            }
             ret!(0)
         }
         "InitOnceExecuteOnce" => {

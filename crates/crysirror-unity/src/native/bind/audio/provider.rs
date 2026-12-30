@@ -234,7 +234,7 @@ fn notify(e: &Engine, vm: &mut Runtime, id: i32, overflow: bool, count: usize) -
     }
     Ok(())
 }
-fn push(
+pub(super) fn push(
     e: &Engine,
     vm: &mut Runtime,
     id: i32,

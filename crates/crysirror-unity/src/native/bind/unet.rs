@@ -44,16 +44,29 @@ fn out(vm: &mut Runtime, arg: &Value, value: Value) -> R<()> {
 fn put(vm: &mut Runtime, arg: &Value, n: i32) -> R<()> {
     out(vm, arg, Value::I32(n))
 }
+fn byte_buffer(vm: &Runtime, array: &Value) -> R<crysirror_dotnet::clr::ObjectRef> {
+    let object = array.as_object()?;
+    let ObjectData::Array { element_type, lengths, lower_bounds, .. } = vm.heap.get(object)? else {
+        return Err(host("UNet expected a byte array"));
+    };
+    if lengths.len() != 1 || lower_bounds.as_slice() != [0] || vm.type_name(element_type)? != "System.Byte" {
+        return Err(host("UNet expected a zero-based System.Byte[]"));
+    }
+    Ok(object)
+}
 fn read(vm: &Runtime, array: &Value, size: i32) -> R<Vec<u8>> {
     if !(0..=65535).contains(&size) {
         return Err(host("UNet payload outside message limit"));
     }
-    let array = array.as_object()?;
+    let array = byte_buffer(vm, array)?;
     let ObjectData::Array { elements, .. } = vm.heap.get(array)? else {
         return Err(host("UNet expected a byte array"));
     };
     if size as usize > elements.len() {
         return Err(host("UNet short source array"));
+    }
+    if let Some(bytes) = elements.bytes() {
+        return Ok(bytes[..size as usize].to_vec());
     }
     (0..size as usize)
         .map(|i| {
@@ -68,7 +81,7 @@ fn write(vm: &mut Runtime, array: &Value, cap: i32, bytes: &[u8]) -> R<bool> {
     if bytes.is_empty() {
         return Ok(true);
     }
-    let array = array.as_object()?;
+    let array = byte_buffer(vm, array)?;
     let ObjectData::Array { elements, .. } = vm.heap.get(array)? else {
         return Err(host("UNet expected a byte array"));
     };
@@ -94,16 +107,29 @@ struct Domain {
 }
 
 pub(super) fn install(vm: &mut Runtime, version: &str) {
-    let mask = match super::generated_wrappers::release(version) {
+    let release = super::generated_wrappers::release(version);
+    let module = (2018..=2022).contains(&release).then(|| abi::handle_module(vm)).flatten();
+    let mask = match release {
         5 => 1 | 8,
         2017 => 1,
+        // In 2018.3 the LLAPI switched from Init*/Dispose receivers to
+        // pointer-returning InternalCreate and static InternalDestroy.
+        2018 if version.starts_with("2018.3.") || version.starts_with("2018.4.") => 4,
         2018 => 2,
         2019..=2021 => 4,
+        2022 if module.is_some() => 4,
         _ => return,
     };
     let domain = Arc::new(Mutex::new(Domain::default()));
     for &(bits, kind, name, arity, static_call) in abi::CALLS {
         if mask & bits == 0 {
+            continue;
+        }
+        let owner = format!("UnityEngine.Networking.{kind:?}");
+        if let Some(asm) = module
+            && !super::native_entry(vm, asm, &owner, name, arity)
+                .is_some_and(|sig| sig.has_this != static_call)
+        {
             continue;
         }
         // Send and StartBroadcastDiscovery became managed wrappers.
@@ -112,7 +138,7 @@ pub(super) fn install(vm: &mut Runtime, version: &str) {
            (name == "InitIsAcksLong" && version.starts_with("5.6.")) {continue;}
         let domain = domain.clone();
         vm.bind_named(
-            &format!("UnityEngine.Networking.{kind:?}"),
+            &owner,
             name,
             arity,
             static_call,

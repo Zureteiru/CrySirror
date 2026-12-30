@@ -6,13 +6,13 @@ use crysirror_dotnet::clr::value::ManagedByRef;
 use std::{env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "requires original 2020–2022 LTS Linux Mono assemblies"]
+#[ignore = "requires original Mono PhysicsModule with instance joint getters"]
 fn original_lts_articulation() -> anyhow::Result<()> {
     check(false)
 }
 
 #[test]
-#[ignore = "original Linux Mono PhysicsModule 2023.2 or Unity 6.0–6.7"]
+#[ignore = "requires original Mono PhysicsModule with static IntPtr joint getters"]
 fn original_player_articulation() -> anyhow::Result<()> {
     check(true)
 }
@@ -38,7 +38,9 @@ fn check(modern_player: bool) -> anyhow::Result<()> {
     // An empty engine does not load TimeManager (Clock::from_player).
     let dt = 0.02;
     e.clock.lock().unwrap().fixed_delta = dt;
-    assert_eq!(modern::verified(&vm, &e), modern_player);
+    let drive = modern::receiver(&vm, &e, "get_driveForce_Injected", 1);
+    let accumulated = vm.find_method(asm, BODY, "GetAccumulatedForce", 1).is_ok();
+    assert_eq!(drive == Some(modern::Receiver::Handle), modern_player);
     bind::install(&mut vm, &e);
     let scene = e.world()?.new_scene("Arm", "Arm.unity", 0);
     e.world()?.active_scene = scene;
@@ -116,7 +118,7 @@ fn check(modern_player: bool) -> anyhow::Result<()> {
         Some(Value::I32(2))
     );
     assert_eq!(floats(&mut vm, &args[1])?, vec![3., 3.]);
-    if version == "2022.3.62f3" || modern_player {
+    if drive.is_some() {
         let method = "GetJointForcesForAcceleration";
         let input = call(
             &mut vm,
@@ -148,8 +150,10 @@ fn check(modern_player: bool) -> anyhow::Result<()> {
     expected[0] = 1.;
     expected[13] = 1.;
     assert_eq!(matrix, expected);
-    if version == "2022.3.62f3" || modern_player {
+    if drive.is_some() {
         assert_eq!(reduced(&mut vm, "get_driveForce", &right)?, vec![0.]);
+    }
+    if accumulated {
         for (add, get, v) in [
             ("AddForce", "GetAccumulatedForce", Vec3::Y),
             ("AddTorque", "GetAccumulatedTorque", Vec3::Z),
@@ -160,7 +164,7 @@ fn check(modern_player: bool) -> anyhow::Result<()> {
             assert_eq!(e.layouts.vec3(&mut vm, &result)?, v * 4.);
         }
     }
-    if version == "6000.7.0f1" {
+    if vm.find_method(asm, BODY, "ClearForce", 0).is_ok() {
         for (clear, f, t) in [
             ("ClearForce", Vec3::ZERO, 4. * Vec3::Z),
             ("ClearTorque", Vec3::ZERO, Vec3::ZERO),
@@ -172,20 +176,36 @@ fn check(modern_player: bool) -> anyhow::Result<()> {
             }
         }
     }
+    // A shorter list must leave both links untouched. A full replacement
+    // supersedes the previous forces before the pending step.
+    for values in [vec![5., -30.], vec![1., 2.], vec![17.]] {
+        vm.list_assign(list, values.into_iter().map(Value::F32).collect())?;
+        call(&mut vm, "SetJointForces", &args)?;
+    }
+    assert_eq!(reduced(&mut vm, "get_jointForce", &left)?, vec![1.]);
+    assert_eq!(reduced(&mut vm, "get_jointForce", &right)?, vec![2.]);
+    call(&mut vm, "GetJointForces", &args)?;
+    assert_eq!(floats(&mut vm, &args[1])?, vec![1., 2.]);
     simulate(&e, &mut vm, dt)?;
+    call(&mut vm, "GetJointForces", &args)?;
+    assert_eq!(floats(&mut vm, &args[1])?, vec![0., 0.]);
     let velocity = reduced(&mut vm, "get_jointVelocity", &right)?[0];
     let accel = reduced(&mut vm, "get_jointAcceleration", &right)?[0];
     assert!(velocity > 0.);
     assert!((accel - velocity / dt).abs() < 1e-4);
-    if version == "2022.3.62f3" || modern_player {
+    if drive.is_some() {
         let drive = reduced(&mut vm, "get_driveForce", &right)?[0];
         assert!(drive > 0. && drive <= 10.001, "{drive}");
         call(&mut vm, "GetDriveForces", &args)?;
         assert_eq!(floats(&mut vm, &args[1])?[1], drive);
+    }
+    if accumulated {
         for get in ["GetAccumulatedForce", "GetAccumulatedTorque"] {
             let result = call(&mut vm, get, &[left.clone(), Value::F32(dt)])?.unwrap();
             assert_eq!(e.layouts.vec3(&mut vm, &result)?, Vec3::ZERO);
         }
+    }
+    if drive.is_some() {
         // Floating base: equal 2 kg sliders accelerating by +3 each, with
         // a 1 kg free base. Its recoil is -12/5 and each force is 1.2.
         props::update_fields(&e, base, |f| {
@@ -238,5 +258,25 @@ fn check(modern_player: bool) -> anyhow::Result<()> {
         assert!(w.world_position(tr)?.abs_diff_eq(pose.translation, 1e-5));
         assert!(w.world_rotation(tr)?.dot(pose.rotation).abs() > 0.99999);
     }
+    // A diagonal query distinguishes the sphere surface from its AABB.
+    let id = e.world()?.id(&right)?;
+    let go = e.world()?.owner(id)?;
+    let sphere = vm.find_type(asm, "UnityEngine.SphereCollider")?;
+    let collider = bind::core::add_component(&e, &mut vm, go, &sphere)?;
+    props::update_fields(&e, collider, |f| {
+        props::set_field(f, "m_Radius", Field::Float(1.))
+    })?;
+    let center = {
+        let w = e.world()?;
+        w.world_position(w.transform_of(go)?)?
+    };
+    let direction = Vec3::new(1., 1., 0.).normalize();
+    let p = e.layouts.new_vec3(&mut vm, center + 3. * direction)?;
+    let projected = call(&mut vm, "GetClosestPoint", &[right, p])?.unwrap();
+    assert!(
+        e.layouts
+            .vec3(&mut vm, &projected)?
+            .abs_diff_eq(center + direction, 1e-4)
+    );
     Ok(())
 }

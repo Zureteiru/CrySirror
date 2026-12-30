@@ -311,6 +311,11 @@ impl Parameters {
     /// The parameter entry late 2021.3 and newer releases store next to the
     /// programs: constant groups (the loose ones first), then resources.
     fn parse(bytes: &[u8]) -> Result<Self> {
+        let (version, table) = bytes.split_first_chunk::<4>().context("shader parameter version")?;
+        Self::parse_table(i32::from_le_bytes(*version), table)
+    }
+
+    fn parse_table(version: i32, bytes: &[u8]) -> Result<Self> {
         struct Words<'a>(&'a [u8]);
         impl Words<'_> {
             fn int(&mut self) -> Result<i32> {
@@ -361,7 +366,6 @@ impl Parameters {
         }
         let mut r = Words(bytes);
         let mut out = Self::default();
-        let version = r.int()?;
         if version >= 202_605_290 {
             // From 6000.7 specialization constants replace the loose group.
             let loose = version < 202_606_220;
@@ -397,6 +401,7 @@ impl Parameters {
             ensure!(r.0.is_empty(), "{} bytes after the shader parameters", r.0.len());
             return Ok(out);
         }
+        let mut expanded = 0usize;
         for group in 0..r.count()? {
             let name = r.text()?;
             let size = r.int()? as u32;
@@ -405,6 +410,12 @@ impl Parameters {
                 let prefix = r.text()?;
                 let [base, count, stride] = [r.int()? as u32, r.int()?.max(1) as u32, r.int()? as u32];
                 let members = r.params()?;
+                expanded = expanded.saturating_add(members.len().saturating_mul(count as usize));
+                ensure!(expanded <= 65536, "too many expanded shader parameters");
+                if members.is_empty() { continue }
+                let last = (count - 1).checked_mul(stride).and_then(|n| base.checked_add(n))
+                    .context("shader parameter array overflow")?;
+                ensure!(members.iter().all(|m| last.checked_add(m.offset).is_some()), "shader parameter offset");
                 for e in 0..count {
                     params.extend(members.iter().map(|m| Param { name: format!("{prefix}[{e}].{}", m.name), offset: base + e * stride + m.offset, ..m.clone() }));
                 }
@@ -449,6 +460,13 @@ impl Parameters {
     }
 }
 
+pub(crate) struct SurfaceProgram {
+    pub pixel: crysirror_dxbc::Shader,
+    pub bindings: SubProgram,
+    pub uv: u32,
+    pub secondary: Option<u32>,
+}
+
 impl SubProgram {
     fn with(mut self, table: Parameters) -> Result<Self> {
         self.buffers = table.buffers.into_iter().map(|(name, size, params)| {
@@ -458,6 +476,54 @@ impl SubProgram {
         (self.loose, self.textures, self.samplers, self.resources) = (table.loose, table.textures, table.samplers, table.resources);
         self.stored = None;
         Ok(self)
+    }
+
+    /// In the 201806140 player format a variant can carry its own binding
+    /// table after the aligned DXBC. The pass fields alone then contain only
+    /// the common parameters. Keep the two sources separate until selection.
+    pub fn resolved_d3d11(&self, blob: &ProgramBlob) -> Result<Self> {
+        let entry = blob.entry(self.blob_index)?;
+        let version = i32::from_le_bytes(*entry.first_chunk().context("short shader entry")?);
+        if version != 201_806_140 { return self.resolved(blob); }
+        let code = program(blob, self.blob_index)?;
+        let end = (code.as_ptr() as usize - entry.as_ptr() as usize + code.len()).next_multiple_of(4);
+        let tail = entry.get(end..).context("shader program padding")?;
+        if tail.is_empty() { return self.resolved(blob); }
+        let (header, table) = tail.split_first_chunk::<8>().context("short shader parameter prefix")?;
+        ensure!(*header == [0; 8], "unsupported post-program parameter prefix");
+        let mut extra = Parameters::parse_table(version, table)?;
+        if let Some(StoredParameters::Inline(table)) = &self.stored {
+            for (name, slot) in &table.slots {
+                ensure!(extra.slots.get(name).is_none_or(|n| n == slot), "conflicting constant buffer register");
+            }
+            extra.merge(table);
+            return self.clone().with(extra);
+        }
+        let mut ps = self.resolved(blob)?;
+        for buf in &ps.buffers {
+            extra.slots.entry(buf.name.clone()).or_insert(buf.slot);
+        }
+        let inline = self.clone().with(extra)?;
+        for b in inline.buffers {
+            if let Some(dst) = ps.buffers.iter_mut().find(|v| v.name == b.name) {
+                ensure!(dst.slot == b.slot, "conflicting constant buffer register");
+                dst.size = dst.size.max(b.size);
+                for param in b.params {
+                    if !dst.params.contains(&param) { dst.params.push(param); }
+                }
+            } else { ps.buffers.push(b); }
+        }
+        for t in inline.textures {
+            if !ps.textures.contains(&t) { ps.textures.push(t); }
+        }
+        for s in inline.samplers {
+            if !ps.samplers.contains(&s) { ps.samplers.push(s); }
+        }
+        for r in inline.resources {
+            if !ps.resources.contains(&r) { ps.resources.push(r); }
+        }
+        ps.loose.extend(inline.loose);
+        Ok(ps)
     }
 
     /// The program with its parameters, which newer players store beside the
@@ -519,6 +585,13 @@ fn sub_program(f: &Fields, names: &BTreeMap<i64, String>, table: &[Value], commo
             stored: Some(StoredParameters::Inline(std::sync::Arc::new(parameters))),
             ..program
         });
+    }
+    // A stage can supply just a register while the fields are inside
+    // the platform program. Preserve such slots until both are available.
+    if parameters.slots.keys().any(|k| !parameters.buffers.iter().any(|b| &b.0 == k)) {
+        let mut linked = program.with(parameters.clone())?;
+        linked.stored = Some(StoredParameters::Inline(std::sync::Arc::new(parameters)));
+        return Ok(linked);
     }
     program.with(parameters)
 }
@@ -769,8 +842,16 @@ pub fn program(blob: &ProgramBlob, index: u32) -> Result<&[u8]> {
 /// without an empty option always carries one), then the first listed.
 /// An exact match wins by construction.
 pub fn select<'a>(variants: &'a [SubProgram], keywords: &BTreeSet<String>) -> Option<&'a SubProgram> {
-    let tiered: Vec<&SubProgram> = variants.iter().filter(|v| v.tier == 0 || v.tier == 1).collect();
-    let pool = if tiered.is_empty() { variants.iter().collect() } else { tiered };
+    select_compatible(variants, keywords, |_| true)
+}
+
+pub(crate) fn select_compatible<'a>(
+    variants: &'a [SubProgram], keywords: &BTreeSet<String>, compatible: impl Fn(&SubProgram) -> bool,
+) -> Option<&'a SubProgram> {
+    let mut pool: Vec<_> = variants.iter().filter(|v| compatible(v)).collect();
+    if pool.iter().any(|v| v.tier == 0 || v.tier == 1) {
+        pool.retain(|v| v.tier == 0 || v.tier == 1);
+    }
     let mut best: Option<(&SubProgram, (usize, std::cmp::Reverse<usize>))> = None;
     for v in pool {
         let matched = v.keywords.intersection(keywords).count();
@@ -905,6 +986,42 @@ mod tests {
             let keys=sub_program(&f,&names,&[], &Parameters::default())?.keywords;
             assert_eq!(select(&candidates,&keys).unwrap().blob_index,2);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fragment_tail_uses_stage_only_slot_and_checks_table_extent() -> Result<()> {
+        let mut common = Parameters::default();
+        common.slots.insert("Material".into(), 7);
+        let v = sub_program(&Fields(vec![]), &BTreeMap::new(), &[], &common)?;
+        let mut bytes = 201_806_140i32.to_le_bytes().to_vec();
+        bytes.extend([0; 2]);
+        let mut dx = [0; 32];
+        dx[..4].copy_from_slice(b"DXBC");
+        dx[24..28].copy_from_slice(&32u32.to_le_bytes());
+        bytes.extend(dx);
+        bytes.extend([0; 2]); // alignment
+        let ints = |b: &mut Vec<u8>, values: &[u32]| b.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        ints(&mut bytes, &[0, 0, 2, 0, 0, 0, 0, 8]);
+        bytes.extend(b"Material");
+        ints(&mut bytes, &[32, 1, 4]);
+        bytes.extend(b"Tint");
+        ints(&mut bytes, &[0, 1, 4, 0, 0, 16, 0, 1, 4]);
+        bytes.extend(b"Mask");
+        ints(&mut bytes, &[0, 3, 5, 4]);
+        let length = bytes.len();
+        let mut blob = ProgramBlob {
+            segments: vec![Segment { packed: vec![], length, data: bytes.into() }],
+            table: vec![[0, length as u32, 0]],
+        };
+        let ps = v.resolved_d3d11(&blob)?;
+        assert_eq!(ps.buffers[0].slot, 7);
+        assert_eq!(ps.buffers[0].params[0].offset, 16);
+        let t = &ps.textures[0];
+        assert_eq!((t.name.as_str(), t.slot, t.sampler, t.dim), ("Mask", 3, Some(5), 2));
+        assert!(v.textures.is_empty());
+        blob.table[0][1] -= 1;
+        assert!(v.resolved_d3d11(&blob).is_err());
         Ok(())
     }
 

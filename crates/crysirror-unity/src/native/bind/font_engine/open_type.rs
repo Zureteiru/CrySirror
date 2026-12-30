@@ -270,6 +270,32 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let styles = (0..f.face_count()).map(|i| f.sibling(i).map(|f| f.metrics().style)).collect::<Result<Vec<_>, _>>().map_err(anyhow_err)?;
         Ok(Some(crate::player_bindings::string_array(vm, styles.into_iter())?))
     });
+    // Earlier TextCore modules size a reusable string[] with GetFaceCount,
+    // fill it, then copy exactly the live prefix to a fresh public array.
+    // A smaller collection must not overwrite the unused scratch entries.
+    use crysirror_dotnet::clr::metadata::TypeSig as T;
+    if let Ok(ty) = e.managed_type(vm, OWNER)
+        && crate::native::bind::native_entry(vm, ty.assembly, OWNER, "GetFontFaces_Internal", 1)
+            .is_some_and(|sig| !sig.has_this && sig.return_type == T::I4
+                && sig.params == [T::SzArray(Box::new(T::String))])
+    {
+        on(vm, e, OWNER, &["GetFontFaces_Internal"], 1, true, |e, vm, a| {
+            let Some(face) = state(e)?.face.clone() else {
+                return Ok(Some(Value::I32(INVALID_FACE)));
+            };
+            let n = face.face_count();
+            if a[0].is_null() || array_len(vm, &a[0])? < n as usize {
+                return Err(host("short font face marshalling array"));
+            }
+            let mut names = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let sibling = face.sibling(i).map_err(anyhow_err)?;
+                names.push(Value::Object(vm.string(&sibling.metrics().style)?));
+            }
+            write_elements(vm, &a[0], &names)?;
+            Ok(Some(Value::I32(SUCCESS)))
+        });
+    }
     system::install(vm, e);
     // Atlas texels are uploaded with the frame either way.
     on(vm, e, OWNER, &["SetTextureUploadMode"], 1, true, |_, _, _| Ok(None));
@@ -289,4 +315,41 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     for (i, name) in ["GetOpenTypeLayoutScripts", "GetOpenTypeLayoutFeatures", "GetOpenTypeLayoutLookups"].into_iter().enumerate() {
         on(vm, e, OWNER, &[name], 0, true, move |e, vm, _| Ok(Some(layout_arrays(e, vm, LayoutKind::Substitution)?[i].clone())));
     }
+}
+
+#[test]
+#[ignore = "original TextCoreModule with GetFontFaces(string[]) and a local TTC"]
+fn original_collection_face_scratch_buffer() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in ["mscorlib", "netstandard", "UnityEngine.SharedInternalsModule",
+        "UnityEngine.CoreModule", "UnityEngine.TextRenderingModule"] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() { vm.load_assembly(&fs::read(file)?)?; }
+    }
+    let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.TextCoreModule.dll"))?)?;
+    let e = session::empty_engine_for_target(&env::var("UNITY_FRAMEWORK_VERSION")?,
+        [320, 200], Some(bind::x64_framework_target()?));
+    bind::install(&mut vm, &e);
+    let bytes = fs::read(env::var("UNITY_TEST_FONT")?)?;
+    assert_eq!(load(&e, bytes, Some(24), 0)?, SUCCESS);
+    let face = face(&e)?;
+    let n = face.face_count() as usize;
+    assert!(n > 1, "choose a font collection");
+    let out = crate::player_bindings::string_array(&mut vm, vec!["tail".to_owned(); n + 1].into_iter())?;
+    let get = vm.find_method(module, OWNER, "GetFontFaces_Internal", 1)?;
+    assert_eq!(vm.invoke(get.clone(), std::slice::from_ref(&out))?, Some(Value::I32(SUCCESS)));
+    let items = vm.array_values(&out)?;
+    for (i, item) in items[..n].iter().enumerate() {
+        assert_eq!(crate::native::text(&vm, item)?, face.sibling(i as u32)?.metrics().style);
+    }
+    assert_eq!(crate::native::text(&vm, &items[n])?, "tail");
+    let short = crate::player_bindings::string_array(&mut vm, vec!["unchanged".to_owned(); n-1].into_iter())?;
+    assert!(vm.invoke(get, std::slice::from_ref(&short)).is_err());
+    assert_eq!(crate::native::text(&vm, &vm.array_values(&short)?[0])?, "unchanged");
+    let array = vm.invoke_static(module, OWNER, "GetFontFaces", &[])?.unwrap();
+    assert_eq!(array_len(&vm, &array)?, n);
+    Ok(())
 }

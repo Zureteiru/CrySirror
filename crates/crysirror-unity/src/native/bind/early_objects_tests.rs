@@ -9,6 +9,8 @@ use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig};
 use glam::{EulerRot, Quat, Vec3};
 use std::{env, fs, path::PathBuf};
 
+mod serialized_components;
+
 const T: &str = "UnityEngine.Transform";
 const GO: &str = "UnityEngine.GameObject";
 const O: &str = "UnityEngine.Object";

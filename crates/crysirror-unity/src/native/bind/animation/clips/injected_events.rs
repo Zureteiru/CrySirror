@@ -65,15 +65,21 @@ fn encode(vm: &mut Runtime, v: &Value, handles: &mut Vec<isize>) -> R<[u8; SIZE]
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared, get: Access, set: Access) {
-    if !vm.assemblies().any(|(_, m)| {
-        m.name == "UnityEngine.CoreModule"
-            && props::mono6::verified_linux_core(e, m.module_version_id)
-    }) {
+    if !matches!(e.build_target, Some(19 | 24))
+        || props::mono6::conflicting_core_target(vm, e)
+    {
         return;
     }
     let Ok(ty) = e.managed_type(vm, CLIP) else {
         return;
     };
+    if !crate::native::bind::native_row_matches(vm, ty.assembly, RECORD, SIZE, &[
+        ("m_Time", 0), REFS[0], REFS[1], REFS[2], ("m_FloatParameter", 32),
+        ("m_IntParameter", 36), ("m_MessageOptions", 40), ("m_Source", 44),
+        ("m_StateSender", 48), ("m_AnimatorStateInfo", 56), ("m_AnimatorClipInfo", 92),
+    ]) {
+        return;
+    }
     let matches = |owner: &str, name: &str, args: &[T]| {
         native_entry(vm, ty.assembly, owner, name, args.len())
             .is_some_and(|s| !s.has_this && s.params == args && s.return_type == T::Void)
@@ -158,7 +164,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, get: Access, set: Access) {
 }
 
 #[test]
-#[ignore = "original Linux 2023.2–6000.5 Mono modules"]
+#[ignore = "original x64 Mono Animation and Core modules"]
 fn original_animation_event_buffers() -> anyhow::Result<()> {
     use crate::native::{bind, math::deref, session, text};
     use crysirror_dotnet::clr::value::ManagedByRef;
@@ -180,7 +186,7 @@ fn original_animation_event_buffers() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.AnimationModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [64, 64], Some(24));
+    let e = session::empty_engine_for_target(&version, [64, 64], Some(bind::x64_framework_target()?));
     bind::install(&mut vm, &e);
     let ty = vm.find_type(asm, CLIP)?;
     let obj = vm.new_object(&ty)?;

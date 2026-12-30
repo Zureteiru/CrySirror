@@ -930,6 +930,11 @@ impl Runtime {
 
     pub(crate) fn modern_hash(&mut self, value: &Value, ty: &TypeHandle) -> VmResult<i32> {
         let value = self.deref(value)?;
+        if let Value::Object(object) = &value
+            && let ObjectData::Delegate { ty, invocations } = self.heap.get(*object)?
+        {
+            return Ok(builtins::delegate_hash(ty, invocations));
+        }
         if let Some(hash) = reference_tuple::hash(self, &value)? { return Ok(hash); }
         if let Some(hash) = uri::intrinsic_hash(self, &value)? { return Ok(hash); }
         if ty.is_builtin() && tuple_arity(&self.base_type_name(ty)?).is_some() {

@@ -141,7 +141,7 @@ impl Baked {
                         14 => dst.extend([p.size[0], p.size[1], p.size[0]]),
                         15 => dst.push(-p.rotation),
                         16 => dst.extend([0., 0., -p.rotation]),
-                        19 => dst.extend(crate::gltf::mirror_point(p.velocity)),
+                        19 => dst.extend(p.velocity),
                         20 => dst.push(Vec3::from(p.velocity).length()),
                         21 => dst.push(p.age / p.lifetime),
                         _ => dst.push(p.lifetime.recip()),
@@ -239,8 +239,7 @@ fn particles(
     let streams = streams(&fields, false);
     let per_vertex = options & PER_VERTEX != 0;
     let include = options & PARTICLE_IDS != 0;
-    let frame = published_frame(e, ps)?;
-    let rows = live(e, ps)?;
+    let (frame, rows) = baking::Frame::capture(e, vm, ps, world, options)?;
     let mode = fields.int("m_RenderMode").unwrap_or(0);
     let model = if mode == 4 {
         let mesh = props::get_object(e, vm, renderer, "m_Mesh")?;
@@ -249,31 +248,10 @@ fn particles(
     } else {
         None
     };
-    let mut transform = if options & 1 != 0 {
-        world
-    } else {
-        Mat4::IDENTITY
-    };
-    transform.w_axis = if options & 2 != 0 {
-        world.w_axis
-    } else {
-        Vec4::W
-    };
-    let inv = world.inverse();
     let mut b = Baked::default();
     for (i, p) in rows.iter().enumerate() {
-        let pos = frame
-            .as_ref()
-            .map_or(Vec3::from(crate::gltf::mirror_point(p.position)), |f| {
-                unity_point(f, Vec3::from(p.position), true)
-            });
-        let local = if frame.as_ref().is_some_and(|f| !f.local) {
-            inv.transform_point3(pos)
-        } else {
-            pos
-        };
-        let center = transform.transform_point3(local);
-        let basis = transform * Mat4::from_rotation_z(-p.rotation);
+        let center = Vec3::from(p.position);
+        let basis = frame.renderer * Mat4::from_rotation_z(-p.rotation);
         let base = b.vertices.len() / b.stride.max(1);
         if let Some(m) = &model {
             for (corner, pt) in m.positions.iter().enumerate() {
@@ -320,9 +298,7 @@ fn particles(
                 ),
                 _ => return Err(host(format!("unsupported baked render mode {mode}"))),
             };
-            let orient = camera * glam::Quat::from_rotation_z(-p.rotation);
-            let right = orient * Vec3::X;
-            let up = orient * Vec3::Y;
+            let (right, up, normal) = frame.billboard(camera, p.rotation);
             for (corner, [u, v]) in [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
                 .into_iter()
                 .enumerate()
@@ -332,8 +308,8 @@ fn particles(
                     &streams,
                     Vertex {
                         point: if per_vertex { center + delta } else { center },
-                        normal: -(orient * Vec3::Z),
-                        tangent: right.extend(1.),
+                        normal,
+                        tangent: right.normalize_or_zero().extend(1.),
                         color: p.color,
                         uv: [u, v],
                         center,
@@ -685,3 +661,6 @@ fn original_texture_dimensions() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

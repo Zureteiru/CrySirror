@@ -8,7 +8,7 @@ use crysirror_dotnet::clr::{
     ObjectRef, Runtime, TypeHandle, Value,
     value::{FieldHandle, ManagedByRef, ObjectData, StructValue},
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 const MAX_DEPTH: usize = 12;
 
@@ -19,6 +19,21 @@ pub(crate) enum Context {
     File(usize),
     /// Instantiation: references are already instance ids (`path_id`).
     Instances,
+}
+
+type FieldMap = Arc<HashMap<String, FieldHandle>>;
+pub(super) type FieldMaps = HashMap<TypeHandle, FieldMap>;
+
+// Metadata is immutable within a player session. Only cache field identities,
+// never instance data, reference tables, or object handles. Release the lock
+// before resolving bases, invoking constructors or recursing into child fields.
+pub(crate) fn serialized_fields(engine: &Engine, vm: &mut Runtime, ty: &TypeHandle) -> R<FieldMap> {
+    if let Some(map) = super::lock(&engine.serialized_fields, "serialized fields")?.get(ty) {
+        return Ok(map.clone());
+    }
+    let map = Arc::new(field_map(vm, ty)?);
+    super::lock(&engine.serialized_fields, "serialized fields")?.insert(ty.clone(), map.clone());
+    Ok(map)
 }
 
 pub(crate) fn field_map(vm: &mut Runtime, ty: &TypeHandle) -> R<HashMap<String, FieldHandle>> {
@@ -129,7 +144,7 @@ pub(crate) fn restore(
     // constructor. Record only writes that actually took place.
     #[cfg(feature = "il2cpp-guest")]
     let mut published = crate::player_il2cpp::restore_targets(engine);
-    let map = field_map(vm, ty)?;
+    let map = serialized_fields(engine, vm, ty)?;
     for (name, value) in &fields.0 {
         let Some(field) = map.get(name) else { continue };
         let target = vm.field_type(field)?;
@@ -170,7 +185,7 @@ fn restore_struct(
         Value::Struct(s) => s,
         _ => Box::new(StructValue::new(ty.clone())),
     };
-    let map = field_map(vm, ty)?;
+    let map = serialized_fields(engine, vm, ty)?;
     for (name, v) in &fields.0 {
         let Some(field) = map.get(name) else { continue };
         let target = vm.field_type(field)?;
@@ -362,13 +377,7 @@ fn convert_inner(
                 };
                 engine.layouts.make(vm, &name, &c)?
             }
-            "UnityEngine.LayerMask" => {
-                let bits = match v {
-                    managed::Value::Struct(s) => s.int("m_Bits").unwrap_or(0),
-                    other => int(other)?,
-                };
-                engine.layouts.make(vm, &name, &[bits as f32])?
-            }
+            "UnityEngine.LayerMask" => engine.layouts.layer_mask(vm, v)?,
             // The serialized names (`x`, `bytes[0]`) are not the private
             // managed ones; components map by position.
             "UnityEngine.Vector2Int" | "UnityEngine.Vector3Int" | "UnityEngine.Hash128" => {

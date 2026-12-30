@@ -146,6 +146,11 @@ fn deref(vm: &Runtime, slot: &Value) -> R<Value> {
 fn fixture() -> anyhow::Result<(Runtime, Shared, usize, Option<usize>)> {
     let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
     let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("expected win64 or linux64"),
+    };
     let mut vm = Runtime::with_game_config(Default::default());
     for module in [
         "Unity.Scripting",
@@ -172,22 +177,24 @@ fn fixture() -> anyhow::Result<(Runtime, Shared, usize, Option<usize>)> {
         ),
         ("packed".into(), image(9, &[(0x42, 0, b"abcdefg")])),
         ("bad".into(), b"invalid".to_vec()),
-        ("demo".into(), serialized(&version, false, false)),
-        ("ref".into(), serialized(&version, false, true)),
-        ("stage".into(), serialized(&version, true, false)),
+        ("paths/音声.dat".into(), vec![5; 257]),
+        ("demo".into(), serialized(&version, target, false, false)),
+        ("ref".into(), serialized(&version, target, false, true)),
+        ("stage".into(), serialized(&version, target, true, false)),
+        ("foreign".into(), serialized(&version, if target == 19 { 24 } else { 19 }, false, false)),
         (
             "content.bin".into(),
-            image(7, &[(2, 0, &serialized(&version, false, false))]),
+            image(7, &[(2, 0, &serialized(&version, target, false, false))]),
         ),
     ]));
     let mut e = session::empty_engine_with_storage(&version, [320, 180], Arc::new(storage));
-    Arc::get_mut(&mut e).unwrap().build_target = Some(24);
+    Arc::get_mut(&mut e).unwrap().build_target = Some(target);
     bind::install(&mut vm, &e);
     Ok((vm, e, core, loading))
 }
 
 #[test]
-#[ignore = "original 2022.3, 2023.1/2 or 6000.0–7 Linux Mono CoreModule"]
+#[ignore = "original 2022.2–2023.2 desktop or 6000.0–7 Linux Mono CoreModule"]
 fn original_content_archive_vfs() -> anyhow::Result<()> {
     let (mut vm, e, core, _) = fixture()?;
     for bad in ["", "bad-name", "abcdefghijklmnopq"] {
@@ -305,7 +312,7 @@ fn original_content_archive_vfs() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "original 6000.0–7 Linux Mono CoreModule"]
+#[ignore = "original 2022.2–2023.2 desktop or 6000.0–7 Linux Mono CoreModule"]
 fn original_archive_namespace_isolation() -> anyhow::Result<()> {
     let (mut vm, e, core, _) = fixture()?;
     let left = Value::Object(vm.string("Left")?);
@@ -378,7 +385,7 @@ fn original_archive_namespace_isolation() -> anyhow::Result<()> {
 
 // Minimal authored format-22 files. TextAsset carries a non-ASCII payload;
 // the scene has one named GameObject linked both ways to its Transform.
-fn serialized(version: &str, scene: bool, dependency: bool) -> Vec<u8> {
+fn serialized(version: &str, target: i32, scene: bool, dependency: bool) -> Vec<u8> {
     fn string(out: &mut Vec<u8>, s: &str) {
         out.extend((s.len() as i32).to_le_bytes());
         out.extend(s.as_bytes());
@@ -409,7 +416,7 @@ fn serialized(version: &str, scene: bool, dependency: bool) -> Vec<u8> {
     }
     let mut metadata = version.as_bytes().to_vec();
     metadata.push(0);
-    metadata.extend(24i32.to_le_bytes());
+    metadata.extend(target.to_le_bytes());
     metadata.push(1);
     let count = if scene { 2i32 } else { 1i32 };
     metadata.extend(count.to_le_bytes());
@@ -501,20 +508,11 @@ fn request_file(
     if let Some(dep) = dep {
         let p = vm.allocate_domain_storage(8, 8)?;
         vm.write_native(p, &id(vm, dep)?.to_le_bytes())?;
-        let r = call(
-            vm,
-            asm,
-            loading::OWNER,
-            "LoadContentFileAsync",
-            &[
-                ns.clone(),
-                filename,
-                Value::NativeInt(p as isize),
-                Value::I32(1),
-                fence,
-                Value::I32(0),
-            ],
-        );
+        let mut args = vec![ns.clone(), filename, Value::NativeInt(p as isize), Value::I32(1), fence];
+        if vm.find_method(asm, loading::OWNER, "LoadContentFileAsync", 6).is_ok() {
+            args.push(Value::I32(0));
+        }
+        let r = call(vm, asm, loading::OWNER, "LoadContentFileAsync", &args);
         vm.release_domain_storage(p)?;
         r
     } else {
@@ -537,13 +535,13 @@ fn empty_dependencies(vm: &mut Runtime, asm: usize, name: &str, arity: usize) ->
 }
 
 #[test]
-#[ignore = "original 2022.3/2023.2/6000.0–7 Linux Mono ContentLoadModule and CoreModule"]
+#[ignore = "original 2022.2–2023.2 desktop or 6000.0–7 Linux Mono ContentLoadModule and CoreModule"]
 fn original_content_file_ownership() -> anyhow::Result<()> {
     use loading::{FILE, OWNER};
     let (mut vm, e, core, module) = fixture()?;
     let asm = module.unwrap();
     let ns = call(&mut vm, core, NS, "get_Default", &[])?;
-    let (set, get, value) = if e.unity_version != "2023.2.22f1" {
+    let (set, get, value) = if vm.find_method(asm, OWNER, "SetIntegrationTimeMS", 1).is_ok() {
         (
             "SetIntegrationTimeMS",
             "GetIntegrationTimeMS",
@@ -615,6 +613,17 @@ fn original_content_file_ownership() -> anyhow::Result<()> {
     assert_eq!(vm.array_values(&values)?, [obj.clone()]);
     let object = e.world()?.id(&obj)?;
     assert_eq!(e.world()?.obj(object)?.name, "DemoText");
+    let borrowed = if !e.since(6000, 0) && vm.assembly(asm)?
+        .method(vm.find_method(asm, OWNER, "ContentFile_GetObject_Injected", 2)?.token)?
+        .signature.return_type == TypeSig::I {
+        let raw = e.world()?.marshal_handle(&mut vm, object)?;
+        let again = call(&mut vm, asm, FILE, "GetObject", &[file.clone(), Value::I64(25)])?;
+        assert_eq!(obj, again);
+        assert_eq!(e.world()?.marshal_handle(&mut vm, object)?, raw);
+        Some(raw)
+    } else {
+        None
+    };
     let source = |obj: i32| -> R<crate::native::assets::Source> {
         let w = e.world()?;
         let crate::native::world::Kind::Asset(asset) = &w.obj(obj)?.kind else {
@@ -654,6 +663,9 @@ fn original_content_file_ownership() -> anyhow::Result<()> {
     let unloaded = query(&mut vm, "UnloadAsync")?;
     assert_eq!(query(&mut vm, "get_IsValid")?, Value::I32(0));
     assert!(!e.world()?.objects.contains_key(&object));
+    if let Some(raw) = borrowed {
+        assert!(e.world()?.resolve_marshal_handle(&mut vm, raw).is_err());
+    }
     assert_eq!(
         call(
             &mut vm,
@@ -692,7 +704,50 @@ fn original_content_file_ownership() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "original Linux Mono ContentLoadModule and CoreModule"]
+#[ignore = "original desktop Mono ContentLoadModule and CoreModule"]
+fn original_content_platform_and_retired_namespace() -> anyhow::Result<()> {
+    use loading::{FILE, OWNER};
+    let (mut vm, e, core, module) = fixture()?;
+    let asm = module.unwrap();
+    let name = Value::Object(vm.string("Boundary")?);
+    let ns = call(&mut vm, core, NS, "GetOrCreateNamespace", &[name.clone()])?;
+    // Same schema, same Unity version and same TextAsset, opposite build target.
+    let foreign = request_file(&mut vm, &e, asm, &ns, "foreign", None)?;
+    let own = request_file(&mut vm, &e, asm, &ns, "demo", None)?;
+    assert_eq!(call(&mut vm, asm, FILE, "get_LoadingStatus", &[foreign.clone()])?, Value::I32(0));
+    assert_eq!(call(&mut vm, asm, FILE, "WaitForCompletion", &[own.clone(), Value::I32(0)])?, Value::I32(1));
+    assert_eq!(call(&mut vm, asm, FILE, "get_LoadingStatus", &[foreign.clone()])?, Value::I32(2));
+    assert!(call(&mut vm, asm, FILE, "GetObjects", &[foreign.clone()]).is_err());
+    let objects = call(&mut vm, asm, FILE, "GetObjects", &[own.clone()])?;
+    assert_eq!(vm.array_values(&objects)?.len(), 1);
+    // Only job-based versions have an out parameter. Supplying the wrong
+    // record to the low-level call must not silently invalidate the file.
+    if let Ok(unload) = vm.find_method(asm, OWNER, "ContentFile_UnloadAsync_Injected", 2) {
+        let ty = vm.find_type(asm, FILE)?;
+        let array = vm.new_array(ty, vec![own.clone()])?;
+        let slot = Value::ByRef(ManagedByRef::ArrayElement { array, index: 0 });
+        assert!(vm.invoke(unload, &[slot.clone(), slot]).is_err());
+        assert_eq!(call(&mut vm, asm, FILE, "get_IsValid", &[own.clone()])?, Value::I32(1));
+        let still = call(&mut vm, asm, FILE, "GetObjects", &[own.clone()])?;
+        assert_eq!(vm.array_values(&still)?, vm.array_values(&objects)?);
+    }
+    let retired = own.clone();
+    for file in [own, foreign] {
+        call(&mut vm, asm, FILE, "UnloadAsync", &[file])?;
+    }
+    assert!(request_file(&mut vm, &e, asm, &ns, "ref", Some(&retired)).is_err());
+    call(&mut vm, core, NS, "Delete", &[ns.clone()])?;
+    let new = call(&mut vm, core, NS, "GetOrCreateNamespace", &[name])?;
+    assert_ne!(new, ns);
+    assert!(request_file(&mut vm, &e, asm, &ns, "demo", None).is_err());
+    let list = call(&mut vm, asm, OWNER, "GetContentFiles", &[new.clone()])?;
+    assert!(vm.array_values(&list)?.is_empty());
+    call(&mut vm, core, NS, "Delete", &[new])?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "original desktop Mono ContentLoadModule and CoreModule"]
 fn original_content_dependency_failure() -> anyhow::Result<()> {
     use loading::{FILE, OWNER};
     let (mut vm, e, core, module) = fixture()?;
@@ -742,7 +797,7 @@ fn original_content_dependency_failure() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "original 2022.3/2023.2/6000.0–7 Linux Mono ContentLoadModule and CoreModule"]
+#[ignore = "original 2022.2–2023.2 desktop or 6000.0–7 Linux Mono ContentLoadModule and CoreModule"]
 fn original_content_scene_integration() -> anyhow::Result<()> {
     use loading::{OWNER, SCENE};
     let (mut vm, e, core, module) = fixture()?;
@@ -839,15 +894,17 @@ fn original_content_scene_integration() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "original 2020.3 to 2023.2 Linux Mono CoreModule"]
+#[ignore = "original 2020.1 to 2023.2 desktop Mono CoreModule"]
 fn original_content_vfs_direct() -> anyhow::Result<()> {
     let (mut vm, _, core, _) = fixture()?;
-    for (path, expected) in [
-        ("bad", true),
-        ("unknown", false),
-        ("C:/outside/no", false),
-        ("ns:/Unknown/f", false),
+    for (path, length) in [
+        ("bad", Some(7)),
+        ("paths/音声.dat", Some(257)),
+        ("unknown", None),
+        ("C:/outside/no", None),
+        ("ns:/Unknown/f", None),
     ] {
+        let expected = length.is_some();
         let name = Value::Object(vm.string(path)?);
         let file = slot(&mut vm, "System.String", Value::Null)?;
         let offset = slot(&mut vm, "System.UInt64", Value::I64(-1))?;
@@ -861,9 +918,11 @@ fn original_content_vfs_direct() -> anyhow::Result<()> {
         )?;
         assert_eq!(ok, Value::I32(i32::from(expected)));
         assert_eq!(deref(&vm, &offset)?, Value::I64(0));
-        assert_eq!(deref(&vm, &size)?, Value::I64(if expected { 7 } else { 0 }));
+        assert_eq!(deref(&vm, &size)?, Value::I64(length.unwrap_or(0)));
         if expected {
             assert_eq!(text(&vm, &deref(&vm, &file)?)?, path);
+        } else if !deref(&vm, &file)?.is_null() {
+            assert_eq!(text(&vm, &deref(&vm, &file)?)?, "");
         }
     }
     Ok(())

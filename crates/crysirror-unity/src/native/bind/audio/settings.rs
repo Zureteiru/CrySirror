@@ -227,6 +227,29 @@ fn write<const N: usize>(
     put(vm, out, Value::Struct(s))
 }
 
+/// AudioSettings.Reset is a script request, not an OS device change.
+/// 2023.2 / 6000.x keep the multicast list and dispatch in AudioModule.
+/// Invoke the managed relay after publishing the config and dropping Audio.
+fn notify_reset(e: &Engine, vm: &mut Runtime) -> R<()> {
+    use crysirror_dotnet::clr::metadata::TypeSig;
+    let Some(settings) = e.managed_type_if_loaded(vm, SET)? else {
+        return Ok(());
+    };
+    let Ok(method) = vm.find_method(settings.assembly, SET, "InvokeOnAudioConfigurationChanged", 1) else {
+        // Some older or stripped players have no configuration event.
+        return Ok(());
+    };
+    let def = vm.assembly(settings.assembly)?.method(method.token)?;
+    let sig = &def.signature;
+    if def.owner != settings.token || sig.has_this || sig.generic_arity != 0
+        || sig.params != [TypeSig::Bool] || sig.return_type != TypeSig::Void
+    {
+        return Err(host("unexpected AudioSettings configuration event signature"));
+    }
+    vm.invoke_preserving_exception(method, &[Value::I32(0)])?;
+    Ok(())
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     const EXT: &str = "UnityEngine.AudioExtensions";
     on(
@@ -295,7 +318,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         |e, vm, a| {
             let request = read(e, vm, ENHANCED, &a[0])?;
             let ok = e.audio()?.config.apply_enhanced(request);
-            if !ok {
+            if ok {
+                notify_reset(e, vm)?;
+            } else {
                 e.warn(format!(
                     "AudioSettings: cannot open {request:?} on this output"
                 ));
@@ -329,7 +354,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         |e, vm, a| {
             let request = read(e, vm, CLASSIC, &a[0])?;
             let ok = e.audio()?.config.apply_classic(request);
-            if !ok {
+            if ok {
+                notify_reset(e, vm)?;
+            } else {
                 e.warn(format!(
                     "AudioSettings: unsupported configuration {request:?}"
                 ));
@@ -407,6 +434,65 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 mod tests {
     use super::*;
     use crate::native::{bind, session};
+
+    #[test]
+    #[ignore = "requires original Linux 2023/6000.x Mono CoreModule and AudioModule"]
+    fn original_audio_transport_reset_notifies_real_managed_listener() -> anyhow::Result<()> {
+        use crysirror_dotnet::clr::value::{DelegateTarget, ObjectData};
+        let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+        let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+        let mut vm = Runtime::with_game_config(Default::default());
+        for name in [
+            "Unity.Scripting", "UnityEngine.SharedInternalsModule", "UnityEngine.ManagedKernelModule",
+            "UnityEngine.ScriptingModule", "UnityEngine.CoreModule",
+        ] {
+            let path = dir.join(format!("{name}.dll"));
+            if path.is_file() {
+                vm.load_assembly(&std::fs::read(path)?)?;
+            }
+        }
+        let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.AudioModule.dll"))?)?;
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        bind::install(&mut vm, &e);
+        let settings = vm.find_type(asm, SET)?;
+        let ty = vm.find_type(asm, "UnityEngine.AudioSettings+AudioConfigurationChangeHandler")?;
+        // A real Boolean setter as the delegate target observes the event's
+        // argument and re-enters the same player's Audio lock.
+        let pause = vm.find_method(asm, "UnityEngine.AudioListener", "set_pause", 1)?;
+        let callback = vm.heap.allocate(ObjectData::Delegate {
+            ty,
+            invocations: vec![DelegateTarget { method: pause.clone(), target: Value::Null }],
+        })?;
+        let _root = vm.root(callback)?;
+        let args = [Value::Object(callback)];
+        vm.invoke_static(asm, SET, "add_OnAudioConfigurationChanged", &args)?;
+        let reset = |vm: &mut Runtime, ty: &str, fields: &[f32]| -> anyhow::Result<bool> {
+            let t = vm.find_type(asm, ty)?;
+            let m = vm.find_method_by_signature(&settings, "Reset", &[t])?;
+            let v = e.layouts.make(vm, ty, fields)?;
+            Ok(vm.invoke(m, &[v])?.unwrap().as_i32()? != 0)
+        };
+        vm.invoke(pause.clone(), &[Value::I32(1)])?;
+        let before = e.audio()?.config;
+        assert!(!reset(&mut vm, CLASSIC, &[2., 512., 48000., -1., 128.])?);
+        assert!(e.audio()?.listener_paused);
+        assert_eq!(e.audio()?.config, before);
+        assert!(reset(&mut vm, CLASSIC, &[2., 512., 48000., 24., 128.])?);
+        assert!(!e.audio()?.listener_paused);
+        assert_eq!(e.audio()?.dsp_buffer_size(), 512);
+        if e.since(6000, 5) {
+            vm.invoke(pause.clone(), &[Value::I32(1)])?;
+            assert!(reset(&mut vm, ENHANCED, &[1., 0., 0.])?);
+            assert!(!e.audio()?.listener_paused);
+            assert_eq!(e.audio()?.config.enhanced, [1, 0, 0]);
+        }
+        vm.invoke_static(asm, SET, "remove_OnAudioConfigurationChanged", &args)?;
+        vm.invoke(pause, &[Value::I32(1)])?;
+        assert!(reset(&mut vm, CLASSIC, &[2., 256., 48000., 24., 128.])?);
+        assert!(e.audio()?.listener_paused);
+        assert_eq!(e.audio()?.dsp_buffer_size(), 256);
+        Ok(())
+    }
 
     #[test]
     fn audio_configuration_is_per_player() -> anyhow::Result<()> {

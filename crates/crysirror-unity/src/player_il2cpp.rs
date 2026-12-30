@@ -59,11 +59,12 @@ impl GuestLive {
     ) -> Result<(Session, SharedRuntime, Self)> {
         let guest_err = |e: Stop| anyhow!("GameAssembly.dll: {e}");
         let jit = !cfg!(target_os = "ios") && std::env::var_os("CRYSIRROR_NO_JIT").is_none();
+        let files = metadata::BootFiles::new(
+            guest_files::Assets::new(prepared.setup.storage.clone(), &prepared.setup.data_dir),
+            &prepared.setup.data_dir,
+        );
         let mut machine = Machine::for_image(
-            Box::new(guest_files::Assets::new(
-                prepared.setup.storage.clone(),
-                &prepared.setup.data_dir,
-            )),
+            Box::new(files.clone()),
             jit,
             &prepared.image,
         )
@@ -93,7 +94,7 @@ impl GuestLive {
         });
         vm.set_resource_limits(limits)?;
 
-        let metadata = metadata::populate(&mut machine, &guest, &mut vm).map_err(guest_err)?;
+        let metadata = files.populate(&mut machine, &guest, &mut vm).map_err(guest_err)?;
         eprintln!(
             "unity il2cpp-guest: reflected {} assemblies, {} types, {} methods from GameAssembly.dll (jit={jit})",
             metadata.assembly_count, metadata.type_count, metadata.method_count

@@ -296,7 +296,7 @@ fn original_force_field_curves() -> anyhow::Result<()> {
         };
         assert_eq!(copy.evaluate(0.5), 6.);
     }
-    super::forget(&e, id)?;
+    super::forget(&e, &mut vm, id)?;
     assert!(e.native_get(borrowed.unwrap()).is_err());
     Ok(())
 }

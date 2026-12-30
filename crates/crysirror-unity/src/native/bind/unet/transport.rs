@@ -303,7 +303,7 @@ impl Switch {
         }
         Ok(())
     }
-    fn space(&self, bytes: usize) -> bool {
+    fn space(&self, bytes: usize, replacement: Option<usize>) -> bool {
         let mut count = self.events.len();
         let mut size = self.events.iter().map(Event::size).sum::<usize>();
         for s in self.hosts.values() {
@@ -312,7 +312,11 @@ impl Switch {
                 size += p.queue.iter().map(|m| m.bytes.len()).sum::<usize>();
             }
         }
-        count < MAX_EVENTS && size.saturating_add(bytes) <= MEMORY_LIMIT
+        // StateUpdate replaces one queued value atomically. Charge the
+        // final occupancy, without discarding the old value on failure.
+        let released = replacement.unwrap_or(0);
+        count.saturating_sub(usize::from(replacement.is_some())) < MAX_EVENTS
+            && size.saturating_sub(released).saturating_add(bytes) <= MEMORY_LIMIT
     }
     fn count(&mut self, ep: Endpoint, f: impl Fn(&mut Counts)) -> Net<()> {
         f(&mut self.peer_mut(ep)?.counts);
@@ -346,10 +350,14 @@ impl Switch {
             return Err(TOO_LONG);
         }
         let latest = matches!(qos, 6 | 7);
-        let replaces = queue && latest && peer.queue.iter().any(|p| p.channel == msg.channel);
-        if !self.space(len)
+        let replacement = if queue && latest {
+            peer.queue.iter().find(|p| p.channel == msg.channel).map(|p| p.bytes.len())
+        } else {
+            None
+        };
+        if !self.space(len, replacement)
             || (queue
-                && !replaces
+                && replacement.is_none()
                 && peer.queue.len() >= cfg.int("MaxSentMessageQueueSize", 512).max(0) as usize)
         {
             self.count(ep, |s| s.overflow += 1)?;
@@ -357,7 +365,7 @@ impl Switch {
         }
         if queue {
             let pending = &mut self.peer_mut(ep)?.queue;
-            if replaces {
+            if replacement.is_some() {
                 pending.retain(|p| p.channel != msg.channel);
             }
             pending.push_back(msg);
@@ -957,6 +965,27 @@ mod tests {
             &[3; 1501]
         );
         assert_eq!(s.send(ep, message(9, 2, 16001), false), Err(TOO_LONG));
+    }
+    #[test]
+    fn unet_queue_budget_charges_replaced_state_once() {
+        let (mut s, ep, to) = pair(0.);
+        s.send(ep, message(7, 4, 3), true).unwrap();
+        // Fill the remaining budget with an unrelated channel. Backing
+        // storage can be shared: the queue charges one logical payload per entry.
+        let chunk = MEMORY_LIMIT / MAX_EVENTS;
+        let packet = message(4, 0, chunk);
+        for _ in 0..MAX_EVENTS - 2 {
+            s.emit(to, DATA, Some(packet.clone()), 0);
+        }
+        let rest = MEMORY_LIMIT - chunk * (MAX_EVENTS - 2) - 3;
+        s.emit(to, DATA, Some(message(4, 0, rest)), 0);
+        assert_eq!(s.send(ep, message(7, 6, 4), true), Err(NO_RESOURCES));
+        assert_eq!(s.peer(ep).unwrap().queue.front().unwrap().bytes.as_ref(), &[4; 3]);
+        s.send(ep, message(7, 9, 3), true).unwrap();
+        let pending = &s.peer(ep).unwrap().queue;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len() + s.events.len(), MAX_EVENTS);
+        assert_eq!(pending.back().unwrap().bytes.as_ref(), &[9; 3]);
     }
     #[test]
     fn unet_state_updates_coalesce_on_both_sides() {

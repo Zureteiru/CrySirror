@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux Mono UIElements.VisualManager. Opaque manager identities are local to a
+//! Desktop Mono UIElements.VisualManager. Opaque manager identities are local to a
 //! single CLR domain. No guest IntPtr is treated as a host address.
 use super::{
     R, Runtime, Shared, Value,
@@ -48,14 +48,6 @@ mod buffers;
 const OWNER: &str = "UnityEngine.UIElements.VisualManager";
 const NODE: &str = "UnityEngine.UIElements.VisualNodeHandle";
 const PANEL: &str = "UnityEngine.UIElements.VisualPanelHandle";
-const PROFILES: &[(&str, u128)] = &[
-    ("2023.2.22f1", 0x40de5a0b46898a4cb458481761b663a8),
-    ("6000.0.85f2", 0x7eaca36fffe7d849b44fba1d74cf51af),
-    ("6000.1.17f1", 0xe6cede2fe3bd4544b81d209f46965578),
-    ("6000.2.15f1", 0x00e8b5235bd8b349a937ac5ba82020b3),
-    ("6000.3.30f1", 0xc9a2b86b316b3a468251e37c0a709174),
-    ("6000.4.12f1", 0x5e2f4efe87393c4796d558cd5c0d9288),
-];
 
 #[derive(Default)]
 struct Domain {
@@ -558,19 +550,62 @@ impl Domain {
     }
 }
 
+// VisualManager exposes pointers to property columns and inline child
+// arrays. A matching allocator by itself does not establish their ABI.
+// The Windows and Linux 2023.2 players agree on all 309 VisualManager,
+// VisualNode* and VisualPanel* method signatures and 129 field definitions.
+fn profile(vm: &mut Runtime, e: &Shared, asm: usize) -> R<bool> {
+    if !matches!(e.build_target, Some(19 | 24)) || super::props::mono6::conflicting_core_target(vm, e)
+        || vm.assembly(asm)?.name != "UnityEngine.UIElementsModule"
+    {
+        return Ok(false);
+    }
+    for name in [NODE, PANEL] {
+        let ty = vm.find_type(asm, name)?;
+        let fields = vm.instance_fields(&ty)?;
+        if fields.len() != 2 || vm.unmanaged_size(&ty)? != Some(8) { return Ok(false); }
+        for (field, expected, offset) in [(&fields[0], "m_Id", 0), (&fields[1], "m_Version", 4)] {
+            let f = vm.assembly(asm)?.field(field.token)?;
+            if f.name != expected || f.ty != TypeSig::I4 || vm.field_native_offset(field)? != Some(offset) {
+                return Ok(false);
+            }
+        }
+    }
+    for (name, width) in [("VisualNodeChildren", 8), ("VisualNodeClassData", 4)] {
+        let ty = |vm: &Runtime, suffix: &str| vm.find_type(asm, &format!("UnityEngine.UIElements.{name}{suffix}"));
+        let alloc = ty(vm, "Alloc")?;
+        let fields = vm.instance_fields(&alloc)?;
+        if fields.len() != 4 { return Ok(false); }
+        for (field, (expected, kind, offset)) in fields.iter().zip([
+            ("m_Ptr", TypeSig::I, 0), ("m_Size", TypeSig::I4, 8),
+            ("m_Capacity", TypeSig::I4, 12), ("m_Reserved", TypeSig::I4, 16),
+        ]) {
+            let f = vm.assembly(asm)?.field(field.token)?;
+            if f.name != expected || f.ty != kind || vm.field_native_offset(field)? != Some(offset) {
+                return Ok(false);
+            }
+        }
+        let fixed = ty(vm, "Fixed")?;
+        let fields = vm.instance_fields(&fixed)?;
+        if fields.len() * width != 32 || vm.unmanaged_size(&fixed)? != Some(32) { return Ok(false); }
+        for (i, field) in fields.iter().enumerate() {
+            let kind = if width == 8 { TypeSig::ValueType(vm.find_type(asm, NODE)?.token) } else { TypeSig::I4 };
+            if vm.assembly(asm)?.field(field.token)?.ty != kind || vm.field_native_offset(field)? != Some(i * width) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared, allocator: Option<&Allocator>) {
     let Some(alloc) = allocator.cloned() else {
         return;
     };
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.UIElementsModule"
-            && PROFILES.contains(&(
-                e.unity_version.as_str(),
-                u128::from_be_bytes(a.module_version_id),
-            ))
-    }) else {
+    let Some(asm) = vm.assemblies().find_map(|(i, a)| (a.name == "UnityEngine.UIElementsModule").then_some(i)) else {
         return;
     };
+    if !profile(vm, e, asm).unwrap_or(false) { return; }
     let (Ok(owner), Ok(node), Ok(panel)) = (
         vm.find_type(asm, OWNER),
         vm.find_type(asm, NODE),

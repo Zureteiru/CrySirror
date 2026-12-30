@@ -51,8 +51,34 @@ impl Resolver {
     }
 }
 
-pub(super) fn install(vm: &mut Runtime, e: &Shared, module: usize) {
-    let modern = e.since(2023, 2);
+// The layer switched from injected getters to instance methods before
+// the resolver switched from object receivers to explicit native pointers.
+pub(super) fn resource_abi(vm: &Runtime, module: usize) -> bool {
+    use super::native_entry;
+    use crysirror_dotnet::clr::metadata::TypeSig as T;
+    let matches = |name, instance, args: &[T], result| {
+        native_entry(vm, module, RESOLVER, name, args.len()).is_some_and(|s|
+            s.has_this == instance && s.params == args && s.return_type == result)
+    };
+    if !(matches("InitNative", false, &[], T::I) && matches("ReleaseNative", false, &[T::I], T::Void)
+        && ((matches("Init_Internal", true, &[T::I4, T::I4], T::Void)
+            && matches("Flush_Internal", true, &[], T::Void))
+        || (matches("Init_Internal_Injected", false, &[T::I, T::I4, T::I4], T::Void)
+            && matches("Flush_Internal_Injected", false, &[T::I], T::Void)))) {
+        return false;
+    }
+    let Ok(layer) = vm.find_type(module, LAYER) else { return false };
+    let pair = |injected: bool| ["GetWidth", "GetHeight"].iter().all(|name| {
+        let name = if injected { format!("{name}_Injected") } else { name.to_string() };
+        native_entry(vm, module, LAYER, &name, usize::from(injected)).is_some_and(|s|
+            s.return_type == T::I4 && s.has_this != injected
+            && (!injected || s.params == [T::ByRef(Box::new(T::ValueType(layer.token)))]))
+    });
+    pair(true) || pair(false)
+}
+
+pub(super) fn install_resources(vm: &mut Runtime, e: &Shared, module: usize) {
+    let modern = super::native_entry(vm, module, RESOLVER, "Init_Internal_Injected", 3).is_some();
     // Keep ownership separate from writable guest data. A stale or forged
     // pointer must never release another component's domain allocation.
     let table = Arc::new(Mutex::new(HashMap::<usize, Resolver>::new()));
@@ -110,7 +136,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, module: usize) {
     // and casts to RenderTexture, independently of destX/Y, mip or RT type.
     // Linux 2022.3 1559380/15593a0 -> 120f7c0; 2023.2 14de1d0/14de2d0
     // checks TypeContainer<RenderTexture>+0x30. Missing and stale ids return 0.
-    for (axis, name) in if modern {
+    for (axis, name) in if super::native_entry(vm, module, LAYER, "GetWidth", 0).is_some() {
         [(0, "GetWidth"), (1, "GetHeight")]
     } else {
         [(0, "GetWidth_Injected"), (1, "GetHeight_Injected")]
@@ -120,8 +146,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, module: usize) {
             e,
             LAYER,
             name,
-            usize::from(!modern),
-            !modern,
+            usize::from(name.ends_with("_Injected")),
+            name.ends_with("_Injected"),
             Arc::new(move |e, vm, a| {
                 let dest = extras::get_field(vm, &a[0], "dest")?;
                 let id = entity_ids::field(vm, &dest, &["m_InstanceID", "m_EntityId"])?;
@@ -138,6 +164,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, module: usize) {
             }),
         );
     }
+}
+
+pub(super) fn install_requests(vm: &mut Runtime, e: &Shared, module: usize) {
+    let modern = e.since(2023, 2);
     for (name, arity) in [
         ("PopRequests", if e.since(2021, 3) { 3 } else { 2 }),
         ("GetRequestParameters", 3),
@@ -235,7 +265,7 @@ fn validate(vm: &mut Runtime, a: &[Value], get: bool) -> R<()> {
 }
 
 #[cfg(test)]
-pub(super) fn check(e: &Shared, vm: &mut Runtime, module: usize) -> anyhow::Result<()> {
+pub(super) fn check_resources(e: &Shared, vm: &mut Runtime, module: usize) -> anyhow::Result<()> {
     use crate::{
         managed::{Fields, Value as F},
         native::bind::commandbuffer,
@@ -275,7 +305,7 @@ pub(super) fn check(e: &Shared, vm: &mut Runtime, module: usize) -> anyhow::Resu
         assert_eq!(invoke(vm, "get_CurrentWidth", &[])?, Some(I(w)));
         assert_eq!(invoke(vm, "get_CurrentHeight", &[])?, Some(I(h)));
     }
-    if e.since(2021, 3) {
+    if e.since(2021, 2) {
         let error = invoke(vm, "UpdateSize", &[I(0), I(2)])
             .unwrap_err()
             .to_string();
@@ -393,6 +423,13 @@ pub(super) fn check(e: &Shared, vm: &mut Runtime, module: usize) -> anyhow::Resu
             assert_eq!(vm.invoke(method, std::slice::from_ref(&row))?, Some(I(n)));
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn check(e: &Shared, vm: &mut Runtime, module: usize) -> anyhow::Result<()> {
+    use Value::{I32 as I, NativeInt as N};
+    check_resources(e, vm, module)?;
     let data = vm.allocate_domain_storage(64, 16)?;
     vm.write_native(data + 16, &[0xab; 48])?;
     let mut pop = vec![Value::I64(0), N(data as isize + 16)];

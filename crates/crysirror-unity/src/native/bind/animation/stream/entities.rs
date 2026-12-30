@@ -30,21 +30,6 @@ pub(super) fn capture_inputs(s: &mut Stream) {
     );
 }
 
-// Discrete channels use the same winning input as clip object references.
-pub(super) fn mix(out: &mut Stream, inputs: &[(Stream, f32)]) {
-    for k in inputs.iter().flat_map(|(s, _)| s.entities.keys()) {
-        if let Some((s, _)) = inputs
-            .iter()
-            .filter(|(s, w)| *w > 0.0 && (s.entities.contains_key(k) || s.is_reference(k)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            && let Some(&raw) = s.entities.get(k)
-        {
-            out.entities.insert(*k, raw);
-            out.props.remove(k);
-        }
-    }
-}
-
 fn instance(e: &Engine, obj: &Value) -> R<u64> {
     let w = e.world()?;
     let Some(id) = w.try_id(obj) else {
@@ -53,7 +38,7 @@ fn instance(e: &Engine, obj: &Value) -> R<u64> {
     Ok(u64::from(w.instance_id(id)? as u32))
 }
 
-fn scene_value(e: &Engine, vm: &mut Runtime, b: &PropBind) -> R<Option<u64>> {
+pub(super) fn scene_value(e: &Engine, vm: &mut Runtime, b: &PropBind) -> R<Option<u64>> {
     let Some((id, script)) = component(e, vm, b)? else {
         return Ok(None);
     };
@@ -138,9 +123,10 @@ fn batch(
     vm.check_owned_guest_range(data, count * width)?;
     let sid = stream_of(vm, &deref(vm, &a[0])?)?;
     let animator = stream(e, sid, |s| s.animator)?;
-    let (version, table) = bindings(e, animator, |b| {
+    let (version, base, table) = bindings(e, animator, |b| {
         (
             b.version,
+            b.base(scene),
             if scene {
                 b.scene_props.clone()
             } else {
@@ -158,9 +144,10 @@ fn batch(
         if index == u32::MAX || word(0) == 0 {
             continue;
         }
+        let local = (index as usize).checked_sub(base).filter(|&i| i < table.len());
         if scene {
             if slot[0] == 1
-                && let Some(b) = table.get(index as usize).filter(|b| b.reference)
+                && let Some(b) = local.and_then(|i| table.get(i)).filter(|b| b.reference)
                 && let Some(raw) = scene_value(e, vm, b)?
             {
                 vm.write_native(p, &raw.to_le_bytes()[..width])?;
@@ -172,10 +159,13 @@ fn batch(
         }
         let mut resolved = word(8);
         if word(0) != version || resolved == u32::MAX {
-            let valid = table.get(index as usize).is_some();
-            resolved = if valid { index } else { u32::MAX };
+            let valid = local.is_some();
+            resolved = local.map_or(u32::MAX, |i| i as u32);
             vm.write_native(addr + 8, &resolved.to_le_bytes())?;
             vm.write_native(addr, &(if valid { version } else { 1 }).to_le_bytes())?;
+        }
+        if local != Some(resolved as usize) {
+            continue;
         }
         let Some(b) = table
             .get(resolved as usize)
@@ -312,6 +302,7 @@ fn original_animation_entity_channels() -> anyhow::Result<()> {
         Value::I32(1),
     ];
     let ext = "UnityEngine.Animations.AnimatorJobExtensions";
+    let binding_args = args.clone();
     let s = vm
         .invoke_static(asm, ext, "BindStreamProperty", &args)?
         .unwrap();
@@ -385,10 +376,35 @@ fn original_animation_entity_channels() -> anyhow::Result<()> {
     vm.write_native(handles, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
     vm.invoke_static(asm, SCENE_BATCH, "ReadSceneEntityIdsInternal", &args)?;
     assert_eq!(unpack(&vm.read_native(data, width)?), scene_id);
-    apply(&e, &mut vm, sid, 1.0)?;
+    apply(&e, &mut vm, sid, 1.0, false)?;
     assert_eq!(read_id(&mut vm, SCENE, &sh)?, 0);
+    // A stale raw batch entry must not read the replacement at local slot
+    // zero. Scene handles survive a stream-only unbind, and vice versa.
+    let owner = std::slice::from_ref(&binding_args[0]);
+    vm.invoke_static(asm, ext, "UnbindAllStreamHandles", owner)?;
+    assert!(bound_prop(&e, &vm, sid, &h, false).is_err());
+    assert!(bound_prop(&e, &vm, sid, &sh, true).is_ok());
+    let replacement = vm.invoke_static(asm, ext, "BindStreamProperty", &binding_args)?.unwrap();
+    let index = handle_index(&vm, &replacement)?;
+    assert_ne!(index, 0);
+    vm.write_native(handles, &raw)?;
+    vm.write_native(data, &[0xa5; 16][..width * 2])?;
+    vm.invoke_static(asm, BATCH, "ReadStreamEntityIdsInternal", &args)?;
+    assert_eq!(vm.read_native(data, width)?, vec![0xa5; width]);
+    assert_eq!(vm.read_native(handles + 8, 4)?, u32::MAX.to_le_bytes());
+    raw[4..8].copy_from_slice(&(index as u32).to_le_bytes());
+    vm.write_native(handles, &raw)?;
+    vm.invoke_static(asm, BATCH, "ReadStreamEntityIdsInternal", &args)?;
+    assert_eq!(vm.read_native(data, width)?, vec![0; width]);
+    assert_eq!(vm.read_native(handles + 8, 4)?, [0; 4]);
+    vm.invoke_static(asm, ext, "UnbindAllSceneHandles", owner)?;
+    assert!(bound_prop(&e, &vm, sid, &sh, true).is_err());
+    assert!(bound_prop(&e, &vm, sid, &replacement, false).is_ok());
     vm.release_domain_storage(handles)?;
     vm.release_domain_storage(data)?;
-    free_stream(&e, sid)?;
+    crate::native::lifecycle::destroy_now(&e, &mut vm, animator)?;
+    collect_destroyed(&e)?;
+    assert!(stream(&e, sid, |_| ()).is_err());
+    assert!(!with(&e, |s| s.animators.contains_key(&animator))?);
     Ok(())
 }

@@ -359,27 +359,22 @@ fn managed_error(ty: &str, message: &str) -> Error {
     }
 }
 
-pub(super) fn layer_values(e: &Engine, id: i32) -> R<[f32; 32]> {
-    props::with_fields(e, id, |f, _| {
-        props::floats(props::field(f, "crysirror.layerCullDistances"), 32)
-            .or_else(|| props::floats(props::field(f, "m_LayerCullDistances"), 32))
-            .and_then(|v| v.try_into().ok())
-            .unwrap_or([0.; 32])
-    })
-}
-
-pub(super) fn set_layer_values(e: &Engine, vm: &Runtime, id: i32, source: &Value) -> R<()> {
+pub(super) fn set_layer_values(e: &Engine, vm: &mut Runtime, id: i32, source: &Value) -> R<()> {
     if source.is_null() {
         return Err(managed_error("System.NullReferenceException", "(null)"));
     }
-    let v = vm.array_values(source)?;
-    if v.len() != 32 {
+    let float = vm.builtin("System.Single");
+    let shape = matches!(vm.heap.get(source.as_object()?)?,
+        crysirror_dotnet::clr::value::ObjectData::Array {
+            element_type, lengths, lower_bounds, ..
+        } if element_type == &float && lengths.as_slice() == [32] && lower_bounds.as_slice() == [0]);
+    if !shape {
         return Err(managed_error(
             "UnityEngine.UnityException",
             " Array needs to contain exactly 32 floats for layerCullDistances.",
         ));
     }
-    let values = v.iter().map(math::f32_arg).collect::<R<Vec<_>>>()?;
+    let values = vm.array_values(source)?.iter().map(math::f32_arg).collect::<R<Vec<_>>>()?;
     props::update_fields(e, id, |f| {
         props::set_field(
             f,
@@ -437,11 +432,8 @@ fn input(e: &Engine, vm: &mut Runtime, id: i32) -> R<Input> {
                 .or_else(|| q.float("m_ShadowDistance"))
                 .unwrap_or(50.) as f32
         },
-        layer_distances: layer_values(e, id)?,
-        spherical: num(
-            "crysirror.layerCullSpherical",
-            num("m_LayerCullSpherical", 0.),
-        ) != 0.,
+        layer_distances: super::layers::distances(&f)?,
+        spherical: super::layers::spherical(&f),
         mask: mask as i32,
         occlusion: num("m_OcclusionCulling", 1.) != 0.,
         instance: id,

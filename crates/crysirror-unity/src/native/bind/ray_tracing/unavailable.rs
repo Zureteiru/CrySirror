@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Standalone Linux, no ray-tracing device. Keep managed validation and
+//! Standalone, no ray-tracing device. Keep managed validation and
 //! overload dispatch. Do not manufacture handles, CPU instances or GPU memory.
 //! 2023.2.22f1: 0x78bad0..0x78baf0, 0x78bbe0..0x78bc96.
 //! 6000.7.0f1: registration names at 0x30eb678, callbacks +0x7f80.
@@ -31,13 +31,182 @@ fn span(vm: &Runtime, arg: &Value, ty: &TypeHandle) -> R<()> {
     vm.check_owned_guest_range(ptr, bytes)
 }
 
-// Restrict this ABI to the verified Linux CoreModule family. Later releases
-// added overloads; discover their presence rather than registering synthetic
-// signatures for all releases.
+// The 2023.2.22f1 Win64 and Linux64 modules expose the same 23 RTAS
+// internal calls. Check the marshalling types rather than treating
+// 2023.1's managed _unity_self as a native pointer. Do not accept extra
+// Add variants (indirect and multi-geometry belong to later releases).
+fn desktop_2023_call(vm: &Runtime, asm: usize, name: &str, n: usize) -> Option<bool> {
+    use crysirror_dotnet::clr::metadata::TypeSig::{self, *};
+    let owner = vm.find_type(asm, AS_STD).ok()?;
+    let module = vm.assembly(asm).ok()?;
+    let m = module
+        .method(vm.find_method(asm, AS_STD, name, n).ok()?.token)
+        .ok()?;
+    let record = |name: &str| Some(ValueType(vm.find_type(asm, name).ok()?.token));
+    let by_ref = |ty: TypeSig| ByRef(Box::new(ty));
+    let mat = record("UnityEngine.Matrix4x4")?;
+    let span = by_ref(record(managed_utf16::SPAN)?);
+    let mesh = by_ref(record(
+        "UnityEngine.Rendering.RayTracingMeshInstanceConfig",
+    )?);
+    let (params, ret) = match name {
+        "RemoveInstance_Renderer_Injected"
+        | "UpdateInstanceTransform_Renderer_Injected"
+        | "RemoveVFXInstances_Injected" => (vec![I, I], Void),
+        "RemoveInstance_InstanceID_Injected" => (vec![I, I4], Void),
+        "UpdateInstanceMask_Renderer_Injected" | "UpdateInstanceID_Renderer_Injected" => {
+            (vec![I, I, U4], Void)
+        }
+        "UpdateInstanceMask_Handle_Injected" | "UpdateInstanceID_Handle_Injected" => {
+            (vec![I, I4, U4], Void)
+        }
+        "UpdateInstancePropertyBlock_Injected" => (vec![I, I4, I], Void),
+        "UpdateInstanceTransform_Handle_Injected" => (vec![I, I4, by_ref(mat)], Void),
+        "AddInstanceSubMeshFlagsArray_Injected" => (vec![I, I, span, Bool, Bool, U4, U4], I4),
+        "AddVFXInstances_Injected" => (vec![I, I, span], Void),
+        "AddAABBsInstance_Injected" => (
+            vec![
+                I,
+                by_ref(record(
+                    "UnityEngine.Rendering.RayTracingAABBsInstanceConfig",
+                )?),
+                by_ref(mat),
+                U4,
+            ],
+            I4,
+        ),
+        "AddMeshInstance_Injected" | "AddGeometryInstance_Injected" => {
+            let cfg = if name == "AddMeshInstance_Injected" {
+                mesh
+            } else {
+                by_ref(record(
+                    "UnityEngine.Rendering.RayTracingGeometryInstanceConfig",
+                )?)
+            };
+            (
+                vec![I, cfg, by_ref(mat.clone()), Ptr(Box::new(mat)), U4],
+                I4,
+            )
+        }
+        "AddMeshInstances_Injected" => (
+            vec![
+                I,
+                mesh,
+                I,
+                by_ref(record("UnityEngine.RenderInstancedDataLayout")?),
+                U4,
+                U4,
+            ],
+            I4,
+        ),
+        _ => return None,
+    };
+    Some(m.owner == owner.token && props::mono6::matches_call(m, &params, &ret))
+}
+
+// 2023.1 passes the structure itself, even on injected methods.
+// An update on an empty structure cannot allocate an instance. Still
+// validate the renderer reference, transform and lifetime on each call.
+pub(super) fn managed_updates(vm: &mut Runtime, e: &Shared) -> bool {
+    use crate::native::bind::native_entry;
+    use crysirror_dotnet::clr::metadata::TypeSig::{ByRef, Class, I, I4, U4, ValueType, Void};
+    if e.unity_version != "2023.1.22f1"
+        || !matches!(e.build_target, Some(19 | 24))
+        || props::mono6::conflicting_core_target(vm, e)
+    {
+        return false;
+    }
+    let Some((asm, _)) = vm
+        .assemblies()
+        .find(|(_, m)| m.name == "UnityEngine.CoreModule")
+    else {
+        return false;
+    };
+    let (Ok(owner), Ok(matrix)) = (
+        vm.find_type(asm, AS_STD),
+        vm.find_type(asm, "UnityEngine.Matrix4x4"),
+    ) else {
+        return false;
+    };
+    let this = Class(owner.token);
+    let calls = [
+        (
+            "UpdateInstanceTransform_Handle_Injected",
+            vec![this.clone(), I4, ByRef(Box::new(ValueType(matrix.token)))],
+            true,
+            false,
+        ),
+        (
+            "UpdateInstanceTransform_Renderer_Injected",
+            vec![this.clone(), I],
+            true,
+            true,
+        ),
+        (
+            "UpdateInstanceMask_Renderer_Injected",
+            vec![this.clone(), I, U4],
+            true,
+            true,
+        ),
+        (
+            "UpdateInstanceID_Renderer_Injected",
+            vec![this, I, U4],
+            true,
+            true,
+        ),
+        ("UpdateInstanceMask_Handle", vec![I4, U4], false, false),
+        ("UpdateInstanceID_Handle", vec![I4, U4], false, false),
+    ];
+    for (name, params, is_static, _) in &calls {
+        if !native_entry(vm, asm, AS_STD, name, params.len()).is_some_and(|s| {
+            s.has_this != *is_static
+                && !s.explicit_this
+                && s.sentinel.is_none()
+                && s.calling_convention == 0
+                && s.params == *params
+                && s.return_type == Void
+        }) {
+            return false;
+        }
+    }
+    for (name, params, is_static, renderer) in calls {
+        let engine = e.clone();
+        vm.bind_named(AS_STD, name, params.len(), is_static, move |vm, a| {
+            structure(&engine, vm, &a[0])?;
+            if renderer {
+                let ptr = a[1].as_native_int()?;
+                if ptr == 0 {
+                    return Err(argument_null("renderer"));
+                }
+                let id = i32::try_from(ptr).map_err(|_| host("invalid renderer pointer"))?;
+                let obj = engine.world()?.wrapper(id)?;
+                let ty = vm.runtime_type(&obj)?;
+                if !engine.derives(vm, &ty, "UnityEngine.Renderer")?
+                    || vm.get_field(obj.as_object()?, "m_CachedPtr")? != a[1]
+                {
+                    return Err(host("expected a live Renderer"));
+                }
+            } else {
+                a[1].as_i32()?;
+            }
+            if name == "UpdateInstanceTransform_Handle_Injected" {
+                engine.layouts.mat4(vm, &a[2])?;
+            } else if let Some(value) = a.get(2) {
+                value.as_i32()?;
+            }
+            Ok(None)
+        });
+    }
+    true
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
+    let windows = e.build_target == Some(19)
+        && e.unity_version == "2023.2.22f1"
+        && !props::mono6::conflicting_core_target(vm, e);
     let Some(asm) = vm.assemblies().find_map(|(id, m)| {
         (m.name == "UnityEngine.CoreModule"
-            && props::mono6::verified_linux_core(e, m.module_version_id))
+            && (windows || props::mono6::verified_linux_core(e, m.module_version_id)))
         .then_some(id)
     }) else {
         return false;
@@ -63,7 +232,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
         return false;
     }
     let bind = |vm: &mut Runtime, name: &str, n: usize, f: crate::native::bind::BindFn| {
-        if vm.find_method(asm, AS_STD, name, n).is_err() {
+        if vm.find_method(asm, AS_STD, name, n).is_err()
+            || (windows && desktop_2023_call(vm, asm, name, n) != Some(true))
+        {
             return;
         }
         let engine = e.clone();
@@ -248,7 +419,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
 }
 
 #[test]
-#[ignore = "requires the original UnityEngine.CoreModule Linux Mono profile"]
+#[ignore = "requires the original UnityEngine.CoreModule standalone Mono profile"]
 fn original_ray_unavailable() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use Value::I32 as I;
@@ -271,7 +442,12 @@ fn original_ray_unavailable() -> anyhow::Result<()> {
             vm.load_assembly(&fs::read(file)?)?;
         }
     }
-    let e = session::empty_engine_for_target(&version, [32, 32], Some(24));
+    let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
+    let e = session::empty_engine_for_target(&version, [32, 32], Some(target));
     bind::install(&mut vm, &e);
     let rt = e.managed_type(&vm, AS_STD)?;
     let asm = rt.assembly;
@@ -289,14 +465,43 @@ fn original_ray_unavailable() -> anyhow::Result<()> {
         vm.invoke(m, &values)
     };
     if version == "2023.1.22f1" {
+        let scene = e.world()?.new_scene("RT", "RT.unity", 0);
+        e.world()?.active_scene = scene;
+        let go = bind::core::create_game_object(&e, &mut vm, None, "Subject", false)?;
+        let ty = vm.find_type(asm, "UnityEngine.MeshRenderer")?;
+        let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+        let renderer = e.world()?.wrapper(id)?;
+        let transform = e
+            .layouts
+            .new_mat4(&mut vm, glam::Mat4::from_translation(glam::Vec3::Y))?;
         for (name, args) in [
             ("RemoveInstance_InstanceID", vec![I(1)]),
             ("UpdateInstancePropertyBlock", vec![I(1), Value::Null]),
+            ("UpdateInstanceTransform_Renderer", vec![renderer.clone()]),
+            ("UpdateInstanceTransform_Handle", vec![I(1), transform]),
+            ("UpdateInstanceID_Renderer", vec![renderer.clone(), I(-1)]),
+            ("UpdateInstanceID_Handle", vec![I(1), I(5)]),
+            ("UpdateInstanceMask_Renderer", vec![renderer, I(7)]),
+            ("UpdateInstanceMask_Handle", vec![I(1), I(255)]),
         ] {
             assert_eq!(call(&mut vm, name, &args)?, None);
         }
+        let mask = "UpdateInstanceMask_Renderer_Injected";
+        for bad in [0, go] {
+            assert!(
+                vm.invoke_static(
+                    asm,
+                    AS_STD,
+                    mask,
+                    &[this.clone(), Value::NativeInt(bad as isize), I(1)]
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(call(&mut vm, "GetInstanceCount", &[])?, Some(I(0)));
         vm.invoke_static(asm, AS_STD, "Destroy", std::slice::from_ref(&this))?;
         assert!(call(&mut vm, "RemoveInstance_InstanceID", &[I(1)]).is_err());
+        assert!(call(&mut vm, "UpdateInstanceMask_Handle", &[I(1), I(2)]).is_err());
         return Ok(());
     }
     let scene = e.world()?.new_scene("RT", "RT.unity", 0);
@@ -387,7 +592,32 @@ fn original_ray_unavailable() -> anyhow::Result<()> {
     }
     assert_eq!(call(&mut vm, "GetInstanceCount", &[])?, Some(I(0)));
     assert_eq!(call(&mut vm, "GetSize", &[])?, Some(Value::I64(0)));
+    // Global and shader property references to disposed structures must
+    // not keep the handle alive or evict independent structures.
+    let other_settings = vm.default_value(&settings)?;
+    let other = vm
+        .invoke_static(asm, AS_STD, "Create", &[other_settings])?
+        .unwrap();
+    let ptr = raw.as_native_int()?;
+    let ptr2 = other.as_native_int()?;
+    assert_ne!(ptr, ptr2);
+    {
+        let mut gfx = e.gfx()?;
+        gfx.acceleration_bindings.insert((None, 1), ptr);
+        gfx.acceleration_bindings.insert((Some((4, 2)), 1), ptr);
+        gfx.acceleration_bindings.insert((None, 2), ptr2);
+    }
     vm.invoke_static(asm, AS_STD, "Destroy", &[this.clone()])?;
+    {
+        let gfx = e.gfx()?;
+        assert_eq!(gfx.acceleration_bindings.len(), 1);
+        assert_eq!(gfx.acceleration_bindings.get(&(None, 2)), Some(&ptr2));
+    }
+    let other_obj = vm.new_object(&rt)?;
+    let _keep = vm.root(other_obj)?;
+    vm.set_field(other_obj, "m_Ptr", other)?;
+    vm.invoke_static(asm, AS_STD, "Destroy", &[Value::Object(other_obj)])?;
+    assert!(e.gfx()?.acceleration_bindings.is_empty());
     assert!(
         !e.device_settings()?
             .acceleration_structures

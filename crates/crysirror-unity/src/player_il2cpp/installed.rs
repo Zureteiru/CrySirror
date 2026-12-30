@@ -45,7 +45,8 @@ pub(super) fn boot_with_services(levels: Option<Vec<String>>) -> Res<(Runtime, R
         .find(|s| s.ends_with("_Data"))
         .unwrap();
     let image = std::fs::read(root.join("GameAssembly.dll")).unwrap();
-    let mut m = Machine::new(Box::new(Data(root)), true)?;
+    let files = metadata::BootFiles::new(Data(root), &data);
+    let mut m = Machine::new(Box::new(files.clone()), true)?;
     m.load(&image, "GameAssembly.dll")?;
     let g = Arc::new(Il2Cpp::start(&mut m, &data)?);
     let mut vm = Runtime::with_game_config(RuntimeConfig::default());
@@ -53,7 +54,7 @@ pub(super) fn boot_with_services(levels: Option<Vec<String>>) -> Res<(Runtime, R
     limits.max_loaded_assemblies = Some(1024);
     limits.max_metadata_bytes = Some(512 << 20);
     vm.set_resource_limits(limits).unwrap();
-    let metadata = metadata::populate(&mut m, &g, &mut vm)?;
+    let metadata = files.populate(&mut m, &g, &mut vm)?;
     let e = crate::native::session::empty_engine_for_target(&version, [640, 360], Some(19));
     let player = levels.is_some();
     if let Some(levels) = levels {
@@ -71,6 +72,32 @@ pub(super) fn boot_with_services(levels: Option<Vec<String>>) -> Res<(Runtime, R
         super::burst::install(&bridge)?;
     }
     Ok((vm, bridge, coverage))
+}
+
+#[test]
+#[ignore = "requires the original v27 Win64 player with HDRP 10.10.1"]
+fn guest_enum_original_hdrp_frame_settings_literals() -> Res<()> {
+    use crysirror_dotnet::clr::metadata::Constant;
+    let (vm, bridge, _) = boot()?;
+    let class = bridge.metadata.name_to_class[
+        "UnityEngine.Rendering.HighDefinition.FrameSettingsField"
+    ];
+    let ty = &bridge.metadata.class_to_type[&class];
+    let asm = vm.assembly(ty.assembly).unwrap();
+    let fields = asm.type_def(ty.token).unwrap().fields.iter()
+        .map(|&t| asm.field(t).unwrap()).collect::<Vec<_>>();
+    assert_eq!(fields.iter().filter(|f| f.constant.is_some()).count(), 83);
+    assert_eq!(fields.iter().find(|f| f.name == "value__").unwrap().constant, None);
+    for (name, value) in [
+        ("None", -1), ("Postprocess", 15), ("CustomPostProcess", 39),
+        ("ExposureControl", 32), ("SSAO", 24), ("LightLayers", 30),
+        ("Antialiasing", 91), ("Bloom", 84), ("Vignette", 87),
+        ("ColorGrading", 88), ("Tonemapping", 93),
+    ] {
+        let field = fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(field.constant, Some(Constant::I4(value)), "{name}");
+    }
+    Ok(())
 }
 
 #[test]

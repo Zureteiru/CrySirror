@@ -35,11 +35,13 @@ pub(crate) struct LiveBundle {
     pub main: PPtr,
     pub scenes: Vec<String>,
     pub name: String,
-    pub manifest: Option<managed::Fields>,
 }
 
 #[derive(Default)]
 pub(crate) struct Bundles {
+    // No managed objects or serialized fields retained. Check the live
+    // object generation and revision before reusing the last queried index.
+    pub(in crate::native) manifest: Option<(i32, u64, std::sync::Arc<crate::player_asset_bundle::Manifest>)>,
     pub live: HashMap<ObjectRef, LiveBundle>,
     pub(crate) patched_2017_wrappers: HashMap<String, RootedObject>,
     pub resources: Vec<(String, PPtr)>,
@@ -153,13 +155,6 @@ fn create_bundle_wrapper(e:&Engine,vm:&mut Runtime,path:&VfsPath,index:usize)->R
     let obj = vm.new_object(&ty)?;
     let wrapper = vm.root(obj)?;
     crate::native::world::reference::store_bundle(vm, obj, Some(index))?;
-    let manifest = {
-        let files = e.files()?;
-        let f = &files.files[file].file;
-        f.objects.iter().find(|o| o.class_id == 290).map(|o| o.path_id)
-    }
-    .map(|pid| e.files().and_then(|f| f.decode(Source { file, path_id: pid }).map_err(anyhow_err)))
-    .transpose()?;
     e.bundles()?.live.insert(
         obj,
         LiveBundle {
@@ -171,10 +166,33 @@ fn create_bundle_wrapper(e:&Engine,vm:&mut Runtime,path:&VfsPath,index:usize)->R
             main: fields.pptr("m_MainAsset").unwrap_or_default(),
             scenes,
             name: fields.string("m_AssetBundleName").unwrap_or_default().to_owned(),
-            manifest,
         },
     );
     Ok(obj)
+}
+
+fn manifest_index(e: &Engine, this: &Value) -> R<std::sync::Arc<crate::player_asset_bundle::Manifest>> {
+    let (id, revision) = {
+        let w = e.world()?;
+        let id = w.id(this)?;
+        (id, w.obj(id)?.rev)
+    };
+    if let Some((prev, rev, manifest)) = &e.bundles()?.manifest
+        && (*prev, *rev) == (id, revision)
+    {
+        return Ok(manifest.clone());
+    }
+    let index = {
+        let w = e.world()?;
+        let crate::native::world::Kind::Asset(asset) = &w.obj(id)?.kind else {
+            return Err(host("not an AssetBundleManifest"));
+        };
+        let fields = asset.fields.as_ref().ok_or_else(|| host("missing manifest"))?;
+        crate::player_asset_bundle::Manifest::from_fields(fields).map_err(anyhow_err)?
+    };
+    let index = std::sync::Arc::new(index);
+    e.bundles()?.manifest = Some((id, revision, index.clone()));
+    Ok(index)
 }
 
 fn manifest_hash(fields: &managed::Fields, target: &str) -> R<[u8; 16]> {
@@ -258,6 +276,13 @@ fn entry_objects(e: &Engine, vm: &mut Runtime, this: &Value, name: &str, ty: &Op
         }
         (lb.file, ptrs)
     };
+    if crate::native::session::tracing_transitions() && let Ok(mut audio) = e.audio() {
+        if all && ptrs.len() > 1 {
+            audio.preload_stats.multi += 1;
+        } else {
+            audio.preload_stats.single += 1;
+        }
+    }
     let mut out = Vec::new();
     for p in ptrs {
         let v = loader::load_pptr(e, vm, file, p)?;
@@ -281,6 +306,7 @@ fn object_array(e: &Engine, vm: &mut Runtime, values: Vec<Value>, ty: &Option<Ty
 
 mod patch;
 mod patch_2017;
+mod legacy_module;
 mod recompress;
 pub(super) mod request_2017;
 pub(in crate::native) mod resources_2017;
@@ -488,6 +514,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::Object(obj)))
         });
     }
+    legacy_module::install(vm, e);
     on(vm, e, AB, &["Contains"], 1, false, |e, vm, a| {
         let name = text(vm, &a[1])?;
         let b = e.bundles()?;
@@ -535,6 +562,12 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                 .filter(|(s, _)| files.contains(&s.file))
                 .map(|(_, &id)| id)
                 .collect();
+            {
+                let mut bundles = e.bundles()?;
+                if bundles.manifest.as_ref().is_some_and(|(id, _, _)| ids.contains(id)) {
+                    bundles.manifest = None;
+                }
+            }
             let mut w = e.world()?;
             for id in ids {
                 let is_asset = w.objects.get(&id).is_some_and(|o| match &o.kind {
@@ -570,68 +603,16 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
 
     const MF: &str = "UnityEngine.AssetBundleManifest";
-    let manifest = |e: &Engine, this: &Value| -> R<managed::Fields> {
-        let id = e.world()?.id(this)?;
-        let w = e.world()?;
-        match &w.obj(id)?.kind {
-            crate::native::world::Kind::Asset(a) => a.fields.clone().ok_or_else(|| host("AssetBundleManifest data")),
-            _ => Err(host("not an AssetBundleManifest")),
-        }
-    };
-    let names_of = |f: &managed::Fields| -> HashMap<i64, String> {
-        let mut m = HashMap::new();
-        for row in f.array("AssetBundleNames").unwrap_or(&[]) {
-            if let managed::Value::Struct(p) = row
-                && let (Some(k), Some(v)) = (p.int("first"), p.string("second"))
-            {
-                m.insert(k, v.to_owned());
-            }
-        }
-        m
-    };
-    on(vm, e, MF, &["GetAllAssetBundles"], 0, false, move |e, vm, a| {
-        let f = manifest(e, &a[0])?;
-        let mut names: Vec<(i64, String)> = names_of(&f).into_iter().collect();
-        names.sort();
-        Ok(Some(crate::player_bindings::string_array(vm, names.into_iter().map(|(_, n)| n))?))
-    });
-    on(vm, e, MF, &["GetAllAssetBundlesWithVariant"], 0, false, move |e, vm, a| {
-        let f = manifest(e, &a[0])?;
-        let names = names_of(&f);
-        let list: Vec<String> = f.array("AssetBundlesWithVariant").unwrap_or(&[]).iter().filter_map(|v| match v {
-            managed::Value::Int(i) => names.get(i).cloned(),
-            _ => None,
-        }).collect();
-        Ok(Some(crate::player_bindings::string_array(vm, list.into_iter())?))
-    });
-    for (name, recursive) in [("GetDirectDependencies", false), ("GetAllDependencies", true)] {
-        on(vm, e, MF, &[name], 1, false, move |e, vm, a| {
-            let f = manifest(e, &a[0])?;
-            let names = names_of(&f);
-            let target = text(vm, &a[1])?;
-            let mut deps: HashMap<i64, Vec<i64>> = HashMap::new();
-            for row in f.array("AssetBundleInfos").unwrap_or(&[]) {
-                if let managed::Value::Struct(p) = row
-                    && let Some(k) = p.int("first")
-                {
-                    let list = p.fields("second").and_then(|s| s.array("AssetBundleDependencies")).unwrap_or(&[]);
-                    deps.insert(k, list.iter().filter_map(|v| match v { managed::Value::Int(i) => Some(*i), _ => None }).collect());
-                }
-            }
-            let mut out = Vec::new();
-            if let Some((&id, _)) = names.iter().find(|(_, n)| n.eq_ignore_ascii_case(&target)) {
-                let mut seen = std::collections::HashSet::from([id]);
-                let mut pending: Vec<i64> = deps.get(&id).cloned().unwrap_or_default().into_iter().rev().collect();
-                while let Some(d) = pending.pop() {
-                    if seen.insert(d) {
-                        out.push(d);
-                        if recursive {
-                            pending.extend(deps.get(&d).cloned().unwrap_or_default().into_iter().rev());
-                        }
-                    }
-                }
-            }
-            Ok(Some(crate::player_bindings::string_array(vm, out.into_iter().filter_map(|i| names.get(&i).cloned()).collect::<Vec<_>>().into_iter())?))
+    for method in ["GetAllAssetBundles", "GetAllAssetBundlesWithVariant", "GetDirectDependencies", "GetAllDependencies"] {
+        let arity = usize::from(method.ends_with("Dependencies"));
+        on(vm, e, MF, &[method], arity, false, move |e, vm, a| {
+            let manifest = manifest_index(e, &a[0])?;
+            let names = match method {
+                "GetAllAssetBundles" => manifest.all_names(),
+                "GetAllAssetBundlesWithVariant" => manifest.variant_names(),
+                _ => manifest.dependencies_of(&text(vm, &a[1])?, method == "GetAllDependencies"),
+            };
+            Ok(Some(crate::player_bindings::string_array(vm, names.into_iter())?))
         });
     }
     // 2017/18 pass self explicitly, 2019 uses an instance call. The

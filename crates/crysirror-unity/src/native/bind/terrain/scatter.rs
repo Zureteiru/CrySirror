@@ -190,9 +190,15 @@ fn coverage(e: &Engine, vm: &mut Runtime, id: i32, index: i32) -> R<f32> {
 /// Heightmap::SetHeights (2021.3 0x13964e0, 2022.3 0x13e79c0,
 /// 2023.2 0x13a1740) rounds float inputs to signed 16-bit height units.
 /// Preserve the earlier height API outside these standalone profiles.
-pub(super) fn height_samples(e: &Engine, values: &[Value]) -> R<Vec<f32>> {
-    let quantize =
-        e.build_target == Some(24) && PROFILES.iter().any(|&(v, _)| v == e.unity_version.as_str());
+pub(super) fn height_samples(e: &Engine, vm: &Runtime, values: &[Value]) -> R<Vec<f32>> {
+    let quantize = (e.build_target == Some(24)
+        && PROFILES.iter().any(|&(v, _)| v == e.unity_version.as_str()))
+        || (windows(e, vm)
+            && vm.assemblies().any(|(_, m)| {
+                m.name == "UnityEngine.TerrainModule"
+                    && m.type_def_by_name("UnityEngine.DetailInstanceTransform")
+                        .is_some()
+            }));
     values
         .iter()
         .map(|v| {
@@ -206,21 +212,51 @@ pub(super) fn height_samples(e: &Engine, values: &[Value]) -> R<Vec<f32>> {
         .collect()
 }
 
+fn windows(e: &Engine, vm: &Runtime) -> bool {
+    e.build_target == Some(19)
+        && matches!(
+            e.unity_version.split('.').next(),
+            Some("2021" | "2022" | "2023")
+        )
+        && !mono6::conflicting_core_target(vm, e)
+}
+
+pub(super) fn instance_call(
+    m: &crysirror_dotnet::clr::metadata::MethodDef,
+    params: &[TypeSig],
+    ret: &TypeSig,
+) -> bool {
+    let sig = &m.signature;
+    m.body.is_none()
+        && m.flags & (0x10 | 0x0400 | 0x2000) == 0
+        && m.impl_flags == 0x1000
+        && sig.has_this
+        && !sig.explicit_this
+        && sig.generic_arity == 0
+        && sig.sentinel.is_none()
+        && sig.calling_convention == 0
+        && sig.params == params
+        && sig.return_type == *ret
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&mesh::ArrayCapsule>) {
+    let win = windows(e, vm);
     let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
         a.name == "UnityEngine.TerrainModule"
-            && PROFILES.contains(&(
-                e.unity_version.as_str(),
-                u128::from_be_bytes(a.module_version_id),
-            ))
+            && (win
+                || PROFILES.contains(&(
+                    e.unity_version.as_str(),
+                    u128::from_be_bytes(a.module_version_id),
+                )))
     }) else {
         return;
     };
-    if let Some(core) = match e.unity_version.as_str() {
+    let linux_lts = match e.unity_version.as_str() {
         "2021.3.45f2" => Some(0x15483e676b1d824fb59ab0757a774a1du128),
         "2022.3.62f3" => Some(0x2228a8c3a590814e98eee75362862810u128),
         _ => None,
-    } {
+    };
+    if !win && let Some(core) = linux_lts {
         if e.build_target != Some(24)
             || !vm.assemblies().any(|(_, m)| {
                 m.name == "UnityEngine.CoreModule"
@@ -229,37 +265,50 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&mesh::ArrayC
         {
             return;
         }
-        transforms::install(vm, e, asm, None);
-        if e.unity_version == "2022.3.62f3" {
-            // Linux LTS 0x13a3170/0x13a4800 share the modern detail database
-            // rules. Unlike 2023.2 they receive a managed instance.
-            for name in ["Internal_SetDetailScatterMode", "ComputeDetailCoverage"] {
-                let engine = e.clone();
-                vm.bind_named(TD, name, 1, false, move |vm, a| {
-                    let id = engine.world()?.id(&a[0])?;
-                    let n = a[1].as_i32()?;
-                    if name == "ComputeDetailCoverage" {
-                        return Ok(Some(Value::F32(coverage(&engine, vm, id, n)?)));
-                    }
-                    set_mode(&engine, id, n)?;
-                    Ok(None)
-                });
-            }
-        }
+    }
+    if !win
+        && linux_lts.is_none()
+        && !vm.assemblies().any(|(_, a)| {
+            a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
+        })
+    {
         return;
     }
-    if !vm.assemblies().any(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) {
-        return;
-    }
-    if let Some(arrays) = arrays {
-        transforms::install(vm, e, asm, Some(arrays));
-    }
+    transforms::install(vm, e, asm, arrays);
     let (Ok(owner), Ok(mode)) = (vm.find_type(asm, TD), vm.find_type(asm, ENUM)) else {
         return;
     };
     use TypeSig::{I, I4, R4, ValueType, Void};
+    if vm
+        .find_method(asm, TD, "ComputeDetailCoverage_Injected", 2)
+        .is_err()
+    {
+        // Linux LTS 0x13a3170/0x13a4800 share the modern detail database
+        // rules. Unlike 2023.2 they receive a managed instance.
+        for (name, arg, ret) in [
+            ("Internal_SetDetailScatterMode", ValueType(mode.token), Void),
+            ("ComputeDetailCoverage", I4, R4),
+        ] {
+            if !vm
+                .find_method(asm, TD, name, 1)
+                .and_then(|h| vm.assembly(asm)?.method(h.token))
+                .is_ok_and(|m| m.owner == owner.token && instance_call(m, &[arg], &ret))
+            {
+                continue;
+            }
+            let engine = e.clone();
+            vm.bind_named(TD, name, 1, false, move |vm, a| {
+                let id = engine.world()?.id(&a[0])?;
+                let n = a[1].as_i32()?;
+                if name == "ComputeDetailCoverage" {
+                    return Ok(Some(Value::F32(coverage(&engine, vm, id, n)?)));
+                }
+                set_mode(&engine, id, n)?;
+                Ok(None)
+            });
+        }
+        return;
+    }
     for (name, key, arg, ret) in [
         (
             "Internal_SetDetailScatterMode_Injected",
@@ -307,8 +356,17 @@ fn detail_width_tracks_mesh_rendering_mode() {
     assert_eq!(diameter(&[], Vec3::ZERO, false), None);
 }
 
+#[cfg(test)]
+fn framework_target() -> anyhow::Result<i32> {
+    match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => Ok(19),
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => Ok(24),
+        _ => anyhow::bail!("expected win64 or linux64 terrain modules"),
+    }
+}
+
 #[test]
-#[ignore = "requires matching Linux Mono CoreModule and TerrainModule"]
+#[ignore = "requires matching desktop Mono CoreModule and TerrainModule"]
 fn original_terrain_detail_scatter() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use std::{env, fs, path::PathBuf};
@@ -329,7 +387,7 @@ fn original_terrain_detail_scatter() -> anyhow::Result<()> {
             vm.load_assembly(&fs::read(file)?)?;
         }
     }
-    let e = session::empty_engine_for_target(&version, [640, 360], Some(24));
+    let e = session::empty_engine_for_target(&version, [640, 360], Some(framework_target()?));
     bind::install(&mut vm, &e);
     let data = e.managed_type(&vm, TD)?;
     let obj = vm.new_object(&data)?;
@@ -352,7 +410,7 @@ fn original_terrain_detail_scatter() -> anyhow::Result<()> {
         "ComputeDetailCoverage_Injected",
         "Internal_SetDetailScatterMode_Injected",
     ] {
-        if version == "2022.3.62f3" {
+        if vm.find_method(data.assembly, TD, op, 2).is_err() {
             assert!(vm.has_any_binding(TD, op.trim_end_matches("_Injected"), 1, false));
             continue;
         }

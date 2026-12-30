@@ -21,13 +21,34 @@ impl Transport {
     }
 }
 
-pub(super) fn domain(vm: &Runtime, e: &Shared) -> Option<Transport> {
-    vm.assemblies()
-        .any(|(_, m)| {
-            m.name == "UnityEngine.CoreModule"
-                && crate::native::bind::props::mono6::verified_linux_core(e, m.module_version_id)
-        })
-        .then(|| Transport {
+fn has_pcm_cursor(vm: &mut Runtime) -> bool {
+    use crate::native::bind::native_entry;
+    use crysirror_dotnet::clr::metadata::TypeSig as T;
+    let Some((module, _)) = vm.assemblies().find(|(_, m)| m.name == "UnityEngine.AudioModule") else {
+        return false;
+    };
+    for (name, result) in [("GetClipPositionSecInternal", T::R4), ("GetIsChannelPlayingInternal", T::Bool)] {
+        let Some(sig) = native_entry(vm, module, CLIP, name, 1) else { return false };
+        let [T::ByRef(handle)] = sig.params.as_slice() else { return false };
+        if sig.has_this || sig.return_type != result || !matches!(**handle, T::ValueType(_)) {
+            return false;
+        }
+        let Ok(ty) = vm.signature_type(module, handle, &[], &[]) else { return false };
+        if !vm.type_name(&ty).is_ok_and(|name| name == "UnityEngine.Playables.PlayableHandle") {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn domain(vm: &mut Runtime, e: &Shared) -> Option<Transport> {
+    use crate::native::bind::props::mono6;
+    let linux = vm.assemblies().any(|(_, m)| {
+        m.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, m.module_version_id)
+    });
+    let windows = e.build_target == Some(19) && !mono6::conflicting_core_target(vm, e)
+        && has_pcm_cursor(vm);
+    (linux || windows).then(|| Transport {
             domain: Arc::downgrade(e),
             serial: 0,
             start: 0.,
@@ -206,7 +227,7 @@ pub(in crate::native::bind) fn observe(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if domain(vm, e).is_some() {
+    if domain(vm, e).is_some() && has_pcm_cursor(vm) {
         vm.bind_named(CLIP, "GetClipPositionSecInternal", 1, true, |vm, a| {
             let pos = playable(vm, &a[0], |p| p.audio.as_ref().and_then(|s| s.position))?;
             Ok(Some(Value::F32(pos.map_or(0., |(frame, rate, _)| {

@@ -152,8 +152,29 @@ fn signature(has_this: bool, params: Vec<TypeSig>, return_type: TypeSig) -> Meth
 }
 
 /// The hash of an object's identity, stable for its lifetime.
-fn identity_hash(object: ObjectRef) -> i32 {
+pub(super) fn identity_hash(object: ObjectRef) -> i32 {
     (object.slot.wrapping_mul(0x9e37_79b9) ^ object.generation) as i32
+}
+
+/// Match delegate equality across separately allocated method groups. The
+/// target is a reference, so neither a mutable target's GetHashCode nor an
+/// overloaded Equals participates in the key. Keep RuntimeHelpers identity
+/// hashing independent of this virtual hash.
+pub(super) fn delegate_hash(ty: &TypeHandle, invocations: &[DelegateTarget]) -> i32 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    ty.hash(&mut hash);
+    invocations.len().hash(&mut hash);
+    for invocation in invocations {
+        invocation.method.hash(&mut hash);
+        // Null covers static/open delegates. For other internal values,
+        // a collision within a variant is fine: equality checks the value.
+        std::mem::discriminant(&invocation.target).hash(&mut hash);
+        if let Value::Object(target) = &invocation.target {
+            target.hash(&mut hash);
+        }
+    }
+    hash.finish() as i32
 }
 
 impl Runtime {
@@ -319,10 +340,15 @@ impl Runtime {
             }
             ("GetHashCode", true, 0) => {
                 let object = args[0].as_object()?;
-                if let ObjectData::Boxed { ty, value } = self.heap.get(object)?.clone() {
-                    return Ok(Some(Value::I32(self.modern_hash(&value,&ty)?)));
-                }
-                Ok(Some(Value::I32(identity_hash(object))))
+                let hash = match self.heap.get(object)? {
+                    ObjectData::Delegate { ty, invocations } => delegate_hash(ty, invocations),
+                    ObjectData::Boxed { ty, value } => {
+                        let (ty, value) = (ty.clone(), value.clone());
+                        self.modern_hash(&value, &ty)?
+                    }
+                    _ => identity_hash(object),
+                };
+                Ok(Some(Value::I32(hash)))
             }
             ("MemberwiseClone", true, 0) => {
                 let data = self.heap.get(args[0].as_object()?)?.clone();
@@ -1271,6 +1297,15 @@ impl Runtime {
                             .allocate(ObjectData::Delegate { ty, invocations: a })?,
                     )))
                 }
+            }
+            "GetHashCode" if e.signature.has_this && e.signature.params.is_empty()
+                && e.signature.return_type == TypeSig::I4 && e.signature.generic_arity == 0
+                && args.len() == 1 =>
+            {
+                let ObjectData::Delegate { ty, invocations } = self.heap.get(args[0].as_object()?)? else {
+                    return Err(argument("object is not a delegate").into());
+                };
+                Ok(Some(Value::I32(delegate_hash(ty, invocations))))
             }
             "op_Equality" | "op_Inequality" | "Equals" if args.len() == 2 => {
                 let a = self.delegate_parts(&args[0])?;

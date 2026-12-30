@@ -1,136 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The remaining IMGUI engine services: windows (drawn with their style and
-//! title, then run inside their clip), control names and focus, tooltips,
-//! permanent control ids, window/screen point mapping, the 2017.4 GUIClip
-//! transform calls and the UIElements container hooks. The GUI debugger
+//! title, then run inside their clip), window/screen point mapping and
+//! the UIElements container hooks. The GUI debugger
 //! (an editor tool) and the editor-only toggles record nothing.
 use super::{Engine, R, Shared, draw, on, state::gui};
 use crate::native::math::{boolean, put};
 use crysirror_dotnet::clr::{Runtime, Value};
-use glam::{Mat4, Vec2, Vec3};
+use glam::Vec3;
+#[cfg(test)]
+use glam::Vec2;
 
-#[derive(Default)]
-pub(crate) struct Services {
-    next_name: String,
-    focused: String,
-    tooltip: String,
-    permanent_id: i32,
-    parents: Vec<Mat4>,
-    srgb: bool,
-}
-
-fn services() -> R<std::sync::MutexGuard<'static, Services>> {
-    static S: std::sync::OnceLock<std::sync::Mutex<Services>> = std::sync::OnceLock::new();
-    S.get_or_init(Default::default).lock().map_err(|_| crate::native::host("IMGUI services lock"))
-}
-
-fn string_arg(vm: &Runtime, v: &Value) -> R<String> {
-    if v.is_null() { Ok(String::new()) } else { crate::native::text(vm, v) }
-}
-
-/// GUI.Window/ModalWindow: the frame is the style drawn with the title; the
-/// function then runs inside the window's clip with the window id.
-fn do_window(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
-    let id = a[0].as_i32()?;
-    let client = e.layouts.rect(vm, &a[2])?;
-    let rect = {
-        let mut g = gui(e)?;
-        let rect = g.moved_windows.remove(&id).unwrap_or(client);
-        g.windows.insert(id, rect);
-        rect
-    };
-    if let Value::Object(style) = &a[5] {
-        let p = super::ptr(vm, &Value::Object(*style))?;
-        draw::window_frame(e, vm, p, &a[4], rect)?;
-    }
-    // The player's managed helper selects an ID-specific layout list, enters
-    // the supplied skin, runs the delegate and sizes the window on Layout.
-    // The 6000.4+ injected EntityId is byref here but passed by value there.
-    let ty = e.managed_type(vm, "UnityEngine.GUI")?;
-    let callback = vm.find_method(ty.assembly, "UnityEngine.GUI", "CallWindowDelegate", 8);
-    let owner = crate::native::math::deref(vm, &a[1])?;
-    let force = if a.len() == 9 { a[7].as_i32()? } else { 1 };
-    let depth = {
-        let mut g = gui(e)?;
-        let depth = g.clips.len();
-        g.clips.push(rect);
-        depth
-    };
-    let result = match callback {
-        Ok(method) => vm.invoke(method, &[
-            a[3].clone(), Value::I32(id), owner, a[6].clone(), Value::I32(force),
-            Value::F32(rect[2]), Value::F32(rect[3]), a[5].clone(),
-        ]).map(|_| ()),
-        Err(_) if !a[3].is_null() => super::state::invoke(e, vm, &a[3], Value::I32(id)),
-        Err(_) => Ok(()),
-    };
-    let updated = {
-        let mut g = gui(e)?;
-        while g.clips.len() > depth {
-            g.pop_clip();
-        }
-        // Layout may have called Internal_MoveWindow during the callback.
-        g.windows.get(&id).copied().unwrap_or(rect)
-    };
-    result?;
-    e.layouts.put_rect(vm, &a[a.len() - 1], updated)?;
-    Ok(None)
-}
+mod windows;
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     const G: &str = "UnityEngine.GUI";
-    on(vm, e, G, &["Internal_DoWindow_Injected", "INTERNAL_CALL_Internal_DoWindow"], 9, true, |e, vm, a| do_window(e, vm, a));
-    on(vm, e, G, &["Internal_DoModalWindow_Injected", "INTERNAL_CALL_Internal_DoModalWindow"], 8, true, |e, vm, a| do_window(e, vm, a));
-    on(vm, e, G, &["INTERNAL_CALL_DragWindow"], 1, true, |_, _, _| Ok(None));
-    for name in ["BringWindowToBack", "BringWindowToFront"] {
-        on(vm, e, G, &[name], 1, true, |_, _, _| Ok(None));
-    }
-    for name in ["UnfocusWindow", "InitializeGUIClipTexture", "Internal_BeginWindows", "Internal_EndWindows"] {
-        on(vm, e, G, &[name], 0, true, |_, _, _| Ok(None));
-    }
-    on(vm, e, G, &["SetNextControlName"], 1, true, |_, vm, a| {
-        services()?.next_name = string_arg(vm, &a[0])?;
-        Ok(None)
-    });
-    on(vm, e, G, &["FocusControl"], 1, true, |_, vm, a| {
-        services()?.focused = string_arg(vm, &a[0])?;
-        Ok(None)
-    });
-    on(vm, e, G, &["GetNameOfFocusedControl"], 0, true, |e, vm, _| {
-        let name = services()?.focused.clone();
-        e.string(vm, &name)
-    });
-    on(vm, e, G, &["Internal_GetTooltip", "Internal_GetMouseTooltip"], 0, true, |e, vm, _| {
-        let t = services()?.tooltip.clone();
-        e.string(vm, &t)
-    });
-    on(vm, e, G, &["Internal_SetTooltip"], 1, true, |_, vm, a| {
-        services()?.tooltip = string_arg(vm, &a[0])?;
-        Ok(None)
-    });
-    on(vm, e, G, &["Internal_Concatenate"], 2, true, |e, vm, a| {
-        let mut out = String::new();
-        for c in &a[..2] {
-            if let Value::Object(o) = c {
-                let t = vm.get_field(*o, "m_Text")?;
-                out.push_str(&string_arg(vm, &t)?);
-            }
-        }
-        e.string(vm, &out)
-    });
-
-    const S: &str = "UnityEngine.GUIStyle";
-    on(vm, e, S, &["INTERNAL_CALL_SetMouseTooltip"], 3, true, |_, vm, a| {
-        services()?.tooltip = string_arg(vm, &a[1])?;
-        Ok(None)
-    });
-    on(vm, e, S, &["INTERNAL_CALL_SetMouseTooltip"], 2, true, |_, vm, a| {
-        services()?.tooltip = string_arg(vm, &a[0])?;
-        Ok(None)
-    });
-    on(vm, e, S, &["Internal_GetHyperlinksRect_Injected"], 2, false, |e, vm, _| {
-        let ty = e.managed_type(vm, "UnityEngine.Rect")?;
-        Ok(Some(Value::Object(vm.new_array(ty, Vec::new())?)))
+    windows::install(vm, e);
+    on(vm, e, G, &["InitializeGUIClipTexture"], 0, true, |_, _, _| Ok(None));
+    on(vm, e, G, &["Internal_Concatenate"], 2, true, |_, vm, a| {
+        // Each GUIContent can end or begin partway through a surrogate pair.
+        let mut out = super::font::content_text(vm, &a[0])?;
+        out.extend(super::font::content_text(vm, &a[1])?);
+        Ok(Some(Value::Object(vm.string_utf16(out)?)))
     });
 
     const L: &str = "UnityEngine.GUILayoutUtility";
@@ -140,7 +30,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, L, &["Internal_GetWindowRect_Injected", "INTERNAL_CALL_Internal_GetWindowRect"], 2, true, |e, vm, a| {
-        let r = gui(e)?.windows.get(&a[0].as_i32()?).copied().unwrap_or([0.0; 4]);
+        let r = {
+            let g = gui(e)?;
+            let key = g.window_key(a[0].as_i32()?);
+            g.windows.get(&key).copied().ok_or_else(|| super::host(format!("GUILayout window {key:?} has no client rectangle")))?
+        };
         e.layouts.put_rect(vm, &a[1], r)?;
         Ok(None)
     });
@@ -148,13 +42,14 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let r = e.layouts.rect(vm, &a[1])?;
         let id = a[0].as_i32()?;
         let mut g = gui(e)?;
-        g.windows.insert(id, r);
-        g.moved_windows.insert(id, r);
+        let key = g.window_key(id);
+        g.windows.insert(key, r);
+        g.moved_windows.insert(key, r);
         Ok(None)
     });
 
     const U: &str = "UnityEngine.GUIUtility";
-    on(vm, e, U, &["Internal_ExitGUI", "SetKeyboardControlToFirstControlId", "SetKeyboardControlToLastControlId", "UpdateUndoName"], 0, true, |_, _, _| Ok(None));
+    on(vm, e, U, &["Internal_ExitGUI", "UpdateUndoName"], 0, true, |_, _, _| Ok(None));
     on(vm, e, U, &["BeginContainerFromOwner", "BeginContainer", "SetDidGUIWindowsEatLastEvent"], 1, true, |_, _, _| Ok(None));
     on(vm, e, U, &["Internal_GetBuiltinSkin"], 1, true, |e, vm, _| draw::default_skin(e, vm).map(Some));
     on(vm, e, U, &["GetChanged"], 0, true, |e, _, _| Ok(boolean(gui(e)?.changed)));
@@ -162,23 +57,18 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         gui(e)?.changed = a[0].as_i32()? != 0;
         Ok(None)
     });
-    on(vm, e, U, &["CheckForTabEvent"], 1, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, U, &["OwnsId"], 1, true, |_, _, _| Ok(boolean(true)));
-    on(vm, e, U, &["GetPermanentControlID"], 0, true, |_, _, _| {
-        let mut s = services()?;
-        s.permanent_id += 1;
-        Ok(Some(Value::I32(0x4000_0000 + s.permanent_id)))
-    });
-    on(vm, e, U, &["HasFocusableControls", "get_hasModalWindow", "get_mouseUsed", "get_textFieldInput"], 0, true, |_, _, _| Ok(boolean(false)));
+    on(vm, e, U, &["get_textFieldInput"], 0, true, |_, _, _| Ok(boolean(false)));
     on(vm, e, U, &["Internal_GetPixelsPerPoint"], 0, true, |_, _, _| Ok(Some(Value::F32(1.0))));
-    on(vm, e, U, &["get_manualTex2SRGBEnabled"], 0, true, |_, _, _| Ok(boolean(services()?.srgb)));
-    on(vm, e, U, &["set_manualTex2SRGBEnabled"], 1, true, |_, _, a| {
-        services()?.srgb = a[0].as_i32()? != 0;
+    on(vm, e, U, &["get_manualTex2SRGBEnabled"], 0, true, |e, _, _| Ok(boolean(gui(e)?.manual_srgb)));
+    on(vm, e, U, &["set_manualTex2SRGBEnabled"], 1, true, |e, _, a| {
+        gui(e)?.manual_srgb = a[0].as_i32()? != 0;
         Ok(None)
     });
-    for name in ["InternalScreenToWindowPoint_Injected", "InternalWindowToScreenPoint_Injected"] {
-        on(vm, e, U, &[name], 2, true, |e, vm, a| {
-            let p = e.layouts.vec2(vm, &a[0])?;
+    // GUIUtility.GUIToScreenPoint applies the GUI pixel offset after
+    // UnclipToWindow. The inverse removes it before ClipToWindow.
+    for (name, sign) in [("InternalScreenToWindowPoint_Injected", -1.), ("InternalWindowToScreenPoint_Injected", 1.)] {
+        on(vm, e, U, &[name], 2, true, move |e, vm, a| {
+            let p = e.layouts.vec2(vm, &a[0])? + gui(e)?.screen_point_offset * sign;
             e.layouts.put_vec2(vm, &a[1], p)?;
             Ok(None)
         });
@@ -190,75 +80,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, U, &["get_s_EditorScreenPointOffset_Injected"], 1, true, |e, vm, a| {
-        e.layouts.put_vec2(vm, &a[0], Vec2::ZERO)?;
+        let offset = gui(e)?.screen_point_offset;
+        e.layouts.put_vec2(vm, &a[0], offset)?;
         Ok(None)
     });
-    on(vm, e, U, &["set_s_EditorScreenPointOffset_Injected"], 1, true, |_, _, _| Ok(None));
-
-    const C: &str = "UnityEngine.GUIClip";
-    on(vm, e, C, &["INTERNAL_CALL_GetTransform"], 1, true, |e, vm, a| {
-        let m = gui(e)?.matrix;
-        e.layouts.put_mat4(vm, &a[0], m)?;
-        Ok(None)
-    });
-    if e.unity_version.starts_with("5.6.") {
-        on(vm, e, C, &["INTERNAL_CALL_SetTransform"], 3, true, |e, vm, a| {
-            let clip = e.layouts.mat4(vm, &a[0])?;
-            let object = e.layouts.mat4(vm, &a[1])?;
-            let rect = e.layouts.rect(vm, &a[2])?;
-            let mut g = gui(e)?;
-            let depth = g.clips.len();
-            if let Some(c) = g.clips.last() {
-                let offset = Vec2::new(c[0], c[1]);
-                g.transforms.retain(|t| t.depth < depth);
-                g.transforms.push(super::state::ClipTransform { depth, clip, object, rect, offset });
-            }
-            Ok(None)
-        });
-    }
-    on(vm, e, C, &["INTERNAL_CALL_SetTransform"], 2, true, |e, vm, a| {
-        let m = e.layouts.mat4(vm, &a[0])?;
-        gui(e)?.matrix = m;
-        Ok(None)
-    });
-    on(vm, e, C, &["INTERNAL_get_visibleRect"], 1, true, |e, vm, a| {
-        let s = crate::native::bind::core::screen_size(e);
-        let r = gui(e)?.clips.last().map_or([0.0, 0.0, s.x, s.y], |c| [0.0, 0.0, c[2], c[3]]);
-        e.layouts.put_rect(vm, &a[0], r)?;
-        Ok(None)
-    });
-    on(vm, e, C, &["INTERNAL_get_topmostRect"], 1, true, |e, vm, a| {
-        let s = crate::native::bind::core::screen_size(e);
-        let r = gui(e)?.clips.last().copied().unwrap_or([0.0, 0.0, s.x, s.y]);
-        e.layouts.put_rect(vm, &a[0], r)?;
-        Ok(None)
-    });
-    on(vm, e, C, &["INTERNAL_CALL_Internal_Clip_Rect"], 1, true, |e, vm, a| {
-        let r = e.layouts.rect(vm, &a[0])?;
-        let o = gui(e)?.clips.last().map_or(Vec2::ZERO, |c| Vec2::new(c[0], c[1]));
-        e.layouts.put_rect(vm, &a[0], [r[0] - o.x, r[1] - o.y, r[2], r[3]])?;
-        Ok(None)
-    });
-    // UIElements parent clips: a transform and clip rect around nested GUI.
-    on(vm, e, C, &["Internal_PushParentClip_Injected"], 2, true, |e, vm, a| {
-        let m = e.layouts.mat4(vm, &a[0])?;
-        let r = e.layouts.rect(vm, &a[1])?;
-        let mut g = gui(e)?;
-        services()?.parents.push(g.matrix);
-        g.matrix *= m;
-        g.clips.push(r);
-        Ok(None)
-    });
-    // 2021.2 separates the input transform; both are the element's.
-    if let Some(push) = crate::native::bind::generated_wrappers::shared(vm, e, C, "Internal_PushParentClip_Injected", 2, true) {
-        on(vm, e, C, &["Internal_PushParentClip_Injected"], 3, true, move |_, vm, a| push(vm, &[a[0].clone(), a[2].clone()]));
-    }
-    on(vm, e, C, &["Internal_PopParentClip"], 0, true, |e, _, _| {
-        let mut g = gui(e)?;
-        if let Some(m) = services()?.parents.pop() {
-            g.matrix = m;
-            g.pop_clip();
-        }
+    on(vm, e, U, &["set_s_EditorScreenPointOffset_Injected"], 1, true, |e, vm, a| {
+        gui(e)?.screen_point_offset = e.layouts.vec2(vm, &a[0])?;
         Ok(None)
     });
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Unity 2019 VFX Graph value ABI. Exposed expression indices live in
+//! Unity 2018.3+ VFX Graph value ABI. Exposed expression indices live in
 //! the asset. The component owns named overrides; event payloads own
 //! independent copies of the CPU layout. Callback dispatch lives in spawner.
 use super::{
@@ -16,11 +16,17 @@ use std::collections::HashMap;
 
 // VFXModule moved its types in 2019.3. The event/value signatures
 // survived the move, but event submission and spawner control did not.
+// VFXModule 2018.3 through 2019.1 uses direct Play/Stop/SendEvent
+// and two-field event wrappers. In 2019.2 the wrappers gained m_VfxAsset
+// and event submission moved behind managed checks.
+fn direct_events(version: &str) -> bool {
+    experimental(version) && !version.starts_with("2019.2.")
+}
 fn experimental(version: &str) -> bool {
-    version.starts_with("2019.1.") || version.starts_with("2019.2.")
+    crate::native::classes::experimental_vfx(version)
 }
 fn supported(version: &str) -> bool {
-    super::is_2019(version)
+    experimental(version) || super::is_2019(version)
         || matches!(
             version.split('.').next(),
             Some("2020" | "2021" | "2022" | "2023" | "6000")
@@ -686,7 +692,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let attribute = owner!(e, "VFXEventAttribute");
     resources::install(vm, e);
     systems::install(vm, e);
-    if experimental(&e.unity_version) {
+    if experimental(&e.unity_version) && e.since(2019, 1) {
         camera::install(vm, e);
     }
     props::table(

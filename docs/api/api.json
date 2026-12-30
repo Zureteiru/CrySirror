@@ -22814,6 +22814,12 @@
         },
         {
           "default": null,
+          "doc": "",
+          "name": "contact_shadows",
+          "rust_type": "Option<ContactShadows>"
+        },
+        {
+          "default": null,
           "doc": "Key light of toon materials (direction, colour, intensity; shadow fields unused), for scenes that light characters apart from the world (Unity per-layer character lights). `null` lights them with the sun; cast shadows always come from the sun.",
           "name": "toon_light",
           "rust_type": "Option<Sun>"
@@ -22909,6 +22915,12 @@
           "rust_type": "f32"
         },
         {
+          "default": null,
+          "doc": "",
+          "name": "ambient_occlusion_settings",
+          "rust_type": "Option<AmbientOcclusionSettings>"
+        },
+        {
           "default": true,
           "doc": "Temporal anti-aliasing (jittered projection + reprojection).",
           "name": "temporal_aa",
@@ -22916,9 +22928,21 @@
         },
         {
           "default": null,
-          "doc": "Post-tonemap SMAA 1x on the world only. 0 low, 1 medium, 2 high.",
+          "doc": "Include blended world surfaces in the temporal history. Screen UI remains outside the world pass. Disabled for opaque-only pipelines.",
+          "name": "temporal_transparency",
+          "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "SMAA 1x on the world only. 0 low, 1 medium, 2 high.",
           "name": "smaa",
           "rust_type": "Option<u8>"
+        },
+        {
+          "default": null,
+          "doc": "Filter the linear HDR image before bloom and grading. The default retains post-tonemap SMAA for clients using the display-space pass.",
+          "name": "smaa_before_post",
+          "rust_type": "bool"
         },
         {
           "default": null,
@@ -22988,6 +23012,12 @@
       "doc": "",
       "fields": [
         {
+          "default": null,
+          "doc": "",
+          "name": "filter",
+          "rust_type": "Option<SunFilter>"
+        },
+        {
           "default": [
             -0.4,
             -1.0,
@@ -23012,6 +23042,24 @@
           "doc": "Illuminance (lux-like renderer units).",
           "name": "intensity",
           "rust_type": "f32"
+        },
+        {
+          "default": 0.0,
+          "doc": "Minimum GGX alpha for direct specular lighting from this source. Independent of the shadow-ray disc and the material's IBL roughness.",
+          "name": "direct_min_roughness",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "RGBA channel of this sun's baked visibility on each receiver.",
+          "name": "shadowmask_channel",
+          "rust_type": "Option<u8>"
+        },
+        {
+          "default": null,
+          "doc": "Limit realtime shadow casters to objects without a baked lightmap.",
+          "name": "shadowmask_non_lightmapped_only",
+          "rust_type": "bool"
         },
         {
           "default": true,
@@ -23449,6 +23497,18 @@
           "doc": "World-direction cosine-convolved RGB irradiance polynomial (Y,Z,X order). Per entity, not a new copy of the material or of the skinned mesh.",
           "name": "diffuse_probe",
           "rust_type": "Option<Box<[[f32; 3]; 9]>>"
+        },
+        {
+          "default": null,
+          "doc": "Interpolated baked visibility by RGBA shadowmask channel, in [0, 1]. One is fully visible. Independent of the diffuse probe coefficients.",
+          "name": "probe_occlusion",
+          "rust_type": "Option<[f32; 4]>"
+        },
+        {
+          "default": null,
+          "doc": "Optional object and rendering layer masks. Local lights and receivers must overlap on both masks. Legacy entities participate in every layer.",
+          "name": "light_layers",
+          "rust_type": "Option<[u32; 2]>"
         },
         {
           "default": null,
@@ -24126,6 +24186,12 @@
         },
         {
           "default": null,
+          "doc": "Opacity and specular bindings carry linear radiance and direction. Without a shadowmask, occlusion remains surface AO on the base UV.",
+          "name": "surface_irradiance_atlas",
+          "rust_type": "scale: [f32; 2], offset: [f32; 2], directional: bool, secondary_uv: bool, shadowmask: Option<AtlasShadowMask>"
+        },
+        {
+          "default": null,
           "doc": "Multiply the base by an RGB lightmap in the emissive slot. Secondary UVs are stored in `_AUX.xy`; the sun's shadow blends toward `shadow_color`.",
           "name": "rgb_lightmap",
           "rust_type": "scale: [f32; 2], offset: [f32; 2], shadow_color: [f32; 3]"
@@ -24451,6 +24517,44 @@
           "rust_type": "bool"
         },
         {
+          "default": 1.0,
+          "doc": "Fraction of a local light removed by complete occlusion.",
+          "name": "shadow_strength",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "Optional rendering-layer mask for casters independent of receivers.",
+          "name": "shadow_rendering_mask",
+          "rust_type": "Option<u32>"
+        },
+        {
+          "default": null,
+          "doc": "Override the default virtual eye and clip planes for raster shadows.",
+          "name": "shadow_frustum",
+          "rust_type": "Option<ShadowFrustum>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "response",
+          "rust_type": "LightResponse"
+        },
+        {
+          "default": 0.0,
+          "doc": "Soften inverse-square attenuation independently of shadow penumbra.",
+          "name": "attenuation_radius",
+          "rust_type": "f32"
+        },
+        {
+          "default": {
+            "kind": "cone"
+          },
+          "doc": "",
+          "name": "projection",
+          "rust_type": "SpotProjection"
+        },
+        {
           "default": true,
           "doc": "Turn the light off without removing it.",
           "name": "enabled",
@@ -24516,6 +24620,12 @@
           "default": null,
           "doc": "Total luminous flux. Point and spot lights use lm / 4π (as UE does, so narrowing a cone does not brighten it); rect lights use lm / π.",
           "name": "lumens",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Luminance of a one-sided rectangular emitter in cd/m².",
+          "name": "nits",
           "rust_type": ""
         }
       ],
@@ -24595,10 +24705,65 @@
           "doc": "Box-projected (true) or infinitely distant (false) reflections.",
           "name": "parallax",
           "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "Omit for a centered, axis-aligned capture visible to every layer.",
+          "name": "influence",
+          "rust_type": "Option<ReflectionInfluence>"
         }
       ],
       "name": "ReflectionProbeSpec",
       "used_by": "`EntitySpec.reflection_probe`, `Entity.setReflectionProbe` (ADR 0024/0025)"
+    },
+    {
+      "doc": "Parameters independent of the authored cubemap. Moving the volume or changing its weight does not invalidate a prefiltered source.",
+      "fields": [
+        {
+          "default": null,
+          "doc": "Local to world rotation, XYZW. Capture offset is in world axes.",
+          "name": "rotation",
+          "rust_type": "[f32; 4]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "capture_offset",
+          "rust_type": "[f32; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "blend_positive",
+          "rust_type": "[f32; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "blend_negative",
+          "rust_type": "[f32; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "rendering_mask",
+          "rust_type": "u32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "weight",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "sphere",
+          "rust_type": "bool"
+        }
+      ],
+      "name": "ReflectionInfluence",
+      "used_by": "`ReflectionProbeSpec.influence`"
     },
     {
       "doc": "Dynamic diffuse global illumination volume (ADR 0028): a grid of irradiance probes centred on the entity, refreshed a few per frame by rendering the lit scene around each probe. Each refresh sees the previous result, so bounces accumulate over updates.",
@@ -30784,6 +30949,12 @@
         },
         {
           "default": null,
+          "doc": "Update or clear the receiver's baked visibility without replacing its mesh.",
+          "name": "set_probe_occlusion",
+          "rust_type": "id: u32, occlusion: Option<[f32; 4]>"
+        },
+        {
+          "default": null,
           "doc": "",
           "name": "set_light",
           "rust_type": "id: u32, light: Option<crate::components::LightSpec>"
@@ -32330,7 +32501,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "abed05bc71839781",
+  "fingerprint": "9a11e6e2282add28",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

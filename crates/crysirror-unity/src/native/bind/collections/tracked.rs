@@ -12,25 +12,24 @@ const TRACKED_ALLOCATION: &str = "MallocTracked";
 const TRACKED_RELEASE: &str = "FreeTracked";
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
+    let windows = e.build_target == Some(19)
+        && !mono6::conflicting_core_target(vm, e)
+        && (e.unity_version.starts_with("6000.") || e.unity_version.starts_with("2023.2."));
     let Some((core, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
+        a.name == "UnityEngine.CoreModule" && (windows || mono6::verified_linux_core(e, a.module_version_id))
     }) else {
         return false;
     };
-    let asm = if e.unity_version == "6000.7.0f1" {
-        let Some((kernel, _)) = vm.assemblies().find(|(_, a)| {
-            a.name == "UnityEngine.ManagedKernelModule"
-                && a.module_version_id
-                    == [
-                        0x49, 0xe1, 0xa5, 0x6c, 0xc4, 0xb4, 0xff, 0x4c, 0x88, 0xf2, 0xda, 0xbd,
-                        0x95, 0x33, 0xf4, 0x9e,
-                    ]
-        }) else {
-            return false;
-        };
+    // Recent players move both UnsafeUtility and Allocator to ManagedKernel.
+    // Resolve the declaring assembly before comparing assembly-local type tokens.
+    let asm = if vm.find_type(core, OWNER).is_ok() {
+        core
+    } else if let Some((kernel, _)) = vm.assemblies().find(|(_, a)| {
+        a.name == "UnityEngine.ManagedKernelModule" && a.type_def_by_name(OWNER).is_some()
+    }) {
         kernel
     } else {
-        core
+        return false;
     };
     let Ok(allocator) = vm.find_type(asm, LABEL) else {
         return false;
@@ -39,14 +38,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
     let enum_sig = TypeSig::ValueType(allocator.token);
     let mut alloc_args = vec![TypeSig::I8, TypeSig::I4, enum_sig.clone(), TypeSig::I4];
     let mut alloc_key = vec!["System.Int64", "System.Int32", LABEL, "System.Int32"];
-    let has_memory_label = matches!(
-        e.unity_version.as_str(),
-        "6000.3.30f1" | "6000.4.12f1" | "6000.5.11f1" | "6000.6.12f1" | "6000.7.0f1"
-    );
-    if has_memory_label {
-        alloc_args.push(TypeSig::I);
-        alloc_key.push("System.IntPtr");
-    }
     let Ok(owner) = vm.find_type(asm, OWNER) else {
         return false;
     };
@@ -66,6 +57,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
             .count()
             == 1
     };
+    let has_memory_label = !unique_slot(TRACKED_ALLOCATION, &alloc_args, &pointer);
+    if has_memory_label {
+        alloc_args.push(TypeSig::I);
+        alloc_key.push("System.IntPtr");
+    }
     if !unique_slot(TRACKED_ALLOCATION, &alloc_args, &pointer)
         || !unique_slot(TRACKED_RELEASE, &[pointer, enum_sig], &TypeSig::Void)
         || vm.has_any_binding(OWNER, TRACKED_ALLOCATION, alloc_key.len(), true)

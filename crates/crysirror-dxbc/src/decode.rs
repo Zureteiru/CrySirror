@@ -385,6 +385,18 @@ pub fn decode(code: &[u8]) -> Result<Program> {
                     extra.push(r.next()?);
                 }
             }
+            // SAMPLE_POS has exactly three operands. Some D3D11 compilers
+            // count a trailing zero word in the instruction length. It is
+            // padding, not an unindexed temporary register. Do not consume
+            // a nonzero extension, or a word belonging to the next opcode.
+            110 => {
+                for _ in 0..3 {
+                    operands.push(operand(&mut r)?);
+                }
+                if r.at != r.end {
+                    ensure!(r.end - r.at == 1 && r.next()? == 0, "invalid sample_pos padding");
+                }
+            }
             _ => {
                 while r.at < r.end {
                     operands.push(operand(&mut r)?);

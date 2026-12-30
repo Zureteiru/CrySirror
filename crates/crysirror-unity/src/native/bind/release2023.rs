@@ -425,8 +425,6 @@ fn settings(vm: &mut Runtime, e: &Shared) {
         });
         on(vm, e, "UnityEngine.Screen", &["SetMSAASamples"], 1, STATIC, move |_, vm, a| set(vm, a));
     }
-    on(vm, e, Q, &["GetStrippedMaximumLODLevel"], 0, STATIC, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, Q, &["SetStrippedMaximumLODLevel"], 1, STATIC, |_, _, _| Ok(None));
     // A player reads each pipeline's global settings from its registry.
     const GS: &str = "UnityEngine.Rendering.GraphicsSettings";
     on(vm, e, GS, &["Internal_RegisterRenderPipeline"], 2, STATIC, |e, vm, a| {
@@ -534,8 +532,6 @@ fn system(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, "UnityEngine.Physics", &["ConnectPhysicsSDKVisualDebugger"], 0, STATIC, |_, _, _| Ok(boolean(false)));
     on(vm, e, "UnityEngine.Physics", &["DisconnectPhysicsSDKVisualDebugger"], 0, STATIC, |_, _, _| Ok(None));
-    // Poses are written back at the end of every step.
-    on(vm, e, "UnityEngine.Rigidbody", &["PublishTransform"], 0, INSTANCE, |_, _, _| Ok(None));
     for (name, value) in [("GetFontScale", Value::F32(1.)), ("IsBoldTextEnabled", Value::I32(0)), ("IsClosedCaptioningEnabled", Value::I32(0))] {
         on(vm, e, "UnityEngine.Accessibility.AccessibilitySettings", &[name], 0, STATIC, move |_, _, _| Ok(Some(value.clone())));
     }

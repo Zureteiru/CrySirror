@@ -5,6 +5,10 @@ use crysirror_dotnet::clr::{
     value::{ManagedByRef, ObjectData},
 };
 
+#[cfg(test)]
+#[path = "clip_channel_tests.rs"]
+mod channel_tests;
+
 pub(crate) struct Resident {
     pub(super) frames: i32,
     pub(super) channels: i32,

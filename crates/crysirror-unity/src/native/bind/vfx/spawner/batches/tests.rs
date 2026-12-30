@@ -80,10 +80,15 @@ fn original_batch_lifecycle() -> anyhow::Result<()> {
             vm.load_assembly(&std::fs::read(dll)?)?;
         }
     }
+    let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
     let e = session::empty_engine_for_target(
         &std::env::var("UNITY_FRAMEWORK_VERSION")?,
         [640, 360],
-        Some(24),
+        Some(target),
     );
     bind::install(&mut vm, &e);
     let ty = e.managed_type(&vm, FX)?;
@@ -130,7 +135,7 @@ fn original_batch_lifecycle() -> anyhow::Result<()> {
         call(&mut vm, "get_batchEmptyLifetime", &[])?,
         Some(Value::I32(4))
     );
-    if e.since(2023, 2) {
+    if e.since(2023, 1) {
         assert_eq!(
             call(&mut vm, "get_maxCapacity", &[])?,
             Some(Value::I32(100_000_000))

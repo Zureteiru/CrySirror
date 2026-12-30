@@ -334,7 +334,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                                     Corner{p:Vec2::new(sp.x,sp.y),uv:m.uv[0][i].truncate().truncate(),color:Vec4::ONE}
                                 }),Some(clip));
                             }
-                            if !part.indices.is_empty(){visible.insert(rid);parts.push(DrawPart{texture:*texture,part,label:draw_report().is_some().then(||format!("SpriteShape {rid}"))});}
+                            if !part.indices.is_empty(){visible.insert(rid);parts.push(DrawPart{auxiliary:vec![],texture:*texture,part,label:draw_report().is_some().then(||format!("SpriteShape {rid}"))});}
                         }
                         continue;
                     }
@@ -426,6 +426,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                         }).flatten();
                         visible.insert(rid);
                         parts.push(DrawPart {
+                            auxiliary: vec![],
                             texture: s.texture,
                             part,
                             label,
@@ -456,7 +457,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                             None
                         };
                         visible.insert(rid);
-                        parts.push(DrawPart { texture: run[0].texture, part, label });
+                        parts.push(DrawPart { auxiliary: vec![], texture: run[0].texture, part, label });
                     }
                 }
                 ItemKind::Group(index) => {
@@ -494,7 +495,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                     if !part.indices.is_empty() {
                         let texture = if row.texture != 0 { Some(row.texture) } else { s.texture };
                         let label = draw_report().is_some().then(|| format!("SpriteRendererGroup {index}"));
-                        parts.push(DrawPart { texture, part, label });
+                        parts.push(DrawPart { auxiliary: vec![], texture, part, label });
                     }
                 }
                 ItemKind::TextMesh {
@@ -574,6 +575,7 @@ pub(crate) fn emit(e: &Engine, vm: &mut Runtime, screen: Vec2, groups: &mut Vec<
                         }).flatten();
                         visible.extend(mesh_renderer);
                         parts.push(DrawPart {
+                            auxiliary: vec![],
                             texture: Some(tex_id),
                             part,
                             label,

@@ -353,6 +353,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
     super::articulation::install(vm, e);
+    super::commands::install(vm, e);
 }
 
 /// Mass distribution: script-set centre of mass and inertia replace the
@@ -379,7 +380,7 @@ fn install_mass(vm: &mut Runtime, e: &Shared) {
         let r = access(e, vm, id, |w, b, _| w.local_mass(b.handle).map_err(anyhow_err))?.inertia_rotation;
         props::update_fields(e, id, |f| {
             props::set_field(f, "m_InertiaTensor", floats(&i.to_array()));
-            if props::field(f, "m_InertiaRotation").is_none() {
+            if f.bool("m_ImplicitTensor") != Some(false) || props::field(f, "m_InertiaRotation").is_none() {
                 props::set_field(f, "m_InertiaRotation", floats(&r.to_array()));
             }
             props::set_field(f, "m_ImplicitTensor", M::Bool(false));
@@ -392,7 +393,7 @@ fn install_mass(vm: &mut Runtime, e: &Shared) {
         let i = access(e, vm, id, |w, b, _| w.local_mass(b.handle).map_err(anyhow_err))?.inertia;
         props::update_fields(e, id, |f| {
             props::set_field(f, "m_InertiaRotation", floats(&r.to_array()));
-            if props::field(f, "m_InertiaTensor").is_none() {
+            if f.bool("m_ImplicitTensor") != Some(false) || props::field(f, "m_InertiaTensor").is_none() {
                 props::set_field(f, "m_InertiaTensor", floats(&i.to_array()));
             }
             props::set_field(f, "m_ImplicitTensor", M::Bool(false));

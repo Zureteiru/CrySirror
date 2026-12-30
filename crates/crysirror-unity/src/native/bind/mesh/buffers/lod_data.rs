@@ -7,7 +7,7 @@ use crate::native::{
     bind::{
         extras::get_field,
         managed_utf16::typed_referenced_value,
-        mesh::{lod::invalid, modern_submesh_buffer::core, modern_triangle_readback::edit_struct},
+        mesh::{lod::{core, invalid, matches_lod_call}, modern_triangle_readback::edit_struct},
     },
     gfx::MeshLods,
     host, math,
@@ -111,7 +111,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             ],
         ),
     ] {
-        if vm.find_method(asm, DATA, name, params.len()).is_err() {
+        if !matches_lod_call(vm, asm, DATA, name, params, None) {
             continue;
         }
         let (e, range, curve) = (e.clone(), range.clone(), curve.clone());

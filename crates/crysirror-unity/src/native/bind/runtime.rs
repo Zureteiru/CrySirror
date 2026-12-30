@@ -529,7 +529,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     ] {
         on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(true)));
     }
-    // The bounded DXBC path lacks sampling and other operations required by general compute.
+    // The software DXBC subset cannot execute arbitrary platform kernels.
     for name in ["SupportsComputeShaders", "get_supportsComputeShaders"] {
         on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(super::compute::GENERAL_COMPUTE)));
     }

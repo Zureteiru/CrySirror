@@ -9,6 +9,21 @@ use crysirror_dotnet::clr::{
 use glam::Vec3;
 use std::{env, fs, path::PathBuf};
 
+#[test]
+fn mesh_index_topology_validates_raw_primitive_counts() {
+    for (topology, required) in [(0, 3), (2, 4), (3, 2)] {
+        assert!(valid_index_count(topology, 0));
+        assert!(valid_index_count(topology, required * 2));
+        assert!(!valid_index_count(topology, required - 1));
+    }
+    assert!(valid_index_count(4, 5));
+    assert!(valid_index_count(5, 1));
+    for unsupported in [-1, 1, 6, i32::MAX] {
+        assert!(!valid_index_count(unsupported, 0));
+        assert!(!valid_index_count(unsupported, 12));
+    }
+}
+
 fn original_generic(
     vm: &Runtime,
     asm: usize,
@@ -79,7 +94,7 @@ fn tracked(
 }
 
 #[test]
-#[ignore = "requires exact recent original Unity Linux Mono assemblies"]
+#[ignore = "requires original recent Unity Windows or Linux Mono assemblies"]
 fn original_native_array_geometry_upload_preserves_submeshes_and_owned_bytes() -> anyhow::Result<()>
 {
     let v = env::var("UNITY_FRAMEWORK_VERSION")?;
@@ -110,11 +125,13 @@ fn original_native_array_geometry_upload_preserves_submeshes_and_owned_bytes() -
         "2023.1.22f1" | "2023.2.22f1" | "6000.0.85f2" | "6000.1.17f1"
     );
     let index_arity = if late { 10 } else { 9 };
-    let foreign_target = session::empty_engine_for_target(&v, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let foreign_target = session::empty_engine_for_target(&v, [640, 480], Some(wrong_target));
     bind::install(&mut vm, &foreign_target);
     assert!(!vm.has_any_binding(MESH, SET_VERTEX, 9, true));
     assert!(!vm.has_any_binding(MESH, SET_INDICES, index_arity, true));
-    let e = session::empty_engine_for_target(&v, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&v, [640, 480], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(MESH, SET_VERTEX, 9, true));
     assert!(vm.has_any_binding(MESH, SET_INDICES, index_arity, true));
@@ -201,8 +218,8 @@ fn original_native_array_geometry_upload_preserves_submeshes_and_owned_bytes() -
     let count = vm.find_method(asm, MESH, "set_subMeshCount", 1)?;
     vm.invoke(count, &[obj.clone(), Value::I32(2)])?;
     for (sub, name, bias, rows) in [
-        (0, "System.UInt16", 0, [98, 0, 1, 2, 77]),
-        (1, "System.Int32", 3, [97, 2, 1, 0, 70]),
+        (0, "System.UInt16", 0, [98, 0, 1, 2, 3, 77]),
+        (1, "System.Int32", 3, [97, 2, 1, 0, 2, 70]),
     ] {
         let elem = vm.builtin(name);
         let (arr, r, dispose) = tracked(
@@ -216,6 +233,23 @@ fn original_native_array_geometry_upload_preserves_submeshes_and_owned_bytes() -
         let ptr = bind::extras::get_field(&mut vm, &value, "m_Buffer")?;
         let format = i32::from(name == "System.Int32");
         let original = original_generic(&vm, asm, &ty, "SetIndices", 7, elem)?;
+        // The two sentinels outside the requested slices are not vertices.
+        // The same tracked array must work with different primitive widths.
+        for (kind, n) in [(2, 4), (3, 2), (4, 3), (5, 1)] {
+            vm.invoke(
+                original.clone(),
+                &[
+                    obj.clone(), value.clone(), Value::I32(1), Value::I32(n),
+                    Value::I32(kind), Value::I32(sub), Value::I32(0), Value::I32(bias),
+                ],
+            )?;
+            let current = mesh(&e, id)?;
+            let part = &current.submeshes[sub as usize];
+            assert_eq!(part.topology, kind);
+            assert_eq!(part.base_vertex, bias as u32);
+            let expected = rows[1..1 + n as usize].iter().map(|i| *i as u32).collect::<Vec<_>>();
+            assert_eq!(part.indices, expected);
+        }
         vm.invoke(
             original,
             &[
@@ -382,6 +416,7 @@ fn check_lods(
     vm.invoke(count.clone(), &[obj.clone(), Value::I32(3)])
         .context("activate three levels")?;
     assert_eq!(mesh(e, id)?.lod_count(), 3);
+    check_lod_descriptors(vm, e, asm, obj, id)?;
     vm.invoke(
         set,
         &[
@@ -572,6 +607,68 @@ fn check_lods(
     println!(
         "original Mesh LOD curve, grow/shrink, staged/freed ranges, arrays/list and level-zero collapse passed"
     );
+    Ok(())
+}
+
+fn check_lod_descriptors(
+    vm: &mut Runtime, e: &crate::native::Shared, asm: usize, obj: &Value, id: i32,
+) -> anyhow::Result<()> {
+    let owner = vm.find_type(asm, MESH)?;
+    let desc = vm.find_type(asm, "UnityEngine.Rendering.SubMeshDescriptor")?;
+    let int = vm.builtin(INT);
+    let ctor = vm.find_method_by_signature(
+        &desc, ".ctor", &[int.clone(), int.clone(), vm.find_type(asm, TOPOLOGY)?],
+    )?;
+    let set = vm.find_method(asm, MESH, "SetSubMesh", 3)?;
+    let get = vm.find_method(asm, MESH, "GetSubMesh", 1)?;
+    let array_ty = vm.sz_array_type(&desc)?;
+    let bulk = vm.find_method_by_signature(
+        &owner, "SetSubMeshes", &[array_ty, int.clone(), int, vm.find_type(asm, FLAGS)?],
+    )?;
+    let forward = vm.find_method(asm, MESH, "SetAllSubMeshesAtOnceFromArray", 4)?;
+    let first = vm.invoke(get, &[obj.clone(), Value::I32(0)])?.context("first descriptor")?;
+    let before = mesh(e, id)?;
+    // All three existing levels reference the full three indices. Zero
+    // indices are in-bounds in the *buffer* but truncate those ranges.
+    for (n, topology, flags, expected) in [
+        (0, 0, 0, "Lod Range outside"),
+        (3, 5, 16, "Only triangle topology"),
+    ] {
+        let row = vm.default_value(&desc)?;
+        let carrier = vm.new_array(desc.clone(), vec![first.clone(), row])?;
+        let _carrier = vm.root(carrier)?;
+        let reference = ManagedByRef::ArrayElement { array: carrier, index: 1 };
+        vm.invoke(ctor.clone(), &[
+            Value::ByRef(reference.clone()), Value::I32(3), Value::I32(n), Value::I32(topology),
+        ])?;
+        let changed = vm.read_byref(&reference)?;
+        let single = vm.invoke(set.clone(), &[
+            obj.clone(), Value::I32(1), changed, Value::I32(flags),
+        ]).unwrap_err();
+        let args = [
+            obj.clone(), Value::Object(carrier), Value::I32(0), Value::I32(2), Value::I32(flags),
+        ];
+        let all = vm.invoke(bulk.clone(), &args).unwrap_err();
+        // With active LOD, public array CIL rejects non-triangles before
+        // marshalling (6000.2 IL_0109, 6000.7 IL_00d8). "desc" is the
+        // first ArgumentException constructor argument. Exercise the
+        // actual forwarding method separately for its native validation.
+        let all = if topology != 0 {
+            let message = all.to_string();
+            assert!(message.contains("ArgumentException: desc")
+                && message.contains("Mesh::SetSubMeshes"), "{message}");
+            vm.invoke(forward.clone(), &args).unwrap_err()
+        } else {
+            all
+        };
+        for err in [single, all] {
+            let message = err.to_string();
+            assert!(message.contains("ArgumentException") && message.contains(expected), "{message}");
+        }
+        let after = mesh(e, id)?;
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.lod_indices(1, 2), Some(&[2, 1, 0][..]));
+    }
     Ok(())
 }
 

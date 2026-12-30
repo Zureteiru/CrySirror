@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 mod legacy;
+mod dirty;
 mod scatter;
 mod surface;
 #[cfg(test)]
@@ -37,6 +38,8 @@ pub(crate) struct Data {
     alpha: Option<(usize, usize, Vec<f32>)>,
     details: HashMap<usize, (usize, Vec<i32>)>,
     detail_resolution: Option<(i32, i32)>,
+    heightmap_rt: Option<i32>,
+    pending_heights: Vec<[usize; 4]>,
     /// Holes by heightmap cell (true = hole); empty means no holes.
     holes: Vec<bool>,
 }
@@ -51,14 +54,19 @@ fn load(e: &Engine, id: i32) -> R<Data> {
         return Ok(d.clone());
     }
     let (f, _) = props::component_fields(e, id)?;
-    let hm = props::field(&f, "m_Heightmap");
-    let hm = match hm { Some(managed::Value::Struct(s)) => s.clone(), _ => managed::Fields::default() };
-    let width = props::num(props::field(&hm, "m_Width")).or_else(|| props::num(props::field(&hm, "m_Resolution"))).unwrap_or(33.0) as usize;
-    let height = props::num(props::field(&hm, "m_Height")).or_else(|| props::num(props::field(&hm, "m_Resolution"))).unwrap_or(33.0) as usize;
+    let empty = managed::Fields::default();
+    let data = decode_heightmap(f.fields("m_Heightmap").unwrap_or(&empty))?;
+    e.gfx()?.terrain_data.insert(id, data.clone());
+    Ok(data)
+}
+
+fn decode_heightmap(hm: &managed::Fields) -> R<Data> {
+    let width = props::num(props::field(hm, "m_Width")).or_else(|| props::num(props::field(hm, "m_Resolution"))).unwrap_or(33.0) as usize;
+    let height = props::num(props::field(hm, "m_Height")).or_else(|| props::num(props::field(hm, "m_Resolution"))).unwrap_or(33.0) as usize;
     if width > 8193 || height > 8193 || width == 0 || height == 0 {
         return Err(host("terrain heightmap dimensions outside the supported range"));
     }
-    let heights = match props::field(&hm, "m_Heights") {
+    let heights = match props::field(hm, "m_Heights") {
         Some(managed::Value::Array(v)) => v.iter().map(|x| props::num(Some(x)).unwrap_or(0.0) as f32 / HEIGHT_SCALE).collect(),
         Some(managed::Value::Bytes(b)) => b.chunks_exact(2).map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / HEIGHT_SCALE).collect(),
         _ => vec![0.0; width * height],
@@ -66,11 +74,39 @@ fn load(e: &Engine, id: i32) -> R<Data> {
     if heights.len() != width * height {
         return Err(host("terrain height sample count does not match dimensions"));
     }
-    let scale = props::floats(props::field(&hm, "m_Scale"), 3).map_or(Vec3::ONE, |s| Vec3::new(s[0], s[1], s[2]));
-    let holes = surface::decode_holes(&hm, width, height)?;
-    let data = Data { width, height, heights, scale, holes, ..Default::default() };
-    e.gfx()?.terrain_data.insert(id, data.clone());
-    Ok(data)
+    let scale = props::floats(props::field(hm, "m_Scale"), 3).map_or(Vec3::ONE, |s| Vec3::new(s[0], s[1], s[2]));
+    let holes = surface::decode_holes(hm, width, height)?;
+    Ok(Data { width, height, heights, scale, holes, ..Default::default() })
+}
+
+pub(super) fn navigation_heightmap(f: &managed::Fields) -> R<Data> {
+    let hm = f.fields("m_Heightmap").ok_or_else(|| host("TerrainData.m_Heightmap"))?;
+    if hm.int("m_Resolution").is_none() && (hm.int("m_Width").is_none() || hm.int("m_Height").is_none()) {
+        return Err(host("missing navigation terrain dimensions"));
+    }
+    match hm.get("m_Heights") {
+        Some(managed::Value::Bytes(b)) if b.len() % 2 == 0 => {}
+        Some(managed::Value::Array(a)) if a.iter().all(|v| matches!(v, managed::Value::Int(n) if i16::try_from(*n).is_ok())) => {}
+        _ => return Err(host("invalid navigation terrain height samples")),
+    }
+    let scale = hm.components("m_Scale").filter(|s| s.len() == 3)
+        .ok_or_else(||host("navigation terrain scale"))?;
+    let scale = Vec3::from_slice(&scale);
+    if !scale.is_finite() || scale.x <= 0. || scale.z <= 0. || scale.y < 0. {
+        return Err(host("invalid navigation terrain scale"));
+    }
+    let mut d = decode_heightmap(hm)?;
+    d.scale = scale;
+    Ok(d)
+}
+
+impl Data {
+    pub(super) fn sample_local(&self, p: Vec3) -> Option<f32> {
+        let extent = size(self);
+        let (u, v) = (p.x / extent.x, p.z / extent.z);
+        (self.width >= 2 && self.height >= 2 && (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
+            .then(|| sample(self, u, v))
+    }
 }
 
 fn update(e: &Engine, id: i32, f: impl FnOnce(&mut Data)) -> R<()> {
@@ -446,7 +482,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&super::mesh:
         let (x, y) = (a[1].as_i32()?.max(0) as usize, a[2].as_i32()?.max(0) as usize);
         let (dims, values) = vm.array_dims(&a[5])?;
         let (h, w) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(0));
-        let values = scatter::height_samples(e, &values)?;
+        let values = scatter::height_samples(e, vm, &values)?;
         update(e, id, |d| for row in 0..h {
             for col in 0..w {
                 if y + row < d.height && x + col < d.width {
@@ -454,6 +490,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&super::mesh:
                 }
             }
         })?;
+        dirty::upload(e, id, x, y, w, h)?;
         Ok(None)
     });
     on(vm, e, TD, &["GetInterpolatedNormal_Injected"], 3, false, |e, vm, a| {
@@ -795,7 +832,7 @@ fn install_more(vm: &mut Runtime, e: &Shared) {
         let (x, y) = (a[1].as_i32()?.max(0) as usize, a[2].as_i32()?.max(0) as usize);
         let (dims, values) = vm.array_dims(&a[5])?;
         let (h, w) = (dims.first().copied().unwrap_or(0), dims.get(1).copied().unwrap_or(0));
-        let values = scatter::height_samples(e, &values)?;
+        let values = scatter::height_samples(e, vm, &values)?;
         update(e, id, |d| for row in 0..h {
             for col in 0..w {
                 if y + row < d.height && x + col < d.width {
@@ -803,6 +840,7 @@ fn install_more(vm: &mut Runtime, e: &Shared) {
                 }
             }
         })?;
+        dirty::upload(e, id, x, y, w, h)?;
         Ok(None)
     });
     on(vm, e, TD, &["get_bounds_Injected"], 1, false, |e, vm, a| {
@@ -820,6 +858,7 @@ fn install_more(vm: &mut Runtime, e: &Shared) {
         let n = ((size - 1) as f32).log2().round() as u32;
         Ok(Some(Value::I32((1 << n.clamp(5, 12)) + 1)))
     });
+    let dirty_heightmap = dirty::install(vm, e);
     // The CPU copy is authoritative, so GPU sync and dirty-region requests
     // have nothing left to do.
     for (owner, name, arity) in [
@@ -828,6 +867,7 @@ fn install_more(vm: &mut Runtime, e: &Shared) {
         (TD, "ResetDirtyDetails", 0), (TD, "RefreshPrototypes", 0), (TD, "RecalculateTreePositions", 0), (TD, "Internal_SyncHoles", 0),
         (TD, "Internal_DirtyHolesRegion", 5), (TD, "UpgradeScaledTreePrototype", 0), (T, "ApplyDelayedHeightmapModification", 0),
     ] {
+        if dirty_heightmap && name == "ApplyDelayedHeightmapModification" { continue; }
         if matches!(e.unity_version.split('.').next(),Some("2"|"3"|"4")) && matches!(name, "RecalculateBasemapIfDirty" | "SetBaseMapDirty") {continue;}
         on(vm, e, owner, &[name], arity, false, |_, _, _| Ok(None));
     }

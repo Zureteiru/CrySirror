@@ -12,6 +12,8 @@ use crysirror_flex::{self as flex, ConfigId, Edge, MeasureMode, NodeId, Tree};
 use std::collections::HashMap;
 use std::sync::MutexGuard;
 
+mod css;
+
 const N: &str = "UnityEngine.Yoga.Native";
 const NODE_BASE: isize = 0x5947_4e00_0000;
 const CONFIG_BASE: isize = 0x5947_4300_0000;
@@ -19,6 +21,9 @@ const CONFIG_BASE: isize = 0x5947_4300_0000;
 #[derive(Clone)]
 enum Owner {
     Mono(WeakObject),
+    // 2018.1 stores the delegate in its own weak dictionary keyed by
+    // the native node, and takes IntPtr in the measure trampoline.
+    Css,
     #[cfg(feature = "il2cpp-guest")]
     Guest(crysirror_guest_x64::il2cpp::Handle),
 }
@@ -27,6 +32,7 @@ enum Owner {
 pub(crate) struct State {
     tree: Tree,
     managed: HashMap<NodeId, Owner>,
+    css: css::Legacy,
     /// Set while a layout runs with the tree moved out of the state.
     in_layout: bool,
 }
@@ -38,7 +44,7 @@ fn state(e: &Engine) -> R<MutexGuard<'_, State>> {
 fn clear_owner(_e: &Engine, state: &mut State, node: NodeId) -> R<()> {
     if let Some(owner) = state.managed.remove(&node) {
         match owner {
-            Owner::Mono(_) => {},
+            Owner::Mono(_) | Owner::Css => {},
             #[cfg(feature = "il2cpp-guest")]
             Owner::Guest(handle) => crate::player_il2cpp::yoga::release(_e, handle)?,
         }
@@ -117,22 +123,25 @@ impl Managed<'_> {
         }
         let r = (|| -> R<Option<Vec<u8>>> {
             let Some(weak) = self.managed.get(&node) else { return Ok(None) };
-            let weak = match weak {
-                Owner::Mono(w) => w,
+            let (owner, method, root) = match weak {
+                Owner::Css => (css::NATIVE, "CSSNodeMeasureInvoke", None),
+                Owner::Mono(w) => {
+                    let Some(root) = w.upgrade(&self.vm.heap)? else { return Ok(None) };
+                    (N, name, Some(root))
+                }
                 #[cfg(feature = "il2cpp-guest")]
                 Owner::Guest(h) => return crate::player_il2cpp::yoga::invoke(
                     self.e, self.vm, *h, name, args, size,
                 ),
             };
-            let Some(root) = weak.upgrade(&self.vm.heap)? else { return Ok(None) };
-            let ty = self.e.managed_type(self.vm, N)?;
-            let m = self.vm.find_method(ty.assembly, N, name, args.len() + 2)?;
+            let ty = self.e.managed_type(self.vm, owner)?;
+            let m = self.vm.find_method(ty.assembly, owner, method, args.len() + 2)?;
             let ret = self.vm.allocate_domain_storage(size, 8)?;
             self.vm.write_native(ret, &vec![0; size])?;
-            let mut all = vec![Value::Object(root.object())];
+            let mut all = vec![root.as_ref().map_or_else(|| node_ptr(node), |r| Value::Object(r.object()))];
             all.extend_from_slice(args);
             all.push(Value::NativeInt(ret as isize));
-            let what = format!("Yoga.Native.{name}");
+            let what = format!("{owner}.{method}");
             let called = crate::native::lifecycle::guarded(self.e, self.vm, &what, |vm| vm.invoke(m, &all));
             let bytes = self.vm.read_native(ret, size);
             self.vm.release_domain_storage(ret)?;
@@ -190,6 +199,7 @@ fn calculate(e: &Engine, vm: &mut Runtime, root: NodeId, w: f32, h: f32, dir: fl
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+    css::install(vm, e);
     // ----------------------------------------------------------- configs
     on(vm, e, N, &["YGConfigGetDefault"], 0, true, |_, _, _| Ok(Some(config_ptr(Tree::DEFAULT_CONFIG))));
     on(vm, e, N, &["YGConfigNew"], 0, true, |e, _, _| with(e, |s| Ok(Some(config_ptr(s.tree.new_config())))));

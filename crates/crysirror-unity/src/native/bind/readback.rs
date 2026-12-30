@@ -17,7 +17,7 @@ use crate::native::{Engine, R, Shared, host};
 use crysirror_dotnet::clr::heap::RootedObject;
 use crysirror_dotnet::clr::runtime::NativeBufferBorrow;
 use crysirror_dotnet::clr::{Runtime, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 mod command;
@@ -25,6 +25,7 @@ pub(super) use command::Recorded;
 
 #[derive(Clone, Copy)]
 enum Lease {
+    Empty,
     Clr(NativeBufferBorrow),
     #[cfg(feature = "il2cpp-guest")]
     Guest(u64),
@@ -46,6 +47,11 @@ impl Destination {
             .map_err(|_| host("invalid readback address"))?;
         let capacity = usize::try_from(i64::from_le_bytes(bytes[8..].try_into().unwrap()))
             .map_err(|_| host("invalid NativeArray length"))?;
+        // A descriptor for a zero-element NativeArray is distinct from a
+        // null descriptor. It cannot receive data and owns no memory lease.
+        if capacity == 0 {
+            return Ok(Some(Self { addr, capacity, generation: Lease::Empty }));
+        }
         #[cfg(feature = "il2cpp-guest")]
         if let Some(generation) = crate::player_il2cpp::guest_buffer_serial(e, addr, capacity)? {
             return Ok(Some(Self {
@@ -62,6 +68,7 @@ impl Destination {
     }
     fn live(self, _e: &Engine, vm: &Runtime) -> bool {
         match self.generation {
+            Lease::Empty => false,
             Lease::Clr(g) => vm.borrow_native_buffer(self.addr, self.capacity).ok() == Some(g),
             #[cfg(feature = "il2cpp-guest")]
             Lease::Guest(g) => {
@@ -86,25 +93,58 @@ struct Request {
     callback: Option<Arc<RootedObject>>,
 }
 
+// AsyncGPUReadbackRequest is a copyable (native int m_Ptr, int m_Version)
+// pair. The monotonically increasing slot orders callbacks within a queue.
+// A new queue gets a fresh generation so a retired session's copies cannot
+// select requests with the same slot after a player restart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Handle {
+    slot: isize,
+    generation: i32,
+}
+
 #[derive(Default)]
 pub(crate) struct Requests {
-    live: BTreeMap<isize, Request>,
-    next: isize,
+    live: BTreeMap<Handle, Request>,
+    last: Handle,
+    callbacks: VecDeque<(Handle, Arc<RootedObject>)>,
+    delivering: bool,
+}
+
+impl Requests {
+    fn issue(&mut self) -> R<Handle> {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static NEXT_GENERATION: AtomicI32 = AtomicI32::new(1);
+        if self.last.generation == 0 {
+            self.last.generation = NEXT_GENERATION
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| host("readback generation overflow"))?;
+        }
+        self.last.slot = self.last.slot.checked_add(1)
+            .ok_or_else(|| host("readback handle overflow"))?;
+        Ok(self.last)
+    }
 }
 
 fn requests(e: &Engine) -> R<std::sync::MutexGuard<'_, Requests>> {
     e.readbacks.lock().map_err(|_| host("readback lock"))
 }
 
-fn handle(vm: &Runtime, v: &Value) -> R<isize> {
-    get_field(vm, v, "m_Ptr")?.as_native_int()
+fn handle(vm: &Runtime, v: &Value) -> R<Handle> {
+    Ok(Handle {
+        slot: get_field(vm, v, "m_Ptr")?.as_native_int()?,
+        generation: get_field(vm, v, "m_Version")?.as_i32()?,
+    })
 }
 
-fn put_request(vm: &mut Runtime, out: &Value, h: isize) -> R<()> {
+fn put_request(vm: &mut Runtime, out: &Value, h: Handle) -> R<()> {
     put_fields(
         vm,
         out,
-        &[("m_Ptr", Value::NativeInt(h)), ("m_Version", Value::I32(1))],
+        &[
+            ("m_Ptr", Value::NativeInt(h.slot)),
+            ("m_Version", Value::I32(h.generation)),
+        ],
     )
 }
 
@@ -259,10 +299,7 @@ fn submit(
     into: bool,
 ) -> R<Option<Value>> {
     let mut q = requests(e)?;
-    let h = q
-        .next
-        .checked_add(1)
-        .ok_or_else(|| host("readback handle overflow"))?;
+    let h = q.issue()?;
     let into = into && !matches!(a[a.len() - 2], Value::Null | Value::NativeInt(0));
     let destination = if into {
         Destination::read(e, vm, &a[a.len() - 2])?
@@ -276,7 +313,6 @@ fn submit(
         }
         return Err(err);
     }
-    q.next = h;
     q.live.insert(h, r);
     Ok(None)
 }
@@ -296,11 +332,16 @@ fn types(e: &Engine) -> (&'static str, &'static str) {
 }
 
 impl Request {
+    fn has_error(&self, e: &Engine, vm: &Runtime) -> bool {
+        self.error || self.destination.is_some_and(|dst| !dst.live(e, vm))
+    }
+
     fn publish(&mut self, e: &Engine, vm: &mut Runtime, frame: i32) -> R<()> {
         if let (Some(base), Some(dst)) = (self.base, &self.destination) {
             let size = self.layer_size * self.dimensions[2] as usize;
             if dst.live(e, vm) {
                 match dst.generation {
+                    Lease::Empty => return Err(host("empty readback destination")),
                     Lease::Clr(_) => vm.move_guest_memory(dst.addr, base, size)?,
                     #[cfg(feature = "il2cpp-guest")]
                     Lease::Guest(_) => {
@@ -347,53 +388,8 @@ impl Request {
     }
 }
 
-/// Complete pending requests (callbacks run in submission order) and
-/// release requests completed before the previous frame.
-fn complete(e: &Engine, vm: &mut Runtime, only: Option<isize>) -> R<()> {
-    let frame = e.clock()?.frame;
-    let callbacks = {
-        let mut q = requests(e)?;
-        let mut out = Vec::new();
-        for (&h, r) in q.live.iter_mut() {
-            if r.completed.is_some() || only.is_some_and(|o| o != h) {
-                continue;
-            }
-            r.publish(e, vm, frame)?;
-            if let Some(cb) = r.callback.take() {
-                out.push((h, cb));
-            }
-        }
-        out
-    };
-    for (h, root) in callbacks {
-        let cb = Value::Object(root.object());
-        let ty = e.managed_type(vm, types(e).1)?;
-        let Value::Struct(mut req) = vm.default_value(&ty)? else {
-            return Err(host("AsyncGPUReadbackRequest layout"));
-        };
-        let fields: Vec<_> = req.fields.iter().map(|(f, _)| f.clone()).collect();
-        for f in fields {
-            match vm.assembly(f.assembly)?.field(f.token)?.name.as_str() {
-                "m_Ptr" => {
-                    req.fields.insert(f, Value::NativeInt(h));
-                }
-                "m_Version" => {
-                    req.fields.insert(f, Value::I32(1));
-                }
-                _ => {}
-            }
-        }
-        let request = Value::Struct(req);
-        crate::native::lifecycle::guarded(e, vm, "AsyncGPUReadback callback", |vm| {
-            #[cfg(feature = "il2cpp-guest")]
-            if crate::player_il2cpp::invoke_value_action(e, vm, &cb, &ty, &request)? {
-                return Ok(None);
-            }
-            vm.call_delegate(cb.as_object()?, &[request])
-        })?;
-    }
-    Ok(())
-}
+mod completion;
+use completion::complete;
 
 /// Frame start: complete last frame's requests; free expired data.
 pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
@@ -408,6 +404,9 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
         .filter(|(_, r)| r.completed.is_some_and(|c| frame.saturating_sub(c) > 1))
         .map(|(&h, _)| h)
         .collect();
+    if !expired.is_empty() {
+        q.callbacks.retain(|(h, _)| expired.binary_search(h).is_err());
+    }
     for h in expired {
         let Some(r) = q.live.remove(&h) else { continue };
         #[cfg(feature = "il2cpp-guest")]
@@ -550,7 +549,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         true,
         |e, vm, a| {
             let h = handle(vm, &a[0])?;
-            Ok(boolean(requests(e)?.live.get(&h).is_none_or(|r| r.error)))
+            Ok(boolean(requests(e)?.live.get(&h).is_none_or(|r| r.has_error(e, vm))))
         },
     );
     on(

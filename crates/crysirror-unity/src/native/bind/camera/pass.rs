@@ -79,26 +79,29 @@ impl<'a> Pass<'a> {
             let mask = static_world::mask_value(&fields, "m_CullingMask");
             let v = view(e, camera)?;
             let clip = culling(&fields, &v);
+            let layers = LayerCulling::read(e, camera, &v)?;
             for id in listeners {
                 if !lifecycle::receives(e, id)? {
                     continue;
                 }
-                let renderer = {
+                let (renderer, layer) = {
                     let w = e.world()?;
                     let go = w.go(w.owner(id)?)?;
                     if !static_world::layer_matches(mask, go.layer) {
                         continue;
                     }
-                    go.components.iter().copied().find(|r|w.objects.get(r).is_some_and(|o|{
+                    let renderer = go.components.iter().copied().find(|r|w.objects.get(r).is_some_and(|o|{
                         matches!(o.class,23|137|212) && matches!(&o.kind,Kind::Component(c) if c.fields.bool("m_Enabled").unwrap_or(c.enabled) && c.fields.bool("m_ForceRenderingOff")!=Some(true))
-                    }))
+                    }));
+                    (renderer, go.layer)
                 };
                 let Some(r) = renderer else { continue };
                 let sprite = e.world()?.obj(r)?.class == 212;
                 if !sprite && renderer::renderer_mesh(e, vm, r)?.is_none() {
                     continue;
                 }
-                if !static_world::lod::outside(clip, renderer::world_bounds(e, vm, r)?) {
+                let bounds = renderer::world_bounds(e, vm, r)?;
+                if !static_world::lod::outside(clip, bounds) && !layers.outside(layer, Mat4::IDENTITY, bounds) {
                     lifecycle::send(e, vm, id, "OnWillRenderObject")?;
                 }
             }

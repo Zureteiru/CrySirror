@@ -261,7 +261,9 @@ pub(crate) fn gradient_from_fields(f: &Fields) -> GradientData {
     let mut g = GradientData { colors: Vec::new(), alphas: Vec::new(), mode: f.int("m_Mode").unwrap_or(0) as i32 };
     for i in 0..8 {
         let name = format!("key{i}");
-        let key = if let Some(color) = f.fields(&name) {
+        let key = if let Some(rgba) = super::auto::packed_color("UnityEngine.Color", f.get(&name)) {
+            rgba
+        } else if let Some(color) = f.fields(&name) {
             // JSON members need not follow the type-tree channel order.
             ["r", "g", "b", "a"].map(|channel| match color.get(channel) {
                 Some(crate::managed::Value::Float(x)) => *x as f32,

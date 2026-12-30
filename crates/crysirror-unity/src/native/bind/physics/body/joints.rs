@@ -6,7 +6,9 @@
 //! the connected frame seen from the body's own, so that their targets and
 //! asymmetric twist limits read reversed from the body.
 //! Not simulated: preprocessing, projection, mass scales, limit bounciness
-//! and contact distance, free-spinning motors, articulation joint friction.
+//! and contact distance, articulation joint friction.
+#[cfg(test)]
+mod tests;
 use super::*;
 use crate::managed::{Fields, Value as Field};
 use crate::native::{bind::{contacts, on, props}, lifecycle, loader::ASSET_SCENE, world::Kind};
@@ -97,7 +99,11 @@ fn drive(f: &Fields, key: &str, position: f32, velocity: f32) -> Option<AxisDriv
     let mode = part(f, key, "mode", 3.) as i32;
     let of = |bit: i32, name| if mode & bit != 0 { part(f, key, name, 0.) } else { 0. };
     motor(
-        position, velocity, of(1, "positionSpring"), of(3, "positionDamper"),
+        position,
+        // Position-only drives still damp motion about their target, but
+        // they must not track the disabled target velocity channel.
+        if mode & 2 != 0 { velocity } else { 0. },
+        of(1, "positionSpring"), of(3, "positionDamper"),
         part(f, key, "maximumForce", f32::MAX), part(f, key, "useAcceleration", 0.) != 0.,
     )
 }
@@ -107,8 +113,25 @@ const LOCKED: AxisMotion = AxisMotion::Locked;
 /// A motor without a spring holds its speed, up to its force.
 const SPEED_GAIN: f32 = 1e5;
 
+/// Free-spinning hinge motors can accelerate toward their target but
+/// cannot apply the opposite torque to slow a faster hinge down.
+fn coasting(angular_speed: f32, target: f32) -> bool {
+    target == 0. || angular_speed * target.signum() >= target.abs()
+}
+
+fn local_anchor(f: &Fields) -> Vec3 {
+    vec3(f, "anchor", Vec3::ZERO)
+}
+
+fn connected_frame(f: &Fields) -> Other {
+    if num(f, "autoConfigureConnectedAnchor", 1.) != 0. {
+        Other::Auto
+    } else {
+        Other::Anchor(vec3(f, "connectedAnchor", Vec3::ZERO))
+    }
+}
+
 fn plan(class: i32, f: &Fields) -> Plan {
-    let auto = num(f, "autoConfigureConnectedAnchor", 1.) != 0.;
     let mut joint = AxisJoint { contacts_enabled: num(f, "enableCollision", 0.) != 0., ..Default::default() };
     let mut secondary = Vec3::Y;
     let mut world_axes = false;
@@ -208,10 +231,10 @@ fn plan(class: i32, f: &Fields) -> Plan {
         if v.is_nan() { f32::INFINITY } else { v }
     };
     Plan {
-        anchor: vec3(f, "anchor", Vec3::ZERO),
+        anchor: local_anchor(f),
         axes: axes(vec3(f, "axis", Vec3::X), secondary),
         world_axes,
-        other: if auto { Other::Auto } else { Other::Anchor(vec3(f, "connectedAnchor", Vec3::ZERO)) },
+        other: connected_frame(f),
         joint,
         own_first,
         limits: [limit("breakForce"), limit("breakTorque")],
@@ -283,6 +306,22 @@ fn basis(w: &crate::native::world::World, tr: i32) -> R<Mat3> {
     Ok(Mat3::from_quat(w.world_rotation(tr)?.inverse()) * Mat3::from_mat4(w.world_matrix(tr)?))
 }
 
+fn connected_body(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<i32>> {
+    match props::object_id(e, vm, id, "m_ConnectedBody")? {
+        Some(body) => Ok(Some(body)),
+        None => props::object_id(e, vm, id, "m_ConnectedArticulationBody"),
+    }
+}
+
+fn connected_anchor(e: &Engine, id: i32) -> R<Vec3> {
+    props::with_fields(e, id, |fields, _| {
+        match fields.components("m_ConnectedAnchor") {
+            Some(values) if values.len() == 3 => Ok(Vec3::from_slice(&values)),
+            _ => Err(host("missing or malformed joint connected anchor")),
+        }
+    })?
+}
+
 /// The articulation body the link at `go` hangs from.
 pub(super) fn parent_link(w: &crate::native::world::World, go: i32) -> R<Option<i32>> {
     let mut at = w.tr(w.transform_of(go)?)?.parent;
@@ -343,10 +382,7 @@ impl Dynamics {
             let Some(parent) = parent_link(&w, go)? else { return Ok(false) };
             Some(parent)
         } else {
-            match props::object_id(e, vm, id, "m_ConnectedBody")? {
-                Some(body) => Some(body),
-                None => props::object_id(e, vm, id, "m_ConnectedArticulationBody")?,
-            }
+            connected_body(e, vm, id)?
         };
         let Some(b) = self.bodies.get(&own).filter(|b| b.desc.enabled) else { return Ok(false) };
         let own_body = b.handle;
@@ -358,20 +394,21 @@ impl Dynamics {
             Some(_) => return Ok(false),
             None => (self.ground()?, None),
         };
-        let plan = props::with_fields(e, id, |f, _| if class == ARTICULATION { articulation(f) } else { plan(class, f) })?;
+        let (mut plan, free_spin) = props::with_fields(e, id, |f, _| {
+            let plan = if class == ARTICULATION { articulation(f) } else { plan(class, f) };
+            let free_spin = class == HINGE && num(f, "useMotor", 0.) != 0.
+                && part(f, "motor", "freeSpin", 0.) != 0.;
+            (plan, free_spin)
+        })?;
         let ends = [own_body, other_body];
         let kept = self.joints.get(&id).filter(|l| {
-            l.ends == ends && l.plan.own_first == plan.own_first && l.plan.anchor == plan.anchor && l.plan.axes == plan.axes
-                && l.plan.world_axes == plan.world_axes && l.plan.other == plan.other
+            l.ends == ends && l.plan.own_first == plan.own_first && l.plan.axes == plan.axes
+                && l.plan.world_axes == plan.world_axes
+                && (class != ARTICULATION || l.plan.anchor == plan.anchor && l.plan.other == plan.other)
         });
         let frames = match kept {
-            Some(l) => {
-                if l.plan == plan {
-                    return Ok(true);
-                }
-                l.frames
-            }
-            None => {
+            Some(l) if class == ARTICULATION => l.frames,
+            _ => {
                 let (own_basis, other_basis) = {
                     let w = e.world()?;
                     (basis(&w, tr)?, other_tr.map_or(Ok(Mat3::IDENTITY), |t| basis(&w, t))?)
@@ -379,20 +416,62 @@ impl Dynamics {
                 let at = |h| self.world.state(h).map(|s| s.pose).map_err(anyhow_err);
                 let (own_pose, other_pose) = (at(own_body)?, at(other_body)?);
                 let rotation = if plan.world_axes { own_pose.rotation.inverse() * plan.axes } else { plan.axes };
-                let frame = Pose { translation: own_basis * plan.anchor, rotation: rotation.normalize() };
+                let mut frame = Pose { translation: own_basis * plan.anchor, rotation: rotation.normalize() };
                 let mut other = compose(inverse(other_pose), compose(own_pose, frame));
+                if let Some(old) = kept {
+                    // Changing an anchor's translation does not redefine the
+                    // zero angle of a hinge or a D6 rotation target.
+                    frame.rotation = old.frames[0].rotation;
+                    other.rotation = old.frames[1].rotation;
+                }
                 match plan.other {
                     Other::Auto if class != ARTICULATION => {
-                        let anchor = if other_basis.determinant().abs() > 1e-12 { other_basis.inverse() * other.translation } else { other.translation };
-                        props::update_fields(e, id, |f| props::set_field(f, "m_ConnectedAnchor", Field::Floats(anchor.to_array().to_vec())))?;
+                        let configured = kept.is_some_and(|l| {
+                            l.plan.other == Other::Auto && l.plan.anchor == plan.anchor
+                                && frame.translation.abs_diff_eq(l.frames[0].translation, 1e-6)
+                        });
+                        if configured {
+                            let anchor = connected_anchor(e, id)?;
+                            other.translation = other_basis * anchor;
+                        } else {
+                            let world = own_pose.translation + own_pose.rotation * frame.translation;
+                            let anchor = match other_tr {
+                                Some(tr) => e.world()?.world_to_local(tr)?.transform_point3(world),
+                                None => world,
+                            };
+                            other.translation = other_basis * anchor;
+                            props::update_fields(e, id, |f| props::set_field(f, "m_ConnectedAnchor", Field::Floats(anchor.to_array().to_vec())))?;
+                        }
                     }
                     Other::Auto => {}
                     Other::Anchor(p) => other.translation = other_basis * p,
                     Other::Frame(p) => other = Pose { translation: other_basis * p.translation, rotation: p.rotation },
                 }
-                [frame, other]
+                let mut frames = [frame, other];
+                if let Some(old) = kept {
+                    for (new, old) in frames.iter_mut().zip(old.frames) {
+                        if new.translation.abs_diff_eq(old.translation, 1e-6) {
+                            new.translation = old.translation;
+                        }
+                    }
+                }
+                frames
             }
         };
+        if free_spin && let Some(drive) = plan.joint.drives[3] {
+            // AxisJointState uses the first solver frame. For hinges this
+            // is the connected body, including a moving/rotating parent.
+            let own = self.world.state(own_body).map_err(anyhow_err)?;
+            let other = self.world.state(other_body).map_err(anyhow_err)?;
+            let axis = (other.pose.rotation * frames[1].rotation) * Vec3::X;
+            let speed = axis.dot(own.angular_velocity - other.angular_velocity);
+            if coasting(speed, drive.motor.target_velocity) {
+                plan.joint.drives[3] = None;
+            }
+        }
+        if kept.is_some_and(|l| l.plan == plan && l.frames == frames) {
+            return Ok(true);
+        }
         let (mut order, mut pair) = (ends, frames);
         if !plan.own_first {
             order.reverse();
@@ -455,14 +534,24 @@ impl Dynamics {
 pub(super) fn release_broken(e: &Engine, vm: &mut Runtime, broken: Vec<(i32, f32)>) -> R<()> {
     for (id, force) in broken {
         let go = {
-            let w = e.world()?;
-            if !w.objects.contains_key(&id) {
+            let mut w = e.world()?;
+            // A preceding callback may already have destroyed another
+            // broken joint. Take this one out of the simulation index
+            // before a nested Physics.Simulate can dispatch it again.
+            if !w.joints.remove(&id) {
                 continue;
             }
             w.owner(id)?
         };
-        contacts::deliver(e, vm, go, "OnJointBreak", &Value::F32(force))?;
-        lifecycle::destroy_now(e, vm, id)?;
+        if let Some(sim) = lock(e)?.as_mut() {
+            sim.unlink(id);
+        }
+        let delivered = contacts::deliver(e, vm, go, "OnJointBreak", &Value::F32(force));
+        // The callback observes the component until it returns, including
+        // when a script raises an exception or destroys the joint itself.
+        let removed = lifecycle::destroy_now(e, vm, id);
+        delivered?;
+        removed?;
     }
     Ok(())
 }
@@ -502,6 +591,32 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         ("angularZMotion", "m_AngularZMotion", P::Int(2)),
         ("targetRotation", "m_TargetRotation", P::Quat),
     ]);
+    // Serialized getters cannot see an automatically generated anchor
+    // until the joint frames have been established. A first read may
+    // precede the first FixedUpdate, or follow a change of connected body.
+    on(vm, e, JOINT, &["get_connectedAnchor_Injected", "INTERNAL_get_connectedAnchor"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let frame = props::with_fields(e, id, |f, _| connected_frame(f))?;
+        let anchor = if let Other::Anchor(anchor) = frame {
+            anchor
+        } else if with_joints(e, vm, |sim| Ok(sim.joints.contains_key(&id)))? {
+            connected_anchor(e, id)?
+        } else {
+            // An inactive component has no solver frame. Its anchor can
+            // still be expressed in the connected transform's local space.
+            let body = connected_body(e, vm, id)?;
+            let local = props::with_fields(e, id, |f, _| local_anchor(f))?;
+            let w = e.world()?;
+            let tr = w.transform_of(w.owner(id)?)?;
+            let world = w.world_matrix(tr)?.transform_point3(local);
+            match body {
+                Some(body) => w.world_to_local(w.transform_of(w.owner(body)?)?)?.transform_point3(world),
+                None => world,
+            }
+        };
+        e.layouts.put_vec3(vm, &a[1], anchor)?;
+        Ok(None)
+    });
     const HINGE_JOINT: &str = "UnityEngine.HingeJoint";
     for (name, velocity) in [("get_angle", false), ("get_velocity", true)] {
         on(vm, e, HINGE_JOINT, &[name], 0, false, move |e, vm, a| {

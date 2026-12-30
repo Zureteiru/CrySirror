@@ -1145,6 +1145,7 @@ pub fn generate() -> api_doc::ApiDocs {
             "`EntitySpec.reflection_probe`, `Entity.setReflectionProbe` (ADR 0024/0025)",
             sample::<c::ReflectionProbeSpec>(extent.clone()),
         ),
+        d("ReflectionInfluence", "`ReflectionProbeSpec.influence`", None),
         d(
             "IrradianceVolumeSpec",
             "`EntitySpec.irradiance_volume`, `Entity.setIrradianceVolume` (ADR 0028)",

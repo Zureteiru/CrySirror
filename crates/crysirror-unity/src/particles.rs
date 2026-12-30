@@ -8,6 +8,7 @@
 //! [`ParticleImport::notes`] instead of being dropped silently.
 mod motion;
 mod tint;
+pub(crate) mod current;
 use crate::{
     PPtr,
     managed::{Fields, Value},

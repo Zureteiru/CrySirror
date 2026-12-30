@@ -301,6 +301,23 @@ impl AsyncAssets {
         }
         self.keys.retain(|(c, _, _), _| *c != client);
     }
+    fn check_capacity(&self, client: ClientId) -> Result<()> {
+        ensure!(
+            self.entries.len() < 4096,
+            "async asset request limit; release unused tickets"
+        );
+        if self.entries
+            .values()
+            .filter(|e| e.status.ticket.client == client.0 && e.status.state == AssetState::Loading)
+            .take(32)
+            .count()
+            == 32
+        {
+            return Err(crysirror_tasks::CapacityExceeded.into());
+        }
+        Ok(())
+    }
+
     fn request(
         &mut self,
         client: ClientId,
@@ -337,18 +354,7 @@ impl AsyncAssets {
             }
             cache.remove_entry(id);
         }
-        ensure!(
-            self.entries.len() < 4096,
-            "async asset request limit; release unused tickets"
-        );
-        if self.entries
-            .values()
-            .filter(|e| e.status.ticket.client == client.0 && e.status.state == AssetState::Loading)
-            .count()
-            >= 32
-        {
-            return Err(crysirror_tasks::CapacityExceeded.into());
-        }
+        self.check_capacity(client)?;
         let source = source(self.storage.get(&client).cloned())?;
         let decoders = decoders.clone();
         let name = path.clone();
@@ -527,6 +533,22 @@ impl Source {
         Ok(Arc::from(bytes))
     }
 }
+fn decode_model_texture(
+    source: &Source,
+    dir: &str,
+    uri: &str,
+    data: &[u8],
+    cancel: &Cancellation,
+    decoders: &crysirror_image::DecoderRegistry,
+) -> Result<crysirror_image::ImageSurface> {
+    let dependency = |p: &str| {
+        source.read(p, cancel)
+            .map(|b| b.to_vec())
+            .map_err(|e| crysirror_core::Error::Io(format!("{e:#}")))
+    };
+    decoders.decode_with(&format!("{dir}{uri}"), data, Some(&dependency), None, None)
+}
+
 fn load_model(
     source: &Source,
     name: &str,
@@ -541,15 +563,7 @@ fn load_model(
     let model = crysirror_asset::pbr::load_pbr_with_shared_decoder(
         bytes,
         |uri| source.read(&format!("{dir}{uri}"), cancel),
-        |uri, data| {
-            let dependency = |p: &str| {
-                source
-                    .read(p, cancel)
-                    .map(|b| b.to_vec())
-                    .map_err(|e| crysirror_core::Error::Io(format!("{e:#}")))
-            };
-            decoders.decode_with(&format!("{dir}{uri}"), data, Some(&dependency), None, None)
-        },
+        |uri, data| decode_model_texture(source, &dir, uri, data, cancel, decoders),
     )?;
     Ok(model)
 }
@@ -867,6 +881,54 @@ impl Assets {
         }
     }
 
+    /// Borrow a verified host upload on a blocking renderer's first use.
+    /// Keep explicit requests (including failed ones), custom decoders and
+    /// hosts with prepared-cache limits on their normal preparation path.
+    pub fn uploaded_rgba(&self, client: ClientId, path: &str) -> Option<super::Surface> {
+        let name = path.strip_prefix("__crysirror/")?;
+        let id = name.split_once('-')?.0.parse::<u32>().ok()?;
+        let key = self.key(client, path).ok()?;
+        if !self.upload_pngs.contains(&key) {
+            return None;
+        }
+        {
+            let state = self.prepared();
+            if state.nonblocking || state.budget.is_some()
+                || state.keys.contains_key(&(client, AssetKind::Image, path.to_owned()))
+            {
+                return None;
+            }
+        }
+        let png = self.bytes.get(&key)?;
+        // A retained layer or frozen frame can still own a retired upload.
+        // Never consult the live catalog to fill a hole in a frozen frame.
+        let surface = match &self.frame_surfaces {
+            Some(frame) => frame.published.get(&(client, path.to_owned()))?.clone(),
+            None => self.published_images.get(client, path)?,
+        };
+        let (w, h) = (surface.width, surface.height);
+        if surface.revision != 0 || crysirror_image::rgba_len(w, h).ok()? != surface.rgba.len()
+            || !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+            || png.get(24..26)? != [8, 6] // 8-bit RGBA emitted by encode_png_pixels
+            || crysirror_image::encoded_dimensions_hint(png)? != [w, h]
+            || name != format!("{id}-{w}-{h}-{}.png", blake3::hash(&surface.rgba).to_hex())
+        {
+            return None;
+        }
+        match self.decoders.probe(path, png).ok()?.as_slice() {
+            [] => Some(surface),
+            // The bundled ARC PNG plugin delegates 8-bit images to
+            // decode_standard. A replacement can use the same format ID.
+            #[cfg(feature = "arc-formats")]
+            [id] if Arc::ptr_eq(
+                self.upload_png_decoder.as_ref()?,
+                self.decoders.format_handle(id)?,
+            ) => Some(surface),
+            // Leave all competing probes and their priorities to decode_with.
+            _ => None,
+        }
+    }
+
     pub fn image_for(
         &mut self,
         client: ClientId,
@@ -885,6 +947,85 @@ impl Assets {
             _ => unreachable!(),
         }
     }
+    /// Look up live handles on the renderer thread. Only the immutable source
+    /// identities and slot indices cross into the worker. Explicit CPU tickets,
+    /// levels, budgeted players and nonblocking hosts keep the ordinary import.
+    pub fn prefetch_resident_upload<T>(
+        &self,
+        client: ClientId,
+        path: &str,
+        mut lookup: impl FnMut(&Arc<[u8]>, bool) -> Option<T>,
+    ) -> Option<(Task<crysirror_asset::pbr::UploadModel>, Vec<T>)> {
+        if !path.starts_with("__crysirror/") || !path.ends_with(".glb") {
+            return None;
+        }
+        let canonical = VfsPath::new(Mount::Asset, path).ok()?;
+        if canonical.relative() != path {
+            return None;
+        }
+        let key = self.key(client, path).ok()?;
+        let users = self.model_image_users.get(&key)?;
+        self.models.get(&key)?;
+        let state = self.prepared();
+        if cfg!(target_arch = "wasm32") || state.nonblocking || state.budget.is_some()
+            || state.check_capacity(client).is_err()
+            || [AssetKind::Level, AssetKind::Model].iter().any(|kind| {
+                state.keys.contains_key(&(client, *kind, path.to_owned()))
+            })
+        {
+            return None;
+        }
+        let io = state.io.clone();
+        let storage = state.storage.get(&client).cloned();
+        drop(state);
+
+        let mut handles = Vec::new();
+        // Source.cache owns these immutable allocations through the import.
+        // Repeated slots may refer to one image in both color spaces.
+        let mut resident = BTreeMap::new();
+        for image in users {
+            let bytes = self.models.get(image)?;
+            resident.entry(bytes.as_ptr() as usize).or_insert_with(|| {
+                [false, true].map(|srgb| lookup(bytes, srgb).map(|handle| {
+                    let index = handles.len();
+                    handles.push(handle);
+                    index
+                }))
+            });
+        }
+        if handles.is_empty() {
+            return None;
+        }
+        let source = self.source(client, storage).ok()?;
+        let name = path.to_owned();
+        let decoders = self.decoders.clone();
+        let profiler = self.profiler.clone();
+        let frame = profiler.frame();
+        let job = io.spawn(move |cancel| {
+            let _span = profiler.span(frame, "asset.Model.read_prepare");
+            let bytes = source.read(&name, &cancel)?;
+            let dir = &name[..=name.rfind('/').expect("generated asset has a directory")];
+            let mut batch = crysirror_asset::pbr::load_pbr_for_upload(
+                &bytes,
+                |uri| source.read(&format!("{dir}{uri}"), &cancel),
+                |uri, data| decode_model_texture(&source, dir, uri, data, &cancel, &decoders),
+                |image, srgb| resident.get(&(image.as_ptr() as usize))?[srgb as usize],
+            )?;
+            // A mixed model may also name ordinary files. Do not hold their
+            // transient byte allocations via a generated-source weak key.
+            for slot in &mut batch.images {
+                if let crysirror_asset::pbr::UploadImage::Pixels(_, original) = slot
+                    && let Some(bytes) = &*original
+                    && !resident.contains_key(&(bytes.as_ptr().cast::<u8>() as usize))
+                {
+                    *original = None;
+                }
+            }
+            Ok(batch)
+        }).ok()?;
+        Some((job, handles))
+    }
+
     /// Begin an ordinary renderer-owned import before its first blocking draw.
     /// Explicitly budgeted and nonblocking players already schedule on demand.
     /// Never steal a level ticket or read an arbitrary path speculatively.
@@ -1004,6 +1145,9 @@ impl Assets {
         count
     }
     pub fn tasks_inspect(&self) -> serde_json::Value {
+        self.tasks_report(std::env::var_os("CRYSIRROR_GENERATED_ASSET_COUNTS").is_some())
+    }
+    pub(super) fn tasks_report(&self, count_generated: bool) -> serde_json::Value {
         let prepared = self.prepared();
         let mut report = serde_json::json!({"budget_bytes":prepared.budget,"nonblocking":prepared.nonblocking,
             "resident_bytes":prepared.resident,"generated_model_bytes":self.model_bytes,"io":prepared.io.stats(),"cpu":prepared.cpu.stats(),
@@ -1011,12 +1155,31 @@ impl Assets {
         drop(prepared);
         // Count immutable backing allocations by transport format, without
         // reading GPU caches or exposing any asset names. Diagnostic only.
-        if std::env::var_os("CRYSIRROR_GENERATED_ASSET_COUNTS").is_some() {
+        if count_generated {
             let mut buckets = std::collections::BTreeMap::<&str, (usize, usize, usize)>::new();
             let mut seen = std::collections::HashSet::new();
             let mut digests = std::collections::HashMap::<&str, Vec<&[u8]>>::new();
             let (mut duplicate_bytes, mut duplicate_entries) = (0usize, 0usize);
+            let (mut glb_bytes, mut image_count, mut image_bytes, mut links) = (0usize, 0usize, 0usize, 0usize);
+            let (mut shared, mut unused, mut unused_bytes) = (0usize, 0usize, 0usize);
             for (key, data) in &self.models {
+                // Count every admitted key like generated_model_bytes, before
+                // grouping backing allocations by identity below.
+                let image = super::is_model_image(key.splitn(3, ':').nth(2).unwrap_or(key));
+                if image {
+                    image_count += 1;
+                    image_bytes += data.len();
+                    let references = self.model_image_refs.get(key).copied().unwrap_or(0);
+                    links += references;
+                    if references == 0 {
+                        unused += 1;
+                        unused_bytes += data.len();
+                    } else if references > 1 {
+                        shared += 1;
+                    }
+                } else {
+                    glb_bytes += data.len();
+                }
                 if !seen.insert(Arc::as_ptr(data)) { continue; }
                 // upload_model names include a slot id and a content digest;
                 // evaluate cross-slot sharing without changing path lifetime.
@@ -1031,7 +1194,7 @@ impl Assets {
                         prior.push(data);
                     }
                 }
-                let bucket = if super::is_model_image(key.splitn(3, ':').nth(2).unwrap_or(key)) {
+                let bucket = if image {
                     "external_image"
                 } else {
                     let header = data.get(12..16).zip(data.get(16..20)).and_then(|(n, tag)| {
@@ -1055,6 +1218,13 @@ impl Assets {
                 *largest = (*largest).max(data.len());
             }
             report["generated_backings"] = serde_json::to_value(buckets).unwrap_or_default();
+            report["generated_model_breakdown"] = serde_json::json!({
+                "glb_count": self.models.len() - image_count,
+                "glb_bytes": glb_bytes,
+                "external_image_count": image_count, "external_image_bytes": image_bytes,
+                "image_references": links, "multiply_referenced_images": shared,
+                "unreferenced_images": unused, "unreferenced_image_bytes": unused_bytes
+            });
             report["generated_cross_slot_duplicate"] = serde_json::json!({
                 "bytes": duplicate_bytes, "entries":duplicate_entries
             });

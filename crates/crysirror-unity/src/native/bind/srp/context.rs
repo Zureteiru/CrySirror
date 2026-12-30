@@ -5,6 +5,7 @@ use glam::Vec2;
 #[derive(Default)]
 pub(crate) struct Commands {
     pub(crate) sky: BTreeSet<i32>,
+    pub(crate) overlays: Vec<crate::native::render::OverlaySnapshot>,
     pub(crate) order: BTreeMap<i32, Vec<i32>>,
     /// Light modes each renderer of a camera was drawn with.
     pub(crate) modes: BTreeMap<i32, std::collections::HashMap<i32, Vec<std::sync::Arc<Vec<String>>>>>,
@@ -99,13 +100,11 @@ pub(super) fn draw_mesh(
         let Some(mid) = renderer::renderer_mesh(e, vm, id)? else {
             continue;
         };
-        let mesh = mesh::mesh(e, mid)?;
+        let mesh = mesh::draw_mesh(e, mid)?;
         let mvp = vp * transform(e, id)?;
         let mats = renderer::shared_materials(e, vm, id)?;
         for (n, sub) in mesh.submeshes.iter().enumerate() {
-            if sub.topology != 0 {
-                return Err(host("SRP target requires triangle topology"));
-            }
+            let triangles = graphics::offscreen::faces(&mesh, n)?;
             let mat = if override_id != 0 {
                 Some(override_id)
             } else {
@@ -138,7 +137,7 @@ pub(super) fn draw_mesh(
                 })
             };
             let rgba = std::sync::Arc::make_mut(&mut dst.rgba);
-            for t in sub.indices.chunks_exact(3) {
+            for t in triangles {
                 clip_triangle::rasterize(
                     [vertex(t[0])?, vertex(t[1])?, vertex(t[2])?],
                     w,
@@ -559,6 +558,7 @@ pub(super) fn call(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str) -> R<O
             let p = &mut g.srp;
             p.submitted.post.extend(post);
             p.submitted.sky.extend(commands.sky);
+            p.submitted.overlays.extend(commands.overlays);
             for (cam, drawn) in commands.modes {
                 let all = p.submitted.modes.entry(cam).or_default();
                 for (id, modes) in drawn {
@@ -596,10 +596,10 @@ fn shadow_list(e:&Engine,vm:&mut Runtime,key:isize,ix:usize,job:Option<prepare::
     {
             let g = e.gfx()?;
             let c = g.srp.get(key)?;
-            let (_, _, vp, sphere) = g
+            let (_, _, split) = g
                 .srp
                 .shadow
-                .filter(|(k, i, _, _)| *k == key && *i == ix)
+                .filter(|(k, i, _)| *k == key && *i == ix)
                 .ok_or_else(|| host("SRP shadow matrices not selected"))?;
             let target = g
                 .active_render_texture
@@ -610,11 +610,11 @@ fn shadow_list(e:&Engine,vm:&mut Runtime,key:isize,ix:usize,job:Option<prepare::
                 None => filter.select(&c.objects).into(),
             };
             let ids = selected.iter().map(|&i| &c.objects[i])
-                .filter(|o| o.center.distance(sphere.truncate()) <= sphere.w + o.extents.length())
+                .filter(|o| split.accepts(o))
                 .map(|o| (o.id, State::default()))
                 .collect::<Vec<_>>();
             drop(g);
-            draw_mesh(e, vm, target, vp, &ids, 0, true)?;
+            draw_mesh(e, vm, target, split.vp, &ids, 0, true)?;
     }
     Ok(())
 }
@@ -733,6 +733,7 @@ pub(super) enum Queued2019 {
     Buffer(Vec<commandbuffer::Command>),
     Camera(i32),
     Skybox(i32),
+    UiOverlay(crate::native::render::OverlaySnapshot),
     Draw(DrawRequest),
     ListDraw(DrawRequest, prepare::Preparation),
     ListShadows(isize, usize, prepare::Preparation),
@@ -804,6 +805,15 @@ pub(super) fn replay(e: &Engine, vm: &mut Runtime, command: Queued2019) -> R<()>
                 e.gfx()?.srp.draws.sky.insert(cam);
             }
         }
+        Queued2019::UiOverlay(groups) => {
+            let mut g = e.gfx()?;
+            if matches!(g.srp.output, targets::Output::Texture(_) | targets::Output::Internal)
+                || (g.srp.output == targets::Output::Unset && g.active_render_texture.is_some())
+            {
+                return Err(host("SRP UI overlay requires a screen output"));
+            }
+            g.srp.draws.overlays.push(groups);
+        }
         Queued2019::Draw(request) => execute_draw(e, vm, request)?,
         Queued2019::ListDraw(request, job) => draw_prepared(e,vm, request, Some(job))?,
         Queued2019::ListShadows(key, light, job) => shadow_list(e, vm, key, light, Some(job))?,
@@ -869,6 +879,65 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, CTX, &["BeginSubPassInternal"], 4, true, subpass);
     on(vm, e, CTX, &["EndRenderPassInternal"], 1, true, end);
 }
+#[test]
+#[ignore = "requires an installed Unity CoreModule"]
+fn installed_srp_quad_topology_color_shadow_and_invalid_group() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    let path = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let core = vm.load_assembly(&std::fs::read(path.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine(&std::env::var("UNITY_FRAMEWORK_VERSION")?, [8, 8]);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Mixed", "Mixed.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Faces", false)?;
+    let filter_ty = vm.find_type(core, "UnityEngine.MeshFilter")?;
+    let renderer_ty = vm.find_type(core, "UnityEngine.MeshRenderer")?;
+    let filter = bind::core::add_component(&e, &mut vm, go, &filter_ty)?;
+    let renderer = bind::core::add_component(&e, &mut vm, go, &renderer_ty)?;
+    let mo = vm.new_object(&vm.find_type(core, "UnityEngine.Mesh")?)?;
+    let mid = material::new_asset(&e, &mut vm, mo, 43, "faces", Default::default())?;
+    props::set_object(&e, filter, "m_Mesh", &Value::Object(mo))?;
+    let t = Value::Object(vm.new_object(&vm.find_type(core, "UnityEngine.Texture2D")?)?);
+    let dst = material::create_texture(&e, &mut vm, &t, 8, 8, 4)?;
+    let faces = graphics::offscreen::mixed_face_mesh();
+    // The current device image contains the quad. The CPU image still
+    // points to a degenerate face, as after a native index buffer write.
+    let mut cpu = faces.clone();
+    cpu.submeshes[1].indices.fill(0);
+    {
+        let mut g = e.gfx()?;
+        g.store_mesh(mid, cpu);
+        let revision = g.meshes[&mid].revision;
+        g.device_meshes.insert(mid, (revision, faces.clone().into()));
+    }
+    let draw = |vm: &mut Runtime, shadow| {
+        draw_mesh(&e, vm, dst, Mat4::IDENTITY, &[(renderer, State::default())], 0, shadow)
+    };
+    for shadow in [false, true] {
+        draw(&mut vm, shadow)?;
+        let image = material::cpu_pixels(&e, dst)?;
+        let left = if shadow { [64, 64, 64, 255] } else { [0, 255, 0, 255] };
+        let right = if shadow { [128, 128, 128, 255] } else { [255, 0, 0, 255] };
+        assert_eq!(&image.rgba[4 * 48..4 * 49], left);
+        for i in [12, 55] {
+            assert_eq!(&image.rgba[4 * i..4 * i + 4], right);
+        }
+    }
+    let before = material::cpu_pixels(&e, dst)?;
+    for (topology, indices) in [(0, vec![0, 1, 2, 3]), (2, vec![0, 1, 2]), (3, vec![0, 1, 2, 2, 3, 0])] {
+        let mut invalid = faces.clone();
+        invalid.submeshes[1].topology = topology;
+        invalid.submeshes[1].indices = indices;
+        e.gfx()?.store_mesh(mid, invalid);
+        assert!(draw(&mut vm, false).is_err());
+        let after = material::cpu_pixels(&e, dst)?;
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.rgba, before.rgba);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "UnityEngine.CoreModule 2018.2"]
 fn render_target_pixels_and_depth_rejection() -> anyhow::Result<()> {

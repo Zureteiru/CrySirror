@@ -450,13 +450,9 @@ fn build(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
             let crate::native::world::Kind::Component(c) = &x.kind else {
                 continue;
             };
-            if !c.enabled || !w.active_in_hierarchy(c.go) {
+            let Some(m) = super::light_filter::visible_mask(&w, 108, c, p.layers) else {
                 continue;
-            }
-            let m = super::mask(&c.fields, "m_CullingMask");
-            if m & p.layers == 0 {
-                continue;
-            }
+            };
             let t = w.transform_of(c.go)?;
             let matrix =
                 Mat4::from_rotation_translation(w.world_rotation(t)?, w.world_position(t)?);
@@ -1218,6 +1214,12 @@ mod tests {
             ids.insert(n, l);
             gos.insert(n, go);
         }
+        // A prefab with a matching receiver mask must not enter the scene light list.
+        let asset = bind::core::create_game_object(&e, &mut vm, None, "Prefab", false)?;
+        let lt = vm.find_type(core, "UnityEngine.Light")?;
+        let lamp = bind::core::add_component(&e, &mut vm, asset, &lt)?;
+        props::update_fields(&e, lamp, |f| props::set_field(f, "m_Type", F::Int(1)))?;
+        e.world()?.go_mut(asset)?.scene = crate::native::loader::ASSET_SCENE;
         let cube = bind::core::create_game_object(&e, &mut vm, None, "Cube", false)?;
         e.world()?.go_mut(cube)?.layer = 28;
         position(&e, &mut vm, core, cube, Vec3::new(0., 0., 5.))?;

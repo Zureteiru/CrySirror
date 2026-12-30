@@ -92,8 +92,22 @@ impl Clock {
         self.advance_frame(elapsed_ms, realtime_ms);
     }
 
+    /// DirectorUpdateMode uses the same source as AudioSettings.dspTime
+    /// for DSP graphs. Capture rate overrides only affect the game clocks.
+    pub(crate) fn director_delta(&self, mode: i32) -> R<Option<f64>> {
+        Ok(match mode {
+            0 => Some(self.realtime_delta),
+            1 => Some(f64::from(self.delta)),
+            2 => Some(f64::from(self.unscaled_delta)),
+            3 => None,
+            _ => return Err(host("invalid DirectorUpdateMode")),
+        })
+    }
+
     pub(crate) fn advance_frame(&mut self, elapsed_ms: u64, realtime_ms: u64) {
-        self.realtime = realtime_ms as f64 / 1000.0;
+        let realtime = realtime_ms as f64 / 1000.0;
+        self.realtime_delta = (realtime - self.realtime).max(0.);
+        self.realtime = realtime;
         self.frame = self.frame.wrapping_add(1);
         self.unscaled_delta = if self.capture_delta > 0.0 {
             self.capture_delta

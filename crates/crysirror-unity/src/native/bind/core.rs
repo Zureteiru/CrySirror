@@ -2,9 +2,13 @@
 //! Object, GameObject, Component, Behaviour, MonoBehaviour, ScriptableObject,
 //! Transform and RectTransform.
 mod config;
+#[cfg(test)]
+mod find_objects_tests;
 mod historical_components;
 mod historical_tags;
 mod hierarchy;
+#[cfg(test)]
+mod local_component_list_tests;
 mod instance_pointer;
 mod modern_add_component;
 mod modern_behaviour;
@@ -26,6 +30,7 @@ mod modern_tags;
 mod modern_mono_rect_tests;
 mod primitive;
 mod remaining;
+pub(super) use remaining::log_trace_enabled;
 use super::on;
 use crate::native::{
     Engine, R, Shared, classes, host, lifecycle, loader,
@@ -173,10 +178,9 @@ fn required_components(e: &Engine, vm: &mut Runtime, ty: &TypeHandle) -> R<Vec<T
 }
 
 fn find_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHandle) -> R<Option<i32>> {
-    let comps = e.world()?.go(go)?.components.clone();
-    for c in comps {
-        let cty = e.world()?.obj(c)?.ty.clone();
-        if vm.type_assignable(&cty, ty)? {
+    let w = e.world()?;
+    for &c in &w.go(go)?.components {
+        if vm.type_assignable(&w.obj(c)?.ty, ty)? {
             return Ok(Some(c));
         }
     }
@@ -245,7 +249,9 @@ fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHan
             let fields = if class == crate::particles::PARTICLE_SYSTEM { crate::particles::added_system() } else { Default::default() };
             Kind::Component(Component { go, enabled: true, fields, file: None })
         };
+        let flags = w.obj(go)?.hide_flags;
         w.insert(vm, id, wrapper, class, ty.clone(), gname, kind)?;
+        w.obj_mut(id)?.hide_flags = flags;
         w.go_mut(go)?.components.push(id);
         if class == world::legacy_views::CLASS {
             w.refresh_legacy_view(id)?;
@@ -257,6 +263,8 @@ fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHan
             vm.invoke(ctor, &[Value::Object(wrapper)])?;
         }
         lifecycle::activate(e, vm, &[id])?;
+    } else if class == super::nav_settings::AGENT_CLASS {
+        super::nav_settings::agent_activation(e, id, true)?;
     } else if class == super::camera::CLASS_CAMERA {
         super::camera::sorting_2017::refresh(e, id)?;
     } else if class == 212 || class == super::tilemap::CLASS_RENDERER {
@@ -283,6 +291,24 @@ fn create_attached_component(e: &Engine, vm: &mut Runtime, go: i32, ty: &TypeHan
     Ok(id)
 }
 
+// Runtime::type_assignable only inspects metadata. Hold a single read of the
+// hierarchy during the search and release it before publishing managed values.
+fn visit_matching_components(
+    w: &world::World,
+    vm: &mut Runtime,
+    go: i32,
+    ty: &TypeHandle,
+    mut visit: impl FnMut(i32, &world::Obj),
+) -> R<()> {
+    for &c in &w.go(go)?.components {
+        let object = w.obj(c)?;
+        if vm.type_assignable(&object.ty, ty)? {
+            visit(c, object);
+        }
+    }
+    Ok(())
+}
+
 fn components_matching(
     e: &Engine,
     vm: &mut Runtime,
@@ -291,16 +317,14 @@ fn components_matching(
     recursive: bool,
     include_inactive: bool,
 ) -> R<Vec<i32>> {
-    let gos = if recursive { e.world()?.search_hierarchy(go, include_inactive) } else { vec![go] };
+    let w = e.world()?;
     let mut out = Vec::new();
-    for g in gos {
-        let comps = e.world()?.go(g)?.components.clone();
-        for c in comps {
-            let cty = e.world()?.obj(c)?.ty.clone();
-            if vm.type_assignable(&cty, ty)? {
-                out.push(c);
-            }
+    if recursive {
+        for id in w.search_hierarchy(go, include_inactive) {
+            visit_matching_components(&w, vm, id, ty, |c, _| out.push(c))?;
         }
+    } else {
+        visit_matching_components(&w, vm, go, ty, |c, _| out.push(c))?;
     }
     Ok(out)
 }
@@ -312,42 +336,68 @@ fn components_in_parents(
     ty: &TypeHandle,
     include_inactive: bool,
 ) -> R<Vec<i32>> {
+    let w = e.world()?;
     let mut found = Vec::new();
     let mut current = Some(go);
-    while let Some(go) = current {
-        if include_inactive || e.world()?.active_in_hierarchy(go) {
-            found.extend(components_matching(e, vm, go, ty, false, true)?);
+    let mut ancestors_active = include_inactive;
+    while let Some(id) = current {
+        if ancestors_active || w.active_in_hierarchy(id) {
+            visit_matching_components(&w, vm, id, ty, |c, _| found.push(c))?;
+            // Inherited activity proves the entire remaining chain active.
+            // Legacy local activation makes no guarantee about the parent.
+            ancestors_active = include_inactive || !w.uses_local_activation();
         }
-        let world = e.world()?;
-        current = world.tr(world.transform_of(go)?)?.parent
-            .and_then(|parent| world.tr(parent).ok().map(|t| t.go));
+        current = w.tr(w.transform_of(id)?)?.parent
+            .and_then(|parent| w.tr(parent).ok().map(|t| t.go));
     }
     Ok(found)
 }
 
-/// Loaded objects of a type, in creation order; scene objects count when
-/// active, or always with `inactive`.
-fn find_objects(e: &Engine, vm: &mut Runtime, ty: &TypeHandle, inactive: bool) -> R<Vec<i32>> {
-            let candidates: Vec<(i32, TypeHandle)> = {
-        let w = e.world()?;
-        w.order.iter().filter_map(|&i| w.objects.get(&i).map(|o| (i, o.ty.clone()))).collect()
-    };
+/// Object queries differ from Resources.FindObjectsOfTypeAll. The native
+/// scene query checks DontSaveInEditor on the individual object (see
+/// player_dynamic). A component can override its owner's flags.
+fn find_objects(
+    e: &Engine,
+    vm: &mut Runtime,
+    ty: &TypeHandle,
+    inactive: bool,
+    sort_by_instance_id: bool,
+) -> R<Vec<i32>> {
     let mut found = Vec::new();
-    for (i, t) in candidates {
-        if !vm.type_assignable(&t, ty)? {
-            continue;
-        }
+    {
         let w = e.world()?;
-        let keep = match &w.obj(i)?.kind {
-            Kind::Asset(_) => true,
-            Kind::Script(s) if s.go.is_none() => true,
-            _ => w.owner(i).is_ok_and(|g| w.go(g).is_ok_and(|g| g.scene != loader::ASSET_SCENE) && (inactive || w.active_in_hierarchy(g))),
-        };
-        if keep {
-            found.push(i);
+        for &id in &w.order {
+            let Some(obj) = w.objects.get(&id) else { continue };
+            if obj.hide_flags & 4 != 0 || !vm.type_assignable(&obj.ty, ty)? {
+                continue;
+            }
+            match &obj.kind {
+                Kind::Asset(_) | Kind::Script(Script { go: None, .. }) => {
+                    if w.is_persistent(id)? {
+                        continue;
+                    }
+                }
+                _ => {
+                    let owner = w.owner(id)?;
+                    let Ok(go) = w.go(owner) else { continue };
+                    if go.scene != world::PERSISTENT_SCENE
+                        && !w.scene(go.scene).is_some_and(|s| s.loaded)
+                    {
+                        continue;
+                    }
+                    if !inactive && !w.active_in_hierarchy(owner) {
+                        continue;
+                    }
+                }
+            }
+            found.push((w.instance_id(id)?, id));
         }
     }
-    Ok(found)
+    // Reloaded resources can retain a public ID across wrapper generations.
+    if sort_by_instance_id {
+        found.sort_unstable_by_key(|&(instance, _)| instance);
+    }
+    Ok(found.into_iter().map(|(_, id)| id).collect())
 }
 
 fn component_array(e: &Engine, vm: &mut Runtime, ids: &[i32], element: TypeHandle) -> R<Value> {
@@ -355,6 +405,16 @@ fn component_array(e: &Engine, vm: &mut Runtime, ids: &[i32], element: TypeHandl
     let values: Vec<Value> = ids.iter().filter_map(|&i| w.wrapper(i).ok()).collect();
     drop(w);
     Ok(Value::Object(vm.new_array(element, values)?))
+}
+
+/// Managed-receiver Behaviour getter. The newer IntPtr entrypoint also
+/// tracks OnEnable delivery and is handled separately by modern_behaviour.
+pub(crate) fn legacy_behaviour_active(w: &world::World, kind: &Kind) -> Option<bool> {
+    match kind {
+        Kind::Script(s) => Some(s.enabled && s.go.is_some_and(|go| w.active_in_hierarchy(go))),
+        Kind::Component(c) => Some(c.enabled && w.active_in_hierarchy(c.go)),
+        _ => None,
+    }
 }
 
 pub(super) fn set_behaviour_enabled(
@@ -365,6 +425,9 @@ pub(super) fn set_behaviour_enabled(
     retain_scene_field: bool,
 ) -> R<()> {
     let mut changed_canvas = None;
+    let mut changed_agent = None;
+    let mut disabled_animator = None;
+    let mut disabled_collider = false;
     let is_script = {
         let mut w = e.world()?;
         let obj = w.obj_mut(cid)?;
@@ -377,8 +440,17 @@ pub(super) fn set_behaviour_enabled(
                 if obj.class == super::ui::CLASS_CANVAS && c.enabled != enabled {
                     changed_canvas = Some(c.go);
                 }
+                if obj.class == super::nav_settings::AGENT_CLASS && c.enabled != enabled {
+                    changed_agent = Some(c.go);
+                }
+                if obj.class == 95 && c.enabled && !enabled {
+                    disabled_animator = Some(c.go);
+                }
+                let collider = super::physics2d::tracked_class(obj.class)
+                    && obj.class != super::physics2d::CLASS_RIGIDBODY_2D;
+                disabled_collider = collider && c.enabled && !enabled;
                 c.enabled = enabled;
-                if retain_scene_field {
+                if retain_scene_field || collider {
                     super::props::set_field(&mut c.fields, "m_Enabled", crate::managed::Value::Bool(enabled));
                 }
                 if obj.class == world::legacy_views::CLASS {
@@ -392,6 +464,23 @@ pub(super) fn set_behaviour_enabled(
     if is_script {
         lifecycle::refresh(e, vm, &[cid])?;
     } else {
+        if disabled_collider {
+            // A same-frame re-enable must not resurrect ignored collision pairs.
+            super::physics2d::clear_inactive_pairs(e)?;
+        }
+        if let Some(go) = disabled_animator {
+            let was_live = e.world()?.active_in_hierarchy(go);
+            if was_live {
+                super::animation::disable::on_disable(e, vm, cid)?;
+            }
+        }
+        if let Some(go) = changed_agent {
+            let w = e.world()?;
+            if w.active_in_hierarchy(go) && w.go(go)?.scene != loader::ASSET_SCENE {
+                drop(w);
+                super::nav_settings::agent_activation(e, cid, enabled)?;
+            }
+        }
         if let Some(go) = changed_canvas {
             super::ui::notify_canvas_hierarchy(e, vm, go)?;
         }
@@ -401,22 +490,35 @@ pub(super) fn set_behaviour_enabled(
 }
 
 pub(in crate::native) fn set_active(e: &Engine, vm: &mut Runtime, go: i32, active: bool) -> R<()> {
-    let (gos, local_activation) = {
+    let (gos, local_activation, refresh_agents, disabled_animators) = {
         let mut world = e.world()?;
         if world.go(go)?.active_self == active {
             return Ok(());
         }
+        let was_active = world.active_in_hierarchy(go);
+        let local = world.uses_local_activation();
+        let gos = if local { vec![go] } else { world.hierarchy(go) };
+        let disabled_animators = if was_active && !active {
+            super::animation::disable::active_subtree(&world, &gos)?
+        } else {
+            Vec::new()
+        };
         world.go_mut(go)?.active_self = active;
         world.refresh_legacy_view_hierarchy(go)?;
-        let local = world.uses_local_activation();
-        let gos = if local {
-            vec![go]
-        } else {
+        if !local {
             world.sync_historical_tag_subtree(go)?;
-            world.hierarchy(go)
-        };
-        (gos, local)
+        }
+        (gos, local, was_active != world.active_in_hierarchy(go), disabled_animators)
     };
+    if refresh_agents {
+        if !active {
+            super::physics2d::clear_inactive_pairs(e)?;
+        }
+        super::nav_settings::hierarchy_activation(e, &gos, active)?;
+    }
+    for id in disabled_animators {
+        super::animation::disable::on_disable(e, vm, id)?;
+    }
     super::camera::sorting_2017::refresh_objects(e, &gos)?;
     let scripts = lifecycle::scripts_of(e, &gos)?;
     let result = if e.world()?.go(go)?.scene != loader::ASSET_SCENE {
@@ -450,13 +552,10 @@ pub(crate) fn clone_placed(
 pub(crate) fn keep_world_placement(e: &Engine, _vm: &mut Runtime, original: &Value, tr: i32) -> R<()> {
     let mut w = e.world()?;
     let source = w.transform_of(w.owner(w.id(original)?)?)?;
-    let matrix = w.world_matrix(source)?;
-    let Some(parent) = w.tr(tr)?.parent else { return Ok(()) };
-    let (scale, _, _) = (w.world_matrix(parent)?.inverse() * matrix).to_scale_rotation_translation();
-    let (position, rotation) = (w.world_position(source)?, w.world_rotation(source)?);
-    w.tr_mut(tr)?.scale = scale;
-    w.set_world_rotation(tr, rotation)?;
-    w.set_world_position(tr, position)
+    let position = w.world_position(source)?;
+    let rotation = w.world_rotation(source)?;
+    let scale = w.lossy_scale(source)?;
+    w.restore_world_trs(tr, position, rotation, scale)
 }
 
 /// `clone_placed` into a given scene (the active one otherwise).
@@ -597,8 +696,11 @@ fn name_target(w: &crate::native::world::World, id: i32) -> i32 {
         .filter(|g| w.objects.contains_key(g))
         .unwrap_or(id)
 }
-fn object_name(w: &crate::native::world::World, id: i32) -> R<String> {
-    Ok(w.obj(name_target(w, id))?.name.clone())
+pub(crate) fn object_name_ref(w: &world::World, id: i32) -> R<&str> {
+    Ok(&w.obj(name_target(w, id))?.name)
+}
+pub(crate) fn object_name(w: &crate::native::world::World, id: i32) -> R<String> {
+    Ok(object_name_ref(w, id)?.to_owned())
 }
 fn set_object_name(w: &mut crate::native::world::World, id: i32, name: String) -> R<Option<Value>> {
     let target = name_target(w, id);
@@ -613,7 +715,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     remaining::install(vm, e);
     const O: &str = "UnityEngine.Object";
     if !world::reference::install(vm, e) {
-        let serialized_id = super::assets::resources_2017::profile(e, vm).is_some();
         let engine = std::sync::Arc::downgrade(e);
         vm.bind(
             crysirror_dotnet::clr::runtime::MethodKey::new("UnityEngine.Object", "GetInstanceID", &[], false),
@@ -621,7 +722,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
                 let Value::NativeInt(cache) = vm.get_field(a[0].as_object()?, "m_CachedPtr")? else {
                     return Ok(Some(Value::I32(0)));
                 };
-                if serialized_id && cache > 0 && let Some(e) = engine.upgrade() {
+                // A reloaded asset's cached native receiver is its new
+                // generation. The public ID still identifies the source.
+                if cache > 0 && let Some(e) = engine.upgrade() {
                     let world = e.world()?;
                     if let Some(generation) = world.try_id(&a[0]) {
                         return Ok(Some(Value::I32(world.instance_id(generation)?)));
@@ -666,7 +769,18 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     });
     on(vm, e, O, &["get_hideFlags"], 0, false, |e, _, a| Ok(Some(Value::I32(e.at(&a[0])?.obj()?.hide_flags))));
     on(vm, e, O, &["set_hideFlags"], 1, false, |e, _, a| {
-        e.at(&a[0])?.obj_mut()?.hide_flags = a[1].as_i32()?;
+        // GameObject::SetHideFlags writes seven bits and forwards to its
+        // attached components only. See the native trace in player_objects.
+        let flags = a[1].as_i32()? & 0x7f;
+        let mut w = e.world()?;
+        let id = w.id(&a[0])?;
+        let obj = w.obj_mut(id)?;
+        obj.hide_flags = flags;
+        if let Kind::GameObject(go) = &obj.kind {
+            for component in go.components.clone() {
+                w.obj_mut(component)?.hide_flags = flags;
+            }
+        }
         Ok(None)
     });
     on(vm, e, O, &["ToString"], 0, false, |e, vm, a| {
@@ -740,22 +854,19 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     // `FindSceneObjectsOfType` is the obsolete name of the same query.
     on(vm, e, O, &["FindObjectsOfType", "FindSceneObjectsOfType"], 1, true, |e, vm, a| {
         let ty = type_arg(vm, &a[0])?;
-        let found = find_objects(e, vm, &ty, false)?;
+        let found = find_objects(e, vm, &ty, false, true)?;
         component_array(e, vm, &found, ty).map(Some)
     });
     on(vm, e, O, &["FindObjectsOfType"], 2, true, |e, vm, a| {
         let ty = type_arg(vm, &a[0])?;
-        let found = find_objects(e, vm, &ty, bool_arg(&a[1])?)?;
+        let found = find_objects(e, vm, &ty, bool_arg(&a[1])?, true)?;
         component_array(e, vm, &found, ty).map(Some)
     });
     // FindObjectsInactive: Exclude 0, Include 1. FindObjectsSortMode: None 0,
     // InstanceID 1.
     on(vm, e, O, &["FindObjectsByType"], 3, true, |e, vm, a| {
         let ty = type_arg(vm, &a[0])?;
-        let mut found = find_objects(e, vm, &ty, a[1].as_i32()? != 0)?;
-        if a[2].as_i32()? != 0 {
-            found.sort_unstable();
-        }
+        let found = find_objects(e, vm, &ty, a[1].as_i32()? != 0, a[2].as_i32()? != 0)?;
         component_array(e, vm, &found, ty).map(Some)
     });
     on(vm, e, "UnityEngine.GameObject", &["GetComponentInParent"], 2, false, |e, vm, a| {
@@ -1017,13 +1128,18 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
         Ok(Some(w.wrapper_opt(found)))
     });
     on(vm, e, C, &["GetComponentsForListInternal"], 2, false, |e, vm, a| {
-        let go = { let w = e.world()?; w.owner(w.id(&a[0])?)? };
-        let ty = type_arg(vm, &a[1])?;
-        let found = components_matching(e, vm, go, &ty, false, true)?;
-        let values: Vec<Value> = {
+        // Project the live, rooted wrappers during the type check. No
+        // intermediate ID list or second lookup per match. Release the
+        // world before resizing the managed list (which may allocate).
+        let mut values = Vec::new();
+        {
             let w = e.world()?;
-            found.iter().filter_map(|&c| w.wrapper(c).ok()).collect()
-        };
+            let go = w.owner(w.id(&a[0])?)?;
+            let ty = type_arg(vm, &a[1])?;
+            visit_matching_components(&w, vm, go, &ty, |_, object| {
+                values.push(Value::Object(object.wrapper.object()));
+            })?;
+        }
         vm.list_assign(a[2].as_object()?, values)?;
         Ok(None)
     });
@@ -1054,12 +1170,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, binding_spans: Option<&super
     on(vm, e, B, &["get_isActiveAndEnabled"], 0, false, |e, _, a| {
         let w = e.world()?;
         let cid = w.id(&a[0])?;
-        let enabled = match &w.obj(cid)?.kind {
-            Kind::Script(s) => s.enabled,
-            Kind::Component(c) => c.enabled,
-            _ => true,
-        };
-        Ok(boolean(enabled && w.owner(cid).is_ok_and(|g| w.active_in_hierarchy(g))))
+        let active = legacy_behaviour_active(&w, &w.obj(cid)?.kind)
+            .unwrap_or_else(|| w.owner(cid).is_ok_and(|go| w.active_in_hierarchy(go)));
+        Ok(boolean(active))
     });
 
     modern_behaviour::install(vm, e);
@@ -1399,6 +1512,16 @@ pub(crate) fn scene_value(e: &Engine, vm: &mut Runtime, handle: i32) -> R<Value>
     super::scenes::handle::scene_value(vm, layout.ty, handle)
 }
 
+pub(crate) type Xf = fn(&world::World, i32, Vec3) -> R<Vec3>;
+pub(crate) const VECTOR_TRANSFORMS: [(&'static [&'static str], &'static [&'static str], Xf); 6] = [
+        (&["INTERNAL_CALL_TransformPoint"], &["TransformPoint_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.transform_point3(v))),
+        (&["INTERNAL_CALL_InverseTransformPoint"], &["InverseTransformPoint_Injected"], |w, tr, v| Ok(w.world_to_local(tr)?.transform_point3(v))),
+        (&["INTERNAL_CALL_TransformVector"], &["TransformVector_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.transform_vector3(v))),
+        (&["INTERNAL_CALL_InverseTransformVector"], &["InverseTransformVector_Injected"], |w, tr, v| Ok(w.world_to_local(tr)?.transform_vector3(v))),
+        (&["INTERNAL_CALL_TransformDirection"], &["TransformDirection_Injected"], |w, tr, v| Ok(w.world_rotation(tr)? * v)),
+        (&["INTERNAL_CALL_InverseTransformDirection"], &["InverseTransformDirection_Injected"], |w, tr, v| Ok(w.world_rotation(tr)?.inverse() * v)),
+    ];
+
 fn transforms(vm: &mut Runtime, e: &Shared) {
     const T: &str = "UnityEngine.Transform";
     macro_rules! getter {
@@ -1502,16 +1625,7 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
         on(vm, e, T, names, 1, false, run);
     }
     // Static INTERNAL_CALL_* (2017) take `self` first; instance _Injected forms take it as `this`.
-    type Xf = fn(&world::World, i32, Vec3) -> R<Vec3>;
-    let xforms: [(&[&str], &[&str], Xf); 6] = [
-        (&["INTERNAL_CALL_TransformPoint"], &["TransformPoint_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.transform_point3(v))),
-        (&["INTERNAL_CALL_InverseTransformPoint"], &["InverseTransformPoint_Injected"], |w, tr, v| Ok(w.world_to_local(tr)?.transform_point3(v))),
-        (&["INTERNAL_CALL_TransformVector"], &["TransformVector_Injected"], |w, tr, v| Ok(w.world_matrix(tr)?.transform_vector3(v))),
-        (&["INTERNAL_CALL_InverseTransformVector"], &["InverseTransformVector_Injected"], |w, tr, v| Ok(w.world_to_local(tr)?.transform_vector3(v))),
-        (&["INTERNAL_CALL_TransformDirection"], &["TransformDirection_Injected"], |w, tr, v| Ok(w.world_rotation(tr)? * v)),
-        (&["INTERNAL_CALL_InverseTransformDirection"], &["InverseTransformDirection_Injected"], |w, tr, v| Ok(w.world_rotation(tr)?.inverse() * v)),
-    ];
-    for (statics, instances, f) in xforms {
+    for (statics, instances, f) in VECTOR_TRANSFORMS {
         let run = move |e: &Engine, vm: &mut Runtime, this: &Value, input: &Value, out: &Value| -> R<Option<Value>> {
             let tr = id(e, this)?;
             let v = e.layouts.vec3(vm, input)?;
@@ -1607,13 +1721,12 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, T, &["get_childCount"], 0, false, |e, _, a| {
         let w = e.world()?;
-        Ok(Some(Value::I32(w.tr(w.id(&a[0])?)?.children.iter().filter(|id| !w.hidden_bones.contains_key(id)).count() as i32)))
+        Ok(Some(Value::I32(w.visible_child_count(w.id(&a[0])?)? as i32)))
     });
     on(vm, e, T, &["GetChild"], 1, false, |e, _, a| {
         let w = e.world()?;
         let i = a[1].as_i32()?;
-        let children = &w.tr(w.id(&a[0])?)?.children;
-        let c = usize::try_from(i).ok().and_then(|i| children.iter().filter(|id| !w.hidden_bones.contains_key(id)).nth(i)).copied();
+        let c = w.visible_child_at(w.id(&a[0])?, i)?;
         match c {
             Some(c) => w.wrapper(c).map(Some),
             None => Err(crysirror_dotnet::clr::Error::Managed {
@@ -1723,7 +1836,7 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, T, &["GetChildCount"], 0, false, |e, _, a| {
         let w = e.world()?;
-        Ok(Some(Value::I32(w.tr(w.id(&a[0])?)?.children.iter().filter(|id| !w.hidden_bones.contains_key(id)).count() as i32)))
+        Ok(Some(Value::I32(w.visible_child_count(w.id(&a[0])?)? as i32)))
     });
 
     rect_fit::install(vm, e);
@@ -1769,6 +1882,26 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
             if !v.is_finite() {
                 log::warn!("Unity RectTransform {tr} ({}): rejected non-finite {} {v:?}",
                     w.path(w.owner(tr)?), setter[1]);
+                #[cfg(feature = "il2cpp-guest")]
+                if std::env::var_os("CRYSIRROR_UNITY_INVALID_TRANSFORM_TRACE").is_some()
+                    && let Ok(Some(trace)) = crate::player_il2cpp::guest_memory(e, |m| {
+                        // Indirect calls and tail jumps can omit a frame. Restrict
+                        // hints to potential image addresses, not object contents.
+                        let (base, size) = m.image;
+                        for reg in 0..16 {
+                            let pc = m.reg(reg);
+                            if pc >= base && pc - base < size {
+                                log::warn!("RectTransform image reference r{reg} {}", m.place(pc));
+                            }
+                        }
+                        Ok(m.backtrace())
+                    })
+                {
+                    // Only the unwound code locations, without register contents.
+                    for frame in trace.lines().skip(1) {
+                        log::warn!("RectTransform caller {frame}");
+                    }
+                }
                 return Ok(None);
             }
             // Anchored position alone moves the rect in its parent's space.
@@ -1915,5 +2048,15 @@ fn inactive_template_component_search_is_relative_and_ordered() -> anyhow::Resul
     assert_eq!(get(&mut vm, root, 0)?, None);
     assert_eq!(get(&mut vm, live, 0)?, Some(child));
     assert!(!e.world()?.active_in_hierarchy(live));
+    let transform = vm.find_type(core, "UnityEngine.Transform")?;
+    let parent = e.world()?.transform_of(off)?;
+    let ancestor = e.world()?.transform_of(root)?;
+    let parents = |vm: &mut Runtime, include| components_in_parents(&e, vm, nested, &transform, include);
+    assert!(parents(&mut vm, false)?.is_empty());
+    assert_eq!(parents(&mut vm, true)?, [grandchild, parent, ancestor]);
+    e.world()?.go_mut(root)?.active_self = true;
+    assert_eq!(parents(&mut vm, false)?, [ancestor]);
+    e.world()?.go_mut(off)?.active_self = true;
+    assert_eq!(parents(&mut vm, false)?, [grandchild, parent, ancestor]);
     Ok(())
 }

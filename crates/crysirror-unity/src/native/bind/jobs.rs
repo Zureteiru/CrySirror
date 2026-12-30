@@ -91,7 +91,11 @@ pub(crate) fn reflection_type(e: &Engine, handle: isize) -> R<crysirror_dotnet::
     schedule::reflection_type(e, handle)
 }
 
-/// Run a job reflection's producer on job data at `address`.
+/// Run one of the two IAnimationJob phases.
+pub(crate) fn run_animation(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, stream: isize, pose: bool) -> R<()> {
+    schedule::run_animation(e, vm, handle, address, stream, pose)
+}
+
 pub(crate) fn run_producer(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, arg0: isize, arg1: isize) -> R<()> {
     schedule::run_producer(e, vm, handle, address, arg0, arg1)
 }

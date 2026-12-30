@@ -4,10 +4,12 @@
 use crate::native::{
     Engine, R, Shared, host,
     math::bool_arg,
-    world::{Kind, World},
+    world::World,
 };
 use crysirror_dotnet::clr::{Runtime, TypeHandle, Value};
 use std::collections::{HashMap, HashSet};
+
+mod legacy;
 
 const OWNER: &str = "UnityEngine.ObjectDispatcher";
 const OBJECT: i32 = -1;
@@ -51,12 +53,7 @@ impl Dispatchers {
 }
 
 fn scope(w: &World, id: i32) -> R<i32> {
-    let asset = match &w.obj(id)?.kind {
-        Kind::Asset(a) => a.source.is_some(),
-        Kind::Script(s) if s.go.is_none() => w.instance_id(id)? > 0,
-        _ => w.go(w.owner(id)?)?.scene == crate::native::loader::ASSET_SCENE,
-    };
-    Ok(if asset { 2 } else { 1 })
+    Ok(if w.is_persistent(id)? { 2 } else { 1 })
 }
 
 pub(crate) fn retire(w: &mut World, id: i32) -> R<()> {
@@ -78,9 +75,7 @@ pub(crate) fn retire(w: &mut World, id: i32) -> R<()> {
     Ok(())
 }
 pub(crate) fn frame(e: &Engine) -> R<()> {
-    if !matches!(e.unity_version.as_str(), "2022.3.62f3" | "2023.2.22f1")
-        && !e.unity_version.starts_with("6000.")
-    {
+    if !e.since(2022, 2) {
         return Ok(());
     }
     let mut w = e.world()?;
@@ -211,8 +206,7 @@ fn invoke(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str, batch: Batch) -
     if callback.is_null() {
         return Ok(());
     }
-    let mut allocated = Vec::new();
-    let result = (|| -> R<()> {
+    with_dispatch_views(vm, |vm, allocated| {
         let mut args = Vec::new();
         if objects || name == "DispatchTransformChangesAndClear" {
             let array = if objects && bool_arg(&a[4])? {
@@ -250,11 +244,58 @@ fn invoke(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str, batch: Batch) -
         }
         vm.call_delegate(callback.as_object()?, &args)?;
         Ok(())
-    })();
+    })
+}
+
+fn with_dispatch_views(
+    vm: &mut Runtime,
+    run: impl FnOnce(&mut Runtime, &mut Vec<usize>) -> R<()>,
+) -> R<()> {
+    let mut allocated = Vec::new();
+    let result = run(vm, &mut allocated);
+    // Even a failed callback or a bad release must not strand the
+    // remaining views. Preserve the original dispatch error if present.
+    let mut outcome = result;
     for p in allocated {
-        vm.release_domain_storage(p)?;
+        let release = vm.release_domain_storage(p);
+        outcome = outcome.and(release);
     }
-    result
+    outcome
+}
+
+#[test]
+fn object_dispatcher_reclaims_every_view_on_callback_error() -> R<()> {
+    let mut vm = Runtime::with_game_config(Default::default());
+    let mut views = Vec::new();
+    for fail in [false, true] {
+        views.clear();
+        let result = with_dispatch_views(&mut vm, |vm, allocated| {
+            for len in [4, 4, 64, 12, 16, 12] {
+                let address = vm.allocate_domain_storage(len, 16)?;
+                allocated.push(address);
+                views.push(address);
+                assert_eq!(vm.domain_storage_length(address), Some(len));
+            }
+            if fail {
+                // A release error must not prevent reclaiming the other views.
+                vm.release_domain_storage(views[0])?;
+                return Err(host("dispatcher callback error"));
+            }
+            Ok(())
+        });
+        if fail {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("dispatcher callback error")
+            );
+        } else {
+            result?;
+        }
+        assert!(views.iter().all(|&p| vm.domain_storage_length(p).is_none()));
+    }
+    Ok(())
 }
 fn dispatch(e: &Engine, vm: &mut Runtime, name: &str, a: &[Value]) -> R<Option<Value>> {
     let now = e.clock()?.frame;
@@ -355,24 +396,18 @@ fn dispatch(e: &Engine, vm: &mut Runtime, name: &str, a: &[Value]) -> R<Option<V
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.build_target != Some(24)
-        || !vm.assemblies().any(|(_, m)| {
-            m.name == "UnityEngine.CoreModule"
-                && match e.unity_version.as_str() {
-                    "2022.3.62f3" => {
-                        m.module_version_id
-                            == [
-                                0x22, 0x28, 0xa8, 0xc3, 0xa5, 0x90, 0x81, 0x4e, 0x98, 0xee, 0xe7,
-                                0x53, 0x62, 0x86, 0x28, 0x10,
-                            ]
-                    }
-                    v if v == "2023.2.22f1" || v.starts_with("6000.") => {
-                        super::props::mono6::verified_linux_core(e, m.module_version_id)
-                    }
-                    _ => false,
-                }
-        })
-    {
+    let supported = vm.assemblies().any(|(_, m)| {
+        if m.name != "UnityEngine.CoreModule" {
+            return false;
+        }
+        if e.unity_version.starts_with("6000.") {
+            return super::props::mono6::verified_linux_core(e, m.module_version_id);
+        }
+        matches!(e.build_target, Some(19 | 24))
+            && !super::props::mono6::conflicting_core_target(vm, e)
+            && legacy::compatible(m)
+    });
+    if !supported {
         return;
     }
     for (name, n) in [
@@ -414,26 +449,73 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("expected win64 or linux64 CoreModule"),
+    };
+    let e = session::empty_engine_for_target(&version, [640, 480], Some(target));
     super::install(&mut vm, &e);
     let owner = vm.find_type(asm, OWNER)?;
+    if !e.since(6000, 0) {
+        assert!(legacy::compatible(vm.assembly(asm)?));
+    }
     let d = vm.new_object(&owner)?;
     let _root = vm.root(d)?;
-    // Relative MethodDef rows distinguish same-arity overloads on these MVIDs.
-    let valid = vm.find_method(asm, OWNER, "get_valid", 0)?.token & 0xffffff;
-    let base = valid + if version == "2022.3.62f3" { 14 } else { 17 };
-    let call = |vm: &mut Runtime, row: u32, args: &[Value]| -> R<Value> {
+    // Distinguish non-generic instance overloads by the assembly signature.
+    // 2022.2/3 and 2023.2 have different helper counts and MethodDef rows.
+    let method = |name: &str, arity: usize, last_bool: Option<bool>| -> R<u32> {
+        let a = vm.assembly(asm)?;
+        let mut found = a
+            .type_def(owner.token)?
+            .methods
+            .iter()
+            .filter_map(|&token| a.method(token).ok())
+            .filter(|m| {
+                let sig = &m.signature;
+                m.name == name
+                    && sig.has_this
+                    && sig.generic_arity == 0
+                    && sig.params.len() == arity
+                    && last_bool.is_none_or(|b| {
+                        b == matches!(
+                            sig.params.last(),
+                            Some(crysirror_dotnet::clr::metadata::TypeSig::Bool)
+                        )
+                    })
+            });
+        let token = found
+            .next()
+            .ok_or_else(|| host(format!("missing {name}")))?
+            .token;
+        assert!(found.next().is_none(), "ambiguous {name}");
+        Ok(token)
+    };
+    let valid = method("get_valid", 0, None)?;
+    let ctor = method(".ctor", 0, None)?;
+    let dispose = method("Dispose", 0, None)?;
+    let get_history = method("get_maxDispatchHistoryFramesCount", 0, None)?;
+    let set_history = method("set_maxDispatchHistoryFramesCount", 1, None)?;
+    let clear_type = method("ClearTypeChanges", 1, None)?;
+    let types_get = method("GetTypeChangesAndClear", 4, None)?;
+    let objects_get = method("GetTransformChangesAndClear", 3, Some(true))?;
+    let transforms_get = method("GetTransformChangesAndClear", 3, Some(false))?;
+    let types_on = method("EnableTypeTracking", 2, None)?;
+    let types_off = method("DisableTypeTracking", 1, None)?;
+    let transforms_on = method("EnableTransformTracking", 2, None)?;
+    let transforms_off = method("DisableTransformTracking", 2, None)?;
+    let call = |vm: &mut Runtime, token: u32, args: &[Value]| -> R<Value> {
         let mut a = vec![Value::Object(d)];
         a.extend_from_slice(args);
         Ok(vm
-            .invoke(MethodHandle::new(asm, 0x06000000 | row), &a)?
+            .invoke(MethodHandle::new(asm, token), &a)?
             .unwrap_or(Value::Null))
     };
     let i = Value::I32;
-    call(&mut vm, valid + 3, &[])?;
-    assert_eq!(call(&mut vm, valid + 1, &[])?, i(64));
-    call(&mut vm, valid + 2, &[i(-7)])?;
-    assert_eq!(call(&mut vm, valid + 1, &[])?, i(1));
+    call(&mut vm, ctor, &[])?;
+    assert_eq!(call(&mut vm, get_history, &[])?, i(64));
+    call(&mut vm, set_history, &[i(-7)])?;
+    assert_eq!(call(&mut vm, get_history, &[])?, i(1));
     let scene = e.world()?.new_scene("A", "A", 0);
     e.world()?.active_scene = scene;
     let ty = vm.find_type(asm, "UnityEngine.Transform")?;
@@ -445,17 +527,17 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
     // RectTransform inherits Transform, but must not enter a Transform
     // object-change subscription, either live or upon destruction.
     let rect = super::core::create_game_object(&e, &mut vm, None, "rect", true)?;
-    call(&mut vm, base + 4, &[i(2), types.clone()])?;
-    call(&mut vm, base + 4, &[i(1), types.clone()])?;
+    call(&mut vm, types_on, &[i(2), types.clone()])?;
+    call(&mut vm, types_on, &[i(1), types.clone()])?;
     for mode in 0..3 {
-        call(&mut vm, base + 8, &[i(mode), types.clone()])?;
+        call(&mut vm, transforms_on, &[i(mode), types.clone()])?;
     }
     let c = super::core::create_game_object(&e, &mut vm, None, "child", false)?;
     let (pt, ct) = {
         let w = e.world()?;
         (w.transform_of(p)?, w.transform_of(c)?)
     };
-    let data = call(&mut vm, base, &[t.clone(), i(4), i(1), i(0)])?;
+    let data = call(&mut vm, types_get, &[t.clone(), i(4), i(1), i(0)])?;
     let stride = if e.since(6000, 5) { 8 } else { 4 };
     let ids = |vm: &mut Runtime, data: &Value, name: &str| -> R<Vec<i32>> {
         let arr = get_field(vm, data, name)?;
@@ -483,8 +565,10 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
             .map(|&id| e.world()?.wrapper(id))
             .collect::<R<Vec<_>>>()?
     );
-    let data = call(&mut vm, base, &[t.clone(), i(4), i(0), i(1)])?;
-    assert!(ids(&mut vm, &data, "changedID")?.is_empty());
+    let empty = call(&mut vm, types_get, &[t.clone(), i(4), i(0), i(1)])?;
+    assert!(ids(&mut vm, &empty, "changedID")?.is_empty());
+    // The managed copy must outlive both the callback and the next dispatch.
+    assert_eq!(ids(&mut vm, &data, "changedID")?, expect);
     let rotation = glam::Quat::from_xyzw(0., 0., 1., 0.);
     let scale = Vec3::new(2., 3., 4.);
     {
@@ -496,13 +580,13 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
         w.tr_mut(ct)?.scale = scale;
         w.mark_scale_changed(ct);
     }
-    let modified = call(&mut vm, base, &[t.clone(), i(4), i(1), i(1)])?;
+    let modified = call(&mut vm, types_get, &[t.clone(), i(4), i(1), i(1)])?;
     assert_eq!(ids(&mut vm, &modified, "changedID")?, expect);
     assert!(get_field(&vm, &modified, "changed")?.is_null());
-    let hierarchy = call(&mut vm, base + 2, &[t.clone(), i(2), i(1)])?;
+    let hierarchy = call(&mut vm, objects_get, &[t.clone(), i(2), i(1)])?;
     assert_eq!(vm.array_values(&hierarchy)?, vec![e.world()?.wrapper(ct)?]);
     for mode in 0..2 {
-        let data = call(&mut vm, base + 3, &[t.clone(), i(mode), i(4)])?;
+        let data = call(&mut vm, transforms_get, &[t.clone(), i(mode), i(4)])?;
         let changed = ids(&mut vm, &data, "transformedID")?;
         let index = changed.iter().position(|&id| id == ct).unwrap();
         assert_eq!(ids(&mut vm, &data, "parentID")?[index], pt);
@@ -534,18 +618,21 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
         }
     }
     e.world()?.set_local_position(pt, Vec3::Z)?;
-    let global = call(&mut vm, base + 2, &[t.clone(), i(0), i(1)])?;
+    let global = call(&mut vm, objects_get, &[t.clone(), i(0), i(1)])?;
     assert_eq!(vm.array_values(&global)?.len(), 2);
-    let local = call(&mut vm, base + 2, &[t.clone(), i(1), i(1)])?;
+    let local = call(&mut vm, objects_get, &[t.clone(), i(1), i(1)])?;
     assert_eq!(vm.array_values(&local)?, vec![e.world()?.wrapper(pt)?]);
-    call(&mut vm, base - 1, &[t.clone()])?;
+    call(&mut vm, clear_type, &[t.clone()])?;
     lifecycle::destroy_now(&e, &mut vm, rect)?;
     lifecycle::destroy_now(&e, &mut vm, c)?;
-    let data = call(&mut vm, base, &[t.clone(), i(4), i(1), i(1)])?;
+    let data = call(&mut vm, types_get, &[t.clone(), i(4), i(1), i(1)])?;
     assert_eq!(ids(&mut vm, &data, "destroyedID")?, [ct]);
-    call(&mut vm, base + 7, &[types.clone()])?;
-    call(&mut vm, base + 4, &[i(2), types.clone()])?;
-    let assets = call(&mut vm, base, &[t.clone(), i(4), i(0), i(1)])?;
+    let cleared = call(&mut vm, types_get, &[t.clone(), i(4), i(1), i(1)])?;
+    assert!(ids(&mut vm, &cleared, "destroyedID")?.is_empty());
+    assert_eq!(ids(&mut vm, &data, "destroyedID")?, [ct]);
+    call(&mut vm, types_off, &[types.clone()])?;
+    call(&mut vm, types_on, &[i(2), types.clone()])?;
+    let assets = call(&mut vm, types_get, &[t.clone(), i(4), i(0), i(1)])?;
     assert!(ids(&mut vm, &assets, "changedID")?.is_empty());
     // A prefab lives in the registry's asset scene, independent of
     // the normal active scene. Exercise the positive asset filter too.
@@ -553,7 +640,7 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
     let prefab = super::core::create_game_object(&e, &mut vm, None, "prefab", false)?;
     e.world()?.active_scene = scene;
     let asset_id = e.world()?.transform_of(prefab)?;
-    let assets = call(&mut vm, base, &[t.clone(), i(4), i(0), i(1)])?;
+    let assets = call(&mut vm, types_get, &[t.clone(), i(4), i(0), i(1)])?;
     assert_eq!(ids(&mut vm, &assets, "changedID")?, [asset_id]);
     // Expiring a type subscription leaves independent transform channels live.
     e.clock.lock().unwrap().frame += 1;
@@ -574,7 +661,7 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
             .values()
             .all(|s| s.tracks.len() == 3 && !s.tracks.contains_key(&(ty.clone(), OBJECT)))
     );
-    call(&mut vm, base - 1, &[t.clone()])?;
+    call(&mut vm, clear_type, &[t.clone()])?;
     assert!(
         e.log
             .lock()
@@ -583,7 +670,7 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
             .any(|line| line.contains("tracking is not enabled"))
     );
     for mode in 0..3 {
-        call(&mut vm, base + 9, &[i(mode), types.clone()])?;
+        call(&mut vm, transforms_off, &[i(mode), types.clone()])?;
     }
     assert!(
         e.world()?
@@ -592,8 +679,20 @@ fn original_object_dispatcher() -> anyhow::Result<()> {
             .values()
             .all(|s| s.tracks.is_empty())
     );
-    call(&mut vm, valid + 5, &[])?;
+    let old_handle = vm.get_field(d, "m_Ptr")?;
+    call(&mut vm, dispose, &[])?;
     assert_eq!(call(&mut vm, valid, &[])?, i(0));
+    assert!(e.world()?.dispatch.live.is_empty());
+    assert!(
+        vm.invoke_static(
+            asm,
+            OWNER,
+            "GetMaxDispatchHistoryFramesCount",
+            &[old_handle]
+        )
+        .is_err()
+    );
+    call(&mut vm, dispose, &[])?;
     assert!(e.world()?.dispatch.live.is_empty());
     Ok(())
 }

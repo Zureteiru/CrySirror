@@ -2,11 +2,11 @@
 //! Stable CPU-helper ABI. No Rust enum layout or padding may enter generated
 //! code. Keep the operator table exhaustive and bump the pack namespace when
 //! the wire representation changes.
-use pcode::{BranchHint, Inputs, Instruction, Op, Value, VarNode};
+use pcode::{BranchHint, Instruction, Op, Value, VarNode};
 
 macro_rules! opcodes {
     ($($tag:literal => $op:ident), + ; $($id:literal => $arg:ident), + $(, )?) => {
-        fn encode(op: Op) -> (u8, u16) {
+        const fn encode(op: Op) -> (u8, u16) {
             match op {
                 $(Op::$op => ($tag, 0), )+
                 $(Op::$arg(value) => ($id, value as u16), )+
@@ -36,10 +36,15 @@ macro_rules! opcodes {
             for op in [$(Op::$op, )+ $(Op::$arg(!0), )+ Op::Branch(BranchHint::Jump), Op::Branch(BranchHint::Call), Op::Branch(BranchHint::Return)] {
                 for a in values {
                     for b in values {
-                        let i = Instruction { op, inputs: Inputs::new(a, b), output: var };
+                        let i = Instruction { op, inputs: pcode::Inputs::new(a, b), output: var };
                         let packed = pack_instruction(i);
                         assert_eq!(unpack_instruction(packed), i);
                         assert_eq!(pack_instruction(unpack_instruction(packed)), packed);
+                        let expected = match op {
+                            Op::PcodeOp(id) => Some((id, var, [a, b])),
+                            _ => None,
+                        };
+                        assert_eq!(unpack_helper(packed), expected);
                     }
                 }
             }
@@ -102,10 +107,26 @@ pub fn pack_instruction(i: Instruction) -> [u64; 4] {
     ]
 }
 
+#[inline]
+fn operands(x: u64, y: u64, kind: u64) -> [Value; 2] {
+    [value(x, kind), value(y, kind >> 9)]
+}
+
+/// The helper already takes the two values separately. Decode directly from
+/// the same wire format, without constructing Inputs and splitting it again.
+#[inline(always)]
+pub(super) fn unpack_helper([x, y, out, kind]: [u64; 4]) -> Option<(u16, VarNode, [Value; 2])> {
+    const TAG: u8 = encode(Op::PcodeOp(0)).0;
+    if (out >> 32) as u8 != TAG {
+        return None;
+    }
+    Some(((out >> 40) as u16, node(out), operands(x, y, kind)))
+}
+
 pub fn unpack_instruction([x, y, out, kind]: [u64; 4]) -> Instruction {
     Instruction {
         op: decode((out >> 32) as u8, (out >> 40) as u16),
         output: node(out),
-        inputs: Inputs::new(value(x, kind), value(y, kind >> 9)),
+        inputs: operands(x, y, kind).into(),
     }
 }

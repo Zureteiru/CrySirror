@@ -9,7 +9,7 @@ use std::{env, fs, path::PathBuf};
 const OWNER: &str = "UnityEngine.SkinnedMeshRenderer";
 
 #[test]
-#[ignore = "requires exact recent official Linux Mono managed modules"]
+#[ignore = "requires the original standalone Mono managed modules"]
 fn original_skinned_renderer_root_bone_chooses_actual_draw_palette_space() -> anyhow::Result<()> {
     let version = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var_os("UNITY_FRAMEWORK_DIR").context("UNITY_FRAMEWORK_DIR")?);
@@ -26,12 +26,35 @@ fn original_skinned_renderer_root_bone_chooses_actual_draw_palette_space() -> an
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let wrong = session::empty_engine_for_target(&version, [320, 180], Some(19));
+    let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
+    let wrong = session::empty_engine_for_target(
+        &version,
+        [320, 180],
+        Some(if target == 24 { 19 } else { 24 }),
+    );
     bind::install(&mut vm, &wrong);
-    assert!(!vm.has_any_binding(OWNER, "get_rootBone_Injected", 1, true));
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    if target == 24 {
+        assert!(!vm.has_any_binding(OWNER, "get_rootBone_Injected", 1, true));
+    }
+    for name in [
+        "GetVertexBufferImpl_Injected",
+        "GetPreviousVertexBufferImpl_Injected",
+    ] {
+        assert!(!vm.has_any_binding(OWNER, name, 1, true));
+    }
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(OWNER, "get_rootBone_Injected", 1, true));
+    for name in [
+        "GetVertexBufferImpl_Injected",
+        "GetPreviousVertexBufferImpl_Injected",
+    ] {
+        assert!(vm.has_any_binding(OWNER, name, 1, true));
+    }
     let scene = e.world()?.new_scene("SkinRoot", "SkinRoot.unity", 0);
     e.world()?.active_scene = scene;
     let make = |vm: &mut Runtime, n, at| -> anyhow::Result<(i32, i32, Value)> {

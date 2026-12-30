@@ -273,8 +273,19 @@ pub(super) fn execute(
                                 | 95
                                 | 104..=106
                                 | 155..=162 => {}
-                                72 | 109 => l.images.sample(&mut t, i, images)?,
-                                45 | 163 | 164 => l.images.access(&mut t, i, images)?,
+                                71 | 72 | 109 => l.images.sample(&mut t, i, images)?,
+                                46 | 110 | 111 => l.images.multisample(&mut t, i, images)?,
+                                163 | 164 => {
+                                    let store = i.opcode == 164;
+                                    let slot = o[if store { 0 } else { 2 }].reg();
+                                    if l.outputs.get(&slot) == Some(&BufferView::R32Uint) {
+                                        let buffer = b.outputs.get_mut(&slot).context("missing typed UAV")?;
+                                        typed_buffer_access(&mut t, store, o, buffer)?;
+                                    } else {
+                                        l.images.access(&mut t, i, images)?;
+                                    }
+                                }
+                                45 | 61 => l.images.access(&mut t, i, images)?,
                                 169..=189 => atomic::execute(
                                     &mut t,
                                     i.opcode,
@@ -577,7 +588,7 @@ mod tests {
                 Image {
                     width: 1,
                     height: 1,
-                    layers: None,
+                    kind: crate::compute::ImageKind::Plane,
                     channels: 1,
                     encoding,
                     levels: vec![vec![[0; 4]]],
@@ -592,6 +603,89 @@ mod tests {
         assert_eq!(result.images[&1].levels[0][0][0], 4);
         assert!(invoke(Encoding::Float).is_err());
     }
+
+    // u0 is the structured observation buffer in program(). u1 is an
+    // independent one-component typed view with the same four-byte stride.
+    const TYPED: &[u32] = &[156 | (1 << 11), 0x11e000, 1, 0x4444];
+    fn typed_bindings() -> Bindings {
+        let mut b = Bindings::default();
+        b.outputs.insert(0, Buffer { stride: 4, data: vec![77; 4] });
+        b.outputs.insert(1, Buffer { stride: 4, data: vec![11, 22, 33] });
+        b
+    }
+
+    #[test]
+    fn typed_buffer_element_writes_and_swizzled_loads() -> Result<()> {
+        let p = program(&[
+            TYPED,
+            // store_uav_typed u1.xyzw, vThreadID.x, (19, 20, 21, 22).
+            // The fourth thread is outside the three-element view.
+            &[164, 0x11e0f2, 1, ID, 0x4002, 19, 20, 21, 22],
+            &[164, 0x11e0f2, 1, IMM, u32::MAX, IMM, 999],
+            // ld_uav_typed r0.xy, vThreadID.x, u1.wxxx; sum alpha + red.
+            &[163, 0x100032, 0, ID, 0x11e036, 1],
+            &[30, DST, 0, R, 0, 0x10001a, 0],
+            SAVE,
+        ]);
+        let out = dispatch(&p, [2, 1, 1], typed_bindings())?;
+        assert_eq!(out[&1].data, [19; 3]);
+        assert_eq!(out[&0].data, [20, 20, 20, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_buffer_atomic_address_and_wrapping_prior_values() -> Result<()> {
+        let p = program(&[
+            TYPED,
+            // The Y lane would be an invalid structured byte offset. A
+            // typed buffer uses only X, here element 1 rather than byte 1.
+            &[180, DST, 0, 0x11e000, 1, 0x4002, 1, 7, 9, 9, IMM, 1],
+            SAVE,
+            &[173, 0x11e000, 1, IMM, 3, IMM, 100],
+        ]);
+        let mut b = typed_bindings();
+        b.outputs.get_mut(&1).unwrap().data[1] = u32::MAX - 1;
+        let mut out = dispatch(&p, [2, 1, 1], b)?;
+        assert_eq!(out[&1].data, [11, 2, 33]);
+        let mut prior = out.remove(&0).unwrap().data;
+        prior.sort_unstable();
+        assert_eq!(prior, [0, 1, u32::MAX - 1, u32::MAX]);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_buffer_rejects_unbound_aliases_and_wrong_view_operations() {
+        let p = program(&[TYPED]);
+        let bad = |b| dispatch(&p, [1; 3], b).is_err();
+        let mut b = typed_bindings();
+        b.outputs.remove(&1);
+        assert!(bad(b));
+        let mut b = typed_bindings();
+        b.outputs.get_mut(&1).unwrap().stride = 8;
+        assert!(bad(b));
+        let mut b = typed_bindings();
+        b.counters.insert(1, 0);
+        assert!(bad(b));
+        let mut images = Images::default();
+        images.outputs.insert(1, Image {
+            width: 1, height: 1, kind: ImageKind::Plane, channels: 1,
+            encoding: Encoding::Uint, levels: vec![vec![[0; 4]]],
+        });
+        assert!(dispatch_resources(&p, [1; 3], typed_bindings(), images).is_err());
+        let invalid: &[&[u32]] = &[
+            TYPED,
+            &[158, 0x11e002, 1, 4],
+            &[164, 0x11e012, 1, ID, IMM, 1],
+            &[166, 0x11e012, 1, IMM, 0, IMM, 1],
+            &[168, 0x11e012, 1, ID, IMM, 0, IMM, 1],
+        ];
+        for &op in invalid {
+            assert!(dispatch(&program(&[TYPED, op]), [1; 3], typed_bindings()).is_err());
+        }
+        let wrong = &[156 | (1 << 11), 0x11e000, 1, 0x5555];
+        assert!(dispatch(&program(&[wrong]), [1; 3], typed_bindings()).is_err());
+    }
+
     #[test]
     fn paired_destinations_use_inputs_before_writeback() {
         // r0 aliases the input. The cosine still reads the original angle.

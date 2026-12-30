@@ -11,7 +11,7 @@ use std::{
     io::{self, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
 // One append-only pack per GameAssembly image, not a file per guest block.
@@ -230,8 +230,18 @@ impl Decoded {
     }
 }
 
+// One entry per complete group in the original file, in physical order.
+// The index is untrusted. Only a successful authenticated read marks a hit.
+struct Group {
+    start: u64,
+    count: u16,
+    used: AtomicBool,
+}
+
 pub(super) struct Store {
     file: File,
+    replaceable: Option<PathBuf>,
+    groups: Vec<Group>,
     index: HashMap<Key, Location>,
     mac: hmac::Key,
     size: u64,
@@ -241,9 +251,62 @@ pub(super) struct Store {
     reads: AtomicUsize,
     recent: std::sync::Mutex<std::collections::VecDeque<Decoded>>,
     submitted: usize,
+    requested: bool,
     writable: bool,
     batch: Batch,
     writer: Option<Writer>,
+}
+
+fn check_source(path: &Path, source: &File, size: u64) -> io::Result<()> {
+    let current = fs::symlink_metadata(path)?;
+    private(&current)?;
+    let opened = source.metadata()?;
+    private(&opened)?;
+    if (current.dev(), current.ino(), opened.len()) != (opened.dev(), opened.ino(), size) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+// Both tail repair and eviction replace a locked pack, never truncate it.
+// Old readers retain their inode. The new inode is locked before publication.
+// Copy unchanged groups without trusting, decoding or re-signing their content.
+fn replace_pack(
+    path: &Path,
+    source: &File,
+    size: u64,
+    keep: impl IntoIterator<Item = std::ops::Range<u64>>,
+) -> io::Result<File> {
+    let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    private(&fs::symlink_metadata(root)?)?;
+    check_source(path, source, size)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".guest-")
+        .make_in(root, |p| options().create_new(true).append(true).open(p))?;
+    tmp.as_file().try_lock()?;
+    private(&tmp.as_file().metadata()?)?;
+    // The writer's cloned descriptor shares the file cursor.
+    let mut buf = vec![0; 128 << 10];
+    let mut last = 0;
+    let mut copied = 0;
+    for range in keep {
+        if range.start < last || range.end < range.start || range.end > size {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut at = range.start;
+        while at < range.end {
+            let n = (range.end - at).min(buf.len() as u64) as usize;
+            source.read_exact_at(&mut buf[..n], at)?;
+            tmp.as_file_mut().write_all(&buf[..n])?;
+            at += n as u64;
+            copied += n as u64;
+        }
+        last = range.end;
+    }
+    tmp.as_file().sync_data()?;
+    check_source(tmp.path(), tmp.as_file(), copied)?;
+    check_source(path, source, size)?;
+    tmp.persist(path).map_err(|err| err.error)
 }
 
 impl Store {
@@ -258,19 +321,21 @@ impl Store {
         context.update(digest.as_ref());
         let key = context.sign();
         let mac = hmac::Key::new(hmac::HMAC_SHA256, key.as_ref());
-        let file = options()
-            .append(true)
-            .create(true)
-            .open(root.join(format!("{name}.v4.pack")))?;
+        let path = root.join(format!("{name}.v4.pack"));
+        let mut file = options().append(true).create(true).open(&path)?;
         file.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         let meta = file.metadata()?;
         private(&meta)?;
-        let size = meta.len();
+        let mut size = meta.len();
+        // An opener may have obtained its descriptor just before a rename.
+        check_source(&path, &file, size)?;
         if size > PACK_MAX {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut index = HashMap::new();
+        let mut groups = Vec::new();
         let mut pos = 0;
+        let mut malformed = false;
         let mut entries = 0;
         let mut header = [0u8; HEADER];
         let mut keys = [[0; 32]; BATCH_COUNT];
@@ -282,6 +347,7 @@ impl Store {
                 || !(1..=BATCH_COUNT).contains(&count)
                 || entries + count > ENTRY_MAX
             {
+                malformed = true;
                 break;
             }
             let next = pos + (HEADER + count * 32) as u64 + u64::from(packed);
@@ -301,12 +367,29 @@ impl Store {
                     },
                 );
             }
+            groups.push(Group { start: pos, count: count as u16, used: false.into() });
             entries += count;
             pos = next;
         }
-        // Never truncate a pack or append past an incomplete tail.
+        // A malformed complete header is ambiguous; keep that pack read-only.
+        // A torn final write must not permanently disable incremental caching.
+        if pos < size
+            && !malformed
+            && let Ok(recovered) = replace_pack(&path, &file, size, std::iter::once(0..pos))
+        {
+            if std::env::var_os("CRYSIRROR_GUEST_CACHE_REPORT").is_some() {
+                eprintln!(
+                    "guest cache recovered: prefix_bytes={pos} partial_bytes={}",
+                    size - pos
+                );
+            }
+            file = recovered;
+            size = pos;
+        }
         Ok(Self {
             file,
+            replaceable: (pos == size).then_some(path),
+            groups,
             index,
             mac,
             size,
@@ -316,6 +399,7 @@ impl Store {
             reads: 0.into(),
             recent: Default::default(),
             submitted: entries,
+            requested: false,
             writable: pos == size && size < PACK_MAX,
             batch: Batch::default(),
             writer: None,
@@ -328,6 +412,9 @@ impl Store {
         }
         if self.writer.is_none() {
             self.writer = Writer::start(&self.file, self.mac.clone(), self.size).ok();
+            if self.writer.is_none() {
+                self.replaceable = None;
+            }
         }
         let batch = std::mem::take(&mut self.batch);
         self.writable = self
@@ -344,11 +431,72 @@ impl Store {
         self.reads.fetch_add(1, Relaxed);
         let block = Decoded::read(&self.file, &self.mac, loc)?;
         let result = block.stencil(key, loc)?;
+        // Every recent-cache hit follows this path at least once.
+        if let Ok(i) = self.groups.binary_search_by_key(&loc.pos, |g| g.start) {
+            self.groups[i].used.store(true, Relaxed);
+        }
         if recent.len() >= RECENT {
             recent.pop_back();
         }
         recent.push_front(block);
         Some(result)
+    }
+
+    // Called only after the writer has flushed and joined. Keep the entire
+    // new suffix and every group used this session. Sacrifice the oldest
+    // untouched groups first, stopping as soon as both budgets have room.
+    fn reclaim(&self, written: usize, size: u64, budget: (u64, usize)) -> io::Result<u64> {
+        let Some(path) = &self.replaceable else { return Ok(size) };
+        let (byte_limit, entry_limit) = budget;
+        if !self.requested || self.groups.is_empty()
+            || (size < byte_limit * 7 / 8 && self.submitted < entry_limit * 7 / 8)
+        {
+            return Ok(size);
+        }
+        let entries = self.groups.iter().map(|g| usize::from(g.count)).sum::<usize>() + written;
+        let blocked = written == 0 || self.submitted > entries || entries >= entry_limit;
+        let lookups = self.hits.load(Relaxed).saturating_add(self.misses.load(Relaxed));
+        // A short probe is poor evidence of obsolescence. Only intervene
+        // if blocked, and then reserve just one maximum-size group.
+        let (bytes, keys) = if lookups < (entries / 8).max(BATCH_COUNT) {
+            if !blocked {
+                return Ok(size);
+            }
+            (
+                byte_limit.saturating_sub((HEADER + 32 * BATCH_COUNT + PACKED_MAX) as u64),
+                entry_limit.saturating_sub(BATCH_COUNT),
+            )
+        } else {
+            (byte_limit * 3 / 4, entry_limit * 3 / 4)
+        };
+        let mut left = size;
+        let mut count = entries;
+        let mut start = 0;
+        let mut keep = Vec::new();
+        for (i, group) in self.groups.iter().enumerate() {
+            if left <= bytes && count <= keys {
+                break;
+            }
+            if group.used.load(Relaxed) {
+                continue;
+            }
+            let end = self.groups.get(i + 1).map_or(self.size, |next| next.start);
+            if start < group.start {
+                keep.push(start..group.start);
+            }
+            start = end;
+            left -= end - group.start;
+            count -= usize::from(group.count);
+        }
+        // Avoid rewriting a nearly all-hot pack on every run for a few bytes.
+        if left == size
+            || (!blocked && size - left < byte_limit / 32 && entries - count < entry_limit / 32)
+        {
+            return Ok(size);
+        }
+        keep.push(start..size);
+        let _published = replace_pack(path, &self.file, size, keep)?;
+        Ok(left)
     }
 }
 
@@ -370,7 +518,11 @@ impl CacheKvStore for Store {
         let Ok(key) = Key::try_from(key) else {
             return;
         };
-        if !self.writable || !(1..=RECORD_MAX).contains(&val.len()) || self.submitted >= ENTRY_MAX {
+        if !(1..=RECORD_MAX).contains(&val.len()) {
+            return;
+        }
+        self.requested = true;
+        if !self.writable || self.submitted >= ENTRY_MAX {
             return;
         }
         if self.batch.raw.len() + 4 + val.len() > BATCH_BYTES
@@ -393,8 +545,21 @@ impl Drop for Store {
             .writer
             .take()
             .map_or(Some((0, self.size)), Writer::finish);
-        if std::env::var_os("CRYSIRROR_GUEST_CACHE_REPORT").is_some() {
-            let (written, size) = finish.unwrap_or((0, self.size));
+        let report = std::env::var_os("CRYSIRROR_GUEST_CACHE_REPORT").is_some();
+        let (written, mut size) = finish.unwrap_or((0, self.size));
+        if finish.is_some() && !std::thread::panicking() {
+            match self.reclaim(written, size, (PACK_MAX, ENTRY_MAX)) {
+                Ok(left) => {
+                    if report && left < size {
+                        eprintln!("guest cache reclaimed: bytes={}", size - left);
+                    }
+                    size = left;
+                }
+                Err(err) if report => eprintln!("guest cache reclaim skipped: {err}"),
+                Err(_) => {}
+            }
+        }
+        if report {
             eprintln!(
                 "guest stencils: hits={} misses={} rejected={} written={written} bytes={size} flushed={} group_reads={}",
                 self.hits.load(Relaxed),
@@ -508,6 +673,110 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_keeps_authenticated_groups_new_suffix_and_recent_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("private");
+        let open = || Store::open(&root, b"guest").unwrap();
+        {
+            let mut store = open();
+            store.insert(&[1; 32], vec![1; 64]);
+            for i in 2..=7 {
+                store.insert(&[i; 32], vec![i; 64]);
+                store.enqueue();
+            }
+        }
+        let path = pack(&root);
+        let mut store = open();
+        for _ in 0..BATCH_COUNT {
+            assert!(store.get(&[1; 32]).is_some());
+        }
+        store.insert(&[8; 32], vec![8; 64]);
+        store.enqueue();
+        let (written, size) = store.writer.take().unwrap().finish().unwrap();
+        let prior = File::open(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        // Entry pressure: retain six of eight. Slot 2 is in the same group
+        // as the hit, slots 3 and 4 are the oldest untouched groups.
+        let left = store.reclaim(written, size, (PACK_MAX, 8)).unwrap();
+        assert!(left < size);
+        assert_eq!(fs::metadata(&path).unwrap().len(), left);
+        let mut still_readable = vec![0; original.len()];
+        prior.read_exact_at(&mut still_readable, 0).unwrap();
+        assert_eq!(still_readable, original);
+        drop(store);
+        let next = open();
+        assert_eq!(next.submitted, 6);
+        for i in 1..=8 {
+            let value = next.get(&[i; 32]).map(|x| x.into_owned());
+            assert_eq!(value, (!matches!(i, 3 | 4)).then(|| vec![i; 64]));
+        }
+    }
+
+    #[test]
+    fn reclaim_skips_short_probe_then_frees_space_for_a_blocked_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("private");
+        let open = || Store::open(&root, b"guest").unwrap();
+        let mut store = open();
+        for i in 1..=3 {
+            store.insert(&[i; 32], vec![5; 128]);
+            store.enqueue();
+        }
+        drop(store);
+        let mut store = open();
+        assert!(store.get(&[1; 32]).is_some());
+        store.insert(&[4; 32], vec![5; 128]);
+        store.enqueue();
+        let (written, size) = store.writer.take().unwrap().finish().unwrap();
+        let budget = (size, ENTRY_MAX);
+        assert_eq!(store.reclaim(written, size, budget).unwrap(), size);
+        drop(store);
+
+        let mut full = open();
+        full.writable = false; // As on opening an exactly full pack.
+        for _ in 0..BATCH_COUNT {
+            assert!(full.get(&[1; 32]).is_some());
+        }
+        full.insert(&[5; 32], vec![5; 128]);
+        assert_eq!(full.reclaim(0, size, budget).unwrap(), size * 3 / 4);
+        drop(full);
+        let mut next = open();
+        assert!(next.get(&[2; 32]).is_none());
+        next.insert(&[5; 32], vec![5; 128]);
+        drop(next);
+        let next = open();
+        assert_eq!(next.size, size);
+        for i in [1, 3, 4, 5] {
+            assert_eq!(next.get(&[i; 32]).unwrap().as_ref(), &[5; 128]);
+        }
+    }
+
+    #[test]
+    fn reclaim_never_replaces_a_changed_or_malformed_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("private");
+        let open = || Store::open(&root, b"guest").unwrap();
+        open().insert(&KEY, vec![3; 16]);
+        let path = pack(&root);
+        let old = open();
+        let bytes = fs::read(&path).unwrap();
+        // Failed copy after a valid first extent must leave the source intact.
+        assert!(replace_pack(&path, &old.file, old.size, [0..4, 4..old.size + 1]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::rename(&path, root.join("old")).unwrap();
+        let mut replacement = options().write(true).create_new(true).open(&path).unwrap();
+        replacement.write_all(&bytes).unwrap();
+        assert!(replace_pack(&path, &old.file, old.size, std::iter::empty()).is_err());
+        replacement.write_all(&[0; HEADER]).unwrap();
+        drop(old);
+        let mut store = open();
+        assert!(store.replaceable.is_none());
+        store.insert(&[3; 32], vec![1; 64]);
+        assert_eq!(store.reclaim(0, store.size, (store.size, 1)).unwrap(), store.size);
+        assert_eq!(fs::metadata(&path).unwrap().len(), (bytes.len() + HEADER) as u64);
+    }
+
+    #[test]
     fn cache_excludes_concurrent_writers_and_other_images() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("private");
@@ -557,6 +826,39 @@ mod tests {
         assert_eq!(cache.get(&KEY).as_deref(), Some(&[8; 7][..]));
         cache.insert(&[8; 32], vec![1; 4]);
         assert!(cache.batch.keys.is_empty() && !cache.writable);
+    }
+
+    #[test]
+    fn partial_last_group_recovers_without_losing_committed_entries_or_lock() {
+        for tail in [1, HEADER - 1, HEADER, HEADER + 7, HEADER + 32, HEADER + 35] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("store");
+            let open = || Store::open(&root, b"test").unwrap();
+            open().insert(&KEY, vec![7; 128]);
+            let path = pack(&root);
+            let committed = fs::read(&path).unwrap();
+            let other = [31; 32];
+            open().insert(&other, vec![19; 500]);
+            let mut interrupted = fs::read(&path).unwrap();
+            interrupted.truncate(committed.len() + tail);
+            fs::write(&path, &interrupted).unwrap();
+            let prior = File::open(&path).unwrap();
+            let mut cache = open();
+            assert!(cache.writable);
+            assert_eq!(cache.size, committed.len() as u64);
+            assert_eq!(prior.metadata().unwrap().len(), interrupted.len() as u64);
+            assert_eq!(fs::read(&path).unwrap(), committed);
+            assert!(Store::open(&root, b"test").is_err());
+            assert_eq!(cache.get(&KEY).unwrap().as_ref(), &[7; 128]);
+            assert!(cache.get(&other).is_none());
+            cache.insert(&other, vec![42; 12]);
+            drop(cache);
+            let cache = open();
+            assert_eq!(cache.get(&KEY).unwrap().as_ref(), &[7; 128]);
+            assert_eq!(cache.get(&other).unwrap().as_ref(), &[42; 12]);
+            assert_eq!(cache.hits.load(Relaxed), 2);
+            assert_eq!(cache.rejected.load(Relaxed), 0);
+        }
     }
 
     #[test]
@@ -701,6 +1003,541 @@ mod tests {
         assert_eq!(m.vm.cpu.icount(), limit);
         assert_eq!(m.vm.icount_limit, limit);
         assert_eq!(m.reg(0), (limit - 1) / 2);
+        m.end_call(frame);
+    }
+
+    #[test]
+    fn joined_read_loop_preserves_registers_on_alternate_entry_fuel_and_fault() {
+        use icicle_vm::{VmExit, cpu::ExceptionCode};
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        let at = 0x1_8000_0000;
+        let end = 0x5_3000_1000;
+        let base = end - 24;
+        m.map(at, 4096).unwrap();
+        m.map(end - 4096, 4096).unwrap();
+        for i in 0..3 {
+            m.w64(base + i * 8, i + 51).unwrap();
+        }
+        // A: mov rax,[rcx]; cmp rax,r8; je done
+        // B: lea rcx,[rcx+8]; cmp rcx,rdx; jb A
+        // done: nop; ret
+        m.write(
+            at,
+            &[
+                0x48, 0x8b, 1, 0x4c, 0x39, 0xc0, 0x74, 9, 0x48, 0x8d, 0x49, 8, 0x48, 0x39, 0xd1,
+                0x72, 0xef, 0x90, 0xc3,
+            ],
+        )
+        .unwrap();
+        m.executable(at, 4096).unwrap();
+        m.start().unwrap();
+        assert_eq!(m.call(at, &[base, end, 0]).unwrap(), 53);
+        let blocks = &m.vm.code.blocks;
+        let ids = [at, at + 8].map(|pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap());
+        let before = m.vm.jit.loop_registers();
+        m.vm.jit.il_dump = Some(String::new());
+        m.vm.jit.join_entries(blocks, &ids).unwrap();
+        let ir = m.vm.jit.il_dump.take().unwrap();
+        let tagged = ir.lines().filter(|line| line.contains("bor_imm") && line.ends_with(", 256")).count();
+        let deferred = match std::env::var_os("CRYSIRROR_GUEST_DEFER_CMP") {
+            None => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            Some(value) => value == "1",
+        };
+        if deferred {
+            assert_eq!(tagged, 0, "joined comparisons should carry operands, not parity tags");
+        } else {
+            assert!(tagged >= 2, "both compare blocks must carry a tagged parity operand");
+        }
+        assert!(m.vm.jit.loop_registers() >= before + 2);
+        let pf = m.vm.cpu.arch.sleigh.get_varnode("PF").unwrap();
+        assert_eq!(m.call(at, &[base, end, 51]).unwrap(), 51);
+        // call() restores the caller's register file. Inspect PF before end_call.
+        let frame = m.begin_call(at, &[base, end, 51]).unwrap();
+        assert_eq!(m.vm.step(3), VmExit::InstructionLimit);
+        assert_eq!(m.vm.cpu.read_reg(pf), 1);
+        m.end_call(frame);
+        for n in 0u64..256 {
+            // The memory load should not change a previous flag, including
+            // when the block starts with only one unit of fuel.
+            let frame = m.begin_call(at, &[base, end, n]).unwrap();
+            m.vm.cpu.write_reg(pf, 0x5a);
+            assert_eq!(m.vm.step(1), VmExit::InstructionLimit);
+            assert_eq!(m.vm.cpu.read_reg(pf), 0x5a);
+            m.end_call(frame);
+            // Fuel must exceed the three-instruction JIT entry guard.
+            // Both successors (LEA or NOP) preserve the compare flags.
+            let frame = m.begin_call(at, &[base, end, n]).unwrap();
+            assert_eq!(m.vm.step(4), VmExit::InstructionLimit);
+            assert_eq!(m.vm.cpu.read_pc(), at + if n == 51 { 18 } else { 12 });
+            let byte = 51u8.wrapping_sub(n as u8);
+            assert_eq!(m.vm.cpu.read_reg(pf), u64::from(byte.count_ones() % 2 == 0));
+            m.end_call(frame);
+        }
+        assert_eq!(m.call(at + 8, &[base, end, 51]).unwrap(), 53);
+        let frame = m.begin_call(at, &[base, end, 0]).unwrap();
+        assert!(matches!(m.vm.step(9), VmExit::InstructionLimit));
+        assert_eq!(m.reg(0), 52);
+        assert_eq!(m.reg(1), base + 8);
+        assert_eq!(m.vm.cpu.read_pc(), at + 8);
+        m.end_call(frame);
+        let frame = m.begin_call(at, &[base, end + 8, 0]).unwrap();
+        assert_eq!(
+            m.vm.run(),
+            VmExit::UnhandledException((ExceptionCode::ReadUnmapped, end))
+        );
+        assert_eq!(m.vm.cpu.read_pc(), at);
+        assert_eq!(m.reg(0), 53);
+        assert_eq!(m.reg(1), end);
+        assert_eq!(m.vm.cpu.read_reg(pf), 0); // cmp rcx, end + 8, 0xf8
+        m.end_call(frame);
+    }
+
+    #[test]
+    fn joined_compare_flags_match_interpreter_at_each_exit_and_fault_retry() {
+        use icicle_vm::{VmExit, cpu::ExceptionCode};
+        use std::sync::atomic::Ordering;
+
+        let at = 0x1_8000_0000;
+        let end = 0x5_3000_1000;
+        let base = end - 24;
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        m.map(at, 4096).unwrap();
+        m.map(end - 4096, 4096).unwrap();
+        // A: mov rax,[rcx]; cmp r8,rax; je done (reverse operand order)
+        // B: lea rcx,[rcx+8]; cmp rcx,rdx; jb A
+        // done: nop; ret. LEA and NOP preserve all five compare flags.
+        m.write(at, &[
+            0x48, 0x8b, 1, 0x4c, 0x3b, 0xc0, 0x74, 9, 0x48, 0x8d, 0x49, 8,
+            0x48, 0x39, 0xd1, 0x72, 0xef, 0x90, 0xc3,
+        ]).unwrap();
+        m.executable(at, 4096).unwrap();
+        for (i, x) in [u64::MAX, 1 << 63, 0].into_iter().enumerate() {
+            m.w64(base + i as u64 * 8, x).unwrap();
+        }
+        m.start().unwrap();
+        assert_eq!(m.call(at, &[base, end, 1]).unwrap(), 0);
+        let blocks = &m.vm.code.blocks;
+        let ids = [at, at + 8].map(|pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap());
+        m.vm.jit.join_entries(blocks, &ids).unwrap();
+        let flags = ["CF", "OF", "SF", "ZF", "PF"].map(|name| {
+            m.vm.cpu.arch.sleigh.get_varnode(name).unwrap()
+        });
+        let run = |m: &mut Machine, jit, pc, key, budget, interrupt| {
+            m.vm.enable_jit = jit;
+            let frame = m.begin_call(pc, &[base, end, key]).unwrap();
+            for (i, v) in flags.iter().enumerate() {
+                m.vm.cpu.write_reg(*v, 0x50 + i as u64);
+            }
+            let icount = m.vm.cpu.icount();
+            m.vm.interrupt_flag.store(interrupt, Ordering::Relaxed);
+            let exit = m.vm.step(budget);
+            m.vm.interrupt_flag.store(false, Ordering::Relaxed);
+            assert_eq!(exit, if interrupt { VmExit::Interrupted } else { VmExit::InstructionLimit });
+            let snapshot = (
+                m.vm.cpu.icount() - icount, m.vm.cpu.read_pc(), m.reg(0), m.reg(1),
+                flags.map(|v| m.vm.cpu.read_reg(v)),
+            );
+            m.end_call(frame);
+            snapshot
+        };
+        for (pc, key, last) in [
+            (at, u64::MAX, 4), (at, (1 << 63) - 1, 19), (at, 1 << 63, 10),
+            (at + 8, 1, 16), (at + 8, 0, 13),
+        ] {
+            for budget in 1..=last {
+                let expected = run(&mut m, false, pc, key, budget, false);
+                let actual = run(&mut m, true, pc, key, budget, false);
+                assert_eq!(actual, expected, "entry={pc:#x} key={key:#x} budget={budget}");
+            }
+        }
+        let expected = run(&mut m, false, at, 1, 7, false);
+        assert_eq!(run(&mut m, true, at, 1, 7, true), expected);
+
+        // A fault before the next compare exposes B's flags. Restoring the
+        // mapping and retrying that instruction must produce A's flags.
+        let frame = m.begin_call(at + 8, &[end - 8, end + 16, 91]).unwrap();
+        assert_eq!(m.vm.run(), VmExit::UnhandledException((ExceptionCode::ReadUnmapped, end)));
+        assert_eq!((m.vm.cpu.read_pc(), m.reg(1)), (at, end));
+        assert_eq!(flags.map(|v| m.vm.cpu.read_reg(v)), [1, 0, 1, 0, 1]); // low byte 0xf0
+        m.map(end, 4096).unwrap();
+        m.w64(end, 91).unwrap();
+        m.vm.cpu.write_pc(at);
+        assert_eq!(m.vm.step(4), VmExit::InstructionLimit);
+        assert_eq!((m.vm.cpu.read_pc(), m.reg(0)), (at + 18, 91));
+        assert_eq!(flags.map(|v| m.vm.cpu.read_reg(v)), [0, 0, 0, 1, 1]);
+        m.end_call(frame);
+    }
+
+    // One dynamic RAM load per iteration. The chain supplies addresses and
+    // the independent count bounds execution even if a link is wrong.
+    fn joined_read_chain() -> (Machine, u64, u64) {
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        let at = 0x1_8000_0000;
+        let base = 0x5_3000_0000;
+        m.map(at, 4096).unwrap();
+        m.map(base, 4096).unwrap();
+        // A: mov rcx,[rcx]; cmp rcx,r8; je done
+        // B: sub rdx,1; jne A
+        // done: mov rax,rcx; ret
+        m.write(at, &[
+            0x48, 0x8b, 0x09, 0x4c, 0x39, 0xc1, 0x74, 0x06,
+            0x48, 0x83, 0xea, 0x01, 0x75, 0xf2, 0x48, 0x89, 0xc8, 0xc3,
+        ]).unwrap();
+        m.executable(at, 4096).unwrap();
+        m.start().unwrap();
+        m.w64(base, base).unwrap();
+        assert_eq!(m.call(at, &[base, 3, 0]).unwrap(), base);
+        let blocks = &m.vm.code.blocks;
+        let ids = [at, at + 8].map(|pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap());
+        m.vm.jit.il_dump = Some(String::new());
+        m.vm.jit.join_entries(blocks, &ids).unwrap();
+        let ir = m.vm.jit.il_dump.take().unwrap();
+        // Require the full page comparison, not just the coarser TLB tag.
+        assert!(ir.lines().any(|line| line.contains("iconst.i64 4089")) &&
+            ir.lines().any(|line| line.contains("band_imm") && line.ends_with(", -4096")),
+            "joined chain did not select the read-page fast path");
+        (m, at, base)
+    }
+
+    #[test]
+    fn joined_read_chain_distinguishes_pages_offsets_and_entries() {
+        use icicle_vm::cpu::mem::tlb::{TLBEntry, TranslationCache};
+        let (mut m, at, base) = joined_read_chain();
+        let next = base + 4096;
+        let conflict = next + (1 << 22);
+        assert_eq!(TLBEntry::tag(base), TLBEntry::tag(next));
+        assert_eq!(TranslationCache::index(next), TranslationCache::index(conflict));
+        assert_ne!(TLBEntry::tag(next), TLBEntry::tag(conflict));
+        m.map(next, 4096).unwrap();
+        m.map(conflict, 4096).unwrap();
+        // Two same-page unaligned loads, an adjacent page, a conflicting
+        // TLB slot, a split load and a return to the first page.
+        let links = [base + 3, base + 19, next + 19, conflict + 19, base + 4093, base + 67];
+        let end = 0x0123_4567_89ab_cdef;
+        for (addr, value) in links.into_iter().zip(links.into_iter().skip(1).chain([end])) {
+            m.w64(addr, value).unwrap();
+        }
+        for (pc, extra) in [(at, 0), (at + 8, 1)] {
+            for (i, expected) in links.into_iter().skip(1).chain([end]).enumerate() {
+                let count = i as u64 + 1 + extra;
+                assert_eq!(m.call(pc, &[links[0], count, 0]).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn joined_read_chain_bounds_entire_load_even_when_warm() {
+        use icicle_vm::VmExit;
+        let (mut m, at, base) = joined_read_chain();
+        let last = base + 4096 - 8;
+        // The last legal start offset, then an earlier address on the same
+        // page. A one-byte overrun must fault on the unallocated next page.
+        m.w64(base, last).unwrap();
+        m.w64(last, base + 32).unwrap();
+        m.w64(base + 32, 0x1234).unwrap();
+        assert_eq!(m.call(at, &[base, 3, 0]).unwrap(), 0x1234);
+        for invalid in [last + 1, base - 8, 0, 1] {
+            m.w64(base, invalid).unwrap();
+            let frame = m.begin_call(at, &[base, 2, u64::MAX]).unwrap();
+            assert!(matches!(m.vm.run(), VmExit::UnhandledException(_)), "{invalid:x}");
+            assert_eq!(m.vm.cpu.read_pc(), at);
+            assert_eq!(m.reg(1), invalid);
+            m.end_call(frame);
+        }
+    }
+
+    #[test]
+    fn joined_read_chain_checks_every_byte_on_a_warm_page() {
+        use icicle_vm::{VmExit, cpu::{ExceptionCode, mem::perm}};
+        for (missing, fault) in [
+            (perm::READ, ExceptionCode::ReadPerm),
+            (perm::INIT, ExceptionCode::ReadUninitialized),
+        ] {
+            let (mut m, at, base) = joined_read_chain();
+            let last = base + 35;
+            m.w64(base, base + 16).unwrap();
+            m.w64(base + 16, last).unwrap();
+            m.w64(last, 17).unwrap();
+            // Two valid loads warm the translation even after update_perm
+            // evicts the original TLB entry. Only the final byte is denied.
+            m.vm.cpu.mem.track_uninitialized = true;
+            let rw = perm::READ | perm::WRITE | perm::INIT | perm::MAP;
+            m.vm.cpu.mem.update_perm(last + 7, 1, rw & !missing).unwrap();
+            let frame = m.begin_call(at, &[base, 3, 0]).unwrap();
+            assert_eq!(m.vm.run(), VmExit::UnhandledException((fault, last)));
+            assert_eq!(m.vm.cpu.read_pc(), at);
+            assert_eq!(m.reg(1), last);
+            assert_eq!(m.reg(2), 1);
+            m.end_call(frame);
+        }
+    }
+
+    #[test]
+    fn joined_read_chain_revisits_a_remapped_page_after_a_hook() {
+        use icicle_vm::cpu::mem::{Mapping, Mmu, perm};
+        let (mut m, at, base) = joined_read_chain();
+        let hook = base + 8192;
+        m.map(hook, 4096).unwrap();
+        m.w64(base, base + 16).unwrap();
+        m.w64(base + 16, hook).unwrap();
+        m.w64(base + 32, 17).unwrap();
+        // On B, replace the entire backing of A. An offset retained across
+        // this slow read would return 17 from the previous physical page.
+        let callback = move |mem: &mut Mmu, addr: u64, size: u8| {
+            if addr != hook || size != 8 || !mem.unmap_memory_len(base, 4096) {
+                return None;
+            }
+            let mapping = Mapping {
+                perm: perm::READ | perm::WRITE | perm::INIT | perm::MAP,
+                value: 0x5a,
+            };
+            mem.map_memory_len(base, 4096, mapping).then_some(base + 32)
+        };
+        m.vm.cpu.mem.add_read_hook(hook, hook + 8, Box::new(callback)).unwrap();
+        assert_eq!(m.call(at + 8, &[base, 5, 0]).unwrap(), u64::from_le_bytes([0x5a; 8]));
+    }
+
+    #[test]
+    fn joined_loop_can_branch_on_even_parity_after_a_wide_compare() {
+        let at = 0x1_8000_0000;
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        m.map(at, 4096).unwrap();
+        // A: mov rax, rcx; cmp rax, r8; jp done
+        // B: add rcx, 1; cmp rcx, rdx; jb A
+        // done: ret
+        m.write(at, &[
+            0x48, 0x89, 0xc8, 0x4c, 0x39, 0xc0, 0x7a, 9, 0x48, 0x83, 0xc1, 1,
+            0x48, 0x39, 0xd1, 0x72, 0xef, 0xc3,
+        ]).unwrap();
+        m.executable(at, 4096).unwrap();
+        m.start().unwrap();
+        assert_eq!(m.call(at, &[1, 9, 0]).unwrap(), 3);
+        let blocks = &m.vm.code.blocks;
+        let ids = [at, at + 8].map(|pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap());
+        m.vm.jit.join_entries(blocks, &ids).unwrap();
+        for i in 0..256u64 {
+            let start = 0x100 + i;
+            let expected = (start..start + 9)
+                .find(|n| ((*n - 1) as u8).count_ones() % 2 == 0).unwrap();
+            assert_eq!(m.call(at, &[start, start + 9, 1]).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn joined_loop_charges_each_instruction_across_slow_memory_and_either_entry() {
+        use icicle_vm::VmExit;
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        let at = 0x1_8000_0000;
+        let base = 0x5_3000_0000;
+        let end = base + 4096 * 5;
+        m.map(at, 4096).unwrap();
+        m.map(base, end - base).unwrap();
+        // Each 32-bit load straddles two pages, forcing the MMU callback.
+        let first = base + 4094;
+        for i in 0..4 {
+            m.w32(first + i * 4096, 71 + i as u32).unwrap();
+        }
+        // A: movsxd rax,[rcx]; cmp rax,r8; je done
+        // B: add rcx,4096; cmp rcx,rdx; jb A
+        // done: ret
+        m.write(at, &[
+            0x48, 0x63, 1, 0x4c, 0x39, 0xc0, 0x74, 12,
+            0x48, 0x81, 0xc1, 0, 0x10, 0, 0, 0x48, 0x39, 0xd1, 0x72, 0xec, 0xc3,
+        ]).unwrap();
+        m.executable(at, 4096).unwrap();
+        m.start().unwrap();
+        let limit = first + 4 * 4096;
+        assert_eq!(m.call(at, &[first, limit, 0]).unwrap(), 74);
+        let blocks = &m.vm.code.blocks;
+        let ids = [at, at + 8].map(|pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap());
+        let before = m.vm.jit.loop_registers();
+        m.vm.jit.join_entries(blocks, &ids).unwrap();
+        assert!(m.vm.jit.loop_registers() > before);
+
+        for start in [0_u64, 3] {
+            for stop in start + 1..=24 {
+                let pc = at + if start == 0 { 0 } else { 8 };
+                let frame = m.begin_call(pc, &[first, limit, 0]).unwrap();
+                let initial = m.vm.cpu.icount();
+                assert_eq!(m.vm.step(stop - start), VmExit::InstructionLimit);
+                assert_eq!(m.vm.cpu.icount() - initial, stop - start);
+                let next = if stop == 24 { 20 } else { [0, 3, 6, 8, 15, 18][(stop % 6) as usize] };
+                assert_eq!(m.vm.cpu.read_pc(), at + next);
+                assert_eq!(m.reg(1), first + (stop + 2) / 6 * 4096);
+                if start == 0 || stop > 6 {
+                    assert_eq!(m.reg(0), 71 + (stop - 1) / 6);
+                }
+                m.end_call(frame);
+            }
+        }
+    }
+
+    // A record search guarded by independent status fields. Every conditional
+    // fall-through is also an entry reached by the dispatcher.
+    fn guarded_scan() -> (Machine, u64, [u64; 4], Vec<usize>) {
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        let at = 0x1_8000_0000;
+        let base = 0x5_3000_0000;
+        let end = base + 65536;
+        let args = [base, end, 17, end];
+        m.map(at, 4096).unwrap();
+        m.map(base, end - base + 4096).unwrap();
+        m.write(base, &vec![0; (end - base + 4096) as usize]).unwrap();
+        m.w32(base + 4, 17).unwrap();
+        let mut code = Vec::new();
+        let mut entries = Vec::new();
+        for i in 0..9 {
+            entries.push(at + code.len() as u64);
+            // cmp dword ptr [r9 + field], 0 ; jne rejected
+            code.extend_from_slice(&[0x41, 0x83, 0x79, 4 * i, 0, 0x75, 0]);
+        }
+        entries.push(at + code.len() as u64);
+        code.extend_from_slice(&[0x48, 0x63, 1, 0x4c, 0x39, 0xc0, 0x74, 9]);
+        entries.push(at + code.len() as u64);
+        // Advance to the next row and loop until the exclusive end.
+        code.extend_from_slice(&[0x48, 0x83, 0xc1, 4, 0x48, 0x39, 0xd1, 0x72, 0, 0xc3]);
+        let rejected = code.len();
+        code[rejected - 2] = (1u8).wrapping_sub(rejected as u8);
+        for i in 1..=9 {
+            code[7 * i - 1] = (rejected - 7 * i) as u8;
+        }
+        code.extend_from_slice(&[0xb8, 99, 0, 0, 0, 0xc3]);
+        m.write(at, &code).unwrap();
+        m.executable(at, 4096).unwrap();
+        m.start().unwrap();
+        assert_eq!(m.call(at, &args).unwrap(), 17);
+        let blocks = &m.vm.code.blocks;
+        let ids = entries.iter().map(|&pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap()).collect();
+        (m, at, args, ids)
+    }
+
+    #[test]
+    fn joined_guarded_search_observes_each_exit_and_secondary_entry() {
+        let (mut m, at, args, ids) = guarded_scan();
+        let before = m.vm.jit.loop_registers();
+        m.vm.jit.join_entries(&m.vm.code.blocks, &ids).unwrap();
+        let promoted = m.vm.jit.loop_registers() - before;
+        assert!(promoted > 0);
+        for i in 0..9 {
+            m.w32(args[3] + 4 * i, 1).unwrap();
+            assert_eq!(m.call(at, &args).unwrap(), 99);
+            // A secondary entry skips all previous guards.
+            let second = [args[0] + 4, args[1], args[2], args[3]];
+            assert_eq!(m.call(at + 7 * (i + 1), &second).unwrap(), 17);
+            m.w32(args[3] + 4 * i, 0).unwrap();
+        }
+        m.w32(args[0] + 4, 0).unwrap();
+        m.w32(args[1] - 4, u32::MAX).unwrap();
+        assert_eq!(m.call(at, &args).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    #[ignore = "manual joined guarded search timing"]
+    fn joined_guarded_search_timing() {
+        let (mut m, at, args, ids) = guarded_scan();
+        m.vm.jit.join_entries(&m.vm.code.blocks, &ids).unwrap();
+        m.w32(args[0] + 4, 0).unwrap();
+        m.w32(args[1] - 4, u32::MAX).unwrap();
+        let mut elapsed = [0.; 7];
+        for e in &mut elapsed {
+            let t = std::time::Instant::now();
+            for _ in 0..64 {
+                assert_eq!(m.call(at, &args).unwrap(), u64::MAX);
+            }
+            *e = t.elapsed().as_secs_f64() * 1e9 / (64. * 16384.);
+        }
+        elapsed.sort_by(f64::total_cmp);
+        eprintln!("guards median={:.3} ns/element", elapsed[3]);
+    }
+
+    #[test]
+    #[ignore = "manual joined-loop timing and code generation diagnostic"]
+    fn joined_strided_reads_timing() {
+        let at = 0x1_8000_0000;
+        let base = 0x5_3000_0000;
+        for stride in [4u8, 12, 32] {
+            let mut m = Machine::new(Box::new(Empty), true).unwrap();
+            let bytes = u64::from(stride) * 16384;
+            m.map(at, 4096).unwrap();
+            m.map(base, bytes).unwrap();
+            // Read a signed column from consecutive records, stopping at
+            // the first match or the exclusive end address.
+            m.write(at, &[
+                0x48, 0x63, 1, 0x4c, 0x39, 0xc0, 0x74, 9,
+                0x48, 0x83, 0xc1, stride, 0x48, 0x39, 0xd1, 0x72, 0xef, 0xc3,
+            ]).unwrap();
+            m.executable(at, 4096).unwrap();
+            m.start().unwrap();
+            let end = base + bytes;
+            m.write(base, &vec![0u8; bytes as usize]).unwrap();
+            m.w32(end - u64::from(stride), u32::MAX).unwrap();
+            let args = [base, end, 1];
+            assert_eq!(m.call(at, &args).unwrap(), u64::MAX);
+            let blocks = &m.vm.code.blocks;
+            let ids = [at, at + 8].map(|pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap());
+            m.vm.jit.il_dump = Some(String::new());
+            m.vm.jit.join_entries(blocks, &ids).unwrap();
+            let ir = m.vm.jit.il_dump.take().unwrap();
+            if stride == 4 {
+                eprintln!("{ir}");
+            }
+            let mut timings = [0.; 7];
+            for t in &mut timings {
+                let start = std::time::Instant::now();
+                for _ in 0..512 {
+                    assert_eq!(m.call(at, &args).unwrap(), u64::MAX);
+                }
+                *t = start.elapsed().as_secs_f64() * 1e9 / (512. * 16384.);
+            }
+            timings.sort_by(f64::total_cmp);
+            eprintln!("stride={stride} median={:.3} ns/element", timings[3]);
+        }
+    }
+
+    #[test]
+    fn joined_store_loop_preserves_writes_registers_and_fault_pc() {
+        use icicle_vm::{VmExit, cpu::ExceptionCode};
+        let mut m = Machine::new(Box::new(Empty), true).unwrap();
+        let at = 0x1_8000_0000;
+        let end = 0x5_3000_1000;
+        let base = end - 24;
+        m.map(at, 4096).unwrap();
+        m.map(end - 4096, 4096).unwrap();
+        // A: mov [rcx],rdx; inc rdx; cmp rdx,r8; je done
+        // B: add rcx,8; jmp A
+        // done: mov rax,rdx; ret
+        m.write(at, &[
+            0x48, 0x89, 0x11, 0x48, 0xff, 0xc2, 0x4c, 0x39, 0xc2, 0x74, 6,
+            0x48, 0x83, 0xc1, 8, 0xeb, 0xef, 0x48, 0x89, 0xd0, 0xc3,
+        ]).unwrap();
+        m.executable(at, 4096).unwrap();
+        m.start().unwrap();
+        assert_eq!(m.call(at, &[base, 11, 14]).unwrap(), 14);
+        let blocks = &m.vm.code.blocks;
+        let ids = [at, at + 11].map(|pc| blocks.iter().position(|b| b.entry == Some(pc)).unwrap());
+        let before = m.vm.jit.loop_registers();
+        m.vm.jit.join_entries(blocks, &ids).unwrap();
+        assert!(m.vm.jit.loop_registers() >= before + 2);
+        assert_eq!(m.call(at + 11, &[base, 20, 22]).unwrap(), 22);
+        assert_eq!(m.r64(base).unwrap(), 11);
+        assert_eq!(m.r64(base + 8).unwrap(), 20);
+        assert_eq!(m.r64(base + 16).unwrap(), 21);
+
+        let frame = m.begin_call(at, &[base, 30, 33]).unwrap();
+        assert!(matches!(m.vm.step(10), VmExit::InstructionLimit));
+        assert_eq!(m.vm.cpu.read_pc(), at + 11);
+        assert_eq!((m.reg(1), m.reg(2)), (base + 8, 32));
+        assert_eq!(m.r64(base + 8).unwrap(), 31);
+        assert_eq!(m.r64(base + 16).unwrap(), 21);
+        m.end_call(frame);
+
+        let frame = m.begin_call(at, &[base, 40, 44]).unwrap();
+        assert_eq!(m.vm.run(), VmExit::UnhandledException((ExceptionCode::WriteUnmapped, end)));
+        assert_eq!(m.vm.cpu.read_pc(), at);
+        assert_eq!((m.reg(1), m.reg(2)), (end, 43));
+        for i in 0..3 {
+            assert_eq!(m.r64(base + 8 * i).unwrap(), 40 + i);
+        }
         m.end_call(frame);
     }
 

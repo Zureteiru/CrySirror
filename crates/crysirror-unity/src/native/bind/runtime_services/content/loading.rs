@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! ContentLoadModule, 2022.3.62f3, 2023.2.22f1 and 6000.0–7 Linux Mono.
+//! ContentLoadModule, 2022.2–2023.2 desktop and 6000.0–7 Linux Mono.
 //! Ordered dependencies are copied before the caller frees its NativeArray.
 //! Each frame or blocking wait integrates objects cooperatively on the VM
 //! thread. Never hold the service lock across managed callbacks.
@@ -113,7 +113,9 @@ fn request(abi: &Abi, e: &Engine, vm: &mut Runtime, a: &[Value], scene: bool) ->
             4,
         )
     } else {
-        if bool_arg(&a[5])? {
+        // 2022.2 MethodDef 46 takes the out ContentFile immediately after
+        // dependentFence. Later versions insert useUnsafe before it.
+        if a.len() == 7 && bool_arg(&a[5])? {
             return Err(Error::Unsupported("Unsafe content loading ABI".into()));
         }
         (None, 2)
@@ -171,9 +173,9 @@ fn open(e: &Engine, id: i64) -> R<usize> {
     };
     let source = super::super::async_reads::open(e, &path)?;
     let file = crate::SerializedFile::open(source).map_err(anyhow_err)?;
-    if file.format != 22 || file.platform != 24 {
+    if file.format != 22 || !matches!(file.platform, 19 | 24) || Some(file.platform) != e.build_target {
         return Err(Error::Unsupported(
-            "Expected Linux Mono SerializedFile format 22".into(),
+            "Expected a format 22 SerializedFile for the active desktop player".into(),
         ));
     }
     if deps.len() != file.externals.len() {
@@ -341,7 +343,20 @@ pub(in crate::native::bind) fn retire_content_scene(
     Ok(())
 }
 
-fn unload(_: &Abi, e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+fn unload(abi: &Abi, e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    // The injected ABI takes a ContentFile& and, on the job-based releases,
+    // a ContentFileUnloadHandle&. A different struct can also carry an Id;
+    // don't retire the file before checking both records.
+    let file = vm.find_type(abi.module, FILE)?;
+    if !mono6::valid_reference(vm, &a[0], Some(&file))? {
+        return Err(invalid("Expected a ContentFile reference"));
+    }
+    if let Some(out) = a.get(1) {
+        let ty = vm.find_type(abi.module, "Unity.Loading.ContentFileUnloadHandle")?;
+        if !mono6::valid_reference(vm, out, Some(&ty))? {
+            return Err(invalid("Expected a ContentFileUnloadHandle output"));
+        }
+    }
     let key = id(vm, &a[0])?;
     let entry = {
         let mut g = lock(e)?;
@@ -354,7 +369,7 @@ fn unload(_: &Abi, e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>
         q.entries.remove(&key).unwrap()
     };
     release(e, vm, entry)?;
-    // Only 2023.2 returns ContentFileUnloadHandle via an out parameter.
+    // 2022.2 and 2023.1/2 return ContentFileUnloadHandle via an out parameter.
     // The other managed wrappers construct it from the original ContentFile.
     if let Some(out) = a.get(1) {
         let job = jobs::handle(e, vm, 0)?;
@@ -456,13 +471,8 @@ fn scene_action(e: &Engine, vm: &mut Runtime, a: &[Value], method: &str) -> R<Op
     Ok(None)
 }
 
-pub(super) fn install(vm: &mut Runtime, e: &Shared, mut abi: Abi) {
-    // The object, array and span ABI stays modern from 2023.2 onwards.
-    // Unity 6 retained that ABI but reverted unload and the integration
-    // budget to ContentFile.Id and milliseconds respectively.
-    let modern = abi.modern.is_some();
-    let job_unload = e.unity_version == "2023.2.22f1";
-    let expected = match e.unity_version.as_str() {
+fn linux_module(version: &str) -> Option<[u8; 16]> {
+    Some(match version {
         "2022.3.62f3" => [
             0xeb, 0x99, 0x5d, 0x2b, 0x76, 0xd8, 0x7f, 0x49, 0x8a, 0xaa, 0x07, 0x4a, 0x95, 0x94,
             0x87, 0xd6,
@@ -503,17 +513,38 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, mut abi: Abi) {
             0xbf, 0x23, 0x22, 0xcb, 0x4e, 0x5c, 0xef, 0x4e, 0x9e, 0xad, 0x65, 0x5c, 0x56, 0xae,
             0x26, 0xb9,
         ],
-        _ => return,
-    };
+        _ => return None,
+    })
+}
+
+pub(super) fn install(vm: &mut Runtime, e: &Shared, mut abi: Abi, windows: bool) {
+    let modern = abi.modern.is_some();
     let Some(module) = vm.assemblies().find_map(|(i, m)| {
-        (m.name == "UnityEngine.ContentLoadModule" && m.module_version_id == expected).then_some(i)
+        (m.name == "UnityEngine.ContentLoadModule"
+            && (windows || Some(m.module_version_id) == linux_module(&e.unity_version))).then_some(i)
     }) else {
         return;
     };
-    abi.module = module;
-    if modern && !mono6::install_owned_handle_marshaller(vm, e) {
-        return;
+    // The unload contract is independent of string/array marshalling.
+    // 2022.2 and 2023.1 already use JobHandle + LoadingPriority, whereas
+    // 2022.3 uses ContentFile.Id + IntegrationTimeMS like 6000.x.
+    let (file_arity, job_unload) = if windows {
+        let Some(layout) = desktop::loading_layout(vm, module, modern) else { return };
+        layout
+    } else {
+        (7, e.unity_version == "2023.2.22f1")
+    };
+    if modern {
+        let installed = if windows {
+            mono6::install_win64_content_marshaller(vm, e, abi.module)
+        } else {
+            mono6::install_owned_handle_marshaller(vm, e)
+        };
+        if !installed {
+            return;
+        }
     }
+    abi.module = module;
     for scene in [false, true] {
         let (load, all, valid, wait, ty) = if scene {
             (
@@ -537,7 +568,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, mut abi: Abi) {
             e,
             OWNER,
             load,
-            if scene { 8 } else { 7 },
+            if scene { 8 } else { file_arity },
             move |abi, e, vm, a| request(abi, e, vm, a, scene),
         );
         abi.bind(

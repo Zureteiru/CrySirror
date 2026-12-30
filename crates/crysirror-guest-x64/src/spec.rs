@@ -73,6 +73,10 @@ pub fn build(config: &Config) -> Res<Vm> {
             packed_reciprocal as fn(&mut icicle_vm::cpu::Cpu, pcode::VarNode, [pcode::Value; 2]),
         ),
         ("rcpss", scalar_reciprocal),
+        ("sse_f32_i32", convert::integer::<false, false>),
+        ("sse_f32_i64", convert::integer::<false, true>),
+        ("sse_f64_i32", convert::integer::<true, false>),
+        ("sse_f64_i64", convert::integer::<true, true>),
         ("sqrtpd", square_roots::<8, false>),
         ("sqrtps", square_roots::<4, false>),
         ("rsqrtps", square_roots::<4, true>),
@@ -93,6 +97,8 @@ pub fn build(config: &Config) -> Res<Vm> {
     }
     Ok(vm)
 }
+
+mod convert;
 
 // The estimate instruction ignores MXCSR rounding, treats denormal inputs
 // as signed zero, and flushes tiny results. Use a full-precision reciprocal

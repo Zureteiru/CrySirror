@@ -72,7 +72,6 @@ fn services(vm: &mut Runtime, e: &Shared) {
     on(vm, e, API, &["TryApiInternal"], 4, STATIC, |_, _, _| Ok(boolean(true)));
     on(vm, e, "UnityEngine.Application", &["get_isBuildingEditorResources"], 0, STATIC, |_, _, _| Ok(boolean(false)));
     on(vm, e, "UnityEngine.Rendering.Watermark", &["IsVisible"], 0, STATIC, |_, _, _| Ok(boolean(false)));
-    on(vm, e, "UnityEngine.QualitySettings", &["GetQualitySettings"], 0, STATIC, |_, _, _| Ok(Some(Value::Null)));
     on(vm, e, "UnityEngine.Networking.NetworkTransport", &["LoadEncryptionLibraryInternal"], 1, STATIC, |_, _, _| Ok(boolean(false)));
     on(vm, e, "UnityEngine.Networking.DownloadHandlerTexture", &["ClearNativeTexture"], 0, INSTANCE, |_, _, _| Ok(None));
     on(vm, e, "UnityEngine.Debug", &["get_diagnosticSwitches"], 0, STATIC, |e, vm, _| {

@@ -1,35 +1,81 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Collider.GetGeometry<T> uses a tagged union. 2023.2 through 6000.2
-//! expose the tag separately. From 6000.3 it occupies the reserved word
-//! of T (Linux 6000.7 PhysXGeometryHolderExtension at 0x22aa410).
+//! Collider.GetGeometry<T> uses a tagged union. Collider owns the getter
+//! when the tag is separate. The extension layout includes it in T.
 use super::*;
-use crate::native::world::Kind;
+use crate::native::{bind::matches_static_icall, world::Kind};
+use crysirror_dotnet::clr::TypeHandle;
 
 const HOLDER: &str = "UnityEngine.LowLevelPhysics.GeometryHolder";
 const EXT: &str = "UnityEngine.LowLevelPhysics.PhysXGeometryHolderExtension";
 
+fn holder_size(vm: &mut Runtime, ty: &TypeHandle, extension: bool) -> R<usize> {
+    let fields = vm.instance_fields(ty)?;
+    let len = vm
+        .unmanaged_size(ty)?
+        .ok_or_else(|| host("non-blittable GeometryHolder"))?;
+    let module = vm.assembly(ty.assembly)?;
+    let field = |i: usize| module.field(fields[i].token);
+    let layout = if extension {
+        len == 48
+            && fields.len() == 1
+            && field(0)?.name == "m_Data"
+            && matches!(field(0)?.ty, TypeSig::ValueType(_))
+            && vm.field_native_offset(&fields[0])? == Some(0)
+    } else {
+        fields.len() == 5
+            && field(0)?.name == "m_Type"
+            && field(0)?.ty
+                == TypeSig::ValueType(
+                    vm.find_type(ty.assembly, "UnityEngine.LowLevelPhysics.GeometryType")?
+                        .token,
+                )
+            && field(1)?.name == "m_DataStart"
+            && field(1)?.ty == TypeSig::U4
+            && field(2)?.ty == TypeSig::I
+            && field(3)?.ty == TypeSig::I
+            && field(4)?.name == "m_Blob"
+            && matches!(field(4)?.ty, TypeSig::ValueType(_))
+            && vm.field_native_offset(&fields[0])? == Some(0)
+            && vm.field_native_offset(&fields[1])? == Some(4)
+            && vm.field_native_offset(&fields[2])? == Some(8)
+            && matches!(len, 40 | 48)
+            && vm.field_native_offset(&fields[4])? == Some(len - 24)
+    };
+    layout
+        .then_some(len)
+        .ok_or_else(|| host("unsupported GeometryHolder layout"))
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !e.since(2023, 2) {
-        return;
-    }
     let Ok(ty) = e.managed_type(vm, HOLDER) else {
         return;
     };
-    let (owner, name, arity, is_static) = if e.since(6000, 3) {
+    let (owner, name, arity, is_static) = if vm
+        .find_method(ty.assembly, EXT, "GetGeometryHolder", 1)
+        .is_ok()
+    {
         (EXT, "GetGeometryHolder", 1, true)
     } else {
         (COL, "get_GeometryHolder", 0, false)
     };
+    let injected = format!("{name}_Injected");
+    let args = [
+        TypeSig::I,
+        TypeSig::ByRef(Box::new(TypeSig::ValueType(ty.token))),
+    ];
+    if !vm
+        .find_method(ty.assembly, owner, &injected, args.len())
+        .and_then(|h| vm.assembly(ty.assembly)?.method(h.token))
+        .is_ok_and(|m| matches_static_icall(m, &args, &TypeSig::Void))
+    {
+        return;
+    }
     #[cfg(test)]
     super::super::inventory::accessor(
         vm,
         ty.assembly,
         owner,
-        if is_static {
-            "GetGeometryHolder_Injected"
-        } else {
-            "get_GeometryHolder_Injected"
-        },
+        &injected,
         2,
         true,
         "primitive-geometry",
@@ -62,13 +108,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 )));
             }
         };
-        let len = vm
-            .unmanaged_size(&ty)?
-            .ok_or_else(|| host("non-blittable GeometryHolder"))?;
+        let len = holder_size(vm, &ty, is_static)?;
         let mut bytes = vec![0u8; len];
-        if bytes.len() < 16 {
-            return Err(host("short GeometryHolder layout"));
-        }
         let (tag, data) = match shape {
             None => (-1i32, Vec3::ZERO),
             Some(Shape::Cuboid { half_extents }) => (3, half_extents),
@@ -90,7 +131,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "original Unity 2023.2+ Linux PhysicsModule"]
+#[ignore = "original Mono PhysicsModule with Collider.GetGeometry"]
 fn original_collider_geometry() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use anyhow::Context;
@@ -118,7 +159,7 @@ fn original_collider_geometry() -> anyhow::Result<()> {
     let go = bind::core::create_game_object(&e, &mut vm, None, "actor", false)?;
     let tr = e.world()?.transform_of(go)?;
     e.world()?.tr_mut(tr)?.scale = Vec3::new(2., 4., 1.);
-    let modern = e.since(6000, 3);
+    let modern = vm.find_method(ph, EXT, "GetGeometryHolder", 1).is_ok();
     let getter = if modern {
         vm.find_method(ph, EXT, "GetGeometryHolder", 1)?
     } else {

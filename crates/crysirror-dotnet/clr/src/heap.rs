@@ -493,6 +493,12 @@ impl Heap {
         self.collect_minor(vm_roots, &[], &MetadataRoots::default())
     }
 
+    /// Completed minor and full collections, without enumerating or locking
+    /// registered roots. Bridges use this to skip stale-handle scans.
+    pub fn collection_count(&self) -> u64 {
+        self.collections
+    }
+
     /// Minor collections since the heap was created.
     pub fn minor_collections(&self) -> u64 {
         self.generations.minor_collections
@@ -909,6 +915,10 @@ impl Heap {
             ready,
             consumed_suppression,
         ))
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     pub fn live_object_count(&self) -> usize {

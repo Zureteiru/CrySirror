@@ -149,7 +149,7 @@ impl Ui {
         pixel: &mut [u8],
         srgb: bool,
         stencil: Option<&mut u8>,
-    ) {
+    ) -> bool {
         let mut vertex = Vec4::new(a[0], a[1], a[2], a[5]);
         if self.quantize {
             vertex.w = (vertex.w * 255.).round_ties_even() / 255.;
@@ -162,18 +162,18 @@ impl Ui {
                 let factor = (2. * d * Vec2::new(a[8], a[9])).clamp(Vec2::ZERO, Vec2::ONE);
                 src.w *= factor.x * factor.y;
             } else if d.min_element() < 0. {
-                return;
+                return false;
             }
         }
         if self.alpha_test && src.w < 0.001 {
-            return;
+            return false;
         }
         // UI/Default has Keep on stencil/depth failure. A discarded
         // fragment must not alter the mask, even with ColorMask 0.
         if let Some(dst) = stencil
             && !self.apply(dst)
         {
-            return;
+            return false;
         }
         let alpha = src.w.clamp(0., 1.);
         for i in 0..4 {
@@ -199,6 +199,7 @@ impl Ui {
                 (out.clamp(0., 1.) * 255.).round() as u8
             };
         }
+        self.channels & 15 != 0
     }
 }
 
@@ -208,7 +209,7 @@ fn alpha_modes_mask_and_srgb() {
     let ui = |version| Ui::new(version, false, &m, |_| None, |_, v| v);
     let a = [1., 0., 0., 0., 0., 128. / 255., 0., 0., 1., 1.];
     let mut pixel = [0; 4];
-    ui("2019.4.9f1").shade(a, [1.; 4], &mut pixel, false, None);
+    assert!(ui("2019.4.9f1").shade(a, [1.; 4], &mut pixel, false, None));
     assert_eq!(pixel, [128, 0, 0, 64]);
     let mut modern = ui("6000.7.0f1");
     pixel = [0, 255, 0, 0];
@@ -226,16 +227,16 @@ fn alpha_modes_mask_and_srgb() {
     modern.write_mask = 7;
     let mut stencil = 0xf0;
     modern.add = Vec4::X * 1000.;
-    modern.shade(
+    assert!(!modern.shade(
         a,
         [0., 0., 0., 0.001],
         &mut pixel,
         false,
         Some(&mut stencil),
-    );
+    ));
     assert_eq!(stencil, 0xf0);
     modern.channels = 0;
-    modern.shade(a, [1.; 4], &mut pixel, false, Some(&mut stencil));
+    assert!(!modern.shade(a, [1.; 4], &mut pixel, false, Some(&mut stencil)));
     assert_eq!(stencil, 0xf5);
     assert_eq!(pixel, [0, 31, 0, 64]);
 }

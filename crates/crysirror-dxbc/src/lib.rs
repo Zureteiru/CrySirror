@@ -6,6 +6,7 @@
 pub mod compute;
 pub mod container;
 pub mod decode;
+pub mod fragment;
 pub mod wgsl;
 
 pub use container::{ComponentType, Container, SigElement};

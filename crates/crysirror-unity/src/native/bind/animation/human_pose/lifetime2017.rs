@@ -58,6 +58,7 @@ impl Resources {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod pose_gather;
 mod set2017;
+pub(in crate::native::bind::animation) use set2017::clip::{lane as human_lane, retarget, retarget_motion, incoming, stance, foot_height, mask_roles, HumanoidPose, CachedRig};
 pub(super) use set2017::avatar_bind_anatomy;
 
 fn resources(e: &Engine, avatar: i32, root: i32) -> R<Resources> {

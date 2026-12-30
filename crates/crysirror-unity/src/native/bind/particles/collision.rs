@@ -51,8 +51,7 @@ pub(super) struct Step {
 
 impl Step {
     fn new(e: &Engine, vm: &mut Runtime, id: i32, fields: Fields, p: &Published) -> R<Self> {
-        let transform = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * if p.local { p.engine } else { Mat4::IDENTITY };
+        let transform = space::to_world(p);
         let mut targets = Vec::new();
         if fields.int("type") == Some(1) {
             let mask = fields
@@ -266,9 +265,7 @@ pub(super) fn advance(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
         e.particles()?.contacts.remove(&id);
         return Ok(());
     }
-    let Some(p) = particle_io_frame(e, vm, id)? else {
-        return Ok(());
-    };
+    let p = particle_io_frame(e, vm, id)?;
     let mut step = Step::new(e, vm, id, module.clone(), &p)?;
     let rows = if let Some((_, mut list)) = explicit(e, id)? {
         let now = elapsed(e, id)?;
@@ -366,6 +363,7 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
             go
         };
         advance(e, vm, id)?;
+        super::jobs_2019::frame(e, vm, id)?;
         let number = e.clock()?.frame;
         let others = {
             let mut state = e.particles()?;

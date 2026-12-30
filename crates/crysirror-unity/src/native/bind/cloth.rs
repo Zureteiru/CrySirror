@@ -227,7 +227,7 @@ fn step(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
     let source = super::mesh::mesh(e, mesh)?;
     // Without bones or blend shapes the mesh itself is the target pose.
     let baked = if source.skin.is_some() {
-        crate::native::render::static_world::bake_mesh(e, vm, renderer, (*source).clone()).map_err(|err| host(format!("Cloth {id}: {err:#}")))?
+        crate::native::render::static_world::bake_mesh(e, vm, renderer, (*source).clone(), true).map_err(|err| host(format!("Cloth {id}: {err:#}")))?
     } else {
         (*source).clone()
     };

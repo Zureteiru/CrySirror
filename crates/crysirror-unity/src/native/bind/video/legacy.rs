@@ -296,11 +296,44 @@ fn callback(vm: &mut Runtime, v: &Value) -> R<Option<RootedObject>> {
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     movie::install(vm,e);
-    // 2020.3 Linux retains all 39 calls of 2019.4. 2021.3/22.3 add
-    // GetAudioLanguageCode. The 2023.2/6000 generated wrappers still
-    // receive the same managed operands and both owners have m_Ptr.
-    let linux_pull = e.build_target == Some(24) && e.since(2020, 1);
-    let pull = super::super::is_2019(&e.unity_version) || linux_pull;
+    // Direct icalls and later marshalling wrappers have the same public
+    // pull interface. Check both owners, the frame out-param and the decoder
+    // constructor in the module, independent of the player's operating system.
+    let modern = vm.assemblies().find_map(|(_, module)| {
+        use crysirror_dotnet::clr::metadata::TypeSig as T;
+        if module.name != "UnityEngine.VideoModule" { return None; }
+        let mgr = module.type_def(module.type_def_by_name(M)?).ok()?;
+        let player = module.type_def(module.type_def_by_name(V)?).ok()?;
+        for owner in [mgr, player] {
+            if !owner.fields.iter().filter_map(|&t| module.field(t).ok())
+                .any(|f| f.name == "m_Ptr" && f.ty == T::I && f.flags & 16 == 0)
+            {
+                return None;
+            }
+        }
+        let manager = |name: &str| mgr.methods.iter().filter_map(|&t| module.method(t).ok())
+            .find(|m| m.name == name && m.signature.has_this).map(|m| &m.signature);
+        let method = |name: &str| player.methods.iter().filter_map(|&t| module.method(t).ok())
+            .find(|m| m.name == name).map(|m| &m.signature);
+        let create = manager("CreateVideoPlayback")?;
+        let count = manager("get_videoPlaybackCount")?;
+        let texture = method("GetTexture")?;
+        if !matches!(create.params.as_slice(), [T::String, T::Class(_), T::Class(_), T::Class(_), T::Bool])
+            || create.return_type != T::Class(player.token)
+            || !count.params.is_empty() || count.return_type != T::U8
+            || !texture.has_this || texture.return_type != T::Bool
+            || !matches!(texture.params.as_slice(), [T::Class(_), T::ByRef(out)] if **out == T::I8)
+        {
+            return None;
+        }
+        Some((
+            method("GetAudioLanguageCode").is_some_and(|s| s.has_this && s.params == [T::U2] && s.return_type == T::String),
+            method("PlatformSupportsH264").is_some_and(|s| !s.has_this && s.params.is_empty() && s.return_type == T::Bool),
+            method("GetSkipOnDrop").is_some_and(|s| s.has_this && s.params.is_empty() && s.return_type == T::Bool),
+        ))
+    });
+    let (language, h264, skip_query) = modern.unwrap_or_default();
+    let pull = super::super::is_2019(&e.unity_version) || modern.is_some();
     if pull {
         // The Windows retail player queries and activates a decoder at
         // c67a80. Query the actual decoder used in this runtime instead
@@ -309,7 +342,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(boolean(crysirror_video::isobmff::hevc_decoder_available()))
         });
     }
-    if linux_pull && e.since(6000, 3) {
+    if h264 {
         on(vm, e, V, &["PlatformSupportsH264"], 0, true, |_, _, _| {
             Ok(boolean(crysirror_video::isobmff::avc_decoder_available()))
         });
@@ -338,7 +371,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // 2019.3 adds an explicit split-alpha flag to the registration that
     // creates a native decoder. The shared decoder doesn't implement Unity's
     // packed color / alpha layout; never accept true and present it as RGBA.
-    let create_arity = if linux_pull || e.unity_version.starts_with("2019.3.") || e.unity_version.starts_with("2019.4.") { 5 } else { 4 };
+    let create_arity = if modern.is_some() || e.unity_version.starts_with("2019.3.") || e.unity_version.starts_with("2019.4.") { 5 } else { 4 };
     let s = state.clone();
     on(
         vm,
@@ -492,8 +525,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             ("GetAudioLanguageCode", 1),
             ("GetSkipOnDrop", 0),
         ] {
-            if (name == "GetAudioLanguageCode" && !(linux_pull && e.since(2021, 1)))
-                || (name == "GetSkipOnDrop" && !(linux_pull && e.since(6000, 3)))
+            if (name == "GetAudioLanguageCode" && !language)
+                || (name == "GetSkipOnDrop" && !skip_query)
             {
                 continue;
             }
@@ -906,29 +939,42 @@ fn original_linux_pull_video_textures_audio_and_lifetime() -> anyhow::Result<()>
     pull_probe(&dir, &std::env::var("UNITY_FRAMEWORK_VERSION")?, true)
 }
 
+#[test]
+#[ignore = "installed standalone Mono Video/Audio modules and synthetic stereo VP8"]
+fn original_windows_pull_video_textures_audio_and_lifetime() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    pull_probe_on(&dir, &std::env::var("UNITY_FRAMEWORK_VERSION")?, Some(19))
+}
+
 #[cfg(test)]
 fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Result<()> {
+    pull_probe_on(dir, version, linux.then_some(24))
+}
+
+#[cfg(test)]
+fn pull_probe_on(dir: &std::path::Path, version: &str, target: Option<i32>) -> anyhow::Result<()> {
+    let stereo = target.is_some();
     use crysirror_dotnet::clr::value::ManagedByRef;
     use std::time::{Duration, Instant};
     let mut vm = Runtime::with_game_config(Default::default());
-    if !linux {
+    if !stereo {
         vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
     }
     vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    if linux {
+    if stereo {
         for module in ["ManagedKernelModule", "ScriptingModule", "AudioModule"] {
             let file = dir.join(format!("UnityEngine.{module}.dll"));
             if file.exists() {vm.load_assembly(&std::fs::read(file)?)?;}
         }
     }
     let video = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.VideoModule.dll"))?)?;
-    let mut e = if linux {
-        crate::native::session::empty_engine_for_target(version, [640,480], Some(24))
+    let mut e = if stereo {
+        crate::native::session::empty_engine_for_target(version, [640,480], target)
     } else {
         crate::native::session::empty_engine(version, [640, 480])
     };
     let bytes = std::fs::read(std::env::var_os("UNITY_VP8_PROBE").unwrap())?;
-    if linux {
+    if stereo {
         // Report the actual demux/codec failure for the known stereo fixture.
         // Video-only media are valid for the production pull player.
         let audio = crysirror_audio::decoder::open_reader(
@@ -971,7 +1017,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
         mgr(&mut vm, "CreateVideoPlayback", &args)?
     };
     let _player = vm.root(player.as_object()?)?;
-    if linux {
+    if stereo {
         assert!(call(&mut vm, M, &Value::Object(other), "ReleaseVideoPlayback", std::slice::from_ref(&player)).is_err());
         let h265 = vm.invoke_static(video, V, "PlatformSupportsH265", &[])?.unwrap();
         assert_eq!(bool_arg(&h265)?, crysirror_video::isobmff::hevc_decoder_available());
@@ -983,7 +1029,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
     assert_eq!(mgr(&mut vm, "get_videoPlaybackCount", &[])?, Value::I64(1));
     assert_eq!(call(&mut vm, M, &Value::Object(other), "get_videoPlaybackCount", &[])?, Value::I64(0));
     let run = |vm: &mut Runtime, method: &str, args: &[Value]| call(vm, V, &player, method, args);
-    if linux {
+    if stereo {
         // Configure speed and the software target while open is still pending.
         run(&mut vm, "SetPlaybackSpeed", &[Value::F32(1.5)])?;
         run(&mut vm, "SetAudioTarget", &[Value::I32(0), Value::I32(1), Value::I32(1), Value::Null])?;
@@ -1013,7 +1059,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
         }
         Ok(())
     };
-    if linux {
+    if stereo {
         use crate::native::bind::audio::provider;
         assert_eq!(run(&mut vm, "GetAudioTrackCount", &[])?, Value::I32(1));
         assert_eq!(
@@ -1024,7 +1070,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
             run(&mut vm, "GetAudioSampleRate", &[Value::I32(0)])?,
             Value::I32(48000)
         );
-        if e.since(2021, 1) {
+        if vm.find_method(video, V, "GetAudioLanguageCode", 1).is_ok() {
             let code = run(&mut vm, "GetAudioLanguageCode", &[Value::I32(0)])?;
             assert_eq!(text(&vm, &code)?, "jpn");
         }
@@ -1032,18 +1078,15 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
         assert_eq!(provider::format(&e, p)?, Some((2, 48000)));
         assert!(!e.audio()?.provider_sources.contains_key(&p));
         let ext = "UnityEngine.Experimental.Audio.AudioSampleProviderExtensionsInternal";
-        let audio = e.managed_type(&vm, ext)?.assembly;
-        let speed = |vm: &mut Runtime| {
-            vm.invoke_static(
-                audio,
-                ext,
-                "InternalGetAudioSampleProviderSpeed",
-                &[Value::I32(p)],
-            )
-        };
-        assert_eq!(speed(&mut vm)?, Some(Value::F32(1.5)));
+        // Some player versions predate the provider speed getter.
+        let speed = vm.assemblies().find_map(|(id, _)| vm.find_method(id, ext, "InternalGetAudioSampleProviderSpeed", 1).ok());
+        if let Some(m) = &speed {
+            assert_eq!(vm.invoke(m.clone(), &[Value::I32(p)])?, Some(Value::F32(1.5)));
+        }
         run(&mut vm, "SetPlaybackSpeed", &[Value::F32(1.)])?;
-        assert_eq!(speed(&mut vm)?, Some(Value::F32(1.)));
+        if let Some(m) = speed {
+            assert_eq!(vm.invoke(m, &[Value::I32(p)])?, Some(Value::F32(1.)));
+        }
         assert_eq!(provider::take_samples(&e, p, 64)?, Some(vec![]));
         run(&mut vm, "StartPlayback", &[])?;
         e.clock.lock().unwrap().unscaled_time = 0.05;
@@ -1095,7 +1138,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
         run(&mut vm, "StopPlayback", &[])?;
     }
     run(&mut vm, "SetSkipOnDrop", &[Value::I32(0)])?;
-    if linux && e.since(6000,3) {
+    if stereo && e.since(6000,3) {
         assert_eq!(run(&mut vm,"GetSkipOnDrop",&[])?,Value::I32(0));
     }
     get(&mut vm, Some(0))?;
@@ -1131,7 +1174,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
         run(&mut vm, "SeekToFrame", &[Value::I64(0), Value::Null])?;
         get(&mut vm, Some(0))?;
     }
-    if linux {
+    if stereo {
         // Run a second stream under a distinct owner. Its no-argument
         // callbacks pause the first stream. Neither completion may be
         // delivered from the open thread or a different manager's Update.
@@ -1175,7 +1218,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
         assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(1));
         sibling(&mut vm, "ReleaseVideoPlayback", &[peer])?;
     }
-    let source_provider = if linux {
+    let source_provider = if stereo {
         use crate::native::bind::core;
         let scene = e.world()?.new_scene("Audio", "Audio.unity", 0);
         e.world()?.active_scene = scene;
@@ -1205,7 +1248,7 @@ fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Resu
         assert!(run(&mut vm, "IsReady", &[]).is_err());
     }
     assert_eq!(mgr(&mut vm, "get_videoPlaybackCount", &[])?, Value::I64(0));
-    if linux {
+    if stereo {
         // Dispose with a live stream, without an explicit Release first.
         let live = mgr(&mut vm, "CreateVideoPlayback", &args)?;
         let _live = vm.root(live.as_object()?)?;

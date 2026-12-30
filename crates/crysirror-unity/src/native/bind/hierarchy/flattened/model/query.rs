@@ -199,7 +199,7 @@ mod tests {
         let asm = vm.load_assembly(&std::fs::read(
             dir.join("UnityEngine.HierarchyCoreModule.dll"),
         )?)?;
-        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(crate::native::bind::hierarchy::test_target()?));
         bind::install(&mut vm, &e);
         let tree = vm.new_object(&vm.find_type(asm, OWNER)?)?;
         let _tree = vm.root(tree)?;

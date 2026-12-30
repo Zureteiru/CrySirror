@@ -76,7 +76,7 @@ fn rig(f: &Fields, bound: Option<internal::Body>, find: impl Fn(&str) -> Option<
     let mut hips = None;
     let mut joints = vec![];
     for bone in 0..h::BONES {
-        let Some(tr) = runtime_state::bone_path(f, bone).and_then(|p| find(&p))
+        let Some(tr) = runtime_state::bone_path(f, bone).and_then(&find)
         else {
             if h::required(bone) {
                 return Err(host(format!("required human bone {bone} not found")));
@@ -87,7 +87,8 @@ fn rig(f: &Fields, bound: Option<internal::Body>, find: impl Fn(&str) -> Option<
             hips = Some(tr);
             continue;
         }
-        let axes = avatar::axes(f, bone).unwrap_or_default();
+        let defaults = Fields::default();
+        let axes = avatar::axes(f, bone).unwrap_or(&defaults);
         let pre = if axes.get("m_PreQ").is_some() {
             avatar::quat(&axes, "m_PreQ")
         } else {
@@ -316,6 +317,21 @@ fn build(e: &Engine, vm: &mut Runtime, a: &[Value], human: bool) -> R<Option<Val
         valid = motion.is_some();
         if let Some(i) = motion {
             props::set_field(&mut f, "m_Avatar.m_RootMotionBoneIndex", F::Int(i as i64));
+            // Keep the same animator-to-motion-bone chain as a serialized Avatar.
+            let mut chain = vec![];
+            let w = e.world()?;
+            let mut at = i;
+            loop {
+                chain.push(F::Int(at as i64));
+                if at == 0 {
+                    break;
+                }
+                let parent = w.tr(nodes[at].0)?.parent;
+                at = nodes[..at].iter().rposition(|n| Some(n.0) == parent)
+                    .ok_or_else(|| host("broken Avatar hierarchy"))?;
+            }
+            chain.reverse();
+            props::set_field(&mut f, "m_Avatar.m_RootMotionSkeletonIndexArray", F::Array(chain));
         }
     }
     if !valid {

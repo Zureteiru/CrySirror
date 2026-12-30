@@ -40,6 +40,22 @@ impl Plane {
         Section { area, moment }
     }
 
+    fn capsule(&self, a: Vec2, b: Vec2, radius: f32) -> Section {
+        let axis = b - a;
+        if axis.length() < f32::EPSILON {
+            return self.disk((a + b) * 0.5, radius);
+        }
+        let side = axis.normalize().perp() * radius;
+        let mut all = self.polygon(&[a + side, a - side, b - side, b + side]);
+        // The player gives each clipped end disk half weight.
+        for end in [a, b] {
+            let cap = self.disk(end, radius);
+            all.area += cap.area * 0.5;
+            all.moment += cap.moment * 0.5;
+        }
+        all
+    }
+
     fn polygon(&self, vertices: &[Vec2]) -> Section {
         // One half-space clip of a convex eight-vertex polygon adds at
         // most one vertex. Accumulate triangles as the edges are clipped.
@@ -74,6 +90,19 @@ impl Plane {
     }
 }
 impl Collider {
+    // Classic Physics2D already flattens the shapes into world coordinates.
+    // Share only the geometry with LowLevelPhysics2D, not its force policy.
+    pub fn displaced_2d(prim: &super::super::super::Prim, level: f32) -> (f32, Vec2) {
+        use super::super::super::Prim;
+        let plane = Plane { normal: Vec2::Y, height: level };
+        let section = match prim {
+            Prim::Poly(v) if v.len() >= 3 => plane.polygon(v),
+            Prim::Capsule(a, b, r) if *r > 0. => plane.capsule(*a, *b, *r),
+            _ => Section::default(),
+        };
+        (section.area, section.moment)
+    }
+
     // Linux 6000.7, 0x14fe1ea–0x14fec70, polygon helper 0x14ff230.
     pub fn displaced(&self, normal: Vec2, height: f32) -> (f32, Vec2) {
         let plane = Plane { normal, height };
@@ -90,22 +119,7 @@ impl Collider {
                 plane.polygon(&p.v[..p.count])
             }
             Core::Round(s) if s.kind == Kind::Circle => plane.disk(s.a, s.r),
-            Core::Round(s) if s.kind == Kind::Capsule => {
-                let axis = s.b - s.a;
-                if axis.length() < f32::EPSILON {
-                    plane.disk(self.center(), s.r)
-                } else {
-                    let side = axis.normalize().perp() * s.r;
-                    let mut all = plane.polygon(&[s.a + side, s.a - side, s.b - side, s.b + side]);
-                    // The player gives each clipped end disk half weight.
-                    for end in [s.a, s.b] {
-                        let cap = plane.disk(end, s.r);
-                        all.area += cap.area * 0.5;
-                        all.moment += cap.moment * 0.5;
-                    }
-                    all
-                }
-            }
+            Core::Round(s) if s.kind == Kind::Capsule => plane.capsule(s.a, s.b, s.r),
             Core::Round(_) => Section::default(),
         };
         (section.area, section.moment)

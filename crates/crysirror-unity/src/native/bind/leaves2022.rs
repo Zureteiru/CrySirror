@@ -275,8 +275,6 @@ fn drawing(vm: &mut Runtime, e: &Shared) {
         let name = text(vm, &a[1])?;
         Ok(boolean(e.gfx()?.compute_keywords.get(&id).is_some_and(|all| all.contains(&name))))
     });
-    // Kernels are not executed.
-    constant(vm, e, COMPUTE, "IsSupported", 1, false, boolean(false));
 
     const VARIANTS: &str = "UnityEngine.ShaderVariantCollection";
     if let Some(warm) = super::generated_wrappers::shared(vm, e, VARIANTS, "WarmUp", 0, false) {
@@ -339,7 +337,7 @@ fn drawing(vm: &mut Runtime, e: &Shared) {
     const DEVICE: &str = "UnityEngine.Experimental.Rendering.GraphicsDeviceSettings";
     setting(vm, e, DEVICE, "waitForPresentSyncPoint", Value::I32(0));
     setting(vm, e, DEVICE, "graphicsJobsSyncPoint", Value::I32(0));
-    constant(vm, e, "UnityEngine.Experimental.Rendering.BuiltinRuntimeReflectionSystem", "BuiltinUpdate", 0, true, boolean(false));
+    super::probes::install_builtin(vm, e);
 
     const SCREEN: &str = "UnityEngine.Screen";
     fn display(e: &Engine, vm: &mut Runtime, id: isize) -> R<Value> {
@@ -502,9 +500,6 @@ fn physics(vm: &mut Runtime, e: &Shared) {
     for name in ["InterpolateBodies_Internal_Injected", "ResetInterpolationPoses_Internal_Injected"] {
         constant(vm, e, PHYSICS, name, 1, true, None);
     }
-    for name in ["UnbindAllSceneHandles", "UnbindAllStreamHandles"] {
-        constant(vm, e, "UnityEngine.Animations.AnimatorJobExtensions", &format!("Internal{name}"), 1, true, None);
-    }
     constant(vm, e, "UnityEngine.Animations.AnimationLayerMixerPlayable", "SetSingleLayerOptimizationInternal", 2, true, None);
 
     // A graph can be locked to a frame rate; evaluation stays per frame.
@@ -544,7 +539,6 @@ fn diagnostics(vm: &mut Runtime, e: &Shared) {
         ("UnityEngine.FrameDebugger", "IsLocalEnabled", 0, no.clone()),
         ("UnityEngine.FrameDebugger", "IsRemoteEnabled", 0, no.clone()),
         ("UnityEngine.GUIDebugger", "get_active", 0, no.clone()),
-        ("UnityEngine.GUIStyle", "IsTooltipActive", 1, no.clone()),
         ("UnityEngine.Apple.FrameCapture", "IsDestinationSupportedImpl", 1, no.clone()),
         ("UnityEngine.NVIDIA.NVUnityPlugin", "IsLoaded", 0, no.clone()),
         ("UnityEngine.NVIDIA.NVUnityPlugin", "Load", 0, no.clone()),

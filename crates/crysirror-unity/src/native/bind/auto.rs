@@ -13,6 +13,13 @@ use crate::native::{Engine, R, Shared, host, loader, math::{bool_arg, f32_arg, p
 use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig};
 use std::collections::{HashMap, HashSet};
 
+mod baking;
+mod environment;
+mod packed;
+pub(super) use environment::render_settings_object;
+pub(super) use packed::color as packed_color;
+pub(crate) use baking::{fully_baked, shadowmask_channel};
+
 /// Classes whose unbound accessors are serialized state.
 const CLASSES: &[&str] = &[
     "UnityEngine.Renderer", "UnityEngine.MeshRenderer", "UnityEngine.SkinnedMeshRenderer", "UnityEngine.LineRenderer",
@@ -47,7 +54,6 @@ fn settings_class(ty: &str) -> Option<i32> {
         "UnityEngine.Advertisements.UnityAdsManager" => 292,
         "UnityEngine.Analytics.UnityAnalyticsManager" => 303,
         "UnityEngine.RenderSettings" => 104,
-        "UnityEngine.QualitySettings" => 47,
         "UnityEngine.Physics" => 55,
         "UnityEngine.Physics2D" => 19,
         "UnityEngine.LightmapSettings" => 157,
@@ -66,13 +72,15 @@ fn alias(ty: &str, prop: &str) -> Option<&'static str> {
         ("UnityEngine.QualitySettings", "INTERNAL_renderPipeline") => "customRenderPipeline",
         ("UnityEngine.RenderSettings", "ambientLight") => "m_AmbientSkyColor",
         ("UnityEngine.Skybox", "material") => "m_CustomSkybox",
+        ("UnityEngine.Projector", "isOrthoGraphic") => "m_Orthographic",
+        ("UnityEngine.Projector", "orthoGraphicSize") => "m_OrthographicSize",
         ("UnityEngine.RenderSettings", "skybox") => "m_SkyboxMaterial",
+        ("UnityEngine.RenderSettings", "customReflectionTexture") => "m_CustomReflection",
         ("UnityEngine.RenderSettings", "fogStartDistance") => "m_LinearFogStart",
         ("UnityEngine.RenderSettings", "fogEndDistance") => "m_LinearFogEnd",
         ("UnityEngine.RenderSettings", "ambientProbe") => "m_AmbientProbe",
         ("UnityEngine.RenderSettings", "defaultReflectionMode") => "m_DefaultReflectionMode",
         ("UnityEngine.Physics", "defaultContactOffset") => "m_DefaultContactOffset",
-        ("UnityEngine.QualitySettings", "masterTextureLimit") => "textureQuality",
         ("UnityEngine.QualitySettings", "anisotropicFiltering") => "anisotropicTextures",
         ("UnityEngine.ReflectionProbe", "size") => "m_BoxSize",
         ("UnityEngine.ReflectionProbe", "center") => "m_BoxOffset",
@@ -135,6 +143,8 @@ enum Kind {
 pub(crate) struct Statics {
     // Scene instances can share the same level file, but not their overrides.
     settings: HashMap<Option<i32>, HashMap<String, (Fields, Option<usize>)>>,
+    // Only runtime-instantiated probe assets are owned here: clone ID -> scene.
+    instantiated_probes: HashMap<i32, i32>,
     used: HashSet<String>,
 }
 
@@ -209,37 +219,71 @@ fn scope(e: &Engine, ty: &str) -> R<Option<i32>> {
 pub(crate) fn static_fields(e: &Engine, ty: &str) -> R<(Fields, Option<usize>)> {
     if ty == super::quality::OWNER {
         let settings = e.settings()?;
-        return Ok((settings.quality.active.clone(), settings.quality.file));
+        return Ok((settings.quality.active.clone(), settings.quality.file()));
     }
     let key = scope(e, ty)?;
     if let Some(entry) = e.statics()?.settings.get(&key).and_then(|m| m.get(ty)).cloned() {
         return Ok(entry);
     }
-    let entry = load_settings(e, ty)?;
-    e.statics()?.settings.entry(key).or_default().insert(ty.to_owned(), entry.clone());
-    Ok(entry)
+    let entry = load_settings(e, ty, key)?;
+    Ok(e.statics()?.settings.entry(key).or_default().entry(ty.to_owned()).or_insert(entry).clone())
 }
 
-/// The serialized settings object of a static class (the most recently
-/// loaded file holding one); QualitySettings selects the current level.
-fn load_settings(e: &Engine, ty: &str) -> R<(Fields, Option<usize>)> {
+const LIGHTMAP_SETTINGS: &str = "UnityEngine.LightmapSettings";
+
+/// Read a scene's class 157 overrides without changing active_scene. Return
+/// the reference only, keeping unrelated texture arrays in the cache.
+pub(super) fn scene_probe(e: &Engine, scene: i32) -> R<(Option<crate::PPtr>, Option<usize>, bool)> {
+    let key = Some(scene);
+    if !e.statics()?.settings.get(&key).is_some_and(|m| m.contains_key(LIGHTMAP_SETTINGS)) {
+        let entry = load_settings(e, LIGHTMAP_SETTINGS, key)?;
+        e.statics()?.settings.entry(key).or_default().entry(LIGHTMAP_SETTINGS.into()).or_insert(entry);
+    }
+    let state = e.statics()?;
+    let (f, file) = state.settings.get(&key).and_then(|m| m.get(LIGHTMAP_SETTINGS))
+        .ok_or_else(|| host("missing scene LightmapSettings"))?;
+    let ptr = match f.get("m_LightProbes") {
+        Some(managed::Value::PPtr(p)) => Some(*p),
+        None => None,
+        _ => return Err(host("invalid LightmapSettings probe reference")),
+    };
+    let instance = ptr.filter(|p| p.file_id == props::INSTANCE_FILE)
+        .and_then(|p| i32::try_from(p.path_id).ok())
+        .is_some_and(|id| state.instantiated_probes.get(&id) == Some(&scene));
+    Ok((ptr, *file, instance))
+}
+
+/// Loading an external PPtr can call back into managed code. Never replace
+/// a probe assigned by that callback with a copy of the previous one.
+pub(super) fn publish_scene_probe(e: &Engine, scene: i32, previous: crate::PPtr, id: i32) -> R<()> {
+    let mut state = e.statics()?;
+    let (f, _) = state.settings.get_mut(&Some(scene)).and_then(|m| m.get_mut(LIGHTMAP_SETTINGS))
+        .ok_or_else(|| host("scene released while loading light probes"))?;
+    if f.pptr("m_LightProbes") != Some(previous) {
+        return Err(host("scene light probes changed during load"));
+    }
+    let ptr = crate::PPtr { file_id: props::INSTANCE_FILE, path_id: i64::from(id) };
+    props::set_field(f, "m_LightProbes", managed::Value::PPtr(ptr));
+    state.instantiated_probes.insert(id, scene);
+    Ok(())
+}
+
+/// Select the scene's settings or the most recently loaded global manager.
+/// QualitySettings uses its active profile directly in static_fields/store.
+fn load_settings(e: &Engine, ty: &str, key: Option<i32>) -> R<(Fields, Option<usize>)> {
     let Some(class) = settings_class(ty) else { return Ok((Fields::default(), None)) };
-    let scene = if matches!(class, 104 | 157) {
-        let w = e.world()?;
-        w.scene(w.active_scene).and_then(|s| s.source_file)
-    } else { None };
+    if class == 104 {
+        return environment::load(e, key.ok_or_else(|| host("missing RenderSettings scene"))?);
+    }
+    if class == 157 {
+        let scene = key.ok_or_else(|| host("missing LightmapSettings scene"))?;
+        return super::extras::lightmaps::load(e, scene);
+    }
     let files = e.files()?;
     for (index, lf) in files.files.iter().enumerate().rev() {
-        if scene.is_some_and(|active| active != index) { continue; }
         let Some(info) = lf.file.objects.iter().find(|o| o.class_id == class) else { continue };
         let src = crate::native::assets::Source { file: index, path_id: info.path_id };
-        let Ok(mut f) = files.decode(src) else { continue };
-        if class == 47 {
-            let current = f.int("m_CurrentQuality").unwrap_or(0) as usize;
-            if let Some(managed::Value::Struct(level)) = f.array("m_QualitySettings").and_then(|a| a.get(current)) {
-                f = level.clone();
-            }
-        }
+        let Ok(f) = files.decode(src) else { continue };
         return Ok((f, Some(index)));
     }
     Ok((Fields::default(), None))
@@ -257,7 +301,7 @@ pub(crate) fn store(e: &Engine, ty: &str, id: Option<i32>, path: &str, v: manage
             // A setter can be the first access in a scene. Preserve the
             // other serialized settings when creating the writable entry.
             if !e.statics()?.settings.get(&key).is_some_and(|m| m.contains_key(ty)) {
-                let entry = load_settings(e, ty)?;
+                let entry = load_settings(e, ty, key)?;
                 e.statics()?.settings.entry(key).or_default().entry(ty.to_owned()).or_insert(entry);
             }
             let mut state = e.statics()?;
@@ -305,7 +349,8 @@ fn composite_get(e: &Engine, vm: &mut Runtime, name: &str, raw: Option<&managed:
     let empty = Fields::default();
     let src = match raw { Some(managed::Value::Struct(src)) => src, _ => &empty };
     for (handle, key, kind) in fields {
-        let v = src.0.iter().find(|(n, _)| plain(n) == key).map(|(_, v)| v);
+        let v = baking::path(name, &key).and_then(|path| props::field(src, path))
+            .or_else(|| src.0.iter().find(|(n, _)| plain(n) == key).map(|(_, v)| v));
         let n = props::num(v).unwrap_or(0.0);
         s.fields.insert(handle, match kind {
             Kind::Bool => Value::I32(i32::from(n != 0.0)),
@@ -329,6 +374,10 @@ fn composite_set(e: &Engine, vm: &mut Runtime, name: &str, old: Option<&managed:
             Kind::Double => managed::Value::Float(match v { Value::F64(d) => d, other => f64::from(f32_arg(&other)?) }),
             _ => managed::Value::Int(i64::from(v.as_i32()?)),
         };
+        if let Some(path) = baking::path(name, &key) {
+            props::set_field(&mut out, path, mv);
+            continue;
+        }
         match out.0.iter_mut().find(|(n, _)| plain(n) == key) {
             Some((_, slot)) => *slot = mv,
             None => out.0.push((key, mv)),
@@ -341,6 +390,18 @@ pub(super) fn path_for(ty: &str, prop: &str, f: &Fields) -> String {
     if let Some(a) = alias(ty, prop) {
         return a.to_owned();
     }
+    if ty == super::quality::OWNER && matches!(prop, "masterTextureLimit" | "globalTextureMipmapLimit") {
+        // Both QualitySettings names target the same native property.
+        return super::quality::mipmap_key(f, prop).to_owned();
+    }
+    if ty == super::quality::OWNER && matches!(prop, "blendWeights" | "skinWeights") {
+        // The two public APIs address one slot in the active QualitySetting.
+        for key in ["skinWeights", "blendWeights", "m_SkinWeights", "m_skinWeights"] {
+            if f.get(key).is_some() {
+                return key.to_owned();
+            }
+        }
+    }
     let mut pascal = prop.to_owned();
     if let Some(c) = pascal.get_mut(0..1) {
         c.make_ascii_uppercase();
@@ -350,7 +411,9 @@ pub(super) fn path_for(ty: &str, prop: &str, f: &Fields) -> String {
             return candidate;
         }
     }
-    format!("m_{pascal}")
+    // QualitySetting entries use unprefixed property keys. This also
+    // applies when the active profile lacks a field until its first write.
+    if ty == super::quality::OWNER { prop.to_owned() } else { format!("m_{pascal}") }
 }
 
 /// Properties that are views of another field: the bits of the constraints
@@ -403,6 +466,12 @@ fn get(e: &Engine, vm: &mut Runtime, ty: &'static str, prop: &str, kind: Kind, t
         },
         Kind::Composite(name) => composite_get(e, vm, name, raw.as_ref())?,
         Kind::Struct(name) => {
+            if name == "UnityEngine.LayerMask" && let Some(value) = &raw {
+                return e.layouts.layer_mask(vm, value);
+            }
+            if let Some(rgba) = packed_color(name, raw.as_ref()) {
+                return e.layouts.make(vm, name, &rgba);
+            }
             let layout = e.layouts.get(vm, name)?;
             let n = layout.fields.len();
             match props::floats(raw.as_ref(), n) {
@@ -430,6 +499,7 @@ fn set(e: &Engine, vm: &mut Runtime, ty: &'static str, prop: &str, kind: Kind, t
     }
     let v = match kind {
         Kind::Bool => managed::Value::Bool(bool_arg(&value)?),
+        Kind::Int if (ty, prop) == ("UnityEngine.Projector", "ignoreLayers") => props::P::Mask(value.as_i32()?).initial(),
         Kind::Int => managed::Value::Int(i64::from(value.as_i32()?)),
         Kind::Long => managed::Value::Int(value.as_i64()?),
         Kind::Float => managed::Value::Float(f64::from(f32_arg(&value)?)),
@@ -442,6 +512,7 @@ fn set(e: &Engine, vm: &mut Runtime, ty: &'static str, prop: &str, kind: Kind, t
             let target = e.world()?.try_id(&value);
             managed::Value::PPtr(target.map_or(crate::PPtr::default(), |t| crate::PPtr { file_id: props::INSTANCE_FILE, path_id: i64::from(t) }))
         }
+        Kind::Struct("UnityEngine.LayerMask") => props::P::Mask(e.layouts.layer_mask_bits(vm, &value)?).initial(),
         Kind::Struct(name) => managed::Value::Floats(e.layouts.read(vm, name, &value)?),
         Kind::Composite(name) => composite_set(e, vm, name, props::field(&f, &path), &value)?,
     };
@@ -459,7 +530,26 @@ fn note(e: &Engine, ty: &str, prop: &str) {
 /// Loading another scene additively or switching the active scene must
 /// not discard a live material, lighting or fog set by the scene scripts.
 pub(crate) fn release_scene(e: &Engine, handle: i32) -> R<()> {
-    e.statics()?.settings.remove(&Some(handle));
+    {
+        let mut state = e.statics()?;
+        state.settings.remove(&Some(handle));
+        if !state.instantiated_probes.is_empty() {
+            // Another loaded scene may explicitly share the instance. Only
+            // retire owned copies after the last scene reference disappears.
+            let live: HashSet<i32> = state.settings.values()
+                .filter_map(|m| m.get(LIGHTMAP_SETTINGS)?.0.pptr("m_LightProbes"))
+                .filter(|p| p.file_id == props::INSTANCE_FILE)
+                .filter_map(|p| i32::try_from(p.path_id).ok()).collect();
+            let at = e.clock()?.time;
+            let mut schedule = e.schedule()?;
+            let owners: HashSet<i32> = state.settings.keys().copied().flatten().collect();
+            state.instantiated_probes.retain(|id, owner| {
+                if owners.contains(owner) || live.contains(id) { return true; }
+                schedule.destroy.push((*id, at));
+                false
+            });
+        }
+    }
     e.gfx()?.indirect.clear_environment(handle);
     Ok(())
 }

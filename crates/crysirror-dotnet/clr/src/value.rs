@@ -475,9 +475,9 @@ impl FieldMap {
         Some((at, &self.values[at]))
     }
     #[inline]
-    pub(crate) fn get_hinted_mut(&mut self, hint: usize, key: &FieldHandle) -> Option<&mut Value> {
+    pub(crate) fn get_hinted_mut(&mut self, hint: usize, key: &FieldHandle) -> Option<(usize, &mut Value)> {
         let at = self.get_hinted(hint, key)?.0;
-        Some(&mut self.values[at])
+        Some((at, &mut self.values[at]))
     }
     #[inline]
     pub fn get_mut(&mut self, key: &FieldHandle) -> Option<&mut Value> {
@@ -740,7 +740,17 @@ impl Value {
         // Scalars and direct references need no work list.
         match self {
             Self::Object(object) => return visitor(*object),
-            Self::Struct(_) | Self::ByRef(_) => {}
+            Self::Struct(record) => {
+                // A packed vector or matrix commonly comes through here on
+                // every array store. Check the supplied values, never just
+                // the destination layout, before omitting the work list.
+                if !record.fields.values().any(|v| {
+                    matches!(v, Self::Object(_) | Self::Struct(_) | Self::ByRef(_))
+                }) {
+                    return;
+                }
+            }
+            Self::ByRef(_) => {}
             _ => return,
         }
         self.visit_nested_refs(&mut visitor);

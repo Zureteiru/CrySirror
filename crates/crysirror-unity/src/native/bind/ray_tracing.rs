@@ -132,6 +132,13 @@ fn install_as(vm: &mut Runtime, e: &Shared, as_ty: &str) {
     if as_ty == AS_STD && unavailable::install(vm, e) {
         return;
     }
+    if as_ty != AS_EXP || !experimental::install(vm, e) {
+        legacy_add(vm, e, as_ty);
+    }
+    legacy_updates(vm, e, as_ty);
+}
+
+fn legacy_add(vm: &mut Runtime, e: &Shared, as_ty: &str) {
     on(vm, e, as_ty, &["AddInstance"], 6, false, |e, vm, a| {
         structure(e, vm, &a[0])?;
         object(e, &a[1], "targetRenderer")?;
@@ -161,6 +168,9 @@ fn install_as(vm: &mut Runtime, e: &Shared, as_ty: &str) {
             },
         );
     }
+}
+
+fn legacy_updates(vm: &mut Runtime, e: &Shared, as_ty: &str) {
     on(
         vm,
         e,
@@ -178,6 +188,14 @@ fn install_as(vm: &mut Runtime, e: &Shared, as_ty: &str) {
             Ok(None)
         },
     );
+    if as_ty == AS_STD && unavailable::managed_updates(vm, e) {
+        on(vm, e, AS_STD, &["UpdateInstancePropertyBlock"], 2, false, |e, vm, a| {
+            structure(e, vm, &a[0])?;
+            a[1].as_i32()?;
+            Ok(None)
+        });
+        return;
+    }
     on(vm, e, as_ty, &["UpdateInstanceTransform"], 1, false, |e, vm, a| {
         structure(e, vm, &a[0])?;
         object(e, &a[1], "renderer")?;
@@ -223,5 +241,6 @@ fn install_shader(vm: &mut Runtime, e: &Shared, shader_ty: &str) {
     }
 }
 
+mod experimental;
 mod parameters;
 mod unavailable;

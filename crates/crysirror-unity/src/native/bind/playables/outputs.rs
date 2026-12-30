@@ -5,9 +5,8 @@
 //! Outputs record their source playable and port, weight, reference and
 //! user objects, kind-specific target, and notification receivers.
 //! `PushNotification` calls each receiver's `INotificationReceiver.OnNotify`
-//! immediately. Outputs are bookkeeping only: graph outputs do not drive
-//! their Animator, AudioSource or RenderTexture targets (see the module
-//! notes in `playables.rs`).
+//! immediately. The animation evaluator consumes ordered output views;
+//! graph enumeration itself retains creation order.
 use super::{GRAPH, handle, put_handle, tables};
 use crate::native::bind::on;
 use crate::native::math::{bool_arg, boolean, f32_arg};
@@ -20,6 +19,10 @@ use std::sync::Arc;
 pub(super) mod data;
 
 const OUTPUT: &str = "UnityEngine.Playables.PlayableOutputHandle";
+
+#[cfg(test)]
+#[path = "animation_output_tests.rs"]
+mod animation_output_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum OutputKind {
@@ -60,6 +63,8 @@ pub(super) struct Output {
 
 /// An AnimationPlayableOutput as the animation evaluator sees it.
 pub(crate) struct AnimationOutputView {
+    pub order: (i32, isize),
+    pub previous_inputs: bool,
     pub source: isize,
     pub port: i32,
     pub weight: f32,
@@ -68,10 +73,15 @@ pub(crate) struct AnimationOutputView {
 
 pub(super) fn animation_views(t: &super::Tables, graph: Option<isize>) -> Vec<AnimationOutputView> {
     let mut ids: Vec<isize> = t.outputs.iter().filter(|(_, o)| o.kind == OutputKind::Animation && graph.is_none_or(|g| g == o.graph)).map(|(&h, _)| h).collect();
-    ids.sort_unstable();
+    ids.sort_unstable_by_key(|h| (t.outputs[h].sorting_order, *h));
     ids.iter()
-        .filter_map(|h| t.outputs.get(h))
-        .map(|o| AnimationOutputView { source: o.source, port: o.source_port, weight: o.weight, target: o.target.clone() })
+        .map(|h| {
+            let o = &t.outputs[h];
+            AnimationOutputView {
+                order: (o.sorting_order, *h), previous_inputs: o.stream_source == 1,
+                source: o.source, port: o.source_port, weight: o.weight, target: o.target.clone(),
+            }
+        })
         .collect()
 }
 
@@ -229,11 +239,15 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     const APO: &str = "UnityEngine.Audio.AudioPlayableOutput";
     on(vm, e, APO, &["InternalGetEvaluateOnSeek"], 1, true, |_, vm, a| Ok(boolean(output(vm, &a[0], |o| o.evaluate_on_seek)?)));
     on(vm, e, APO, &["InternalSetEvaluateOnSeek"], 2, true, |_, vm, a| { let v = bool_arg(&a[1])?; output(vm, &a[0], |o| o.evaluate_on_seek = v)?; Ok(None) });
-    const APOE: &str = "UnityEngine.Experimental.Animations.AnimationPlayableOutputExtensions";
-    on(vm, e, APOE, &["InternalGetSortingOrder_Injected"], 1, true, |_, vm, a| Ok(Some(Value::I32(output(vm, &a[0], |o| o.sorting_order)?))));
-    on(vm, e, APOE, &["InternalSetSortingOrder_Injected"], 2, true, |_, vm, a| { let v = a[1].as_i32()?; output(vm, &a[0], |o| o.sorting_order = v)?; Ok(None) });
-    on(vm, e, APOE, &["InternalGetAnimationStreamSource_Injected"], 1, true, |_, vm, a| Ok(Some(Value::I32(output(vm, &a[0], |o| o.stream_source)?))));
-    on(vm, e, APOE, &["InternalSetAnimationStreamSource_Injected"], 2, true, |_, vm, a| { let v = a[1].as_i32()?; output(vm, &a[0], |o| o.stream_source = v)?; Ok(None) });
+    // 6000.7 moves the injected methods from the experimental extensions
+    // to the output. The public ushort order still crosses as Int32.
+    for owner in ["UnityEngine.Experimental.Animations.AnimationPlayableOutputExtensions",
+                  "UnityEngine.Animations.AnimationPlayableOutput"] {
+        on(vm, e, owner, &["InternalGetSortingOrder_Injected"], 1, true, |_, vm, a| Ok(Some(Value::I32(output(vm, &a[0], |o| o.sorting_order)?))));
+        on(vm, e, owner, &["InternalSetSortingOrder_Injected"], 2, true, |_, vm, a| { let v = a[1].as_i32()?; output(vm, &a[0], |o| o.sorting_order = v)?; Ok(None) });
+        on(vm, e, owner, &["InternalGetAnimationStreamSource_Injected"], 1, true, |_, vm, a| Ok(Some(Value::I32(output(vm, &a[0], |o| o.stream_source)?))));
+        on(vm, e, owner, &["InternalSetAnimationStreamSource_Injected"], 2, true, |_, vm, a| { let v = a[1].as_i32()?; output(vm, &a[0], |o| o.stream_source = v)?; Ok(None) });
+    }
 
     // ---- PlayableOutputHandle ----
     on(vm, e, OUTPUT, &["IsValid_Injected"], 1, true, |_, vm, a| Ok(boolean(tables()?.outputs.contains_key(&handle(vm, &a[0])?))));

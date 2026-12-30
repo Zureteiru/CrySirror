@@ -8,6 +8,7 @@
 //! the player uploads changed pixels before submitting the batch.
 pub(crate) mod alpha_pages;
 mod canvas_geometry;
+pub(crate) mod canvas_pass;
 mod sprites;
 pub(crate) use sprites::rgba_color;
 pub(crate) mod static_world;
@@ -23,11 +24,14 @@ use super::{
 };
 use crysirror_dotnet::clr::Runtime;
 use crysirror_scene::projected_mesh::{Part, Vertex};
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{Vec2, Vec3, Vec4};
 
 /// One textured part; `texture` is an instance id (None draws white).
+#[derive(Clone)]
 pub(crate) struct DrawPart {
     pub texture: Option<i32>,
+    /// Texture instances for program samplers after the primary image.
+    pub auxiliary: Vec<i32>,
     pub part: Part,
     /// Diagnostic label (GameObject path) when draw reports are enabled.
     pub label: Option<String>,
@@ -37,6 +41,13 @@ pub(crate) struct DrawPart {
 pub(crate) fn draw_report() -> Option<&'static std::path::Path> {
     static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| std::env::var_os("CRYSIRROR_UNITY_DRAW_REPORT").map(Into::into)).as_deref()
+}
+
+/// Expand only the existing draw report. No asset loads, shader compilation
+/// or managed property getters while inspecting an authored canvas.
+fn canvas_trace() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("CRYSIRROR_UNITY_CANVAS_TRACE").as_deref() == Ok("1"))
 }
 
 /// A sorting group: drawn in `key` order.
@@ -66,12 +77,13 @@ fn gl_parts(e: &Engine, screen: Vec2) -> R<Vec<DrawPart>> {
             geom.triangle(t.map(|i| corner(&verts[i])), None);
         }
         if !part.indices.is_empty() {
-            parts.push(DrawPart { texture: *texture, part, label: draw_report().is_some().then(|| format!("GL mode {mode}")) });
+            parts.push(DrawPart { auxiliary: vec![], texture: *texture, part, label: draw_report().is_some().then(|| format!("GL mode {mode}")) });
         }
     }
     Ok(parts)
 }
 
+#[derive(Clone)]
 pub(crate) struct Group {
     /// Screen-space camera canvases finish their camera before the next clear.
     pub camera: Option<i32>,
@@ -148,17 +160,33 @@ struct Walk<'a> {
     screen: Vec2,
     groups: Vec<Group>,
     seq: usize,
+    // Per-walk scratch. Parents retain a snapshot of their pending children,
+    // but a finished renderer never needs its transformed corners again.
+    children: Vec<i32>,
+    corners: Vec<Corner>,
 }
 
 impl Walk<'_> {
-    fn emit(&mut self, group: usize, renderer: i32, matrix: Mat4, alpha: f32, clip: Option<Clip>) -> R<Option<Clip>> {
-        let state = self.e.gfx()?.renderers.get(&renderer).cloned();
-        let Some(state) = state else { return Ok(None) };
-        let Some(mesh) = &state.mesh else { return Ok(None) };
-        if state.cull || mesh.positions.is_empty() {
+    fn emit(&mut self, group: usize, renderer: i32, transform: i32, alpha: f32, clip: Option<Clip>) -> R<Option<Clip>> {
+        let (mesh, material_id, rect, color, opacity, texture) = {
+            let gfx = self.e.gfx()?;
+            let Some(state) = gfx.renderers.get(&renderer) else { return Ok(None) };
+            let Some(mesh) = &state.mesh else { return Ok(None) };
+            if state.cull || mesh.positions.is_empty() {
+                return Ok(None);
+            }
+            (mesh.clone(), state.materials.first().copied().flatten(), state.clip,
+                state.color, state.alpha, state.texture)
+        };
+        // Missing vertex colours default to opaque white. Inspect the
+        // submitted mesh before tinting, projection and stencil writes.
+        if mesh.colors.len() == mesh.positions.len()
+            && mesh.colors.iter().all(|c| c[3] <= 0.)
+            && props::get_num(self.e, renderer, "m_CullTransparentMesh", 0.)? != 0.
+        {
             return Ok(None);
         }
-        let mat = match state.materials.first().copied().flatten() {
+        let mat = match material_id {
             Some(m) => Some(material::material(self.e, self.vm, m)?),
             None => None,
         };
@@ -167,22 +195,31 @@ impl Walk<'_> {
         let writes_stencil = float("_StencilOp") == Some(2.0);
         let hidden = float("_ColorMask") == Some(0.0);
         let mut clip = clip;
-        if let Some(rect) = state.clip {
+        if let Some(rect) = rect {
             let a = matrix_root(self, renderer, rect)?;
             clip = Some(intersect(clip, a));
         }
         let tint = mat.as_ref().and_then(|m| m.colors.get("_Color").copied()).unwrap_or(Vec4::ONE);
-        let additive = mat.as_ref().and_then(|m| m.shader)
-            .and_then(|id| material::shader_name(self.e, id).ok())
-            .is_some_and(|name| name == "UI/Particles/Additive");
+        let (additive, distance_field) = mat.as_ref().and_then(|m| m.shader)
+            .and_then(|id| {
+                let w = self.e.world().ok()?;
+                let name = w.obj(id).ok()?.name.as_str();
+                Some((name == "UI/Particles/Additive", name.contains("Distance Field")))
+            }).unwrap_or_default();
         let tint = if additive {
             mat.as_ref().and_then(|m| m.colors.get("_TintColor")).copied()
                 .unwrap_or(Vec4::splat(0.5)) * 2.
         } else { tint };
-        let base = Vec4::from_array(state.color) * Vec4::new(1.0, 1.0, 1.0, state.alpha * alpha) * tint;
-        let texture = state.texture.or_else(|| mat.as_ref().and_then(|m| m.textures.get("_MainTex").and_then(|t| t.texture)));
+        let base = Vec4::from_array(color) * Vec4::new(1.0, 1.0, 1.0, opacity * alpha) * tint;
+        if !writes_stencil && (hidden || base.w <= 0.) {
+            return Ok(None);
+        }
+        let matrix = self.e.world()?.world_matrix(transform)?;
+        let texture = texture.or_else(|| mat.as_ref().and_then(|m| m.textures.get("_MainTex").and_then(|t| t.texture)));
         // World positions are pixels with a bottom-left origin.
-        let corners: Vec<Corner> = mesh
+        let corners = &mut self.corners;
+        corners.clear();
+        corners.extend(mesh
             .positions
             .iter()
             .enumerate()
@@ -191,14 +228,15 @@ impl Walk<'_> {
                 let c = mesh.colors.get(i).copied().map_or(Vec4::ONE, Vec4::from_array);
                 let uv = mesh.uv[0].get(i).map_or(Vec2::ZERO, |u| Vec2::new(u.x, u.y));
                 Corner { p: Vec2::new(w.x, w.y), uv, color: c * base }
-            })
-            .collect();
+            }));
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        for c in &corners {
-            bounds = [bounds[0].min(c.p.x), bounds[1].min(c.p.y), bounds[2].max(c.p.x), bounds[3].max(c.p.y)];
+        if writes_stencil || draw_report().is_some() {
+            for c in corners.iter() {
+                bounds = [bounds[0].min(c.p.x), bounds[1].min(c.p.y), bounds[2].max(c.p.x), bounds[3].max(c.p.y)];
+            }
         }
         let region = writes_stencil.then_some(bounds);
-        if hidden || base.w <= 0.0 && !writes_stencil {
+        if hidden {
             return Ok(region);
         }
         let mut part = Part { program: None, depth_test: false, depth_write: false, vertices: Vec::new(), indices: Vec::new(), texture: None, blend: None, add: [0.0; 3], linear: true };
@@ -207,8 +245,13 @@ impl Walk<'_> {
         }
         let mut geometry = canvas_geometry::Geometry::new(&mut part, self.screen.y);
         for sub in &mesh.submeshes {
-            for tri in sub.indices.chunks_exact(3) {
-                let [Some(a), Some(b), Some(c)] = [tri[0], tri[1], tri[2]].map(|index| {
+            let Some(faces) = sub.triangles() else {
+                self.e.warn(format!("CanvasRenderer: unsupported topology or incomplete primitive (topology {}, {} indices)",
+                    sub.topology, sub.indices.len()));
+                continue;
+            };
+            for tri in faces {
+                let [Some(a), Some(b), Some(c)] = tri.map(|index| {
                     index.checked_add(sub.base_vertex).and_then(|i| corners.get(i as usize)).copied()
                 }) else {
                     continue;
@@ -222,8 +265,7 @@ impl Walk<'_> {
                 // material supplies the gradient scale and face parameters.
                 let sdf = float("_GradientScale").is_some_and(|v| v > 0.)
                     && (float("_FaceDilate").is_some() || m.colors.contains_key("_FaceColor")
-                        || m.shader.and_then(|id| material::shader_name(self.e, id).ok())
-                            .is_some_and(|n| n.contains("Distance Field")));
+                        || distance_field);
                 if sdf {
                     let ratio = float("_ScaleRatioA").unwrap_or(1.).max(0.);
                     let weight = float("_WeightNormal").unwrap_or(0.) / 4.;
@@ -237,6 +279,11 @@ impl Walk<'_> {
                     );
                 }
             }
+            let auxiliary = if part.program.is_none() && !additive && !writes_stencil {
+                mat.as_deref().and_then(|m| canvas_pass::prepare(self.e, m, texture, &mut part)).unwrap_or_default()
+            } else {
+                vec![]
+            };
             let label = draw_report().is_some().then(|| {
                 let w = self.e.world().ok()?;
                 let go = w.owner(renderer).ok()?;
@@ -253,9 +300,43 @@ impl Walk<'_> {
                     });
                     (b-a).perp_dot(c-a) != 0.
                 }).count();
-                Some(format!("{} tex={tex} color={:?} bounds={:?} rt={rt} source={source:?} triangles={visible_triangles}/{} uv={:?}", w.path(go), base.to_array(), bounds, part.indices.len()/3, corners.first().map(|c|c.uv)))
+                let mut label = format!("{} tex={tex} color={:?} bounds={:?} rt={rt} source={source:?} triangles={visible_triangles}/{} uv={:?}", w.path(go), base.to_array(), bounds, part.indices.len()/3, corners.first().map(|c|c.uv));
+                if canvas_trace() {
+                    use std::fmt::Write;
+                    let scripts = w.go(go).ok().into_iter().flat_map(|g| &g.components)
+                        .filter_map(|&id| {
+                            let obj = w.obj(id).ok()?;
+                            let Kind::Script(script) = &obj.kind else { return None };
+                            Some((id, self.vm.type_name(&obj.ty).ok()?, script.enabled))
+                        }).collect::<Vec<_>>();
+                    let shader_id = mat.as_ref().and_then(|m| m.shader);
+                    let shader = shader_id.and_then(|id| w.obj(id).ok());
+                    let origin = shader.and_then(|o| match &o.kind {
+                        Kind::Asset(asset) => asset.source,
+                        _ => None,
+                    });
+                    let shader_name = shader.map(|o| o.name.as_str());
+                    let output_alpha = part.vertices.iter().fold([1.0_f32, 0.0_f32], |[lo, hi], v| {
+                        [lo.min(v.color[3]), hi.max(v.color[3])]
+                    });
+                    let _ = write!(label, " renderer={renderer} scripts={scripts:?} mesh_rev={} vertex0={:?} renderer_color={color:?} opacity={opacity} group_alpha={alpha} tint={tint:?} output0={:?} output_alpha={output_alpha:?} texture_id={texture:?} material={material_id:?} shader={shader_id:?}/{shader_name:?} shader_source={origin:?} program={}",
+                        mesh.revision, mesh.colors.first(), part.vertices.first().map(|v| v.color), part.program.is_some());
+                    drop(w);
+                    if let Some(src) = origin && let Ok(files) = self.e.files()
+                        && let Some(file) = files.files.get(src.file)
+                    {
+                        let _ = write!(label, " shader_file={:?}", file.name);
+                    }
+                    if let Some(m) = mat.as_ref() {
+                        let floats = m.floats.iter().collect::<std::collections::BTreeMap<_, _>>();
+                        let colors = m.colors.iter().collect::<std::collections::BTreeMap<_, _>>();
+                        let textures = m.textures.iter().collect::<std::collections::BTreeMap<_, _>>();
+                        let _ = write!(label, " keywords={:?} floats={floats:?} colors={colors:?} textures={textures:?}", m.keywords);
+                    }
+                }
+                Some(label)
             }).flatten();
-            self.groups[group].parts.push(DrawPart { texture, part, label });
+            self.groups[group].parts.push(DrawPart { texture, auxiliary, part, label });
         }
         Ok(region)
     }
@@ -263,16 +344,17 @@ impl Walk<'_> {
     /// Preorder walk of a canvas subtree; nested canvases that override
     /// sorting start their own group.
     fn walk(&mut self, group: usize, go: i32, alpha: f32, clip: Option<Clip>) -> R<()> {
-        let (renderer, tr, children, group_alpha) = {
+        let (renderer, tr, first, group_alpha) = {
             let w = self.e.world()?;
             if !w.go(go).is_ok_and(|g| g.active_self) {
                 return Ok(());
             }
             let tr = w.transform_of(go)?;
-            let children: Vec<i32> = w.tr(tr)?.children.iter().filter_map(|&c| w.tr(c).ok().map(|t| t.go)).collect();
+            let first = self.children.len();
+            self.children.extend(w.tr(tr)?.children.iter().filter_map(|&c| w.tr(c).ok().map(|t| t.go)));
             let renderer = component(&w, go, CLASS_CANVAS_RENDERER);
             let group = component(&w, go, CLASS_CANVAS_GROUP);
-            (renderer, tr, children, group)
+            (renderer, tr, first, group)
         };
         let mut alpha = alpha;
         if let Some(g) = group_alpha {
@@ -281,12 +363,12 @@ impl Walk<'_> {
         }
         let mut clip = clip;
         if let Some(r) = renderer {
-            let matrix = self.e.world()?.world_matrix(tr)?;
-            if let Some(region) = self.emit(group, r, matrix, alpha, clip)? {
+            if let Some(region) = self.emit(group, r, tr, alpha, clip)? {
                 clip = Some(intersect(clip, region));
             }
         }
-        for child in children {
+        for i in first..self.children.len() {
+            let child = self.children[i];
             let nested = {
                 let w = self.e.world()?;
                 component(&w, child, CLASS_CANVAS)
@@ -305,6 +387,7 @@ impl Walk<'_> {
                 self.walk(group, child, alpha, clip)?;
             }
         }
+        self.children.truncate(first);
         Ok(())
     }
 
@@ -343,6 +426,72 @@ fn root_canvas_go(w: &World, go: i32) -> Option<i32> {
 pub(crate) fn screen_camera(fields: &crate::managed::Fields) -> bool {
     fields.int("m_TargetDisplay").unwrap_or(0) == 0
         && fields.pptr("m_TargetTexture").is_none_or(|p| p.is_null())
+}
+
+pub(crate) type OverlaySnapshot = std::sync::Arc<Vec<Group>>;
+
+enum CanvasPass {
+    All,
+    Camera,
+    Overlay,
+}
+
+pub(super) fn frame_canvases(e: &Engine, vm: &mut Runtime, screen: Vec2) -> R<Vec<Group>> {
+    // Explicit SRP overlay submissions already contain the canvas geometry
+    // recorded by the pipeline. Keep automatic screen-space camera canvases.
+    let overlays = std::mem::take(&mut e.gfx()?.srp.submitted.overlays);
+    let pass = if overlays.is_empty() { CanvasPass::All } else { CanvasPass::Camera };
+    let mut groups = canvas_groups(e, vm, screen, pass)?;
+    for overlay in overlays {
+        groups.extend(std::sync::Arc::unwrap_or_clone(overlay));
+    }
+    Ok(groups)
+}
+
+pub(crate) fn overlay_snapshot(e: &Engine, vm: &mut Runtime) -> R<OverlaySnapshot> {
+    let mut groups = canvas_groups(e, vm, super::bind::core::screen_size(e), CanvasPass::Overlay)?;
+    groups.retain(|g| !g.parts.is_empty());
+    Ok(std::sync::Arc::new(groups))
+}
+
+fn canvas_groups(e: &Engine, vm: &mut Runtime, screen: Vec2, pass: CanvasPass) -> R<Vec<Group>> {
+    let roots: Vec<(i32, i32)> = {
+        let w = e.world()?;
+        w.component_ids(CLASS_CANVAS)
+            .iter()
+            .copied()
+            .filter_map(|id| {
+                let o = w.objects.get(&id)?;
+                let Kind::Component(c) = &o.kind else { return None };
+                if !c.enabled || w.go(c.go).ok()?.scene == super::loader::ASSET_SCENE || !w.active_in_hierarchy(c.go) {
+                    return None;
+                }
+                (root_canvas_go(&w, c.go) == Some(c.go)).then_some((id, c.go))
+            })
+            .collect()
+    };
+    let mut walk = Walk { e, vm, screen, groups: Vec::new(), seq: 0, children: Vec::new(), corners: Vec::new() };
+    for (canvas, go) in roots {
+        // World-space canvases need the camera projection; not presented yet.
+        if canvas_num(e, canvas, "m_RenderMode", 0.0) as i32 == 2 {
+            continue;
+        }
+        let key = walk.sort_key(canvas)?;
+        match pass {
+            CanvasPass::Camera if key.0 != 0 => continue,
+            CanvasPass::Overlay if key.0 == 0 || canvas_num(e, canvas, "m_TargetDisplay", 0.) != 0. => continue,
+            _ => {}
+        }
+        let camera = if key.0 == 0 {
+            props::object_id(walk.e, walk.vm, canvas, "m_Camera")?
+        } else {
+            None
+        };
+        walk.groups.push(Group { camera, key, parts: Vec::new() });
+        let g = walk.groups.len() - 1;
+        walk.walk(g, go, 1.0, None)?;
+    }
+    Ok(walk.groups)
 }
 
 pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<Frame> {
@@ -387,38 +536,7 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<Frame> {
             }
         }
     }
-    let roots: Vec<(i32, i32)> = {
-        let w = e.world()?;
-        w.component_ids(CLASS_CANVAS)
-            .iter()
-            .copied()
-            .filter_map(|id| {
-                let o = w.objects.get(&id)?;
-                let Kind::Component(c) = &o.kind else { return None };
-                if !c.enabled || w.go(c.go).ok()?.scene == super::loader::ASSET_SCENE || !w.active_in_hierarchy(c.go) {
-                    return None;
-                }
-                (root_canvas_go(&w, c.go) == Some(c.go)).then_some((id, c.go))
-            })
-            .collect()
-    };
-    let mut walk = Walk { e, vm, screen, groups: Vec::new(), seq: 0 };
-    for (canvas, go) in roots {
-        // World-space canvases need the camera projection; not presented yet.
-        if canvas_num(e, canvas, "m_RenderMode", 0.0) as i32 == 2 {
-            continue;
-        }
-        let key = walk.sort_key(canvas)?;
-        let camera = if key.0 == 0 {
-            props::object_id(walk.e, walk.vm, canvas, "m_Camera")?
-        } else {
-            None
-        };
-        walk.groups.push(Group { camera, key, parts: Vec::new() });
-        let g = walk.groups.len() - 1;
-        walk.walk(g, go, 1.0, None)?;
-    }
-    let mut groups = walk.groups;
+    let mut groups = frame_canvases(e, vm, screen)?;
     sprites::emit(e, vm, screen, &mut groups)?;
     super::bind::legacy_gui::emit(e, vm, screen, &mut groups)?;
     groups.retain(|g| !g.parts.is_empty());
@@ -444,10 +562,8 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<Frame> {
     Ok(Frame { size: screen, clears, groups, skyboxes })
 }
 
-#[test]
-#[ignore = "requires original Unity Core and UI modules"]
-fn original_nested_canvas_preserves_root_pass_and_own_sorting_order() -> anyhow::Result<()> {
-    use crate::managed::Value as Field;
+#[cfg(test)]
+fn canvas_runtime() -> anyhow::Result<(Runtime, super::Shared)> {
     use crate::native::{bind, session};
     let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
     let mut vm = Runtime::with_game_config(Default::default());
@@ -464,6 +580,93 @@ fn original_nested_canvas_preserves_root_pass_and_own_sorting_order() -> anyhow:
     let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
     let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
     bind::install(&mut vm, &e);
+    Ok((vm, e))
+}
+
+#[test]
+#[ignore = "requires original Unity Core and UI modules"]
+fn original_canvas_projects_quads_without_turning_lines_into_faces() -> anyhow::Result<()> {
+    use super::{bind, gfx::{MeshData, SubMesh}};
+    let (mut vm, e) = canvas_runtime()?;
+    let ty = e.managed_type(&vm, "UnityEngine.CanvasRenderer")?;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Panel", true)?;
+    let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+    let tr = e.world()?.transform_of(go)?;
+    let mut walk = Walk {
+        e: &e, vm: &mut vm, screen: Vec2::new(320., 180.),
+        groups: vec![Group { camera: None, key: (0, 0, 0, 0), parts: vec![] }],
+        seq: 0, children: vec![], corners: vec![],
+    };
+    let mut mesh = MeshData {
+        positions: vec![Vec3::splat(100.), Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y,
+            Vec3::X * 2., Vec3::X * 2. + Vec3::Y],
+        submeshes: vec![],
+        ..Default::default()
+    };
+    for topology in [3, 4, 5] {
+        mesh.submeshes.push(SubMesh { topology, base_vertex: 1, indices: vec![0, 1, 2, 3, 4, 5] });
+    }
+    e.gfx()?.renderers.entry(id).or_default().mesh = Some(std::sync::Arc::new(mesh.clone()));
+    walk.emit(0, id, tr, 1., None)?;
+    assert!(walk.groups[0].parts.is_empty());
+    mesh.submeshes.push(SubMesh { topology: 2, base_vertex: 1, indices: vec![0, 1, 2, 3, 1, 4, 5, 2] });
+    e.gfx()?.renderers.entry(id).or_default().mesh = Some(std::sync::Arc::new(mesh));
+    walk.emit(0, id, tr, 1., None)?;
+    let part = &walk.groups[0].parts[0].part;
+    assert_eq!(part.indices, [0, 1, 2, 2, 3, 0, 1, 4, 5, 5, 2, 1]);
+    assert_eq!(part.vertices.len(), 6);
+    assert_eq!(part.vertices[5].position[0] - part.vertices[0].position[0], 2.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires original Unity Core and UI modules with cullTransparentMesh"]
+fn original_canvas_transparent_mesh_culls_only_fully_transparent_vertices() -> anyhow::Result<()> {
+    use super::{bind, gfx::{MeshData, SubMesh}};
+    use crate::managed::Value as Field;
+    use crysirror_dotnet::clr::Value;
+    let (mut vm, e) = canvas_runtime()?;
+    let ty = e.managed_type(&vm, "UnityEngine.CanvasRenderer")?;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Quad", true)?;
+    let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+    let tr = e.world()?.transform_of(go)?;
+    let receiver = e.world()?.wrapper(id)?;
+    let get = vm.find_method(ty.assembly, "UnityEngine.CanvasRenderer", "get_cullTransparentMesh", 0)?;
+    let set = vm.find_method(ty.assembly, "UnityEngine.CanvasRenderer", "set_cullTransparentMesh", 1)?;
+    props::update_fields(&e, id, |f| props::set_field(f, "m_CullTransparentMesh", Field::Bool(true)))?;
+    assert_eq!(vm.invoke(get.clone(), std::slice::from_ref(&receiver))?, Some(Value::I32(1)));
+
+    let emit = |vm: &mut Runtime, alpha: &[f32]| -> anyhow::Result<usize> {
+        let mesh = MeshData {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            colors: alpha.iter().map(|a| [1., 1., 1., *a]).collect(),
+            submeshes: vec![SubMesh { indices: vec![0, 1, 2], ..Default::default() }],
+            ..Default::default()
+        };
+        e.gfx()?.renderers.entry(id).or_default().mesh = Some(std::sync::Arc::new(mesh));
+        let mut walk = Walk {
+            e: &e, vm, screen: Vec2::new(320., 180.),
+            groups: vec![Group { camera: None, key: (0, 0, 0, 0), parts: vec![] }],
+            seq: 0, children: vec![], corners: vec![],
+        };
+        walk.emit(0, id, tr, 1., None)?;
+        Ok(walk.groups[0].parts.len())
+    };
+    assert_eq!(emit(&mut vm, &[0.; 3])?, 0);
+    assert_eq!(emit(&mut vm, &[0., 0., 1. / 255.])?, 1);
+    assert_eq!(emit(&mut vm, &[])?, 1);
+    vm.invoke(set, &[receiver.clone(), Value::I32(0)])?;
+    assert_eq!(vm.invoke(get, &[receiver])?, Some(Value::I32(0)));
+    assert_eq!(emit(&mut vm, &[0.; 3])?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires original Unity Core and UI modules"]
+fn original_nested_canvas_preserves_root_pass_and_own_sorting_order() -> anyhow::Result<()> {
+    use crate::managed::Value as Field;
+    use crate::native::bind;
+    let (mut vm, e) = canvas_runtime()?;
     let ty = e.managed_type(&vm, "UnityEngine.Canvas")?;
     let root = bind::core::create_game_object(&e, &mut vm, None, "Root", false)?;
     let child = bind::core::create_game_object(&e, &mut vm, None, "Overlay", false)?;
@@ -483,7 +686,7 @@ fn original_nested_canvas_preserves_root_pass_and_own_sorting_order() -> anyhow:
             props::set_field(f, "m_SortingOrder", Field::Int(order));
             props::set_field(f, "m_OverrideSorting", Field::Int(1));
         })?;
-        let mut walk = Walk { e: &e, vm: &mut vm, screen: Vec2::new(320., 180.), groups: vec![], seq: 0 };
+        let mut walk = Walk { e: &e, vm: &mut vm, screen: Vec2::new(320., 180.), groups: vec![], seq: 0, children: Vec::new(), corners: Vec::new() };
         let key = walk.sort_key(canvas)?;
         walk.groups.push(Group { camera: Some(42), key, parts: Vec::new() });
         walk.walk(0, root, 1., None)?;
@@ -493,6 +696,47 @@ fn original_nested_canvas_preserves_root_pass_and_own_sorting_order() -> anyhow:
         assert_eq!(nested_key.0, key.0);
         assert_eq!(nested_key.2, order as i32);
         assert_eq!(key < nested_key, order > 0);
+        assert!(walk.children.is_empty());
+    }
+    {
+        // The hidden stencil parent still clips its descendants. A later
+        // smaller sibling must not inherit its bounds or vertex indices.
+        use super::gfx::{CanvasRendererState, MaterialData, MeshData, SubMesh};
+        use std::sync::Arc;
+        let tr = e.world()?.transform_of(child)?;
+        e.world()?.set_local_position(tr, Vec3::new(2., 5., 0.))?;
+        let mut mask = MaterialData::default();
+        mask.floats.insert("_ColorMask".into(), 0.);
+        mask.floats.insert("_StencilOp".into(), 2.);
+        let triangle = MeshData {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            submeshes: vec![SubMesh { indices: vec![0, 1, 2, 0, 1, 3], ..Default::default() }],
+            ..Default::default()
+        };
+        let mut large = triangle.clone();
+        large.positions.push(Vec3::new(8., 4., 0.));
+        {
+            let mut g = e.gfx()?;
+            g.materials.insert(-10, Arc::new(mask));
+            g.renderers.insert(-11, CanvasRendererState {
+                mesh: Some(Arc::new(large)), materials: vec![Some(-10)], ..Default::default()
+            });
+            g.renderers.insert(-12, CanvasRendererState {
+                mesh: Some(Arc::new(triangle)), ..Default::default()
+            });
+        }
+        let mut walk = Walk {
+            e: &e, vm: &mut vm, screen: Vec2::new(320., 180.),
+            groups: vec![Group { camera: None, key: (0, 0, 0, 0), parts: vec![] }],
+            seq: 0, children: vec![], corners: vec![],
+        };
+        assert_eq!(walk.emit(0, -11, tr, 0., None)?, Some([2., 5., 10., 9.]));
+        walk.emit(0, -12, tr, 0., None)?;
+        assert!(walk.groups[0].parts.is_empty());
+        walk.emit(0, -12, tr, 1., None)?;
+        assert_eq!(walk.groups[0].parts.len(), 1);
+        assert_eq!(walk.groups[0].parts[0].part.indices.len(), 3);
+        e.world()?.set_local_position(tr, Vec3::ZERO)?;
     }
     let (parent, tr) = {
         let mut w = e.world()?;

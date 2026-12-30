@@ -45,6 +45,14 @@ impl ShaderName {
     }
 }
 
+/// Validate and advance over one complete serialized field using the same
+/// bounded layout walker as the name reader. No string can match this index.
+pub(super) fn skip_field(tree: &TypeTree, i: usize, r: &mut Reader) -> Result<()> {
+    let mut ops = Vec::new();
+    layout(tree, i, usize::MAX, &mut ops).context("unsupported field skip layout")?;
+    walk(&ops, r, &mut None)
+}
+
 fn skip(ops: &mut Vec<Op>, n: usize) {
     if let Some(Op::Skip(prev)) = ops.last_mut() {
         *prev += n;

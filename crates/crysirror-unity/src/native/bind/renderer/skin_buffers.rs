@@ -36,6 +36,31 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     let Ok(ty) = vm.find_type(asm, OWNER) else {
         return;
     };
+    // In the standalone 2023 modules the public wrapper always takes
+    // the renderer's cached IntPtr. The result changes from a managed
+    // GraphicsBuffer in 2023.1 to that wrapper's m_Ptr in 2023.2.
+    let windows = e.build_target == Some(19)
+        && matches!(e.unity_version.as_str(), "2023.1.22f1" | "2023.2.22f1")
+        && !mono6::conflicting_core_target(vm, e)
+        && vm.assembly(asm).is_ok_and(|module| {
+            [
+                ("UnityEngine.Object", "m_CachedPtr"),
+                ("UnityEngine.GraphicsBuffer", "m_Ptr"),
+            ]
+            .into_iter()
+            .all(|(owner, name)| {
+                vm.find_type(asm, owner)
+                    .and_then(|h| module.type_def(h.token))
+                    .is_ok_and(|t| {
+                        t.fields.iter().any(|&id| {
+                            module.field(id).is_ok_and(|f| {
+                                f.name == name && f.ty == TypeSig::I && f.flags & 0x10 == 0
+                            })
+                        })
+                    })
+            })
+        });
+    let verified = verified || windows;
     if !verified {
         // Older Mono and IL2CPP return a managed wrapper directly.
         let Ok(buffer) = vm.find_type(asm, "UnityEngine.GraphicsBuffer") else {
@@ -223,12 +248,7 @@ fn properties(vm: &mut Runtime, e: &Shared, asm: usize) {
                             Value::NativeInt(0) => Value::Null,
                             _ => mono6::asset_receiver(&e, vm, &mesh, super::CLASS_MESH, &args[1])?,
                         };
-                        if props::object_id(&e, vm, id, field)? != e.world()?.try_id(&value) {
-                            props::set_object(&e, id, field, &value)?;
-                            crate::native::render::static_world::skinned_buffers::invalidate(
-                                &e, vm, id,
-                            )?;
-                        }
+                        super::skin_weights::set_mesh(&e, vm, id, &value)?;
                     } else {
                         let v = args[1].as_i32()?;
                         let value = if field == TARGET {

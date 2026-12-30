@@ -1,5 +1,6 @@
 //! Module for translating p-code to cranelift IL
 
+mod loop_vars;
 mod mem;
 mod ops;
 
@@ -143,7 +144,7 @@ macro_rules! impl_iconst {
 }
 impl_iconst! { u8, u16, u32, u64, i8, i16, i32, i64 }
 
-struct VmPtr(pub Value);
+struct VmPtr(pub Value, loop_vars::LoopVars);
 
 impl VmPtr {
     fn exception_code_offset() -> i32 {
@@ -183,12 +184,18 @@ impl VmPtr {
         var: pcode::VarNode,
         ty: types::Type,
     ) -> Value {
+        if let Some(value) = self.1.read(builder, var) {
+            return value;
+        }
         let offset = VmPtr::var_offset(var);
         let flags = VmPtr::var_memflags(var);
         builder.ins().load(ty, flags, self.0, offset)
     }
 
     fn store_var(&self, builder: &mut FunctionBuilder, var: pcode::VarNode, value: Value) {
+        if self.1.store(builder, var, value) {
+            return;
+        }
         let offset = VmPtr::var_offset(var);
         let flags = VmPtr::var_memflags(var);
         builder.ins().store(flags, value, self.0, offset);
@@ -229,7 +236,42 @@ gen_load_store!(load_exception_code, store_exception_code, VmPtr::exception_code
 gen_load_store!(_load_exception_value, store_exception_value, VmPtr::exception_value_offset(), u64);
 gen_load_store!(_load_block_offset, store_block_offset, offset_of!(Cpu, block_offset), u64);
 gen_load_store!(_load_block_id, store_block_id, offset_of!(Cpu, block_id), u64);
-gen_load_store!(load_fuel, store_fuel, offset_of!(Cpu, fuel) + offset_of!(Fuel, remaining), u64);
+gen_load_store!(read_cpu_fuel, write_cpu_fuel, offset_of!(Cpu, fuel) + offset_of!(Fuel, remaining), u64);
+
+impl VmPtr {
+    // Joined blocks still perform their individual budget checks. Carry
+    // remaining instructions on the same SSA edges as the guest registers.
+    fn load_fuel(&self, builder: &mut FunctionBuilder) -> Value {
+        match self.1.fuel {
+            Some(var) => builder.use_var(var),
+            None => self.read_cpu_fuel(builder),
+        }
+    }
+
+    fn store_fuel(&self, builder: &mut FunctionBuilder, value: Value) {
+        match self.1.fuel {
+            Some(var) => builder.def_var(var, value),
+            None => self.write_cpu_fuel(builder, value),
+        }
+    }
+
+    fn spill_loop_state(&self, builder: &mut FunctionBuilder) {
+        self.1.spill(builder, self.0);
+        if let Some(var) = self.1.fuel {
+            let remaining = builder.use_var(var);
+            self.write_cpu_fuel(builder, remaining);
+        }
+    }
+
+    // A slow memory access can call an MMU hook which adjusts the budget.
+    // Reload it even on the exception edge, before testing the exit code.
+    fn reload_loop_fuel(&self, builder: &mut FunctionBuilder) {
+        if let Some(var) = self.1.fuel {
+            let remaining = self.read_cpu_fuel(builder);
+            builder.def_var(var, remaining);
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug)]
 struct WriteState {
@@ -276,6 +318,7 @@ pub(crate) struct TranslatorCtx {
     pub disable_jit_mem: bool,
     /// Configures whether varnodes are always _read_ from memory whenever they are accessed.
     pub disable_jit_reg: bool,
+    pub loop_registers: u64,
     /// Configures whether varnodes are immediately flushed to memory whenever they are modified in
     /// the JIT.
     pub always_flush_vars: bool,
@@ -308,6 +351,7 @@ impl TranslatorCtx {
             reg_pc: arch.reg_pc,
             disable_jit_mem: false,
             disable_jit_reg: false,
+            loop_registers: 0,
             always_flush_vars: false,
             flush_before_mem: true,
             reload_after_mem: false,
@@ -356,7 +400,7 @@ pub(crate) fn translate<'a>(
 
     builder.func.signature.returns.push(AbiParam::new(types::I64)); // next_addr
 
-    let (vm_ptr, tlb_ptr) = define_jit_entry(&mut builder, ctx);
+    let (vm_ptr, tlb_ptr) = define_jit_entry(&mut builder, ctx, target);
 
     let exit_block = builder.create_block();
     builder.append_block_param(exit_block, types::I64); // block_id
@@ -367,7 +411,7 @@ pub(crate) fn translate<'a>(
         builder,
         ctx,
 
-        vm_ptr: VmPtr(vm_ptr),
+        vm_ptr,
         tlb_ptr,
         hook_sig,
         symbols,
@@ -393,7 +437,9 @@ pub(crate) fn translate<'a>(
     translator.finalize();
 }
 
-fn define_jit_entry(builder: &mut FunctionBuilder, ctx: &mut TranslatorCtx) -> (Value, Value) {
+fn define_jit_entry(
+    builder: &mut FunctionBuilder, ctx: &mut TranslatorCtx, target: &CompilationTarget,
+) -> (VmPtr, Value) {
     let entry_block = builder.create_block();
 
     builder.append_block_params_for_function_params(entry_block);
@@ -414,6 +460,13 @@ fn define_jit_entry(builder: &mut FunctionBuilder, ctx: &mut TranslatorCtx) -> (
         offset_of!(Cpu, jit_ctx) as i32 + offset_of!(JitContext, tlb_ptr) as i32,
     );
 
+    let mut vm_ptr = VmPtr(cpu_ptr, loop_vars::LoopVars::default());
+    let promoted = vm_ptr.1.initialize(builder, cpu_ptr, ctx, target);
+    ctx.loop_registers += promoted;
+    if promoted != 0 {
+        vm_ptr.1.fuel = Some(builder.declare_var(types::I64));
+        vm_ptr.reload_loop_fuel(builder);
+    }
     match &ctx.entry_points[..] {
         &[] => unreachable!("no entry points"),
         &[(_, block)] => {
@@ -439,7 +492,7 @@ fn define_jit_entry(builder: &mut FunctionBuilder, ctx: &mut TranslatorCtx) -> (
         }
     }
 
-    (cpu_ptr, tlb_ptr)
+    (vm_ptr, tlb_ptr)
 }
 
 struct Translator<'a> {
@@ -479,6 +532,7 @@ impl<'a> Translator<'a> {
             ),
         };
 
+        self.vm_ptr.spill_loop_state(&mut self.builder);
         self.vm_ptr.store_block_id(&mut self.builder, block_id);
         self.vm_ptr.store_block_offset(&mut self.builder, block_offset);
 
@@ -822,6 +876,37 @@ impl<'a> Translator<'a> {
             let output = stmt.output;
             let inputs = stmt.inputs.get();
 
+            // Keep source locations, instruction markers and fault offsets
+            // unchanged. Only the terminal pure comparison is replaced.
+            if let Some(cmp) = self.vm_ptr.1.compare {
+                let remaining = block.pcode.instructions.len() - i;
+                if remaining == loop_vars::DeferredCompare::TAIL {
+                    let BlockExit::Branch { cond: pcode::Value::Var(cond), .. } = block.exit
+                    else { unreachable!() };
+                    let (left, right) = (self.read_int(inputs[0]), self.read_int(inputs[1]));
+                    let value = cmp.record(&mut self.builder, left, right, cond);
+                    self.write(cond, value);
+                }
+                if (2..=loop_vars::DeferredCompare::TAIL).contains(&remaining) {
+                    continue;
+                }
+            }
+
+            if output.size == 1 {
+                if let Some(slot) = self.vm_ptr.1.parity_slot(output) {
+                    if let Some(src) = loop_vars::parity_byte(&block.pcode.instructions[..=i]) {
+                        let v = self.read_var(src);
+                        let byte = self.resize_int(v, src.size, 1);
+                        let wide = self.builder.ins().uextend(types::I16, byte);
+                        let pending = self.builder.ins().bor_imm(wide, 256);
+                        // Full overwrite of a uniformly accessed byte. Older
+                        // local cached writes must not reappear at a fence.
+                        self.ctx.active_vars.remove(&output.id);
+                        self.builder.def_var(slot, pending);
+                        continue;
+                    }
+                }
+            }
             let mut ctx = Ctx { trans: self, instruction: *stmt };
             match stmt.op {
                 Op::Copy => ctx.emit_copy(),
@@ -1042,7 +1127,6 @@ impl<'a> Translator<'a> {
     /// If this block contains any _real_ instructions, then check that we have enough remaining
     /// fuel to fully execute it.
     fn check_for_fuel(&mut self, num_instructions: u32) {
-        // @fixme: make `fuel` a variable.
         let remaining_fuel = self.vm_ptr.load_fuel(&mut self.builder);
         let required_fuel = num_instructions as i64;
         let switch_to_interpreter = self.builder.ins().icmp_imm(

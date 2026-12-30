@@ -18,6 +18,7 @@ pub(crate) fn destroy_state(e: &Engine, ptr: isize) -> R<()> {
 pub(super) mod population;
 mod batches;
 mod burst;
+mod processors;
 const CUSTOM: i64 = 0x10000004;
 const CLASS: i32 = 2083052967;
 
@@ -33,6 +34,22 @@ pub(crate) struct Manager {
     pub(super) buffers: camera::Buffers,
 }
 impl Manager {
+    pub(crate) fn report(&self, out: &mut String) {
+        use std::fmt::Write;
+        let mut ids: Vec<_> = self.instances.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let inst = &self.instances[&id];
+            let Some(graph) = &inst.graph else { continue };
+            for p in &graph.particles {
+                let source = if p.gpu_count { "kernel" } else { "spawner" };
+                let _ = writeln!(out,
+                    "VfxPopulation component={id} asset={} system={} source={source} elapsed={} alive={:?} capacity={}",
+                    inst.asset, p.index, inst.elapsed, inst.counts.get(&p.index), p.capacity);
+            }
+        }
+    }
+
     pub(crate) fn load(files: &Files, file: usize) -> anyhow::Result<Self> {
         let mut result = Self::default();
         if let Some(info) = files.files[file]
@@ -102,6 +119,7 @@ struct Instance {
     started: bool,
     elapsed: f64,
     counts: HashMap<usize, u32>,
+    compute: HashMap<usize, Option<processors::System>>,
     padding: HashMap<usize, [f32; 3]>,
     lanes: BTreeMap<usize, Lane>,
     queue: VecDeque<(String, Option<Attributes>)>,
@@ -198,8 +216,8 @@ fn state_methods(vm: &mut Runtime, e: &Shared) {
         |e, vm, a| {
             let p = with_state(e, values::ptr(vm, &a[0])?, |s| s.event)?;
             let value = borrowed(e, vm, owner!(e, "VFXEventAttribute"), p)?;
-            // 2019.1 has just m_Ptr and m_Owner.
-            if e.unity_version.starts_with("2019.1.") {
+            // Through 2019.1 the wrapper has just m_Ptr and m_Owner.
+            if direct_events(&e.unity_version) {
                 return Ok(Some(value));
             }
             let asset = with_event(e, p, |ev| Ok(ev.asset))?;
@@ -388,7 +406,7 @@ fn graph(e: &Engine, asset: i32) -> R<Graph> {
     let mut particles = population::compile(&systems)?;
     // VFXManager.maxCapacity applies per particle system at graph setup,
     // independently of how many VisualEffect instances share a batch.
-    if e.since(2023, 2) {
+    if e.since(2023, 1) {
         let max = manager(e)?.batches.max_capacity;
         particles.retain(|p| p.capacity <= max);
     }
@@ -452,9 +470,6 @@ fn graph(e: &Engine, asset: i32) -> R<Graph> {
         {
             return Err(host("invalid VFX event spawner index"));
         }
-    }
-    if particles.iter().any(|p| p.gpu_count) {
-        e.warn(format!("VFX asset {asset}: GPU particle population readback unavailable"));
     }
     Ok(Graph {
         file,
@@ -692,7 +707,7 @@ fn step(
     for p in &g.particles {
         p.sample_padding(e, vm, id, instance)?;
         if p.gpu_count {
-            // Never report accumulated CPU births as survivors of GPU kills.
+            processors::tick(e, vm, id, p, instance, delta);
             continue;
         }
         let n = instance.counts.entry(p.index).or_default();
@@ -804,7 +819,7 @@ pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
         }
         (all, enabled)
     };
-    if experimental(&e.unity_version) {
+    if experimental(&e.unity_version) && e.since(2019, 1) {
         camera::prepare(e, vm, &enabled)?;
     }
     batches::sync(e, vm, &all, None, true)?;
@@ -922,7 +937,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         },
     );
     let fx = owner!(e, "VisualEffect");
-    let send = if e.unity_version.starts_with("2019.1.") {
+    let send = if direct_events(&e.unity_version) {
         "SendEvent"
     } else if experimental(&e.unity_version) {
         "Internal_SendEvent"
@@ -934,7 +949,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         enqueue(e, vm, &a[0], name, &a[2])
     });
     if experimental(&e.unity_version) {
-        let (play, stop) = if e.unity_version.starts_with("2019.1.") {
+        let (play, stop) = if direct_events(&e.unity_version) {
             ("Play", "Stop")
         } else {
             ("SendPlay", "SendStop")
@@ -981,7 +996,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     };
     on(vm, e, fx, &["Reinit"], 0, false, reset);
-    if !super::super::is_2019(&e.unity_version) {
+    if !experimental(&e.unity_version) && !super::super::is_2019(&e.unity_version) {
         on(vm, e, fx, &["Reinit"], 1, false, reset);
     }
 }
@@ -989,6 +1004,79 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 #[cfg(test)]
 mod timeline_tests {
     use super::State;
+
+    #[test]
+    #[ignore = "requires the original Experimental.VFX managed modules (2018.3–2019.2)"]
+    fn original_experimental_event_payload_snapshots() -> anyhow::Result<()> {
+        use super::*;
+        use crate::native::{bind, session};
+        let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+        let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+        assert!(experimental(&version));
+        let mut vm = Runtime::with_game_config(Default::default());
+        for module in [
+            "mscorlib", "netstandard", "UnityEngine.SharedInternalsModule",
+            "UnityEngine.CoreModule", "UnityEngine.VFXModule",
+        ] {
+            let path = dir.join(format!("{module}.dll"));
+            if path.exists() {
+                vm.load_assembly(&std::fs::read(path)?)?;
+            }
+        }
+        let e = session::empty_engine_for_target(&version, [640, 360], Some(19));
+        bind::install(&mut vm, &e);
+        let scene = e.world()?.new_scene("Events", "Events.unity", 0);
+        e.world()?.scene_mut(scene).unwrap().loaded = true;
+        e.world()?.active_scene = scene;
+        let fx = owner!(e, "VisualEffect");
+        let ty = e.managed_type(&vm, fx)?;
+        let go = bind::core::create_game_object(&e, &mut vm, None, "Emitter", false)?;
+        let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+        let obj = e.world()?.wrapper(id)?;
+        let graph = e.managed_type(&vm, owner!(e, "VisualEffectAsset"))?;
+        let handle = vm.new_object(&graph)?;
+        let _root = vm.root(handle)?;
+        bind::material::new_asset(&e, &mut vm, handle, 2058629509, "EmitterGraph",
+            super::super::tests::asset(0, 0))?;
+        let method = |vm: &mut Runtime, name, count| vm.find_method(ty.assembly, fx, name, count);
+        let assign = method(&mut vm, "set_visualEffectAsset", 1)?;
+        vm.invoke(assign, &[obj.clone(), Value::Object(handle)])?;
+        let create = method(&mut vm, "CreateVFXEventAttribute", 0)?;
+        let payload = vm.invoke(create, std::slice::from_ref(&obj))?.unwrap();
+        let _event = vm.root(payload.as_object()?)?;
+        let attr = e.managed_type(&vm, owner!(e, "VFXEventAttribute"))?;
+        let int = vm.builtin("System.Int32");
+        let float = vm.builtin("System.Single");
+        let set = vm.find_method_by_signature(&attr, "SetFloat", &[int.clone(), float])?;
+        let get = vm.find_method_by_signature(&attr, "GetFloat", std::slice::from_ref(&int))?;
+        let send = vm.find_method_by_signature(&ty, "SendEvent", &[int, attr])?;
+        let play = method(&mut vm, "Play", 1)?;
+        let stop = method(&mut vm, "Stop", 0)?;
+        let key = e.gfx()?.property_id("spawnCount");
+        let trigger = e.gfx()?.property_id("Burst");
+        for v in [2.5, 7.0] {
+            vm.invoke(set.clone(), &[payload.clone(), Value::I32(key), Value::F32(v)])?;
+            assert_eq!(vm.invoke(get.clone(), &[payload.clone(), Value::I32(key)])?, Some(Value::F32(v)));
+            if v == 2.5 {
+                vm.invoke(play.clone(), &[obj.clone(), payload.clone()])?;
+            }
+        }
+        vm.invoke(send, &[obj.clone(), Value::I32(trigger), payload])?;
+        vm.invoke(stop, &[obj])?;
+        let m = manager(&e)?;
+        let queue = &m.instances[&id].queue;
+        assert_eq!(queue.len(), 3);
+        for (i, name, count) in [(0, "OnPlay", 2.5), (1, "Burst", 7.0)] {
+            assert_eq!(queue[i].0, name);
+            let (kind, value) = &queue[i].1.as_ref().unwrap().values[&key];
+            assert_eq!(*kind, Ty::Float);
+            assert!(matches!(value, Field::Float(x) if *x == count));
+        }
+        assert_eq!(queue[2].0, "OnStop");
+        assert!(queue[2].1.is_none());
+        Ok(())
+    }
+
 
     #[test]
     fn delays_wrap_and_finish_without_clock_drift() {

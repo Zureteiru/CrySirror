@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! PhysicsModule call conventions for 2017.4, 2018.2 and 2019.4.
 mod cooked;
+#[cfg(test)]
+mod fixtures;
 mod batch;
 mod bounds;
 pub(crate) mod body;
@@ -125,7 +127,7 @@ fn hit_value(e: &Engine, vm: &mut Runtime, hit: Option<(i32, &SurfaceHit)>) -> R
         })
         .ok_or_else(|| host("RaycastHit.m_Collider missing"))?;
     let collider = match field.ty {
-        TypeSig::I4 | TypeSig::ValueType(_) => Value::I32(id),
+        TypeSig::I4 | TypeSig::ValueType(_) => Value::I32(e.world()?.instance_id(id)?),
         TypeSig::Class(_) => e.world()?.wrapper_opt(Some(id)),
         _ => return Err(host("unknown RaycastHit collider representation")),
     };

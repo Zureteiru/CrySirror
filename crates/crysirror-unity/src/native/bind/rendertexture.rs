@@ -14,6 +14,7 @@ use crate::native::{
 use crysirror_dotnet::clr::{Runtime, Value, value::StructValue};
 
 mod helper;
+pub(crate) mod msaa;
 
 pub(crate) const CLASS_RENDER_TEXTURE: i32 = 84;
 pub(crate) const CLASS_CUSTOM_RENDER_TEXTURE: i32 = 86;
@@ -39,6 +40,25 @@ impl Temporary {
     }
 }
 
+/// A clear can leave every sample sharing the preview. Count each detached
+/// allocation once per target, including capacity retained by cleared buffers.
+fn retained_bytes(g: &crate::native::gfx::Gfx, id: i32) -> usize {
+    let preview = g.textures.get(&id);
+    let mut bytes = preview.map_or(0, |p| p.rgba.len());
+    if let Some(surface) = g.offscreen_samples.get(&id) {
+        for (i, plane) in surface.planes.iter().enumerate() {
+            let same = |p: &Pixels| std::sync::Arc::ptr_eq(&p.rgba, &plane.rgba);
+            if !preview.is_some_and(same) && !surface.planes[..i].iter().any(same) {
+                bytes = bytes.saturating_add(plane.rgba.len());
+            }
+        }
+    }
+    if let Some(depth) = g.offscreen_depth.get(&id) {
+        bytes = bytes.saturating_add(depth.capacity().saturating_mul(size_of::<f32>()));
+    }
+    bytes.saturating_add(g.offscreen_stencil.get(&id).map_or(0, Vec::capacity))
+}
+
 /// Gameplay may acquire several targets with identical descriptors at once.
 /// Only a returned lease can be reused. Drop cold wrappers and their storage
 /// after a few frames, or sooner when inactive buffers fill the cache.
@@ -48,7 +68,7 @@ pub(crate) fn prune(e: &Engine, vm: &mut Runtime) -> R<()> {
     let mut gfx = e.gfx()?;
     let mut idle: Vec<_> = gfx.temporary_textures.iter().filter_map(|(&id, t)| {
         if t.pending_submit { return None; }
-        t.released.map(|released| (released, id, gfx.textures.get(&id).map_or(0, |p| p.rgba.len())))
+        t.released.map(|released| (released, id, retained_bytes(&gfx, id)))
     }).collect();
     idle.sort_unstable_by_key(|&(released,id,_)| (std::cmp::Reverse(released),id));
     let mut bytes = 0usize;
@@ -130,21 +150,37 @@ pub(crate) fn defaults(width: i32, height: i32) -> Fields {
     f
 }
 
+/// Number of independent samples in one attachment. Check both color and
+/// depth (four bytes per sample) before even a clear can allocate storage.
+pub(crate) fn sample_len(w: u32, h: u32, samples: usize) -> R<usize> {
+    (w as usize).checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(samples))
+        .filter(|&n| n != 0 && n <= (crysirror_core::limits::LARGE_ASSET_BYTES / 4) as usize)
+        .ok_or_else(|| host("offscreen render target sample budget"))
+}
+
 pub(crate) fn ensure_pixels(e: &Engine, id: i32) -> R<()> {
+    let samples = msaa::count(e, id)?;
     let (w, h) = {
         let (f, _) = props::component_fields(e, id)?;
         (f.int("m_Width").unwrap_or(1).clamp(1, 8192) as u32, f.int("m_Height").unwrap_or(1).clamp(1, 8192) as u32)
     };
+    sample_len(w, h, samples)?;
     let mut g = e.gfx()?;
-    if g.textures.get(&id).is_some_and(|p| p.width == w && p.height == h) {
+    if g.textures.get(&id).is_some_and(|p| p.width == w && p.height == h)
+        && g.offscreen_samples.get(&id).map_or(1, |s| s.planes.len()) == samples
+    {
         return Ok(());
     }
-    g.volumes.remove(&id);
     let len = (w * h * 4) as usize;
     let rgba = g.transparent(len)?;
+    g.volumes.remove(&id);
+    g.offscreen_depth.remove(&id);
+    g.offscreen_stencil.remove(&id);
     let revision = g.revision();
     g.mip_chains.remove(&id);
     g.textures.insert(id, Pixels { width: w, height: h, rgba, revision });
+    msaa::initialize(&mut g, id, samples);
     Ok(())
 }
 
@@ -163,18 +199,11 @@ pub(super) fn bind_target(e: &Engine, target: Option<i32>) -> R<()> {
 pub(crate) fn clear_color(e: &Engine, id: i32, color: [f32; 4]) -> R<()> {
     ensure_pixels(e, id)?;
     let rgba = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let samples = msaa::count(e,id)?;
     let clear = super::compute::textures::Level::clear(e,id,color)?;
     let mut g = e.gfx()?;
-    let target = g.textures.get(&id).ok_or_else(|| host("missing render texture pixels"))?;
+    clear_preview(&mut g, id, samples, rgba)?;
     // A matching display preview can still contain different float or array data.
-    if !is_filled(&target.rgba, rgba) {
-        let revision = g.revision();
-        let target = g.textures.get_mut(&id).ok_or_else(|| host("missing render texture pixels"))?;
-        for texel in std::sync::Arc::make_mut(&mut target.rgba).chunks_exact_mut(4) {
-            texel.copy_from_slice(&rgba);
-        }
-        target.revision = revision;
-    }
     if let Some(clear) = clear {
         let base = clear.with_preview(&g.textures[&id]);
         g.mip_chains.entry(id).or_default().compute_levels.insert(0,base);
@@ -184,8 +213,105 @@ pub(crate) fn clear_color(e: &Engine, id: i32, color: [f32; 4]) -> R<()> {
     Ok(())
 }
 
+fn clear_preview(g: &mut crate::native::gfx::Gfx, id: i32, samples: usize, rgba: [u8; 4]) -> R<()> {
+    let target = g.textures.get(&id).ok_or_else(|| host("missing render texture pixels"))?;
+    let len = sample_len(target.width, target.height, 1)? * 4;
+    if target.rgba.len() != len {
+        return Err(host("invalid render texture pixel count"));
+    }
+    if !is_filled(&target.rgba, rgba) {
+        // The full clear replaces every sample. Drop our own aliases before
+        // testing uniqueness, but never overwrite a previous draw's snapshot.
+        g.offscreen_samples.remove(&id);
+        let revision = g.revision();
+        let target = g.textures.get_mut(&id).unwrap();
+        if let Some(bytes) = std::sync::Arc::get_mut(&mut target.rgba) {
+            bytes.as_chunks_mut::<4>().0.fill(rgba);
+        } else {
+            target.rgba = (0..len).map(|i| rgba[i % 4]).collect();
+        }
+        target.revision = revision;
+    }
+    // Even a matching preview may hide divergent per-sample colors.
+    msaa::initialize(g, id, samples);
+    Ok(())
+}
+
 fn is_filled(pixels: &[u8], rgba: [u8; 4]) -> bool {
     pixels.as_chunks::<4>().0.iter().all(|texel| *texel == rgba)
+}
+
+#[cfg(test)]
+#[test]
+fn clear_reuses_private_planes_and_preserves_readers() -> R<()> {
+    use std::sync::Arc;
+    let mut g = crate::native::gfx::Gfx::default();
+    g.textures.insert(1, Pixels {
+        width: 3, height: 1, revision: 0, rgba: vec![0; 12].into(),
+    });
+    msaa::initialize(&mut g, 1, 4);
+    let address = g.textures[&1].rgba.as_ptr();
+    clear_preview(&mut g, 1, 4, [1, 2, 3, 4])?;
+    let saved = g.textures[&1].clone();
+    assert_eq!(saved.rgba.as_ptr(), address);
+    assert_ne!(saved.revision, 0);
+    assert_eq!(retained_bytes(&g, 1), 12);
+    clear_preview(&mut g, 1, 4, [255, 0, 8, 29])?;
+    let target = &g.textures[&1];
+    assert_eq!(&*saved.rgba, &[1, 2, 3, 4].repeat(3));
+    assert_eq!(&*target.rgba, &[255, 0, 8, 29].repeat(3));
+    assert!(!Arc::ptr_eq(&saved.rgba, &target.rgba));
+    assert_ne!(target.revision, saved.revision);
+    g.offscreen_samples[&1].check(target, 4)?;
+    assert_eq!(retained_bytes(&g, 1), 12);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn clear_restores_divergent_samples_even_if_preview_matches() -> R<()> {
+    use std::sync::Arc;
+    let mut g = crate::native::gfx::Gfx::default();
+    g.textures.insert(1, Pixels {
+        width: 1, height: 1, revision: 12, rgba: vec![17; 4].into(),
+    });
+    msaa::initialize(&mut g, 1, 2);
+    let saved = g.textures[&1].clone();
+    Arc::make_mut(&mut g.offscreen_samples.get_mut(&1).unwrap().planes[1].rgba)[3] = 99;
+    clear_preview(&mut g, 1, 2, [17; 4])?;
+    assert_eq!(g.textures[&1].revision, saved.revision);
+    assert!(g.offscreen_samples[&1].planes.iter().all(|p| Arc::ptr_eq(&p.rgba, &saved.rgba)));
+    g.textures.get_mut(&1).unwrap().width = 2;
+    assert!(clear_preview(&mut g, 1, 2, [0; 4]).is_err());
+    assert_eq!(g.offscreen_samples[&1].planes.len(), 2);
+    assert_eq!(g.textures[&1].revision, saved.revision);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sample_budget_rejects_oversized_depth_and_color_before_allocating() {
+    assert_eq!(sample_len(640, 480, 4).unwrap(), 640 * 480 * 4);
+    assert!(sample_len(8192, 8192, 8).is_err());
+    assert!(sample_len(u32::MAX, u32::MAX, 8).is_err());
+    assert!(sample_len(1, 1, 0).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn temporary_bytes_include_detached_planes_and_retained_depth_stencil() {
+    let mut g = crate::native::gfx::Gfx::default();
+    g.textures.insert(3, Pixels {
+        width: 2, height: 1, revision: 0, rgba: vec![0; 8].into(),
+    });
+    msaa::initialize(&mut g, 3, 4);
+    assert_eq!(retained_bytes(&g, 3), 8);
+    let surface = g.offscreen_samples.get_mut(&3).unwrap();
+    std::sync::Arc::make_mut(&mut surface.planes[0].rgba)[0] = 1;
+    assert_eq!(retained_bytes(&g, 3), 16);
+    g.offscreen_depth.insert(3, Vec::with_capacity(8));
+    g.offscreen_stencil.insert(3, Vec::with_capacity(8));
+    assert_eq!(retained_bytes(&g, 3), 16 + 8 * 4 + 8);
 }
 
 #[cfg(test)]
@@ -262,6 +388,10 @@ fn apply(e: &Engine, id: i32, values: &[(&'static str, i64)]) -> R<()> {
         }
         // Since 2021.2 the depth buffer has a format; its bits follow.
         let has = |name: &str| values.iter().find(|(k, _)| *k == name).map(|(_, v)| *v as i32);
+        if let Some(flags) = has("m_Flags") {
+            let enabled = flags as i64 & msaa::BIND != 0;
+            props::set_field(f, "m_BindTextureMS", managed::Value::Int(i64::from(enabled)));
+        }
         if let Some(format) = has("m_DepthStencilFormat") {
             props::set_field(f, "m_Depth", managed::Value::Int(super::format_utility::depth_stencil_bits(format).0.into()));
         } else if let Some(bits) = has("m_Depth") {
@@ -313,6 +443,10 @@ fn set_flag(e: &Engine, id: i32, flag: i64, on: bool) -> R<()> {
 pub(super) fn mip_count(f: &Fields) -> i32 {
     if f.int("m_Flags").unwrap_or(0) & MIP == 0 { return 1; }
     let size = f.int("m_Width").unwrap_or(1).max(f.int("m_Height").unwrap_or(1));
+    // Texture2DArray keeps its layers. A volume halves all three axes.
+    let size = if f.int("m_Dimension") == Some(3) {
+        size.max(f.int("m_VolumeDepth").unwrap_or(1))
+    } else { size };
     let full = size.max(1).ilog2() as i32 + 1;
     match f.int("m_MipCount") {
         Some(n) if n > 0 => n.min(i64::from(full)) as i32,
@@ -394,6 +528,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let mut g = e.gfx()?;
             g.textures.remove(&id);
             g.volumes.remove(&id);
+            g.offscreen_samples.remove(&id);
             g.offscreen_depth.remove(&id);
             g.offscreen_stencil.remove(&id);
             g.mip_chains.remove(&id);
@@ -419,6 +554,20 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
+    on(vm, e, RT, &["get_bindTextureMS"], 0, false, |e, _, a| {
+        let id = e.world()?.id(&a[0])?;
+        let active = msaa::bind_samples(e, id)?;
+        Ok(Some(Value::I32(i32::from(active))))
+    });
+    on(vm, e, RT, &["set_bindTextureMS"], 1, false, |e, _, a| {
+        let id = e.world()?.id(&a[0])?;
+        let active = a[1].as_i32()? != 0;
+        set_flag(e, id, msaa::BIND, active)?;
+        props::update_fields(e, id, |f| {
+            props::set_field(f, "m_BindTextureMS", managed::Value::Int(i64::from(active)));
+        })?;
+        Ok(None)
+    });
     on(vm, e, RT, &["Internal_SetSRGBReadWrite"], 2, true, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         set_flag(e, id, SRGB, a[1].as_i32()? != 0)?;
@@ -437,13 +586,25 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         e.gfx()?.global_textures.insert(name, id);
         Ok(None)
     });
+    for (names, arity) in [
+        (&["ResolveAA"][..], 0),
+        (&["ResolveAATo", "Internal_ResolveAntiAliasedSurface"], 1),
+    ] {
+        on(vm, e, RT, names, arity, false, |e, _, a| {
+            let id = e.world()?.id(&a[0])?;
+            let dest = match a.get(1) {
+                None | Some(Value::Null) => None,
+                Some(to) => Some(e.world()?.id(to)?),
+            };
+            msaa::resolve_to(e, id, dest)?;
+            Ok(None)
+        });
+    }
     for (names, arity, is_static) in [
         (&["DiscardContents"][..], 2usize, false),
         (&["INTERNAL_CALL_DiscardContents"], 1, true),
-        (&["MarkRestoreExpected", "ResolveAA"], 0, false),
+        (&["MarkRestoreExpected"], 0, false),
         (&["INTERNAL_CALL_MarkRestoreExpected"], 1, true),
-        (&["ResolveAATo"], 1, false),
-        (&["Internal_ResolveAntiAliasedSurface"], 1, false),
         (&["ConvertToEquirect"], 2, false),
     ] {
         on(vm, e, RT, names, arity, is_static, |_, _, _| Ok(None));

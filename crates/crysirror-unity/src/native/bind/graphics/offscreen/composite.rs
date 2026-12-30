@@ -26,7 +26,11 @@ impl Arg {
         match self {
             Self::Literal(v) => v,
             Self::Reg(i, s, neg) => {
-                let v = Vec4::from_array(s.map(|k| r[i][k as usize]));
+                let v = match s {
+                    [0, 1, 2, 3] => r[i],
+                    [a, b, c, d] if a == b && a == c && a == d => Vec4::splat(r[i][a as usize]),
+                    _ => Vec4::from_array(s.map(|k| r[i][k as usize])),
+                };
                 if neg { -v } else { v }
             }
         }
@@ -174,6 +178,9 @@ enum Input<'a> {
     Texture(Sampler<'a>),
 }
 
+mod lanes;
+
+#[cfg(test)]
 fn quad(steps: &[Step], images: &[Input<'_>], uv: Vec2, delta: Vec2) -> [Vec4; 4] {
     let mut regs = [[Vec4::ZERO; OUT + 1]; 4];
     for (i, r) in regs.iter_mut().enumerate() {
@@ -181,6 +188,12 @@ fn quad(steps: &[Step], images: &[Input<'_>], uv: Vec2, delta: Vec2) -> [Vec4; 4
             .extend(0.)
             .extend(0.);
     }
+    execute(steps, images, &mut regs);
+    regs.map(|r| r[OUT])
+}
+
+#[inline]
+fn execute(steps: &[Step], images: &[Input<'_>], regs: &mut [Registers; 4]) {
     for &Step {
         op,
         dst,
@@ -208,7 +221,7 @@ fn quad(steps: &[Step], images: &[Input<'_>], uv: Vec2, delta: Vec2) -> [Vec4; 4
             }
             continue;
         }
-        for r in &mut regs {
+        for r in regs.iter_mut() {
             let x = a.read(r);
             let v = match op {
                 Op::Add => x + b.read(r),
@@ -261,8 +274,9 @@ fn quad(steps: &[Step], images: &[Input<'_>], uv: Vec2, delta: Vec2) -> [Vec4; 4
             );
         }
     }
-    regs.map(|r| r[OUT])
 }
+
+mod specialize;
 
 fn uniforms(
     info: &ShaderInfo,
@@ -394,7 +408,7 @@ fn prepare_pass(
         .iter()
         .find(|p| p.tier == vs.tier && p.keywords == vs.keywords)
         .or_else(|| shader::select(&pass.fragment, &vs.keywords))?
-        .resolved(&blob)
+        .resolved_d3d11(&blob)
         .ok()?;
     if ps.textures.is_empty() || ps.textures.len() > 16 || !ps.resources.is_empty() {
         return None;
@@ -419,6 +433,14 @@ fn prepare_pass(
     Some((ps, ops, blend))
 }
 
+fn encode_byte(v: Vec4, k: usize, encode: bool) -> u8 {
+    if encode && k < 3 {
+        crysirror_image::color::linear_to_srgb8(v[k])
+    } else {
+        (v[k].clamp(0., 1.) * 255.).round() as u8
+    }
+}
+
 fn paint(
     output: &mut [u8],
     width: usize,
@@ -428,16 +450,40 @@ fn paint(
     encode: bool,
     blend: bool,
 ) {
+    // A fully folded pass has no texture or coordinate dependency. Evaluate
+    // masked writes once, including saturation. Blending still needs each
+    // original destination pixel.
+    let solid = if steps.iter().all(|step| matches!((step.op, step.args[0]), (Op::Mov, Arg::Literal(_)))) {
+        let mut regs = [[Vec4::ZERO; OUT + 1]; 4];
+        execute(steps, inputs, &mut regs);
+        Some(regs[0][OUT])
+    } else {
+        None
+    };
+    if let Some(value) = solid && !blend {
+        let bytes: [u8; 4] = std::array::from_fn(|k| encode_byte(value, k, encode));
+        for pixel in output.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&bytes);
+        }
+        return;
+    }
     let delta = Vec2::new(1. / width as f32, -1. / height as f32);
     // Give each band an integral number of quads, including helper lanes
     // outside the target on its last odd row or column.
     super::super::weather::bands(output, 2 * width, 8192, |start, lines| {
         for (pair, rows) in lines.chunks_mut(8 * width).enumerate() {
             let y = 2 * (start + pair);
-            for x in (0..width).step_by(2) {
-                let uv = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * delta + Vec2::Y;
-                for (lane, v) in quad(steps, inputs, uv, delta).into_iter().enumerate() {
-                    let col = x + (lane & 1);
+            for x in (0..width).step_by(2 * lanes::N) {
+                let origins = std::array::from_fn(|j| {
+                    Vec2::new((x + j * 2) as f32 + 0.5, y as f32 + 0.5) * delta + Vec2::Y
+                });
+                let strip = match solid {
+                    Some(v) => [[v; 4]; lanes::N],
+                    None => lanes::strip(steps, inputs, origins, delta),
+                };
+                for (pixel, v) in strip.into_iter().flatten().enumerate() {
+                    let lane = pixel % 4;
+                    let col = x + (pixel / 4) * 2 + (lane & 1);
                     if col >= width || y + (lane >> 1) >= height {
                         continue;
                     }
@@ -458,11 +504,7 @@ fn paint(
                         v
                     };
                     for k in 0..4 {
-                        rows[index + k] = if encode && k < 3 {
-                            crysirror_image::color::linear_to_srgb8(v[k])
-                        } else {
-                            (v[k].clamp(0., 1.) * 255.).round() as u8
-                        };
+                        rows[index + k] = encode_byte(v, k, encode);
                     }
                 }
             }
@@ -493,19 +535,51 @@ fn blit_texture(e: &Engine, id: i32, dst: [u32; 2], steps: &[Step], slot: usize)
         validate_mips(sw as u32, sh as u32, count.into())?;
         let (wrap, filter, bias, srgb) = sampling(e, id)?;
         if let Some(level) = fixed_level([sw as u32, sh as u32], dst, count, bias, filter) {
-            let p = material::mips::published(e, id, level)?;
+            let p = super::sampled_level(e, id, level)?;
             return Ok(Texture {
-                levels: Arc::new(vec![ImageSurface {
-                    width: p.width,
-                    height: p.height,
-                    rgba: p.rgba.to_vec(),
-                }]),
+                levels: Levels::Single(p),
                 wrap, filter, bias: 0., srgb, bottom_up: false,
                 border: e.gfx()?.texture_borders.get(&id).copied(),
             });
         }
     }
     texture(e, Some(id))
+}
+
+/// All fallible pass translation and texture reads precede painting. Workers
+/// only access the captured inputs and their own disjoint output bands. Reuse
+/// the target allocation unless an input or a previous draw still owns it.
+fn paint_target(
+    target: &mut Pixels,
+    steps: &[Step],
+    inputs: &[Input<'_>],
+    encode: bool,
+    blend: bool,
+) -> R<()> {
+    let (w, h) = (target.width, target.height);
+    if target.rgba.len() != crysirror_image::rgba_len(w, h).map_err(anyhow_err)? {
+        return Err(host("invalid material blit target size"));
+    }
+    let program = specialize::for_inputs(steps, inputs);
+    paint(Arc::make_mut(&mut target.rgba), w as usize, h as usize, &program, inputs, encode, blend);
+    Ok(())
+}
+
+fn paint_planes(
+    surface: &mut rendertexture::msaa::Surface, steps: &[Step], inputs: &[Input<'_>],
+    encode: bool, blend: bool,
+) -> R<()> {
+    if blend {
+        for plane in &mut surface.planes {
+            paint_target(plane, steps, inputs, encode, true)?;
+        }
+    } else {
+        // Pixel-frequency full overwrite: all samples receive one result.
+        let (first, rest) = surface.planes.split_first_mut().ok_or_else(|| host("empty MSAA target"))?;
+        paint_target(first, steps, inputs, encode, false)?;
+        rest.fill(first.clone());
+    }
+    Ok(())
 }
 
 pub(in crate::native::bind::graphics) fn try_blit(
@@ -553,14 +627,7 @@ pub(in crate::native::bind::graphics) fn try_blit(
     let mut inputs = vec![];
     for (binding, t) in ps.textures.iter().zip(&textures) {
         inputs.push(if let Some(t) = t {
-            let mut sampler = Sampler::new(&t.levels).map_err(anyhow_err)?;
-            sampler.wrap = t.wrap;
-            sampler.filter = t.filter;
-            sampler.border = t.border;
-            sampler.bias = t.bias;
-            sampler.bottom_up = t.bottom_up;
-            sampler.srgb = t.srgb;
-            Input::Texture(sampler)
+            Input::Texture(t.sampler()?)
         } else {
             let default = info
                 .texture_defaults
@@ -569,33 +636,37 @@ pub(in crate::native::bind::graphics) fn try_blit(
             Input::Solid(Vec4::from_array(shader::default_texture_value(default)))
         });
     }
-    let size = crysirror_image::rgba_len(w, h).map_err(anyhow_err)?;
-    let mut bytes = if blend {
-        let gfx = e.gfx()?;
-        let old = &gfx.textures[&dst].rgba;
-        if old.len() != size {
-            return Err(host("invalid material blit target size"));
-        }
-        old.to_vec()
-    } else {
-        vec![0; size]
-    };
     let encode = sampling(e, dst)?.3;
-    paint(
-        &mut bytes, w as usize, h as usize, &steps, &inputs, encode, blend,
-    );
     let auto = rendertexture::auto_mips(e, dst)?;
-    let mut gfx = e.gfx()?;
+    let n = rendertexture::msaa::count(e, dst)?;
+    let keep_samples = n > 1 && rendertexture::msaa::bind_samples(e, dst)?;
+    let mut graphics = e.gfx()?;
+    let gfx = &mut *graphics;
+    let target = gfx.textures.get_mut(&dst).ok_or_else(|| host("missing material blit target"))?;
+    if (target.width, target.height) != (w, h) {
+        return Err(host("material blit target changed during preparation"));
+    }
+    if let Some(surface) = gfx.offscreen_samples.get_mut(&dst) {
+        surface.check(target, n)?;
+        paint_planes(surface, &steps, &inputs, encode, blend)?;
+        if keep_samples {
+            gfx.texture_updated(dst);
+            return Ok(true);
+        }
+        if blend {
+            surface.resolve(target, encode);
+        } else {
+            target.rgba = surface.planes[0].rgba.clone();
+        }
+    } else {
+        paint_target(target, &steps, &inputs, encode, blend)?;
+    }
+    gfx.share_first_blit(dst);
     let revision = gfx.revision();
-    gfx.textures.insert(
-        dst,
-        Pixels {
-            width: w,
-            height: h,
-            rgba: bytes.into(),
-            revision,
-        },
-    );
+    gfx.textures.get_mut(&dst).unwrap().revision = revision;
+    if let Some(surface) = gfx.offscreen_samples.get_mut(&dst) {
+        surface.revision = revision;
+    }
     if auto {
         gfx.mip_chains.remove(&dst);
     }
@@ -606,6 +677,43 @@ pub(in crate::native::bind::graphics) fn try_blit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blit_reuses_only_unshared_targets_and_preserves_prior_draws() {
+        let mut target = Pixels { width: 3, height: 1, rgba: vec![0; 12].into(), revision: 0 };
+        let color = |v| [Step {
+            op: Op::Mov, dst: Dest(OUT, 15),
+            args: [Arg::Literal(v); 3], sat: false,
+        }];
+        let original = target.rgba.as_ptr();
+        paint_target(&mut target, &color(Vec4::X), &[], false, false).unwrap();
+        assert_eq!(target.rgba.as_ptr(), original);
+        let published = target.rgba.clone();
+        paint_target(&mut target, &color(Vec4::new(0., 0., 1., 0.5)), &[], false, true).unwrap();
+        assert!(!Arc::ptr_eq(&target.rgba, &published));
+        assert_eq!(&*published, &[255, 0, 0, 0].repeat(3));
+        assert_eq!(&*target.rgba, &[128, 0, 128, 64].repeat(3));
+        let before = target.rgba.clone();
+        target.width = 4;
+        assert!(paint_target(&mut target, &color(Vec4::ONE), &[], false, false).is_err());
+        assert!(Arc::ptr_eq(&target.rgba, &before));
+    }
+
+    #[test]
+    fn blit_blends_each_sample_before_resolve_and_shares_only_overwrites() {
+        let plane = |v: u8| Pixels { width: 1, height: 1, rgba: vec![v,0,0,0].into(),revision:0 };
+        let mut ms = rendertexture::msaa::Surface { planes:vec![plane(255),plane(0)],revision:0 };
+        let steps = [Step {op:Op::Mov, dst: Dest(OUT,15),
+            args:[Arg::Literal(Vec4::new(0.,0.,1.,0.5));3],sat:false}];
+        paint_planes(&mut ms, &steps, &[], false, true).unwrap();
+        assert_eq!(&*ms.planes[0].rgba, &[128,0,128,64]);
+        assert_eq!(&*ms.planes[1].rgba, &[0,0,128,64]);
+        let mut p = plane(0);
+        ms.resolve(&mut p,false);
+        assert_eq!(&*p.rgba, &[64,0,128,64]);
+        paint_planes(&mut ms, &steps,&[],false,false).unwrap();
+        assert!(Arc::ptr_eq(&ms.planes[0].rgba,&ms.planes[1].rgba));
+    }
 
     #[test]
     fn blit_fixed_level_respects_bias_and_trilinear_pairs() {
@@ -669,6 +777,38 @@ mod tests {
             let (ps, steps, _) = prepare_pass(&info, &MaterialData::default(), true,
                 || shader::d3d11_blob(&fields).ok()).with_context(|| format!("unsupported {name}"))?;
             let images: Vec<_> = ps.textures.iter().map(|_| Input::Solid(Vec4::splat(0.5))).collect();
+            // Check uniforms and mixed texture inputs against the original
+            // interpreter, including nonuniform coordinates and edge samples.
+            let levels = [ImageSurface {
+                width: 4, height: 4, rgba: (0..64u8).map(|i| i.wrapping_mul(73)).collect(),
+            }];
+            for mode in 0..3 {
+                let inputs: Vec<_> = (0..ps.textures.len()).map(|i| {
+                    if mode == 0 || (mode == 1 && i % 2 == 0) {
+                        Input::Solid(Vec4::new(0.125, 0.75, 0.25, 1.))
+                    } else {
+                        Input::Texture(Sampler::new(&levels).unwrap())
+                    }
+                }).collect();
+                let optimized = specialize::for_inputs(&steps, &inputs);
+                eprintln!("blit {name} mode {mode}: {} -> {} ops", steps.len(), optimized.len());
+                for i in 0..24 {
+                    let uv = Vec2::new(i as f32/19., (i*7%23) as f32/21.);
+                    let delta = Vec2::new(0.0625, -0.03125);
+                    let bits = |v: Vec4| v.to_array().map(f32::to_bits);
+                    assert_eq!(quad(&steps, &inputs, uv, delta).map(bits),
+                        quad(&optimized, &inputs, uv, delta).map(bits), "{name} mode {mode}");
+                    let origins = std::array::from_fn(|j| uv + Vec2::X * (delta.x * (2*j) as f32));
+                    let result = lanes::strip(&optimized, &inputs, origins, delta);
+                    for (origin, actual) in origins.into_iter().zip(result) {
+                        assert_eq!(quad(&steps, &inputs, origin, delta).map(bits),
+                            actual.map(bits), "{name} mode {mode} at {origin}");
+                    }
+                }
+                if std::env::var_os("UNITY_BLIT_BENCH").is_some() {
+                    lanes::compare_cost(&optimized, &inputs);
+                }
+            }
             for pixel in quad(&steps, &images, Vec2::splat(0.5), Vec2::splat(0.01)) {
                 assert!(pixel.is_finite(), "{name}: {pixel:?}");
             }

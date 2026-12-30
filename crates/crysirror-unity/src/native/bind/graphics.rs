@@ -203,7 +203,7 @@ pub(crate) fn blit(e: &Engine, src: Option<i32>, dst: Option<i32>, scale: Vec2, 
     }
     // Pin the source before editing the destination, including self-blits
     // and two render targets which still share an identity copy.
-    let Some(src) = super::material::pixels(e, src_id)? else { return Ok(()) };
+    let Some(src) = offscreen::source_pixels(e, src_id)? else { return Ok(()) };
     if !e.gfx()?.textures.contains_key(&dst) {
         if super::rendertexture::is_render_texture(e.world()?.obj(dst)?.class) {
             super::rendertexture::ensure_pixels(e, dst)?;
@@ -226,7 +226,7 @@ pub(crate) fn blit(e: &Engine, src: Option<i32>, dst: Option<i32>, scale: Vec2, 
         copy_pixels(&src, &mut dest, scale, offset)?;
         dest.rgba
     } else {
-        offscreen::resample(e, src_id, dst, w, h, scale, offset)?
+        offscreen::resample(e, src_id, &src, dst, w, h, scale, offset)?
     };
     let auto = super::rendertexture::auto_mips(e, dst)?;
     let mut g = e.gfx()?;
@@ -241,6 +241,7 @@ pub(crate) fn blit(e: &Engine, src: Option<i32>, dst: Option<i32>, scale: Vec2, 
         g.share_image(&mut result);
     }
     g.textures.insert(dst, result);
+    super::rendertexture::msaa::replace_color(&mut g, dst);
     if auto { g.mip_chains.remove(&dst); }
     g.texture_updated(dst);
     Ok(())

@@ -97,6 +97,7 @@ fn panel(
         })
         .to_vec();
     DrawPart {
+        auxiliary: vec![],
         texture,
         label: Some("SplashScreen".into()),
         part: Part {

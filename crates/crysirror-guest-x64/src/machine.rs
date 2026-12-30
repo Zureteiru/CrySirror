@@ -80,6 +80,20 @@ pub enum Pause {
     Import(String),
 }
 
+/// Like [`Pause`], with an import name that can outlive a reentrant call
+/// without borrowing the machine or copying the name on each crossing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedPause {
+    Returned(u64),
+    Import(Arc<str>),
+}
+
+enum ImportRoute {
+    Return,
+    Builtin(crate::win32::Builtin),
+    Intercepted(Arc<str>),
+}
+
 /// The guest's read-only `C:\\game` directory. Paths are relative, separated by `/`.
 pub trait Files {
     fn read(&self, path: &str) -> Option<Arc<Vec<u8>>>;
@@ -140,6 +154,49 @@ pub struct Thread {
     pub result: u64,
 }
 
+// This interval is charged to GetThreadTimes/GetProcessTimes at every
+// guest/host crossing. On Darwin the raw uptime clock excludes sleep and
+// avoids a timespec conversion for each end of the interval. Scheduling,
+// wall-clock timeouts and the guest performance counter stay independent.
+struct AccountingClock {
+    #[cfg(target_os = "macos")]
+    start: u64,
+    #[cfg(not(target_os = "macos"))]
+    start: std::time::Instant,
+}
+
+impl AccountingClock {
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn uptime_ns() -> u64 {
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+        }
+        // SAFETY: libSystem accepts CLOCK_UPTIME_RAW on macOS 10.12+.
+        // No pointers or guest values cross the host ABI.
+        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
+    }
+
+    #[inline]
+    fn start() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            start: Self::uptime_ns(),
+            #[cfg(not(target_os = "macos"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn split_ns(&mut self) -> u128 {
+        let previous = std::mem::replace(self, Self::start());
+        #[cfg(target_os = "macos")]
+        { u128::from(self.start.saturating_sub(previous.start)) }
+        #[cfg(not(target_os = "macos"))]
+        { self.start.saturating_duration_since(previous.start).as_nanos() }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct CpuTime {
     pub(crate) user: u128,
@@ -192,7 +249,9 @@ pub struct Machine {
     pub files: Box<dyn Files>,
     pub(crate) user32: HashMap<String, u64>,
     provided: HashMap<String, Import>,
-    intercepted: HashSet<String>,
+    // Parallel to the import stub table. The route can change even for
+    // stubs already compiled by the JIT.
+    routes: Vec<ImportRoute>,
     pub address_wakes: HashMap<u64, u32>,
     pub consolidated: Vec<(u64, u64)>,
     pub trace: bool,
@@ -201,6 +260,9 @@ pub struct Machine {
 }
 impl Drop for Machine {
     fn drop(&mut self) {
+        if self.hot_loops.reporting() {
+            let _ = self.hot_loops.finish_report(&mut self.vm, std::io::stderr().lock());
+        }
         #[cfg(target_os = "macos")]
         if self.vm.enable_jit
             && let Some(path) = std::env::var_os("CRYSIRROR_GUEST_JIT_MAP")
@@ -212,7 +274,16 @@ impl Drop for Machine {
             return;
         }
         eprintln!("guest vCPU: {} configured, {} threads, {:?}", self.cpu_count(), self.threads.len(), self.team.stats);
+        let mut imports: Vec<_> = self.calls.iter().copied().enumerate()
+            .filter(|(_, n)| *n > 0).collect();
+        imports.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
+        eprintln!("guest imports: total={}, most frequent counts={:?}",
+            self.calls.iter().sum::<u64>(), imports.iter().take(15)
+                .map(|&(i, n)| (&self.names[i], n)).collect::<Vec<_>>());
+        eprintln!("guest direct joins: {} submitted entries", self.hot_loops.direct_entries());
+        eprintln!("guest loop registers: {} selected", self.vm.jit.loop_registers());
         let (workers, pending, published, stale) = self.vm.jit.join_stats();
+        eprintln!("guest dispatch table: hits={} misses={}", self.vm.jit.jit_hit, self.vm.jit.jit_miss);
         eprintln!("guest loop joins: {} submitted entries, {} dispatch hits, {workers} workers, {pending} pending, {published} published groups, {stale} stale", self.hot_loops.entries(), self.vm.jit.jit_hit);
         let code = &self.vm.code;
         let jit = &self.vm.jit;
@@ -374,7 +445,7 @@ impl Machine {
             files,
             user32: HashMap::new(),
             provided: HashMap::new(),
-            intercepted: HashSet::new(),
+            routes: vec![ImportRoute::Return, ImportRoute::Return],
             address_wakes: HashMap::new(),
             consolidated: vec![],
             trace: false,
@@ -404,7 +475,7 @@ impl Machine {
     /// Answers calls of an import, taking precedence over the built-in one.
     pub fn provide(&mut self, name: &str, f: Import) -> u64 {
         self.provided.insert(name.into(), f);
-        self.stub(name)
+        self.intercept(name)
     }
     /// Register one export of the guest's virtual window. Dynamic lookup must
     /// never expose unrelated host callbacks or fall back to an OS library.
@@ -416,8 +487,12 @@ impl Machine {
     /// without storing a closure inside the machine (avoiding reference cycles
     /// when a host bridge owns the machine).
     pub fn intercept(&mut self, name: &str) -> u64 {
-        self.intercepted.insert(name.into());
-        self.stub(name)
+        let stub = self.stub(name);
+        let route = &mut self.routes[((stub - STUBS) / 16) as usize];
+        if !matches!(route, ImportRoute::Intercepted(_)) {
+            *route = ImportRoute::Intercepted(Arc::from(name));
+        }
+        stub
     }
     /// Whether the loaded image exports `name`.
     pub fn has_export(&self, name: &str) -> bool {
@@ -515,6 +590,13 @@ impl Machine {
             self.free.entry(size).or_default().push(at);
         }
         true
+    }
+    /// A small fixed-width transfer, including unaligned and cross-page reads.
+    pub fn read_array<const N: usize>(&mut self, at: u64) -> Res<[u8; N]> {
+        let mut b = [0; N];
+        self.vm.cpu.mem.read_bytes_large(at, &mut b, perm::NONE)
+            .or_else(|e| bad(format!("host read {at:#x}+{N:#x}: {e}")))?;
+        Ok(b)
     }
     pub fn read(&mut self, at: u64, len: usize) -> Res<Vec<u8>> {
         let mut b = vec![0; len];
@@ -631,6 +713,7 @@ impl Machine {
         );
         let at = STUBS + 16 * self.names.len() as u64;
         self.names.push(name.into());
+        self.routes.push(ImportRoute::Builtin(crate::win32::Builtin::resolve(name)));
         self.calls.push(0);
         self.stub_of.insert(name.into(), at);
         at
@@ -889,11 +972,23 @@ impl Machine {
     /// Runs guest code until `frame` returns or hits an intercepted/provided import.
     /// Built-in Win32 imports are answered internally.
     pub fn resume_call(&mut self, frame: &mut CallFrame) -> Res<Pause> {
+        Ok(match self.resume_call_shared(frame)? {
+            SharedPause::Returned(value) => Pause::Returned(value),
+            SharedPause::Import(name) => Pause::Import(name.to_string()),
+        })
+    }
+
+    /// Same frame and completion protocol as [`Self::resume_call`]. A host
+    /// can keep the shared name while a nested callback grows the stub table.
+    pub fn resume_call_shared(&mut self, frame: &mut CallFrame) -> Res<SharedPause> {
         if frame.pending.is_some() {
             return bad("resume_call called while an import is still pending");
         }
+        // Each boundary ends one interval and starts the next. Charge the
+        // import dispatch and normal return to the kernel side. Never carry
+        // a timestamp across a yield, tracing I/O or an external caller.
+        let mut clock = AccountingClock::start();
         loop {
-            let started = std::time::Instant::now();
             let (exit, rotate, waited) = self.run_cpus()?;
             // Icicle builds variable-length instruction vectors before its
             // optimizer shrinks them. The VM and JIT refer to instructions by
@@ -909,11 +1004,12 @@ impl Machine {
                 }
                 self.compacted_blocks = blocks.len();
             }
-            let elapsed = started.elapsed().as_nanos().saturating_sub(waited);
+            let elapsed = clock.split_ns().saturating_sub(waited);
             self.cpu_time.user += elapsed;
             self.threads[self.current].cpu_time.user += elapsed;
             if rotate {
                 self.pick()?;
+                clock = AccountingClock::start();
                 continue;
             }
             let pc = self.vm.cpu.read_pc();
@@ -930,7 +1026,7 @@ impl Machine {
             }
             let stub = pc & !15;
             if stub == frame.ret && self.current == frame.me && self.reg(4) == frame.floor + 8 {
-                return Ok(Pause::Returned(self.reg(0)));
+                return Ok(SharedPause::Returned(self.reg(0)));
             }
             if stub == RETURN || stub == CONSOLIDATED {
                 if self.current == frame.me {
@@ -941,11 +1037,11 @@ impl Machine {
                 self.threads[c].done = Some(v);
                 self.threads[c].exited = crate::win32::filetime();
                 self.pick()?;
+                clock = AccountingClock::start();
                 continue;
             }
             let i = ((stub - STUBS) / 16) as usize;
             self.calls[i] += 1;
-            let name = self.names[i].clone();
             let sp = self.reg(4);
             let back = self.r64(sp)?;
             if self.trace {
@@ -953,31 +1049,47 @@ impl Machine {
                     .map(|i| format!("{:x}", self.arg(i).unwrap_or(0)))
                     .collect();
                 eprintln!(
-                    "[{}] {name}({}) from {}",
-                    self.current,
+                    "[{}] {}({}) from {}",
+                    self.current, self.names[i],
                     a.join(", "),
                     self.place(back)
                 );
+                clock = AccountingClock::start();
             }
-            if self.intercepted.contains(&name) || self.provided.contains_key(&name) {
-                frame.pending = Some((sp, back));
-                return Ok(Pause::Import(name));
-            }
+            let builtin = match &mut self.routes[i] {
+                ImportRoute::Builtin(op) => op.clone(),
+                ImportRoute::Intercepted(name) => {
+                    // Keep the public names table authoritative. Even an
+                    // in-place rename must not change a pending outer name.
+                    if name.as_ref() != self.names[i].as_str() {
+                        *name = Arc::from(self.names[i].as_str());
+                    }
+                    frame.pending = Some((sp, back));
+                    return Ok(SharedPause::Import(Arc::clone(name)));
+                }
+                ImportRoute::Return => unreachable!("return stubs handled above"),
+            };
             // Nested guest callbacks already account for their own work.
             // Waiting and thread selection happen after the import returns.
             let caller = self.current;
             let before = self.cpu_time.busy();
-            let started = std::time::Instant::now();
-            let call = crate::win32::call(self, &name);
+            let call = builtin.invoke(self);
             let nested = self.cpu_time.busy() - before;
-            let kernel = started.elapsed().as_nanos().saturating_sub(nested);
+            let returned = matches!(call, Ok(Out::Ret(_)));
+            if let Ok(Out::Ret(value)) = call {
+                self.return_import(sp, back, value);
+            }
+            let kernel = clock.split_ns().saturating_sub(nested);
             self.threads[caller].cpu_time.kernel += kernel;
             self.cpu_time.kernel += kernel;
-            let out = match call {
-                Err(Stop::Jumped) => Out::Jumped,
-                r => r?,
-            };
-            self.apply_import_outcome(frame.me, frame.floor, sp, back, out)?;
+            if !returned {
+                let out = match call {
+                    Err(Stop::Jumped) => Out::Jumped,
+                    r => r?,
+                };
+                self.apply_import_outcome(frame.me, frame.floor, sp, back, out)?;
+                clock = AccountingClock::start();
+            }
         }
     }
     /// Delivers the host result of a [`Pause::Import`] back to the guest.
@@ -991,6 +1103,13 @@ impl Machine {
         };
         self.apply_import_outcome(frame.me, frame.floor, sp, back, out)
     }
+    #[inline]
+    fn return_import(&mut self, sp: u64, back: u64, value: u64) {
+        self.set(0, value);
+        self.set(4, sp + 8);
+        self.vm.cpu.write_pc(back);
+    }
+
     fn apply_import_outcome(
         &mut self,
         me: usize,
@@ -1000,11 +1119,7 @@ impl Machine {
         out: Out,
     ) -> Res<()> {
         match out {
-            Out::Ret(v) => {
-                self.set(0, v);
-                self.set(4, sp + 8);
-                self.vm.cpu.write_pc(back);
-            }
+            Out::Ret(v) => self.return_import(sp, back, v),
             Out::Wait(w) => {
                 let ms = std::mem::replace(&mut self.threads[self.current].result, u64::MAX);
                 let until = (ms != u64::MAX)
@@ -1026,13 +1141,13 @@ impl Machine {
     pub fn call_to(&mut self, f: u64, args: &[u64], ret: u64) -> Res<u64> {
         let mut frame = self.begin_call_to(f, args, ret)?;
         loop {
-            match self.resume_call(&mut frame) {
-                Ok(Pause::Returned(v)) => {
+            match self.resume_call_shared(&mut frame) {
+                Ok(SharedPause::Returned(v)) => {
                     self.end_call(frame);
                     return Ok(v);
                 }
-                Ok(Pause::Import(name)) => {
-                    let out = match self.provided.get(&name).cloned() {
+                Ok(SharedPause::Import(name)) => {
+                    let out = match self.provided.get(name.as_ref()).cloned() {
                         Some(f) => f(self),
                         None => crate::win32::call(self, &name),
                     };

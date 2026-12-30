@@ -21,7 +21,7 @@ pub(super) fn compatible(e: &Engine, v: &Value) -> R<bool> {
         .iter()
         .all(|&i| compatible_platform(player.file.platform, files.files[i].file.platform)))
 }
-fn replace(e: &Engine, vm: &mut Runtime, args: &[Value]) -> R<Option<Value>> {
+pub(super) fn replace(e: &Engine, vm: &mut Runtime, args: &[Value]) -> R<Option<Value>> {
     let live = vm.array_values(&args[0])?;
     let names = vm.array_values(&args[1])?;
     if live.len() != names.len() {

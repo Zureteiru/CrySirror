@@ -12,6 +12,20 @@ struct Entry {
     spin: f32,
 }
 
+// SetParticles and jobs can introduce an ID that the emitter would have
+// issued next. Skip only occupied keys, without deriving the emitter's
+// future random sequence from an arbitrary caller-supplied seed.
+fn next_id(next: &mut u64, seed: Option<u32>, occupied: impl Fn(u64) -> bool) -> u64 {
+    loop {
+        let serial = *next;
+        *next = serial.wrapping_add(1);
+        let key = seed.map_or(serial, |s| (serial << 32) | u64::from(s));
+        if !occupied(key) {
+            return key;
+        }
+    }
+}
+
 pub(super) struct Simulation {
     emitter: CompiledEmitter,
     transform: [[f32; 4]; 4],
@@ -22,6 +36,14 @@ pub(super) struct Simulation {
 }
 
 impl Simulation {
+    pub(super) fn set_frame(&mut self, frame: Mat4) {
+        self.transform = frame.to_cols_array_2d();
+    }
+
+    pub(super) fn set_local(&mut self, local: bool) {
+        self.emitter.spec.space = if local { SimulationSpace::Local } else { SimulationSpace::World };
+    }
+
     pub(super) fn step(&mut self, now: f64, limit: f32) -> R<()> {
         self.step_contacts(now, limit, None)
     }
@@ -57,14 +79,19 @@ impl Simulation {
                     init.color_max = None;
                     init.size_max = None;
                     let p = &mut entry.particle;
-                    let (alive, _) = update_particle(
+                    // Only the low word is Unity's randomSeed. The high
+                    // word disambiguates repeated seeds in side streams.
+                    let identity = p.id;
+                    p.id = u64::from(identity as u32);
+                    let result = update_particle(
                         p,
                         &self.emitter,
                         self.transform,
                         seconds as f32,
                         (now - dt + index as f64 * seconds) as f32,
-                    )
-                    .map_err(|err| host(format!("script particle update: {err:#}")))?;
+                    );
+                    p.id = identity;
+                    let (alive, _) = result.map_err(|err| host(format!("script particle update: {err:#}")))?;
                     if let Some(step) = contacts.as_deref_mut() {
                         step.resolve(p).map_err(crate::native::anyhow_err)?;
                     }
@@ -84,6 +111,23 @@ impl Simulation {
         let init = &mut self.emitter.spec.initialize;
         (init.color, init.color_max, init.size, init.size_max) = original;
         result
+    }
+
+    pub(super) fn replace(&mut self, rows: Vec<Particle>, attrs: &HashMap<u64, Attributes>) {
+        let spins = rows.iter().map(|p| {
+            attrs.get(&p.id).and_then(|a| a.spin).map_or(0., |v| v.z)
+        }).collect();
+        self.apply_job(rows, spins);
+    }
+
+    /// Keep the simulation clock and emitter when changing live rows.
+    pub(super) fn apply_job(&mut self, rows: Vec<Particle>, spins: Vec<f32>) {
+        self.particles = rows.into_iter().zip(spins).map(|(particle, spin)| Entry {
+            size: particle.size,
+            color: particle.color,
+            particle,
+            spin: -spin,
+        }).collect();
     }
 
     pub(super) fn snapshot(&mut self, now: f64, limit: f32) -> R<Vec<Particle>> {
@@ -112,6 +156,13 @@ fn field<'a>(vm: &Runtime, v: &'a Value, name: &str) -> R<&'a Value> {
         }
     }
     Err(host(format!("particle field {name} missing")))
+}
+
+fn size_vector(e: &Engine, vm: &mut Runtime, size: &Value) -> R<Vec3> {
+    match size {
+        Value::F32(size) => Ok(Vec3::splat(*size)),
+        _ => e.layouts.vec3(vm, size),
+    }
 }
 
 fn prepare(e: &Engine, vm: &mut Runtime, id: i32) -> R<bool> {
@@ -161,59 +212,82 @@ pub(super) fn prepare_system(e: &Engine, vm: &mut Runtime, id: i32, trigger_time
         Quat::from_array(crate::gltf::mirror_quat(import.rotation)).normalize(),
         Vec3::from_array(crate::gltf::mirror_point(import.position)),
     );
+    let mut frame = Published { system, engine, unity:world, local };
+    space::configure(e,vm,id,&fields,&mut frame)?;
     let mut sim = Simulation {
         manual,
         emitter,
-        transform: engine.to_cols_array_2d(),
+        transform: frame.engine.to_cols_array_2d(),
         next: 1,
         time: elapsed(e, id)?,
         particles: Vec::new(),
     };
+    let prior_rows = explicit(e, id)?;
     let mut state = e.particles()?;
-    if let Some(previous) = state.scripted.get_mut(&id) {
+    if let Some((_, rows)) = prior_rows {
+        // A prior SetParticles must not shadow the new burst or be discarded.
+        sim.replace(rows, state.attributes.entry(id).or_default());
+        state.explicit.remove(&id);
+        state.explicit_time.remove(&id);
+    } else if let Some(previous) = state.scripted.get_mut(&id) {
+        previous.set_frame(frame.engine);
         previous.step(sim.time, e.clock()?.particle_delta())?;
         sim.next = previous.next;
         sim.particles = std::mem::take(&mut previous.particles);
     }
-    state.published.insert(
-        id,
-        Published {
-            system,
-            engine,
-            unity: world,
-            local,
-        },
-    );
+    // Publication retains the emitter frame. The simulation anchor is
+    // applied on each read, so its movement cannot accumulate here.
+    frame.engine = engine;
+    frame.unity = world;
+    state.published.insert(id, frame);
     state.scripted.insert(id, sim);
     Ok(true)
 }
 
 pub(super) fn emit_single(e: &Engine, vm: &mut Runtime, id: i32, item: &Value) -> R<()> {
-    let scripted = prepare(e, vm, id)?;
+    let scripted = explicit(e, id)?.is_none() && prepare(e, vm, id)?;
     collision::advance(e, vm, id)?;
-    let frame = particle_io_frame(e, vm, id)?.ok_or_else(||host("particle system has no frame"))?;
+    let frame = particle_io_frame(e, vm, id)?;
     let v = crate::native::math::deref(vm, item)?;
-    let spin = field(vm, &v, "m_AngularVelocity").and_then(f32_arg).unwrap_or_default();
+    let attrs = Attributes::read(e, vm, &v)?;
+    let spin = attrs.spin.ok_or_else(|| host("particle angular velocity missing"))?.z;
+    // The low word is the managed randomSeed. Repeated seeds must not
+    // alias entries in the per-particle custom data and trail maps.
+    let seed = u64::from(field(vm, &v, "m_RandomSeed")?.as_i32()? as u32);
     let Some(mut p) = from_unity_in_frame(e, vm, &frame, &v, 0)? else {return Ok(())};
     if scripted {
         let now = elapsed(e, id)?;
         let mut state = e.particles()?;
-        let sim = state.scripted.get_mut(&id).ok_or_else(||host("particle system removed"))?;
+        let Particles { scripted, attributes, .. } = &mut *state;
+        let sim = scripted.get_mut(&id).ok_or_else(||host("particle system removed"))?;
         sim.step(now, e.clock()?.particle_delta())?;
+        let attributes = attributes.entry(id).or_default();
+        if attributes.len() > sim.particles.len() {
+            let active: std::collections::HashSet<_> = sim.particles.iter().map(|entry| entry.particle.id).collect();
+            attributes.retain(|key,_| active.contains(key));
+        }
         if sim.particles.len() < sim.emitter.spec.capacity as usize {
-            p.id = sim.next;
-            sim.next = sim.next.wrapping_add(1);
+            p.id = next_id(&mut sim.next, Some(seed as u32), |id| {
+                sim.particles.iter().any(|p| p.particle.id == id)
+            });
+            let key = p.id;
             sim.particles.push(Entry {size:p.size, color:p.color, particle:p, spin:-spin});
+            attributes.insert(key, attrs);
+            trails::changed(&mut state, id);
         }
     } else {
         let mut list = live(e, id)?;
         let max = props::get_num(e, id, "InitialModule.maxNumParticles", 1000.)? as usize;
         if list.len() < max {
-            p.id = list.iter().map(|p| p.id).max().map_or(0, |n| n.wrapping_add(1));
+            let sequence = list.iter().map(|p| p.id >> 32).max().map_or(0, |n| n.wrapping_add(1));
+            p.id = (sequence << 32) | seed;
+            let key = p.id;
             list.push(p);
             let restarts = playback(e, id)?.restarts;
             let now = elapsed(e, id)?;
             let mut s = e.particles()?;
+            trails::changed(&mut s, id);
+            s.attributes.entry(id).or_default().insert(key, attrs);
             s.explicit_time.insert(id, now);
             s.explicit_revision += 1;
             let rev = s.explicit_revision;
@@ -241,15 +315,32 @@ pub(super) fn emit(e: &Engine, vm: &mut Runtime, id: i32, params: &Value, count:
         let v = field(vm, data, name)?;
         Ok(Some(e.layouts.vec3(vm, v)?))
     };
-    let frame = published_frame(e, id)?.ok_or_else(|| host("particle frame missing"))?;
+    let frame = particle_io_frame(e,vm,id)?;
+    let birth = space::birth(e,vm,id,&frame)?;
     let position =
         vector(vm, "m_Position", "m_PositionSet")?.map(|v| engine_point(&frame, v, true));
     let velocity =
         vector(vm, "m_Velocity", "m_VelocitySet")?.map(|v| engine_point(&frame, v, false));
     let rotation = vector(vm, "m_Rotation", "m_RotationSet")?.map(|v| -v.z);
-    let spin = vector(vm, "m_AngularVelocity", "m_AngularVelocitySet")?.map_or(0., |v| -v.z);
-    let size = vector(vm, "m_StartSize", "m_StartSizeSet")?.map(|v| [v.x, v.y]);
-    let shape = flag(vm, "m_ApplyShapeToPosition")?;
+    let mut attrs = Attributes::read(e, vm, data)?;
+    if rotation.is_none() { attrs.rotation_xy = None; }
+    if !flag(vm, "m_AxisOfRotationSet")? { attrs.axis = None; }
+    if attrs.mesh.is_some() && !flag(vm, "m_MeshIndexSet")? {
+        attrs.mesh = None;
+        if let Some(flags) = &mut attrs.flags { *flags &= !4; }
+    }
+    if !flag(vm, "m_AngularVelocitySet")? { attrs.spin = None; }
+    let spin = attrs.spin.map_or(0., |v| -v.z);
+    let start_size = field(vm, data, "m_StartSize")?;
+    let size = if flag(vm, "m_StartSizeSet")? {
+        let size = size_vector(e, vm, start_size)?;
+        Some([size.x, size.y])
+    } else {
+        attrs.size_z=None;
+        None
+    };
+    // The scalar-size EmitParams layout predates applyShapeToPosition.
+    let shape = !matches!(start_size, Value::F32(_)) && flag(vm, "m_ApplyShapeToPosition")?;
     let lifetime = flag(vm, "m_StartLifetimeSet")?
         .then(|| f32_arg(field(vm, data, "m_StartLifetime")?))
         .transpose()?;
@@ -280,12 +371,17 @@ pub(super) fn emit(e: &Engine, vm: &mut Runtime, id: i32, params: &Value, count:
         .get_mut(&id)
         .ok_or_else(|| host("script particle system removed"))?;
     sim.step(now, e.clock()?.particle_delta())?;
+    let active = sim.identities();
+    let mut keys = Vec::new();
     let room = (sim.emitter.spec.capacity as usize).saturating_sub(sim.particles.len());
     for _ in 0..room.min(count as usize) {
-        let serial = seed.map_or(sim.next, |n| u64::from(n as u32));
-        sim.next = sim.next.wrapping_add(1);
-        let mut p = spawn_particle(&sim.emitter, serial, sim.transform)
+        let serial = next_id(&mut sim.next, seed.map(|n| n as u32), |id| active.contains(&id));
+        let mut p = spawn_particle(&sim.emitter, u64::from(serial as u32), sim.transform)
             .map_err(|err| host(format!("script particle spawn: {err:#}")))?;
+        p.id = serial;
+        if let Some(basis) = birth {
+            space::map_birth(&mut p, basis, position.is_some());
+        }
         if let Some(pos) = position {
             let offset = if !shape {
                 Vec3::ZERO
@@ -313,6 +409,7 @@ pub(super) fn emit(e: &Engine, vm: &mut Runtime, id: i32, params: &Value, count:
             p.lifetime = v;
         }
         if p.lifetime > 0. && p.lifetime.is_finite() {
+            keys.push(p.id);
             sim.particles.push(Entry {
                 size: p.size,
                 color: p.color,
@@ -321,65 +418,60 @@ pub(super) fn emit(e: &Engine, vm: &mut Runtime, id: i32, params: &Value, count:
             });
         }
     }
+    if !keys.is_empty() {
+        trails::changed(&mut state, id);
+    }
+    let attributes = state.attributes.entry(id).or_default();
+    attributes.retain(|id,_| active.contains(id));
+    attributes.extend(keys.into_iter().map(|key| (key,attrs)));
     Ok(true)
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    for (name, arity, static_call, kind) in [
-        ("GetParticleCurrentSize", 1, false, 0),
-        ("INTERNAL_CALL_GetParticleCurrentSize3D", 3, true, 1),
-        ("INTERNAL_CALL_GetParticleCurrentColor", 3, true, 2),
-        ("GetParticleCurrentSize3D_Injected", 2, false, 1),
-        ("GetParticleCurrentColor_Injected", 2, false, 2),
-    ] {
-        on(vm, e, PS, &[name], arity, static_call, move |e, vm, a| {
-            let id = e.world()?.id(&a[0])?;
-            let v = crate::native::math::deref(vm, &a[1])?;
-            let seed = field(vm, &v, "m_RandomSeed")?.as_i32()? as u32;
-            let current = e
-                .particles()?
-                .scripted
-                .get(&id)
-                .and_then(|s| s.particles.iter().find(|p| p.particle.id as u32 == seed))
-                .map(|p| (p.particle.size, p.particle.color));
-            if kind == 2 {
-                let result = if let Some((_, color)) = current {
-                    let linear = srgb(e)?;
-                    let components: [f32; 4] = std::array::from_fn(|i| {
-                        let x = color[i].clamp(0., 1.);
-                        let x = if !linear || i == 3 {
-                            x
-                        } else if x <= 0.0031308 {
-                            12.92 * x
-                        } else {
-                            1.055 * x.powf(1. / 2.4) - 0.055
-                        };
-                        (x * 255.).round()
-                    });
-                    e.layouts.make(vm, "UnityEngine.Color32", &components)?
-                } else {
-                    field(vm, &v, "m_StartColor")?.clone()
-                };
-                put(vm, &a[2], result)?;
-            } else {
-                let mut size = e.layouts.vec3(vm, field(vm, &v, "m_StartSize")?)?;
-                if let Some(([x, y], _)) = current {
-                    size.x = x;
-                    size.y = y;
-                }
-                if kind == 0 {
-                    return Ok(Some(Value::F32(size.x)));
-                }
-                e.layouts.put_vec3(vm, &a[2], size)?;
-            }
-            Ok(None)
-        });
-    }
+    on(vm, e, PS, &["GetParticleMeshIndex"], 1, false, |e, vm, a| {
+        e.world()?.id(&a[0])?;
+        let particle = crate::native::math::deref(vm, &a[1])?;
+        Ok(Some(field(vm, &particle, "m_MeshIndex")?.clone()))
+    });
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_seeds_share_random_curves_but_keep_distinct_ids() {
+        use crysirror_vfx::{Module, MotionRange, MotionTrack};
+        let mut spec = crysirror_vfx::EmitterSpec::default();
+        spec.update.push(Module::ScaleBirthSizeOverLife {
+            x: MotionRange {
+                first: MotionTrack::Constant(1.),
+                second: Some(MotionTrack::Constant(3.)),
+            }.into(),
+            y: None,
+        });
+        let emitter = spec.compile(&Default::default()).unwrap();
+        let transform = Mat4::IDENTITY.to_cols_array_2d();
+        let mut p = spawn_particle(&emitter, 77, transform).unwrap();
+        p.size = [2., 3.];
+        p.lifetime = 4.;
+        p.id |= 1 << 32;
+        let mut other = p.clone();
+        other.id += 1 << 32;
+        let scale = 1. + 2. * crysirror_vfx::random_f32(emitter.spec.seed, 77, 43);
+        let mut sim = Simulation {
+            emitter, transform, manual: false, next: 1, time: 0., particles: vec![],
+        };
+        sim.replace(vec![p, other], &HashMap::new());
+        sim.step(0.1, 0.1).unwrap();
+        let rows = sim.draw();
+        assert_ne!(rows[0].id, rows[1].id);
+        assert_eq!(rows[0].size, [2. * scale, 3. * scale]);
+        assert_eq!(rows[0].size, rows[1].size);
+        let ids = sim.identities();
+        assert_eq!(next_id(&mut sim.next, Some(77), |k| ids.contains(&k)), (3 << 32) | 77);
+    }
 
     #[test]
     fn manual_bursts_convert_the_parent_frame_and_respect_capacity() {
@@ -400,9 +492,10 @@ mod tests {
             };
             let source = Mat4::from_translation(Vec3::X * 11.);
             let parents = [parent.clone(), parent];
-            sim.trigger(&parents, source, 8, 0., 1).unwrap();
+            assert!(sim.trigger(&parents, source, 8, 0., 1, None).unwrap().is_empty());
             assert!(sim.empty());
-            sim.trigger(&parents, source, 8, 1., 2).unwrap();
+            let lineage = sim.trigger(&parents, source, 8, 1., 2, None).unwrap();
+            assert_eq!(lineage, [(1,42), (2,42), (3,42)]);
             let drawn = sim.draw();
             assert_eq!(drawn.len(), 3);
             let x = if space == SimulationSpace::Local { 8. } else { 13. };
@@ -414,6 +507,28 @@ mod tests {
             sim.step(1.1, 0.03).unwrap();
             assert!(sim.empty());
         }
+    }
+
+    #[test]
+    fn job_edits_preserve_the_simulation_clock_and_angular_velocity() {
+        let emitter = crysirror_vfx::EmitterSpec::default().compile(&Default::default()).unwrap();
+        let transform = Mat4::IDENTITY.to_cols_array_2d();
+        let mut particle = spawn_particle(&emitter, 19, transform).unwrap();
+        particle.position = [10., 0., 0.];
+        particle.velocity = [4., 0., 0.];
+        particle.rotation = 0.;
+        particle.lifetime = 3.;
+        let mut sim = Simulation {
+            manual: false, emitter, transform, next: 27, time: 5., particles: vec![],
+        };
+        sim.apply_job(vec![particle], vec![2.]);
+        let rows = sim.snapshot(5.25, 0.25).unwrap();
+        assert_eq!(rows[0].id, 19);
+        assert_eq!(rows[0].position[0], 11.);
+        assert_eq!(rows[0].rotation, -0.5);
+        assert_eq!(sim.next, 27);
+        sim.apply_job(vec![], vec![]);
+        assert!(sim.empty());
     }
 
     #[test]
@@ -499,6 +614,10 @@ mod tests {
 }
 
 impl Simulation {
+    pub(super) fn identities(&self) -> std::collections::HashSet<u64> {
+        self.particles.iter().map(|entry| entry.particle.id).collect()
+    }
+
     pub(super) fn draw(&self) -> Vec<Particle> {
         self.particles
             .iter()
@@ -513,7 +632,9 @@ impl Simulation {
         flags: i64,
         probability: f32,
         event: u64,
-    ) -> R<()> {
+        birth: Option<Mat4>,
+    ) -> R<Vec<(u64, i32)>> {
+        let mut spawned = Vec::new();
         let spec = &self.emitter.spec;
         let child_local = spec.space == SimulationSpace::Local;
         let world = Mat4::from_cols_array_2d(&self.transform);
@@ -531,8 +652,9 @@ impl Simulation {
             .filter(|b| b.time == 0.)
             .fold(0u32, |sum, b| sum.saturating_add(b.count));
         if count == 0 || probability <= 0. {
-            return Ok(());
+            return Ok(spawned);
         }
+        let active = self.identities();
         for (index, parent) in parents.iter().enumerate() {
             if self.particles.len() >= spec.capacity as usize {
                 break;
@@ -544,9 +666,12 @@ impl Simulation {
             }
             let center = into_child.transform_point3(Vec3::from_array(parent.position));
             for _ in 0..count.min(spec.capacity - self.particles.len() as u32) {
-                let mut p = spawn_particle(&self.emitter, self.next, self.transform)
+                let serial = next_id(&mut self.next, None, |id| active.contains(&id));
+                let mut p = spawn_particle(&self.emitter, serial, self.transform)
                     .map_err(|err| host(format!("manual particle spawn: {err:#}")))?;
-                self.next = self.next.wrapping_add(1);
+                if let Some(basis) = birth {
+                    space::map_birth(&mut p, basis, true);
+                }
                 let origin = if child_local {
                     Vec3::ZERO
                 } else {
@@ -573,6 +698,7 @@ impl Simulation {
                         continue;
                     }
                 }
+                spawned.push((p.id, parent.id as u32 as i32));
                 self.particles.push(Entry {
                     size: p.size,
                     color: p.color,
@@ -581,7 +707,7 @@ impl Simulation {
                 });
             }
         }
-        Ok(())
+        Ok(spawned)
     }
 }
 

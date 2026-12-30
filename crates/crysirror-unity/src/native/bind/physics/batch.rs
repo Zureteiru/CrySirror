@@ -48,21 +48,37 @@ struct Record {
 }
 
 impl Record {
+    // All reads below use fixed-width primitives. Reject an incompatible
+    // member even when enough unrelated fields follow it in the record.
+    fn width_matches(field: &str, width: usize) -> bool {
+        match field {
+            "point" | "point0" | "point1" | "point2" | "center" | "halfExtents" | "origin"
+            | "from" | "direction" | "position" | "scale" | "m_Point" | "m_Normal" => width == 12,
+            "rotation" | "orientation" | "queryParameters" => width == 16,
+            "maxHits" | "layerMask" | "distance" | "radius" | "m_Distance" | "m_FaceID"
+            | "colliderInstanceID" | "m_ColliderInstanceID" => width == 4,
+            "physicsScene" | "m_Collider" | "m_ColliderEntityId" | "colliderEntityId" => matches!(width, 4 | 8),
+            "m_UV" => width == 8,
+            _ => width > 0,
+        }
+    }
+
     fn of(e: &Engine, vm: &mut Runtime, name: &str) -> R<Self> {
         let ty = e.managed_type(vm, name)?;
         let size = vm.unmanaged_size(&ty)?.ok_or_else(|| host(format!("{name} is not blittable")))?;
-        let (mut fields, mut at) = (Vec::new(), 0usize);
+        let mut fields = Vec::new();
         for field in vm.instance_fields(&ty)? {
             let field_ty = vm.field_type(&field)?;
             let width = vm.unmanaged_size(&field_ty)?.ok_or_else(|| host(format!("{name} field layout")))?;
-            // Every member is made of 32-bit words, or is one 64-bit id.
-            at = at.next_multiple_of(if width == 8 && size % 8 == 0 { 8 } else { 4 });
+            let at = vm.field_native_offset(&field)?.ok_or_else(|| host(format!("{name} field offset")))?;
             let declared = vm.assembly(field.assembly)?.field(field.token)?.name.clone();
             let plain = declared.strip_prefix('<').and_then(|n| n.split('>').next()).unwrap_or(&declared);
+            if !Self::width_matches(plain, width) || at.checked_add(width).is_none_or(|end| end > size) {
+                return Err(host(format!("unsupported {name}.{plain} layout")));
+            }
             fields.push((plain.to_owned(), at));
-            at += width;
         }
-        if at.next_multiple_of(4) != size {
+        if fields.is_empty() {
             return Err(host(format!("unsupported {name} batch layout")));
         }
         Ok(Self { size, fields })
@@ -149,8 +165,19 @@ fn run(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str, kind: Kind) -> R<O
     let overlap = matches!(kind, Kind::OverlapSphere | Kind::OverlapCapsule | Kind::OverlapBox);
     let record = Record::of(e, vm, name)?;
     let output = Record::of(e, vm, if overlap { "UnityEngine.ColliderHit" } else { HIT })?;
-    if !overlap && output.at("m_Collider")? != COLLIDER {
-        return Err(host("unsupported RaycastHit layout"));
+    if overlap {
+        if output.find("m_ColliderInstanceID").or_else(|| output.find("m_ColliderEntityId")) != Some(0) {
+            return Err(host("unsupported ColliderHit layout"));
+        }
+    } else {
+        for (field, offset) in [
+            ("m_Point", 0), ("m_Normal", 12), ("m_FaceID", 24),
+            ("m_Distance", 28), ("m_UV", 32), ("m_Collider", COLLIDER),
+        ] {
+            if output.at(field)? != offset {
+                return Err(host("unsupported RaycastHit layout"));
+            }
+        }
     }
     let shared = if a.len() == 8 { Some(length(&a[6])?) } else { None };
     jobs::complete_all(e, vm)?;
@@ -171,6 +198,12 @@ fn run(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str, kind: Kind) -> R<O
         };
         let mut total = 0usize;
         for cmd in src.chunks_exact(record.size) {
+            if let Some(at) = record.find("physicsScene") {
+                let index = word(cmd, at);
+                if index != 0 {
+                    return Err(host(format!("Unity local physics scene {index} unavailable")));
+                }
+            }
             total = total.checked_add(slots(cmd)?).filter(|n| *n <= capacity).ok_or_else(|| host("physics result buffer too small"))?;
         }
         let dest = a[3].as_native_int()? as usize;
@@ -236,37 +269,38 @@ fn closest(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     if length(&a[4])? < n {
         return Err(host("closest-point result buffer too small"));
     }
+    if length(&a[5])? == 0 {
+        return Err(host("minCommandsPerJob must be positive"));
+    }
     let record = Record::of(e, vm, NAME)?;
     let collider = record.find("colliderInstanceID").or_else(|| record.find("colliderEntityId"));
     let collider = collider.ok_or_else(|| host("closest-point command without a collider"))?;
+    let point_at = record.at("point")?;
+    let position = record.at("position")?;
+    let rotation = record.at("rotation")?;
+    let scale = record.at("scale")?;
     jobs::complete_all(e, vm)?;
     if n > 0 {
-        let src = vm.read_native(a[1].as_native_int()? as usize, n * record.size)?;
+        let dest = a[3].as_native_int()? as usize;
+        vm.check_guest_range(dest, n * 12)?;
+        let length = n.checked_mul(record.size).ok_or_else(|| host("closest-point command buffer overflow"))?;
+        let src = vm.read_native(a[1].as_native_int()? as usize, length)?;
         let mut bytes = Vec::with_capacity(n * 12);
         for cmd in src.chunks_exact(record.size) {
-            let point = vec(cmd, record.at("point")?);
+            let point = vec(cmd, point_at);
+            if !point.is_finite() {
+                return Err(host("invalid closest-point command point"));
+            }
             let id = e.world()?.generation_from_instance_id(word(cmd, collider));
-            let pose = Pose { translation: vec(cmd, record.at("position")?), rotation: quat(cmd, record.at("rotation")?) };
-            let scale = vec(cmd, record.at("scale")?);
+            let pose = Pose { translation: vec(cmd, position), rotation: quat(cmd, rotation) };
             let target = match id {
-                Some(id) => {
-                    let own = {
-                        let w = e.world()?;
-                        let tr = w.transform_of(w.owner(id)?)?;
-                        w.world_matrix(tr)?.to_scale_rotation_translation().0
-                    };
-                    // The query uses the collider's own scale.
-                    if !own.abs().abs_diff_eq(scale.abs(), 1e-3 * own.abs().max_element().max(1.0)) {
-                        return Err(host("closest-point command with a scale other than the collider's"));
-                    }
-                    geometry::at_pose(e, vm, id, Some(pose))?
-                }
+                Some(id) => geometry::at_scale(e, vm, id, pose, vec(cmd, scale))?,
                 None => None,
             };
             let nearest = target.map_or(point, |t| t.closest_point(point));
             bytes.extend(nearest.to_array().into_iter().flat_map(f32::to_le_bytes));
         }
-        vm.write_native(a[3].as_native_int()? as usize, &bytes)?;
+        vm.write_native(dest, &bytes)?;
     }
     finished(e, vm, &a[6])
 }
@@ -308,4 +342,17 @@ fn hit_offsets() -> anyhow::Result<()> {
     assert_eq!(scalar(&out, 36), 0.3);
     assert_eq!(word(&out, 40), 27);
     Ok(())
+}
+
+#[test]
+fn batch_record_rejects_truncated_members_and_accepts_both_id_widths() {
+    for name in ["point", "position", "scale", "direction"] {
+        assert!(Record::width_matches(name, 12));
+        assert!(!Record::width_matches(name, 8));
+    }
+    assert!(!Record::width_matches("rotation", 12));
+    assert!(!Record::width_matches("queryParameters", 8));
+    assert!(Record::width_matches("m_Collider", 4));
+    assert!(Record::width_matches("m_Collider", 8));
+    assert!(!Record::width_matches("m_Collider", 2));
 }

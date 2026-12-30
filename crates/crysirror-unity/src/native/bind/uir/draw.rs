@@ -592,7 +592,7 @@ pub(crate) fn parts(e: &Engine, screen: Vec2) -> R<Vec<DrawPart>> {
             }
         }
         let label = crate::native::render::draw_report().is_some().then(|| format!("UI Toolkit {:?}", run.shade));
-        out.push(DrawPart { texture: run.texture, part, label });
+        out.push(DrawPart { auxiliary: vec![], texture: run.texture, part, label });
     }
     Ok(out)
 }

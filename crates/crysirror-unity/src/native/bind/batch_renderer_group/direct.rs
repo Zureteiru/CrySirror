@@ -29,11 +29,20 @@ fn owner(vm: &mut Runtime, arg: &Value, threaded: bool) -> R<isize> {
 
 fn add_batch(e: &Engine, vm: &mut Runtime, a: &[Value], threaded: bool) -> R<Option<Value>> {
     let h = owner(vm, &a[0], threaded)?;
+    // 2022.1 references the whole graphics buffer. Later wrappers can
+    // additionally name a subrange; zero size is the whole-buffer form.
+    let (buffer_offset, window_size, out) = match &a[4..] {
+        [out] => (0, 0, Some(out)),
+        [offset, size, rest @ ..] if rest.len() <= 1 => {
+            (offset.as_i32()? as u32, size.as_i32()? as u32, rest.first())
+        }
+        _ => return Err(host("invalid BRG batch window operands")),
+    };
     let metadata = metadata(vm, a[1].as_native_int()? as usize, a[2].as_i32()?)?;
     let batch = V2Batch {
         buffer_handle: decode_u32_id(vm, &a[3])?,
-        buffer_offset: a[4].as_i32()? as u32,
-        window_size: a[5].as_i32()? as u32,
+        buffer_offset,
+        window_size,
         metadata,
     };
     let bid = {
@@ -51,7 +60,7 @@ fn add_batch(e: &Engine, vm: &mut Runtime, a: &[Value], threaded: bool) -> R<Opt
         bid
     };
     let value = encode_u32_id(e, vm, "UnityEngine.Rendering.BatchID", bid)?;
-    if let Some(out) = a.get(6) {
+    if let Some(out) = out {
         crate::native::math::put(vm, out, value)?;
         Ok(None)
     } else {
@@ -71,6 +80,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     );
     for (ty, threaded) in [(BRG, false), (THREADED, true)] {
         let extra = usize::from(threaded);
+        if e.unity_version == "2022.1.25f1" && full_buffer_abi(vm, ty, threaded) {
+            let engine = e.clone();
+            vm.bind_named(
+                ty,
+                "AddDrawCommandBatch_Injected",
+                4 + extra,
+                threaded,
+                move |vm, a| add_batch(&engine, vm, a, threaded),
+            );
+        }
         on(
             vm,
             e,
@@ -121,6 +140,49 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
+}
+
+fn full_buffer_abi(vm: &Runtime, owner: &str, threaded: bool) -> bool {
+    use crysirror_dotnet::clr::metadata::TypeSig::{ByRef, I, I4, U4, ValueType, Void};
+    let Some((asm, module)) = vm
+        .assemblies()
+        .find(|(_, m)| m.name == "UnityEngine.CoreModule")
+    else {
+        return false;
+    };
+    let mut params = if threaded {
+        vec![I, I, I4]
+    } else {
+        vec![I, I4]
+    };
+    for ty in [
+        "UnityEngine.GraphicsBufferHandle",
+        "UnityEngine.Rendering.BatchID",
+    ] {
+        let Ok(record) = vm.find_type(asm, ty) else {
+            return false;
+        };
+        if !module.type_def(record.token).is_ok_and(|r| {
+            r.fields
+                .iter()
+                .filter_map(|&f| module.field(f).ok())
+                .filter(|f| f.flags & 0x10 == 0)
+                .map(|f| (f.name.as_str(), &f.ty))
+                .eq([("value", &U4)])
+        }) {
+            return false;
+        }
+        params.push(ByRef(Box::new(ValueType(record.token))));
+    }
+    crate::native::bind::native_entry(vm, asm, owner, "AddDrawCommandBatch_Injected", params.len())
+        .is_some_and(|s| {
+            s.has_this != threaded
+                && !s.explicit_this
+                && s.sentinel.is_none()
+                && s.calling_convention == 0
+                && s.params == params
+                && s.return_type == Void
+        })
 }
 
 fn metadata(vm: &mut Runtime, ptr: usize, count: i32) -> R<Vec<u8>> {
@@ -690,10 +752,15 @@ fn threaded_metadata_and_group_lifetime() -> anyhow::Result<()> {
             vm.load_assembly(&std::fs::read(path)?)?;
         }
     }
+    let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
     let e = session::empty_engine_for_target(
         &std::env::var("UNITY_FRAMEWORK_VERSION")?,
         [32, 32],
-        Some(24),
+        Some(target),
     );
     bind::install(&mut vm, &e);
     let ty = vm.find_type(asm, BRG)?;
@@ -711,17 +778,36 @@ fn threaded_metadata_and_group_lifetime() -> anyhow::Result<()> {
     vm.write_native(ptr, &bytes)?;
     let buffer = encode_u32_id(&e, &mut vm, "UnityEngine.GraphicsBufferHandle", 35)?;
     let second = encode_u32_id(&e, &mut vm, "UnityEngine.GraphicsBufferHandle", 49)?;
+    let whole = e.unity_version == "2022.1.25f1";
     let add = |vm: &mut Runtime, h| -> anyhow::Result<Value> {
-        vm.invoke_static(
-            asm,
-            THREADED,
-            "AddDrawCommandBatch",
-            &[p(h), p(ptr as isize), n(1), buffer.clone(), n(16), n(256)],
-        )?
-        .context("batch id")
+        let mut args = vec![p(h), p(ptr as isize), n(1), buffer.clone()];
+        if !whole {
+            args.extend([n(16), n(256)]);
+        }
+        vm.invoke_static(asm, THREADED, "AddDrawCommandBatch", &args)?
+            .context("batch id")
     };
     let first = add(&mut vm, a)?;
     let other = add(&mut vm, b)?;
+    if whole {
+        let obj = e.gfx()?.brg.live[&a].object.object();
+        vm.set_field(obj, "m_GroupHandle", p(a))?;
+        let group = Value::Object(obj);
+        let method = vm.find_method(asm, BRG, "AddDrawCommandBatch", 3)?;
+        let mut args = [group.clone(), p(ptr as isize), n(2), buffer.clone()];
+        assert!(vm.invoke(method.clone(), &args).is_err());
+        assert_eq!(e.gfx()?.brg.live[&a].v2_batches.len(), 1);
+        args[2] = n(1);
+        let result = vm.invoke(method, &args)?.context("group batch id")?;
+        let bid = decode_u32_id(&mut vm, &result)?;
+        assert_ne!(bid, decode_u32_id(&mut vm, &first)?);
+        assert_eq!(e.gfx()?.brg.live[&a].v2_batches[&bid].metadata, bytes);
+        vm.invoke(
+            vm.find_method(asm, BRG, "RemoveDrawCommandBatch", 1)?,
+            &[group, result],
+        )?;
+        assert!(!e.gfx()?.brg.live[&a].v2_batches.contains_key(&bid));
+    }
     vm.release_domain_storage(ptr)?;
     let i = decode_u32_id(&mut vm, &first)?;
     let j = decode_u32_id(&mut vm, &other)?;
@@ -737,7 +823,7 @@ fn threaded_metadata_and_group_lifetime() -> anyhow::Result<()> {
         assert_eq!(batch.metadata, bytes);
         assert_eq!(
             (batch.buffer_handle, batch.buffer_offset, batch.window_size),
-            (49, 16, 256)
+            if whole { (49, 0, 0) } else { (49, 16, 256) }
         );
         assert_eq!(gfx.brg.live[&b].v2_batches[&j].buffer_handle, 35);
     }

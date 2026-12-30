@@ -23,6 +23,8 @@ struct Reflection {
     job_ty: TypeHandle,
     /// Absent for batches which native code executes (physics queries).
     producer: Option<Arc<RootedObject>>,
+    // Experimental IAnimationJob has separate, ordered producer delegates.
+    animation_pose: Option<Arc<RootedObject>>,
     /// JobType before 2020.2; the schedule call alone decides since.
     kind: Option<i32>,
 }
@@ -386,11 +388,24 @@ pub(super) fn reflection_type(e: &Engine, handle: isize) -> R<TypeHandle> {
 /// `address` with the two pointer arguments its ExecuteJobFunction takes
 /// (animation jobs: the AnimationStream address and the method index).
 pub(super) fn run_producer(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, arg0: isize, arg1: isize) -> R<()> {
-    let reflection = {
+    invoke_producer(e, vm, handle, address, arg0, arg1, false)
+}
+
+pub(super) fn run_animation(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, stream: isize, pose: bool) -> R<()> {
+    invoke_producer(e, vm, handle, address, stream, pose as isize, true)
+}
+
+fn invoke_producer(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, arg0: isize, mut arg1: isize, animation: bool) -> R<()> {
+    let mut reflection = {
         let arrays = lock(&e.transform_arrays, "transform arrays")?;
         let i = usize::try_from(handle - 1).map_err(|_| host("invalid job reflection data"))?;
         arrays.scheduler.reflections.get(i).cloned().ok_or_else(|| host("invalid job reflection data"))?
     };
+    if let Some(pose) = reflection.animation_pose.take() {
+        if !animation { return Err(host("animation job on an ordinary producer queue")); }
+        if arg1 == 1 { reflection.producer = Some(pose); }
+        arg1 = 0; // Both split producers declare an unused pointer.
+    }
     let range_ty = e.managed_type(vm, RANGES)?;
     let ranges = record(e, vm, RANGES, &[("NumJobs", Value::I32(1)), ("NumPhases", Value::I32(1)), ("BatchSize", Value::I32(1)), ("TotalIterationCount", Value::I32(1))])?;
     let (_range_root, range) = boxed_ref(vm, &range_ty, ranges)?;
@@ -508,13 +523,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let job_ty = vm.type_of_object(&a[0])?.ok_or_else(|| host("job reflection requires a concrete type"))?;
             let functions = &a[arity - 3..];
             let producer = if functions[0].is_null() { None } else { Some(Arc::new(vm.root(functions[0].as_object()?)?)) };
-            // This registration admits the standard producer ABI with one executor.
-            if !functions[1].is_null() || !functions[2].is_null() {
-                return Err(host("multiple Unity job producer functions are unsupported"));
-            }
+            let animation_pose = if functions[1].is_null() && functions[2].is_null() {
+                None
+            } else {
+                // Validate the declaring managed delegate, not a Player version.
+                if producer.is_none() || functions[1].is_null() || !functions[2].is_null() {
+                    return Err(host("unsupported Unity job producer set"));
+                }
+                let ty = vm.runtime_type(&functions[0])?;
+                let name = vm.assembly(ty.assembly)?.type_name(ty.token)?;
+                if ty != vm.runtime_type(&functions[1])? ||
+                    name != "UnityEngine.Experimental.Animations.ProcessAnimationJobStruct`1+ExecuteJobFunction" {
+                    return Err(host(format!("unsupported multiple Unity job producers: {name}")));
+                }
+                Some(Arc::new(vm.root(functions[1].as_object()?)?))
+            };
             let kind = if arity == 6 { Some(a[2].as_i32()?) } else { None };
             let mut arrays = lock(&e.transform_arrays, "transform arrays")?;
-            arrays.scheduler.reflections.push(Reflection { job_ty, producer, kind });
+            arrays.scheduler.reflections.push(Reflection { job_ty, producer, animation_pose, kind });
             Ok(Some(Value::NativeInt(arrays.scheduler.reflections.len() as isize)))
         });
     }

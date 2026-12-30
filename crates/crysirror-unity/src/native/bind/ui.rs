@@ -7,6 +7,10 @@ mod canvas_group_native;
 pub(super) mod canvas_abi;
 mod canvas_renderer_native;
 mod canvas_sort_native;
+#[cfg(test)]
+mod rect_tests;
+#[cfg(test)]
+mod renderer_tests;
 pub(super) use canvas_sort_native::notify_canvas_hierarchy;
 use super::{
     on,
@@ -35,25 +39,36 @@ pub(crate) fn rect_changed(e: &Engine, vm: &mut Runtime, tr: i32, old_rect: [f32
         if new_rect == old_rect { return Ok(()); }
         let old = Vec2::new(old_rect[2], old_rect[3]);
         let new = Vec2::new(new_rect[2], new_rect[3]);
-        let mut stack = vec![(tr, old, new, false)];
+        // Collect before dispatch. No callback can change activation under
+        // this guard, so only the starting node needs its ancestors checked.
+        let root = w.tr(tr)?;
+        enum Visit<'a> {
+            Enter(&'a crate::native::world::Transform, Vec2, Vec2),
+            Notify(&'a [i32]),
+        }
+        let mut stack = vec![Visit::Enter(root, old, new)];
         let mut scripts = Vec::new();
-        while let Some((tr, old_size, new_size, visited)) = stack.pop() {
-            let transform = w.tr(tr)?;
+        while let Some(visit) = stack.pop() {
+            let (transform, old_size, new_size) = match visit {
+                Visit::Enter(t, old, new) => (t, old, new),
+                Visit::Notify(components) => {
+                    scripts.extend(components.iter().copied().filter(|&c| {
+                        w.obj(c).is_ok_and(|o| matches!(&o.kind, Kind::Script(s) if s.awoken))
+                    }));
+                    continue;
+                }
+            };
             let go = w.go(transform.go)?;
-            if go.scene == crate::native::loader::ASSET_SCENE || !w.active_in_hierarchy(transform.go) { continue; }
-            if visited {
-                scripts.extend(go.components.iter().copied().filter(|&c| {
-                    w.obj(c).is_ok_and(|o| matches!(&o.kind, Kind::Script(s) if s.awoken))
-                }));
-                continue;
-            }
-            stack.push((tr, old_size, new_size, true));
+            if go.scene == crate::native::loader::ASSET_SCENE || !go.active_self { continue; }
+            if transform.go == root.go && !w.active_in_hierarchy(root.go) { return Ok(()); }
+            stack.push(Visit::Notify(&go.components));
             for &child in transform.children.iter().rev() {
-                let Some(rect) = &w.tr(child)?.rect else { continue };
+                let child = w.tr(child)?;
+                let Some(rect) = &child.rect else { continue };
                 let anchors = rect.anchor_max - rect.anchor_min;
                 let before = old_size * anchors + rect.size_delta;
                 let after = new_size * anchors + rect.size_delta;
-                if before != after { stack.push((child, before, after, false)); }
+                if before != after { stack.push(Visit::Enter(child, before, after)); }
             }
         }
         scripts
@@ -68,6 +83,28 @@ pub(crate) fn canvas_sort_key(e: &Engine, fields: &crate::managed::Fields) -> (i
     let overlay = i32::from(fields.int("m_RenderMode").unwrap_or(0) == 0);
     let (layer, order) = super::misc_core::sorting_key(e, fields);
     (overlay, layer, order)
+}
+
+// CanvasRenderer.hasMoved tracks geometry independently of the script-writable
+// Transform.hasChanged. A parent or a stretched rect can move vertices without
+// any changes to the renderer object's local TRS.
+fn canvas_position(w: &World, tr: i32) -> R<crate::native::gfx::CanvasPosition> {
+    let t = w.tr(tr)?;
+    Ok(crate::native::gfx::CanvasPosition {
+        parent: t.parent,
+        matrix: w.world_matrix(tr)?,
+        rect: t.rect.as_ref().map(|_| w.rect(tr)),
+    })
+}
+
+fn has_moved(e: &Engine, receiver: &Value) -> R<bool> {
+    let w = e.world()?;
+    let id = w.id(receiver)?;
+    let Some((_, previous)) = e.gfx()?.canvas_positions.get(&id).copied() else {
+        return Ok(true);
+    };
+    let tr = w.transform_of(w.owner(id)?)?;
+    Ok(previous != canvas_position(&w, tr)?)
 }
 
 /// The uGUI raycaster resolves overlapping hits using each Graphic's depth.
@@ -88,21 +125,44 @@ pub(crate) fn refresh_canvas_depths(e: &Engine) -> R<()> {
         roots.push((canvas_sort_key(e, &c.fields), id));
         let mut absolute = 0i32;
         let mut local = crysirror_dotnet::clr::fast_hash::HashMap::<i32, i32>::default();
-        stack.push((c.go, id));
-        while let Some((go, inherited)) = stack.pop() {
+        // Revisions increase on every Transform write. A change to any
+        // ancestor, including ancestors outside the Canvas, advances this
+        // maximum. Reuse the prior snapshot across unrelated world edits.
+        let mut ancestor_revision = 0u64;
+        let mut parent = w.tr(w.transform_of(c.go)?)?.parent;
+        while let Some(tr) = parent {
+            ancestor_revision = ancestor_revision.max(w.obj(tr)?.rev);
+            parent = w.tr(tr)?.parent;
+        }
+        stack.push((c.go, id, ancestor_revision));
+        while let Some((go, inherited, ancestor_revision)) = stack.pop() {
             if !w.go(go)?.active_self { continue; }
             let canvas = component(&w, go, CLASS_CANVAS).unwrap_or(inherited);
+            let tr = w.transform_of(go)?;
+            let node = w.obj(tr)?;
+            let Kind::Transform(transform) = &node.kind else {
+                return Err(host("canvas child has no Transform"));
+            };
+            let revision = ancestor_revision.max(node.rev);
             if let Some(renderer) = component(&w, go, CLASS_CANVAS_RENDERER) {
+                if !gfx.canvas_positions.get(&renderer).is_some_and(|p| p.0 == revision) {
+                    gfx.canvas_positions.insert(renderer, (revision, canvas_position(&w, tr)?));
+                }
                 let relative = local.entry(canvas).or_default();
                 gfx.canvas_depths.insert(renderer, (absolute, *relative));
                 absolute += 1;
                 *relative += 1;
             }
-            let transform = w.tr(w.transform_of(go)?)?;
             for &child in transform.children.iter().rev() {
-                stack.push((w.tr(child)?.go, canvas));
+                stack.push((w.tr(child)?.go, canvas, revision));
             }
         }
+    }
+    // New renderers are always inserted. Any excess belongs to a canvas
+    // that is no longer traversed, e.g. after deactivation or reparenting.
+    if gfx.canvas_positions.len() != gfx.canvas_depths.len() {
+        let gfx = &mut *gfx;
+        gfx.canvas_positions.retain(|id, _| gfx.canvas_depths.contains_key(id));
     }
     // The same stable overlay/layer/order sort used for drawing also decides
     // between GraphicRaycasters from separate root canvases.
@@ -279,33 +339,8 @@ fn vertex_streams(vm: &Runtime, vertex: &PackedLayout) -> R<Vec<(usize, usize, s
     Ok(out)
 }
 
-/// Screen point over a rectangle shrunk by `pad` (left, bottom, right, top).
-pub(super) fn contains(e: &Engine, vm: &mut Runtime, rect: &Value, point: &Value, cam: &Value, pad: [f32; 4]) -> R<bool> {
-    let p = e.layouts.vec2(vm, point)?;
-    let tr = e.world()?.id(rect)?;
-    let (m, r) = {
-        let w = e.world()?;
-        (w.world_matrix(tr)?, w.rect(tr))
-    };
-    let camera = e.world()?.try_id(cam);
-    let local = if let Some(c) = camera {
-        let v = super::camera::view(e, c)?;
-        // Intersect the screen ray with the rect's plane.
-        let near = v.screen_to_world(Vec3::new(p.x, p.y, 0.0));
-        let far = v.screen_to_world(Vec3::new(p.x, p.y, 1.0));
-        let inv = m.inverse();
-        let (a, b) = (inv.transform_point3(near), inv.transform_point3(far));
-        let d = b - a;
-        if d.z.abs() < 1e-9 {
-            return Ok(false);
-        }
-        let t = -a.z / d.z;
-        a + d * t
-    } else {
-        m.inverse().transform_point3(Vec3::new(p.x, p.y, 0.0))
-    };
-    Ok(local.x >= r[0] + pad[0] && local.y >= r[1] + pad[1] && local.x <= r[0] + r[2] - pad[2] && local.y <= r[1] + r[3] - pad[3])
-}
+mod rect_hit;
+mod pixel_adjust;
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     const CV: &str = "UnityEngine.Canvas";
@@ -564,8 +599,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     let clip = |e: &Engine, vm: &mut Runtime, this: &Value, rect: &Value| -> R<Option<Value>> {
         let id = e.world()?.id(this)?;
-        let r = e.layouts.rect(vm, rect)?;
-        update(e, id, |s| s.clip = Some(r))?;
+        // Managed Rect uses xywh. render::matrix_root transforms its two
+        // opposite corners from root-canvas space to screen space.
+        let [x, y, width, height] = e.layouts.rect(vm, rect)?;
+        update(e, id, |s| s.clip = Some([x, y, x + width, y + height]))?;
         Ok(None)
     };
     on(vm, e, CR, &["get_clippingSoftness_Injected"], 1, false, |e, vm, a| {
@@ -591,12 +628,14 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let id = e.world()?.id(&a[0])?;
         Ok(boolean(renderer(e, id)?.clip.is_some()))
     });
+    // This flag belongs to the serialized component. Mesh replacement and
+    // Clear must not reset it, and Instantiate must copy it.
+    table(vm, e, CR, &[("cullTransparentMesh", "m_CullTransparentMesh", P::Bool(false))]);
     type Flag = fn(&mut crate::native::gfx::CanvasRendererState) -> &mut bool;
-    let flags: [(&str, Flag); 4] = [
+    let flags: [(&str, Flag); 3] = [
         ("cull", |r| &mut r.cull),
         ("isMask", |r| &mut r.is_mask),
         ("hasPopInstruction", |r| &mut r.has_pop),
-        ("cullTransparentMesh", |r| &mut r.cull_transparent),
     ];
     for (name, f) in flags {
         let get: &'static str = Box::leak(format!("get_{name}").into_boxed_str());
@@ -613,7 +652,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    on(vm, e, CR, &["get_hasMoved"], 0, false, |_, _, _| Ok(boolean(true)));
+    on(vm, e, CR, &["get_hasMoved"], 0, false, |e, _, a| Ok(boolean(has_moved(e, &a[0])?)));
     for (method, relative) in [("get_absoluteDepth", false), ("get_relativeDepth", true)] {
         on(vm, e, CR, &[method], 0, false, move |e, _, a| {
             let id = e.world()?.id(&a[0])?;
@@ -684,24 +723,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     canvas_group_native::install_instance_alpha(vm, e);
     canvas_group_native::install(vm, e);
 
-    const RU: &str = "UnityEngine.RectTransformUtility";
-    on(vm, e, RU, &["INTERNAL_CALL_RectangleContainsScreenPoint"], 3, true, move |e, vm, a| Ok(boolean(contains(e, vm, &a[0], &a[1], &a[2], [0.0; 4])?)));
-    on(vm, e, RU, &["PointInRectangle_Injected"], 3, true, move |e, vm, a| Ok(boolean(contains(e, vm, &a[1], &a[0], &a[2], [0.0; 4])?)));
-    let adjust_point = |e: &Engine, vm: &mut Runtime, p: &Value, out: &Value| -> R<Option<Value>> {
-        let v = e.layouts.vec2(vm, p)?;
-        e.layouts.put_vec2(vm, out, v)?;
-        Ok(None)
-    };
-    on(vm, e, RU, &["PixelAdjustPoint_Injected", "INTERNAL_CALL_PixelAdjustPoint"], 4, true, move |e, vm, a| adjust_point(e, vm, &a[0], &a[3]));
-    let adjust_rect = |e: &Engine, vm: &mut Runtime, rt: &Value, out: &Value| -> R<Option<Value>> {
-        let r = {
-            let w = e.world()?;
-            w.rect(w.id(rt)?)
-        };
-        e.layouts.put_rect(vm, out, r)?;
-        Ok(None)
-    };
-    on(vm, e, RU, &["PixelAdjustRect_Injected", "INTERNAL_CALL_PixelAdjustRect"], 3, true, move |e, vm, a| adjust_rect(e, vm, &a[0], &a[2]));
+    rect_hit::install(vm, e);
+    pixel_adjust::install(vm, e);
 
     const PR: &str = "UnityEngine.UISystemProfilerApi";
     on(vm, e, PR, &["BeginSample", "EndSample"], 1, true, |_, _, _| Ok(None));

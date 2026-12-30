@@ -159,7 +159,9 @@ fn install_metadata_2019(vm: &mut Runtime, e: &Shared) {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.since(2019, 1) {
+    // 2018.3/4 CrashReportingModule MethodDefs 4–7 have the same UInt32
+    // log capacity and string metadata ABI as the 2019 player.
+    if e.since(2018, 3) {
         install_metadata_2019(vm, e);
     }
     on(

@@ -5,6 +5,7 @@
 //! have their own codes (`customType`). Each binding is resolved once per
 //! animated root and stays resolved while its object lives.
 use crate::PPtr;
+use crate::native::bind::renderer::skin_weights;
 use crate::animator::{Binding, crc32};
 use crate::managed::{self, Fields};
 use crate::native::{Engine, R, assets::Files, bind::props, lifecycle, world::Kind};
@@ -86,7 +87,7 @@ enum Slot {
     Script { id: i32, steps: Vec<Arc<crysirror_dotnet::clr::value::FieldHandle>>, boolean: bool },
     Material { id: i32, index: usize },
     MaterialProperty { id: i32, name: String, lane: Option<usize> },
-    BlendShape { id: i32, index: usize },
+    BlendShape { id: i32, index: usize, mesh: i32, revision: u64, count: usize },
 }
 
 impl Slot {
@@ -158,9 +159,15 @@ impl<'a> Root<'a> {
     fn slot(&mut self, vm: &mut Runtime, go: i32, b: &Binding, script: Option<&str>) -> R<Slot> {
         let key = (b.clone(), script.map_or(0, crc32));
         if let Some(s) = self.bound.slots.get(&key)
-            && match s.object() {
-                Some(id) => self.e.world()?.objects.contains_key(&id),
-                None => true,
+            && match s.object() { Some(id) => self.e.world()?.objects.contains_key(&id), None => true }
+            && match *s {
+                // Mesh replacement and in-place shape edits can move a named channel
+                // without changing the GameObject hierarchy.
+                Slot::BlendShape { id, mesh, revision, .. } =>
+                    props::object_id(self.e, vm, id, "m_Mesh")? == Some(mesh)
+                        && self.e.gfx()?.meshes.get(&mesh).is_some_and(|m| m.revision == revision),
+                Slot::Missing => b.custom != BLEND_SHAPE,
+                _ => true,
             }
         {
             return Ok(s.clone());
@@ -230,7 +237,7 @@ impl<'a> Root<'a> {
                 }
             }
             Slot::MaterialProperty { id, name, lane } => material_value(e, vm, id, &name, lane)?,
-            Slot::BlendShape { id, index } => Some(blend_weights(e, id)?.get(index).copied().unwrap_or(0.)),
+            Slot::BlendShape { id, index, .. } => Some(skin_weights::weight(e, id, index)?),
         })
     }
 
@@ -330,15 +337,8 @@ impl<'a> Root<'a> {
                     Some(i) => block.colors.entry(name).or_insert(base)[i] = value,
                 }
             }
-            Slot::BlendShape { id, index } => {
-                let mut weights = blend_weights(e, id)?;
-                if weights.len() <= index {
-                    weights.resize(index + 1, 0.);
-                }
-                if weights[index].to_bits() != value.to_bits() {
-                    weights[index] = value;
-                    props::update_fields(e, id, |f| props::set_field(f, "m_BlendShapeWeights", managed::Value::Floats(weights)))?;
-                }
+            Slot::BlendShape { id, index, count, .. } => {
+                skin_weights::set_weight(e, id, index, count, value)?;
             }
         }
         Ok(None)
@@ -358,10 +358,6 @@ pub(super) fn object(e: &Engine, vm: &mut Runtime, value: f32) -> R<Value> {
     let item = e.files()?.animated.items.get(value as usize).copied();
     let Some((file, p)) = item else { return Ok(Value::Null) };
     props::resolve_pointer(e, vm, file, Some(p))
-}
-
-fn blend_weights(e: &Engine, id: i32) -> R<Vec<f32>> {
-    props::with_fields(e, id, |f, _| props::floats(f.get("m_BlendShapeWeights"), 0).unwrap_or_default())
 }
 
 fn material_vector(e: &Engine, vm: &mut Runtime, renderer: i32, name: &str) -> R<Option<glam::Vec4>> {
@@ -642,9 +638,12 @@ fn resolve(e: &Engine, vm: &mut Runtime, go: i32, b: &Binding, script: Option<&s
     match b.custom {
         BLEND_SHAPE => {
             let Some(mesh) = props::object_id(e, vm, id, "m_Mesh")? else { return Ok(Slot::Missing) };
-            let mesh = crate::native::bind::mesh::mesh(e, mesh)?;
-            let index = mesh.skin.as_ref().and_then(|s| s.shapes.iter().position(|s| crc32(&s.name) == b.attribute));
-            return Ok(index.map_or(Slot::Missing, |index| Slot::BlendShape { id, index }));
+            let data = crate::native::bind::mesh::mesh(e, mesh)?;
+            let Some(skin) = &data.skin else { return Ok(Slot::Missing) };
+            let index = skin.shapes.iter().position(|s| crc32(&s.name) == b.attribute);
+            return Ok(index.map_or(Slot::Missing, |index| Slot::BlendShape {
+                id, index, mesh, revision: data.revision, count: skin.shapes.len(),
+            }));
         }
         MATERIAL_SLOT => return Ok(Slot::Material { id, index: b.attribute as usize }),
         MATERIAL_PROPERTY => {
@@ -696,6 +695,63 @@ pub(super) fn notify(e: &Engine, vm: &mut Runtime, changed: Vec<i32>) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "installed Unity CoreModule"]
+    fn installed_animation_rebinds_shape_after_mesh_change() -> anyhow::Result<()> {
+        use crate::native::{bind, gfx::{MeshData, MeshSkin}, session};
+        use crate::unity6::BlendShape;
+        let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+        let mut vm = Runtime::with_game_config(Default::default());
+        let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+        let e = session::empty_engine_for_target(
+            &std::env::var("UNITY_FRAMEWORK_VERSION")?, [64, 64], Some(24),
+        );
+        bind::install(&mut vm, &e);
+        let scene = e.world()?.new_scene("Shapes", "Shapes.unity", 0);
+        e.world()?.active_scene = scene;
+        let go = bind::core::create_game_object(&e, &mut vm, None, "Skin", false)?;
+        let owner = "UnityEngine.SkinnedMeshRenderer";
+        let ty = vm.find_type(asm, owner)?;
+        let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+        let rv = e.world()?.wrapper(id)?;
+        let mt = vm.find_type(asm, "UnityEngine.Mesh")?;
+        let obj = vm.new_object(&mt)?;
+        let mid = bind::material::new_asset(&e, &mut vm, obj, 43, "mesh", Fields::default())?;
+        let set_mesh = vm.find_method(asm, owner, "set_sharedMesh", 1)?;
+        let get = vm.find_method(asm, owner, "GetBlendShapeWeight", 1)?;
+        let install = |names: &[&str]| -> R<()> {
+            let shapes = names.iter().map(|&name| BlendShape {
+                name: name.into(), frames: vec![(100., Vec::new())],
+            }).collect();
+            e.gfx()?.store_mesh(mid, MeshData {
+                skin: Some(Arc::new(MeshSkin { shapes, ..Default::default() })),
+                ..Default::default()
+            });
+            Ok(())
+        };
+        let b = Binding {
+            path: 0, attribute: crc32("Blink"), class_id: 137, script: PPtr::default(),
+            pptr: false, custom: BLEND_SHAPE, curves: 1,
+        };
+        let mut r = Root::open(&e, go)?;
+        assert_eq!(r.read(&mut vm, go, &b, None)?, None);
+        install(&["Blink", "Smile"])?;
+        vm.invoke(set_mesh.clone(), &[rv.clone(), Value::Object(obj)])?;
+        r.write(&mut vm, go, &b, None, 42.)?;
+        assert_eq!(r.read(&mut vm, go, &b, None)?, Some(42.));
+        install(&["Smile", "Blink"])?;
+        r.write(&mut vm, go, &b, None, 71.)?;
+        for (i, v) in [(0, 42.), (1, 71.)] {
+            assert_eq!(vm.invoke(get.clone(), &[rv.clone(), Value::I32(i)])?, Some(Value::F32(v)));
+        }
+        install(&["Smile"])?;
+        assert_eq!(r.read(&mut vm, go, &b, None)?, None);
+        assert_eq!(vm.invoke(get, &[rv.clone(), Value::I32(1)])?, Some(Value::F32(0.)));
+        vm.invoke(set_mesh, &[rv, Value::Null])?;
+        assert_eq!(r.read(&mut vm, go, &b, None)?, None);
+        Ok(())
+    }
 
     #[test]
     fn serialized_paths_resolve_by_their_hash() {

@@ -17,7 +17,9 @@ const ADS: &str = "UnityEngine.Advertisements.UnityAdsSettings";
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     settings(vm, e);
-    if e.since(2019, 1) {
+    // UnityConnectModule MethodDefs 6–11 already expose the three URL
+    // property pairs in 2018.3/4, distinct from testEventUrl/testConfigUrl.
+    if e.since(2018, 3) {
         connect_2019::install(vm, e);
     }
     attachments(vm, e);

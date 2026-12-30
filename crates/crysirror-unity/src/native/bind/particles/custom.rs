@@ -70,6 +70,7 @@ fn data(e: &Engine, vm: &mut Runtime, args: &[Value], write: bool) -> R<Option<V
         return Err(argument("ArgumentNull", "customData"));
     }
     let list = args[1].as_object()?;
+    collision::advance(e, vm, id)?;
     if write {
         let values = vm
             .list_values(list)?
@@ -99,12 +100,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let Ok(root) = e.managed_type(vm, PS) else {
             return;
         };
-        if vm
-            .find_method(root.assembly, PS, &format!("{name}_Injected"), 3)
-            .is_ok()
-        {
-            continue;
-        }
+        // For generated BlittableListWrapper methods, on() plans the exact
+        // managed signature. The shared planner defers to install_wrapped
+        // whenever the pointer convention is bound directly.
         let internal = format!("{name}Internal");
         let native = if vm.find_method(root.assembly, PS, &internal, 2).is_ok() {
             &internal
@@ -183,6 +181,7 @@ pub(in crate::native::bind) fn install_wrapped(
                 )?;
                 let id = e.world()?.id(&owner)?;
                 let ch = channel(&a[2])?;
+                collision::advance(&e, vm, id)?;
                 if write {
                     let v = list.read(vm, &a[1])?;
                     set(&e, id, ch, &v)?;

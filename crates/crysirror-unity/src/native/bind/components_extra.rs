@@ -16,7 +16,9 @@ use crysirror_dotnet::clr::{Runtime, Value};
 use glam::{Vec3, Vec4};
 
 mod billboard5;
+mod lod;
 mod probe_group55;
+mod proxy_bounds;
 
 fn me(e: &Engine, a: &[Value]) -> R<i32> {
     e.world()?.id(&a[0])
@@ -101,8 +103,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         (["get_sizeCustom_Injected", "INTERNAL_get_sizeCustom"], ["set_sizeCustom_Injected", "INTERNAL_set_sizeCustom"], "m_BoundingBoxSize", Vec3::ONE),
     ] {
         on(vm, e, LP, &get, 1, false, move |e, vm, a| {
-            let f = props::get_floats(e, me(e, a)?, field, &default.to_array())?;
-            e.layouts.put_vec3(vm, &a[1], Vec3::new(f[0], f[1], f[2]))?;
+            let value = proxy_bounds::custom_vector(e, me(e, a)?, field, default)?;
+            e.layouts.put_vec3(vm, &a[1], value)?;
             Ok(None)
         });
         on(vm, e, LP, &set, 1, false, move |e, vm, a| {
@@ -112,26 +114,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    // Custom boxes are local to the transform; automatic modes derive the
-    // box from renderer bounds, which is not implemented.
     on(vm, e, LP, &["get_boundsGlobal_Injected", "INTERNAL_get_boundsGlobal"], 1, false, |e, vm, a| {
-        let id = me(e, a)?;
-        if props::get_num(e, id, "m_BoundingBoxMode", 0.0)? as i32 != 2 {
-            return Err(host("LightProbeProxyVolume.boundsGlobal: automatic bounding box modes are not implemented"));
-        }
-        let o = props::get_floats(e, id, "m_BoundingBoxOrigin", &[0.0; 3])?;
-        let s = props::get_floats(e, id, "m_BoundingBoxSize", &[1.0; 3])?;
-        let m = { let w = e.world()?; let tr = w.transform_of(w.owner(id)?)?; w.world_matrix(tr)? };
-        let (c, h) = (Vec3::new(o[0], o[1], o[2]), Vec3::new(s[0], s[1], s[2]) * 0.5);
-        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for i in 0..8 {
-            let corner = c + h * Vec3::new(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 });
-            let p = m.transform_point3(corner);
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        let (center, ext) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
-        e.layouts.write(vm, "UnityEngine.Bounds", &a[1], &[center.x, center.y, center.z, ext.x, ext.y, ext.z])?;
+        let (center, extent) = proxy_bounds::global(e, vm, me(e, a)?)?;
+        let bounds = super::mesh::bounds_value(e, vm, center, extent)?;
+        crate::native::math::put(vm, &a[1], bounds)?;
         Ok(None)
     });
     on(vm, e, LP, &["get_isFeatureSupported"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
@@ -175,90 +161,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
 
     // ---- LODGroup: levels (m_LODs) as LOD structs ----
     const LG: &str = "UnityEngine.LODGroup";
-    on(vm, e, LG, &["GetLODs"], 0, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let (levels, file) = props::with_fields(e, id, |f, file| (match props::field(f, "m_LODs") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() }, file))?;
-        let lod_ty = e.managed_type(vm, "UnityEngine.LOD")?;
-        let renderer_ty = e.managed_type(vm, "UnityEngine.Renderer")?;
-        let mut out = Vec::with_capacity(levels.len());
-        for level in levels {
-            let managed::Value::Struct(l) = level else { continue };
-            let mut renderers = Vec::new();
-            if let Some(managed::Value::Array(rs)) = props::field(&l, "renderers") {
-                for r in rs {
-                    let managed::Value::Struct(r) = r else { continue };
-                    let v = match props::field(r, "renderer") {
-                        Some(managed::Value::PPtr(p)) if p.file_id == props::INSTANCE_FILE => e.world()?.wrapper_opt(Some(p.path_id as i32)),
-                        Some(managed::Value::PPtr(p)) if p.path_id != 0 => match file { Some(f) => crate::native::loader::load_pptr(e, vm, f, *p)?, None => Value::Null },
-                        _ => Value::Null,
-                    };
-                    renderers.push(v);
-                }
-            }
-            let array = Value::Object(vm.new_array(renderer_ty.clone(), renderers)?);
-            let Value::Struct(mut rec) = vm.default_value(&lod_ty)? else { return Err(host("LOD layout")) };
-            let fields: Vec<_> = rec.fields.iter().map(|(f, _)| f.clone()).collect();
-            for f in fields {
-                let v = match vm.assembly(f.assembly)?.field(f.token)?.name.as_str() {
-                    "screenRelativeTransitionHeight" => Value::F32(props::num(props::field(&l, "screenRelativeHeight")).unwrap_or(0.0) as f32),
-                    "fadeTransitionWidth" => Value::F32(props::num(props::field(&l, "fadeTransitionWidth")).unwrap_or(0.0) as f32),
-                    "renderers" => array.clone(),
-                    _ => continue,
-                };
-                rec.fields.insert(f, v);
-            }
-            out.push(Value::Struct(rec));
-        }
-        Ok(Some(Value::Object(vm.new_array(lod_ty, out)?)))
-    });
-    on(vm, e, LG, &["SetLODs"], 1, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let items = if a[1].is_null() { Vec::new() } else { vm.array_values(&a[1])? };
-        let mut levels = Vec::with_capacity(items.len());
-        for item in &items {
-            let height = crate::native::math::f32_arg(&super::extras::get_field(vm, item, "screenRelativeTransitionHeight")?)?;
-            let fade = crate::native::math::f32_arg(&super::extras::get_field(vm, item, "fadeTransitionWidth")?)?;
-            let rs = super::extras::get_field(vm, item, "renderers")?;
-            let rs = if rs.is_null() { Vec::new() } else { vm.array_values(&rs)? };
-            let renderers = {
-                let w = e.world()?;
-                rs.iter().map(|r| {
-                    let p = w.try_id(r).map_or(crate::PPtr::default(), |t| crate::PPtr { file_id: props::INSTANCE_FILE, path_id: i64::from(t) });
-                    managed::Value::Struct(managed::Fields(vec![("renderer".into(), managed::Value::PPtr(p))]))
-                }).collect()
-            };
-            levels.push(managed::Value::Struct(managed::Fields(vec![
-                ("screenRelativeHeight".into(), managed::Value::Float(f64::from(height))),
-                ("fadeTransitionWidth".into(), managed::Value::Float(f64::from(fade))),
-                ("renderers".into(), managed::Value::Array(renderers)),
-            ])));
-        }
-        props::update_fields(e, id, |f| props::set_field(f, "m_LODs", managed::Value::Array(levels)))?;
-        Ok(None)
-    });
+    lod::install(vm, e, LG);
     // RecalculateBounds: the level renderers' world bounds, as the group's
     // local reference point and its largest world dimension over the
     // largest lossy scale axis.
     on(vm, e, LG, &["RecalculateBounds"], 0, false, |e, vm, a| {
         let id = me(e, a)?;
-        let (levels, file) = props::with_fields(e, id, |f, file| (match props::field(f, "m_LODs") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() }, file))?;
-        let mut renderers = Vec::new();
-        for level in &levels {
-            let managed::Value::Struct(l) = level else { continue };
-            let Some(managed::Value::Array(rs)) = props::field(l, "renderers") else { continue };
-            for r in rs {
-                let managed::Value::Struct(r) = r else { continue };
-                let rid = match props::field(r, "renderer") {
-                    Some(managed::Value::PPtr(p)) if p.file_id == props::INSTANCE_FILE => Some(p.path_id as i32),
-                    Some(managed::Value::PPtr(p)) if p.path_id != 0 => match file {
-                        Some(f) => { let v = crate::native::loader::load_pptr(e, vm, f, *p)?; e.world()?.try_id(&v) }
-                        None => None,
-                    },
-                    _ => None,
-                };
-                renderers.extend(rid);
-            }
-        }
+        let renderers = lod::renderer_ids(e, vm, id)?;
         let mut bounds: Option<(glam::Vec3, glam::Vec3)> = None;
         for r in renderers {
             let Ok((c, x)) = super::renderer::world_bounds(e, vm, r) else { continue };
@@ -283,12 +192,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     // box is not scaled, as the probe the renderer publishes).
     on(vm, e, "UnityEngine.ReflectionProbe", &["get_bounds_Injected", "INTERNAL_get_bounds"], 1, false, |e, vm, a| {
         let id = me(e, a)?;
-        let (offset, size) = props::with_fields(e, id, |f, _| {
-            let v = |k: &str, d: [f32; 3]| props::floats(props::field(f, k), 3).map_or(glam::Vec3::from(d), |v| glam::Vec3::new(v[0], v[1], v[2]));
-            (v("m_BoxOffset", [0.; 3]), v("m_BoxSize", [10.; 3]))
-        })?;
-        let center = { let w = e.world()?; w.world_matrix(w.transform_of(w.owner(id)?)?)?.transform_point3(offset) };
-        let b = super::mesh::bounds_value(e, vm, center, size.abs() * 0.5)?;
+        let matrix = { let w = e.world()?; w.world_matrix(w.transform_of(w.owner(id)?)?)? };
+        let (center, extent) = props::with_fields(e, id, |f, _| super::probes::bounds(f, matrix))??;
+        let b = super::mesh::bounds_value(e, vm, center, extent)?;
         crate::native::math::put(vm, &a[1], b)?;
         Ok(None)
     });
@@ -301,8 +207,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, "UnityEngine.ReflectionProbe", &["get_textureHDRDecodeValues_Injected", "INTERNAL_get_textureHDRDecodeValues"], 1, false, |e, vm, a| {
         let id = me(e, a)?;
-        let intensity = props::with_fields(e, id, |f, _| f.float("m_IntensityMultiplier").unwrap_or(1.))?;
-        let v = e.layouts.make(vm, "UnityEngine.Vector4", &[intensity.max(0.) as f32, 1., 0., 0.])?;
+        let intensity = props::with_fields(e, id, |f, _| super::probes::intensity(f))?;
+        let v = e.layouts.make(vm, "UnityEngine.Vector4", &[intensity, 1., 0., 0.])?;
         crate::native::math::put(vm, &a[1], v)?;
         Ok(None)
     });

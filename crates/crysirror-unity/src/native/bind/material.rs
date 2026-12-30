@@ -3,6 +3,7 @@
 //! ImageConversion and the presentation-only Graphics/RenderTexture calls.
 pub(crate) mod volume;
 mod introspection;
+pub(super) mod global_buffers;
 mod modern_material;
 pub(super) use modern_material::{install_stack_query, tracking::install as install_tracking};
 pub(crate) use modern_material::tracking::{Changes, GlobalChanges};
@@ -63,6 +64,23 @@ pub(super) fn color_element(element: i32) -> R<()> {
             "unsupported RenderTexture subelement {element} for sampler"
         ))),
     }
+}
+
+// Shader and CommandBuffer publish the same live global view. Validate the
+// enum here, and validate the actual attachment when the SRV is consumed.
+pub(super) fn bind_global_texture(e: &Engine, property: i32, texture: Option<i32>, element: i32) -> R<()> {
+    if !(0..=3).contains(&element) {
+        return Err(host(format!("invalid global RenderTexture subelement {element}")));
+    }
+    let mut g = e.gfx()?;
+    let name = g.property_name(property);
+    g.shader_changes.property(property);
+    if let Some(id) = texture {
+        g.global_textures.insert_view(name, id, element);
+    } else {
+        g.global_textures.remove(&name);
+    }
+    Ok(())
 }
 
 pub(crate) const CLASS_MATERIAL: i32 = 21;
@@ -466,6 +484,19 @@ pub(crate) fn write_block(
     bh: i32,
     colors: &[[u8; 4]],
 ) -> R<()> {
+    stage_rows(e, id, mip, [x, y, bw, bh], PixelSource::Colors(colors))
+}
+
+enum PixelSource<'a> {
+    Colors(&'a [[u8; 4]]),
+    Surface(Pixels, i32, i32),
+}
+
+// Both sources have a bottom-left API origin. Surfaces, unlike the
+// managed Color array, are top-down and support immutable snapshots.
+fn stage_rows(
+    e: &Engine, id: i32, mip: i32, [x, y, bw, bh]: [i32; 4], source: PixelSource<'_>,
+) -> R<()> {
     require_readable(e, id)?;
     let (width, height) = mips::size(e, id, mip)?;
     let (left, bottom) = (x.max(0), y.max(0));
@@ -473,8 +504,28 @@ pub(crate) fn write_block(
         x.saturating_add(bw).min(width),
         y.saturating_add(bh).min(height),
     );
-    if colors.is_empty() || left >= right || bottom >= top {
+    if matches!(source, PixelSource::Colors([])) || left >= right || bottom >= top {
         return Ok(());
+    }
+    if let PixelSource::Surface(src, sx, sy) = &source {
+        if (src.width as usize).checked_mul(src.height as usize)
+            .and_then(|n| n.checked_mul(4)) != Some(src.rgba.len())
+        {
+            return Err(host("ReadPixels: invalid source layout"));
+        }
+        if mip == 0 && x == 0 && y == 0 && *sx == 0 && *sy == 0
+            && (bw, bh) == (width, height)
+            && (src.width, src.height) == (width as u32, height as u32)
+        {
+            // Keep the original GPU-visible texture until Apply. Subsequent
+            // writes on either side use Arc::make_mut and cannot alias.
+            let mut g = e.gfx()?;
+            g.texture_edits.insert(id, src.clone());
+            if let Some(chain) = g.mip_chains.get_mut(&id) {
+                chain.encoded_levels.remove(&0);
+            }
+            return Ok(());
+        }
     }
     let mut g = e.gfx()?;
     let p = if mip == 0 {
@@ -508,19 +559,39 @@ pub(crate) fn write_block(
             .unwrap()
     };
     let mut touched = false;
+    let skip = i64::from(left) - i64::from(x);
+    let count = (right - left) as usize;
+    let bytes = std::sync::Arc::make_mut(&mut p.rgba);
     for ty in bottom..top {
-        let row = (i64::from(ty) - i64::from(y)) * i64::from(bw);
-        for tx in left..right {
-            let Ok(index) = usize::try_from(row + i64::from(tx) - i64::from(x)) else {
-                break;
-            };
-            let Some(color) = colors.get(index) else {
-                break;
-            };
-            let at = (((height - 1 - ty) as usize) * (width as usize) + tx as usize) * 4;
-            std::sync::Arc::make_mut(&mut p.rgba)[at..at + 4].copy_from_slice(color);
-            touched = true;
+        let j = i64::from(ty) - i64::from(y);
+        let start = ((height - 1 - ty) as usize * width as usize + left as usize) * 4;
+        let dst = &mut bytes[start..start + count * 4];
+        match &source {
+            PixelSource::Colors(colors) => {
+                let Ok(index) = usize::try_from(j * i64::from(bw) + skip) else { break };
+                if index >= colors.len() { break; }
+                let n = count.min(colors.len() - index);
+                dst[..n * 4].copy_from_slice(colors[index..index + n].as_flattened());
+            }
+            PixelSource::Surface(src, sx, sy) => {
+                let sx = i64::from(*sx) + skip;
+                let sy = i64::from(*sy) + j;
+                let lo = (-sx).clamp(0, count as i64);
+                let hi = (i64::from(src.width) - sx).clamp(0, count as i64);
+                if sy < 0 || sy >= i64::from(src.height) || lo >= hi {
+                    dst.fill(0);
+                } else {
+                    let row = (i64::from(src.height) - 1 - sy) as usize;
+                    let offset = (row * src.width as usize + (sx + lo) as usize) * 4;
+                    let range = lo as usize * 4..hi as usize * 4;
+                    dst[..range.start].fill(0);
+                    dst[range.end..].fill(0);
+                    let slice = &src.rgba[offset..offset + range.len()];
+                    dst[range].copy_from_slice(slice);
+                }
+            }
         }
+        touched = true;
     }
     if touched && let Some(chain) = g.mip_chains.get_mut(&id) {
         chain.encoded_levels.remove(&(mip as u32));
@@ -1003,7 +1074,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, MA, &["GetTagImpl", "GetTag"], 3, false, |_, _, a| Ok(Some(a[3].clone())));
     on(vm, e, MA, &["GetFirstPropertyNameIdByAttribute"], 1, false, |_, _, _| Ok(Some(Value::I32(-1))));
-    on(vm, e, MA, &["SetBufferImpl"], 2, false, |e, vm, a| {
+    on(vm, e, MA, &["SetBufferImpl", "SetGraphicsBufferImpl"], 2, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let name = e.gfx()?.property_name(a[1].as_i32()?);
         let buffer = super::compute::binding_id(e, vm, &a[2])?;
@@ -1085,16 +1156,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, SH, &["SetGlobalVectorImpl_Injected", "INTERNAL_CALL_SetGlobalVectorImpl"], 2, true, move |e, vm, a| set_global_vec(e, vm, &a[0], &a[1], false));
     on(vm, e, SH, &["SetGlobalColorImpl_Injected", "INTERNAL_CALL_SetGlobalColorImpl"], 2, true, move |e, vm, a| set_global_vec(e, vm, &a[0], &a[1], true));
     let set_global_texture=|e:&Engine, _: &mut Runtime, a:&[Value]|->R<Option<Value>> {
-        if let Some(element)=a.get(2) {color_element(element.as_i32()?)?;}
+        let element = a.get(2).map(Value::as_i32).transpose()?.unwrap_or(3);
         let t = e.world()?.try_id(&a[1]);
-        let mut g = e.gfx()?;
-        let n = g.property_name(a[0].as_i32()?);
-        g.shader_changes.property(a[0].as_i32()?);
-        if let Some(t) = t {
-            g.global_textures.insert(n, t);
-        } else {
-            g.global_textures.remove(&n);
-        }
+        bind_global_texture(e, a[0].as_i32()?, t, element)?;
         Ok(None)
     };
     on(vm, e, SH, &["SetGlobalTextureImpl", "SetGlobalRenderTextureImpl"], 2, true, set_global_texture);
@@ -1177,8 +1241,6 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, TX, &["GetNativeTexturePtr"], 0, false, |e, _, a| pages::handle(e,&a[0]).map(Some));
     on(vm, e, TX, &["GetNativeTextureID"], 0, false, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, TX, &["get_masterTextureLimit", "get_anisotropicFiltering"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, TX, &["set_masterTextureLimit", "set_anisotropicFiltering"], 1, true, |_, _, _| Ok(None));
     on(vm, e, TX, &["SetGlobalAnisotropicFilteringLimits"], 2, true, |_, _, _| Ok(None));
 
     const T2: &str = "UnityEngine.Texture2D";
@@ -1361,24 +1423,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                     }
                     return Ok(None);
                 };
-                Pixels { width: size[0], height: size[1], rgba: rgba.to_vec().into(), revision: 0 }
+                Pixels { width: size[0], height: size[1], rgba, revision: 0 }
             }
         };
-        let (sw, sh) = (src.width as i32, src.height as i32);
-        let (x0, y0, bw, bh) = (r[0].round() as i32, r[1].round() as i32, r[2].round() as i32, r[3].round() as i32);
-        let mut colors = Vec::with_capacity((bw.max(0) * bh.max(0)) as usize);
-        for j in 0..bh {
-            for i in 0..bw {
-                let (sx, sy) = (x0 + i, y0 + j);
-                colors.push(if sx < 0 || sy < 0 || sx >= sw || sy >= sh {
-                    [0, 0, 0, 0]
-                } else {
-                    let at = (((sh - 1 - sy) * sw + sx) * 4) as usize;
-                    [src.rgba[at], src.rgba[at + 1], src.rgba[at + 2], src.rgba[at + 3]]
-                });
-            }
-        }
-        write_block(e, id, 0, dx, dy, bw, bh, &colors)?;
+        let [sx, sy, bw, bh] = r.map(|value| value.round() as i32);
+        stage_rows(e, id, 0, [dx, dy, bw, bh], PixelSource::Surface(src, sx, sy))?;
         Ok(None)
     }
     on(vm, e, T2, &["ReadPixels", "ReadPixelsImpl_Injected"], 4, false, |e, vm, a| read_pixels(e, vm, &a[0], &a[1], &a[2], &a[3]));

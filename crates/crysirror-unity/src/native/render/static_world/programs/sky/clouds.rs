@@ -112,8 +112,9 @@ pub(super) fn draw(
         QUAD.get_or_init(fullscreen),
         i32::MIN + 1,
         (0, 0),
+        None,
         false,
-        false,
+        None,
         PassChoice::Sky(0),
         Default::default(),
     )?

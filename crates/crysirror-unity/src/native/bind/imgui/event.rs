@@ -80,8 +80,40 @@ pub(super) struct Delivery {
     pub delta: Vec2,
 }
 
+impl Delivery {
+    /// Unity KeyCode has adjacent right/left pairs. Both sides set the same
+    /// EventModifiers bit, including on pointer events. A key pressed and
+    /// released in one host frame may no longer be in the held set.
+    pub(super) fn modifiers(self, e: &Engine) -> R<i32> {
+        let input = e.input()?;
+        let mut flags = 0;
+        for (right, flag) in [(303, 1), (305, 2), (307, 4), (309, 8)] {
+            if [right, right + 1].into_iter().any(|key| {
+                if i32::from(self.key) == key && matches!(self.raw_type, 4 | 5) {
+                    self.raw_type == 4
+                } else {
+                    input.keys.contains(&key)
+                }
+            }) {
+                flags |= flag;
+            }
+        }
+        // Numeric belongs to keypad events, FunctionKey to F1 through F15.
+        // The host key set does not report the latched CapsLock state.
+        if matches!(self.raw_type, 4 | 5) {
+            match self.key {
+                256..=272 => flags |= 16,
+                282..=296 => flags |= 64,
+                _ => {}
+            }
+        }
+        Ok(flags)
+    }
+}
+
 /// Fill the native current event (set by Internal_SetNativeEvent) for a pass.
 pub(super) fn prime(e: &Engine, d: Delivery, mouse: Vec2) -> R<()> {
+    let modifiers = d.modifiers(e)?;
     let p = e.bags()?.current_event;
     access(e, p, |v| {
         let display_index = v.display_index;
@@ -89,6 +121,7 @@ pub(super) fn prime(e: &Engine, d: Delivery, mouse: Vec2) -> R<()> {
             raw_type: d.raw_type,
             display_index,
             button: d.button,
+            modifiers,
             click_count: i32::from(matches!(d.raw_type, 0 | 1)),
             character: d.character,
             key_code: d.key,
@@ -104,8 +137,65 @@ pub(super) fn current_type(e: &Engine) -> R<i32> {
     access(e, p, |v| v.raw_type)
 }
 
-fn type_for_control(e: &Engine, p: isize, id: i32) -> R<Option<Value>> {
+// GUI.DoControl accepts Space, Return and KeypadEnter without Shift,
+// Control, Alt or Command. Lock modifiers do not prevent activation.
+pub(super) fn activates_control(e: &Engine) -> R<bool> {
+    let p = e.bags()?.current_event;
+    access(e, p, |v| {
+        matches!(v.key_code, 32 | 13 | 271) && v.modifiers & 15 == 0
+    })
+}
+
+pub(super) fn use_current(e: &Engine) -> R<()> {
+    let p = e.bags()?.current_event;
+    access(e, p, |v| v.raw_type = 12)
+}
+
+// CheckForTabEvent takes a particular Event, which need not be the master.
+// Shift reverses traversal. Alt, Control or Command leave shortcuts alone.
+pub(super) fn take_tab(e: &Engine, p: isize) -> R<Option<bool>> {
+    access(e, p, |v| {
+        if v.raw_type != 4 || v.key_code != 9 || v.modifiers & 14 != 0 {
+            return None;
+        }
+        v.raw_type = 12;
+        Some(v.modifiers & 1 != 0)
+    })
+}
+
+/// GUIClip changes the coordinate space of the live event only. A scroll
+/// wheel reports ticks, whereas a pointer delta is a displacement vector.
+pub(super) fn remap_pointer(e: &Engine, matrix: glam::Mat4) -> R<()> {
+    let p = e.bags()?.current_event;
+    if p == 0 {
+        return Ok(());
+    }
+    access(e, p, |v| {
+        v.mouse = matrix.transform_point3(v.mouse.extend(0.)).truncate();
+        if v.raw_type != 6 {
+            v.delta = matrix.transform_vector3(v.delta.extend(0.)).truncate();
+        }
+    })
+}
+
+pub(super) fn current_pointer(e: &Engine) -> R<Option<Vec2>> {
+    let p = e.bags()?.current_event;
+    if p == 0 {
+        return Ok(None);
+    }
+    access(e, p, |v| Some(v.mouse))
+}
+
+fn resolved_type(e: &Engine, p: isize) -> R<i32> {
     let ty = access(e, p, |v| v.raw_type)?;
+    if e.bags()?.current_event == p && !super::state::gui(e)?.accepts_event(ty) {
+        return Ok(11);
+    }
+    Ok(ty)
+}
+
+fn type_for_control(e: &Engine, p: isize, id: i32) -> R<Option<Value>> {
+    let ty = resolved_type(e, p)?;
     let g = super::state::gui(e)?;
     let hidden = match ty {
         0 | 1 | 3 => g.hot != 0 && g.hot != id,
@@ -124,7 +214,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
         on(vm, e, BINDINGS, &["ResolveType"], 1, true, |e, _, a| {
-            Ok(Some(Value::I32(access(e, native_ptr(&a[0])?, |v| v.raw_type)?)))
+            Ok(Some(Value::I32(resolved_type(e, native_ptr(&a[0])?)?)))
         });
         on(vm, e, BINDINGS, &["ResolveTypeForControl"], 2, true, |e, _, a| {
             type_for_control(e, native_ptr(&a[0])?, a[1].as_i32()?)
@@ -188,7 +278,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if !split {
         on(vm, e, EVENT, &["get_type"], 0, false, |e, vm, a| {
             let p = ptr(vm, &a[0])?;
-            Ok(Some(Value::I32(access(e, p, |v| v.raw_type)?)))
+            Ok(Some(Value::I32(resolved_type(e, p)?)))
         });
         on(vm, e, EVENT, &["GetTypeForControl"], 1, false, |e, vm, a| {
             type_for_control(e, ptr(vm, &a[0])?, a[1].as_i32()?)
@@ -303,4 +393,76 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, EVENT, &[setter], 1, false, write);
         on(vm, e, EVENT, &[old_setter], 2, true, write);
     }
+}
+
+#[test]
+fn clip_projection_moves_points_and_vectors_but_preserves_wheel_ticks() -> anyhow::Result<()> {
+    let e = crate::native::session::empty_engine("", [120, 80]);
+    let p = allocate(&e, EventData::new(0))?;
+    e.bags()?.current_event = p;
+    let m = glam::Mat4::from_translation(glam::Vec3::new(20., 10., 0.))
+        * glam::Mat4::from_scale(glam::Vec3::new(2., 4., 1.));
+    for (raw_type, expected) in [(3, Vec2::new(2., 3.)), (6, Vec2::new(4., 12.))] {
+        let mouse = Vec2::new(30., 34.);
+        let delta = Vec2::new(4., 12.);
+        prime(
+            &e,
+            Delivery {
+                raw_type,
+                delta,
+                ..Default::default()
+            },
+            mouse,
+        )?;
+        remap_pointer(&e, m.inverse())?;
+        assert_eq!(current_pointer(&e)?, Some(Vec2::new(5., 6.)));
+        assert_eq!(copy(&e, p)?.delta, expected);
+        remap_pointer(&e, m)?;
+        assert_eq!(current_pointer(&e)?, Some(mouse));
+        assert_eq!(copy(&e, p)?.delta, delta);
+    }
+    Ok(())
+}
+
+#[test]
+fn delivered_modifiers_follow_held_keys_and_each_key_transition() -> anyhow::Result<()> {
+    use crysirror_core::service::{InputFrame, buttons};
+    let e = crate::native::session::empty_engine("", [100, 80]);
+    let p = allocate(&e, EventData::new(0))?;
+    e.bags()?.current_event = p;
+    let deliver = |raw_type, key| -> R<i32> {
+        prime(
+            &e,
+            Delivery {
+                raw_type,
+                key,
+                ..Default::default()
+            },
+            Vec2::ZERO,
+        )?;
+        Ok(copy(&e, p)?.modifiers)
+    };
+    e.input()?.receive(
+        InputFrame {
+            buttons_down: buttons::SHIFT | buttons::CTRL | buttons::ALT,
+            ..Default::default()
+        },
+        80.,
+    );
+    assert_eq!(deliver(0, 0)?, 7);
+    assert_eq!(deliver(4, 13)?, 7);
+    assert!(!activates_control(&e)?);
+    assert_eq!(deliver(4, 282)?, 7 | 64);
+    assert_eq!(deliver(5, 304)?, 6);
+    e.input()?.receive(InputFrame::default(), 80.);
+    assert_eq!(deliver(4, 303)?, 1);
+    assert_eq!(deliver(5, 303)?, 0);
+    assert_eq!(deliver(4, 271)?, 16);
+    assert!(activates_control(&e)?);
+    e.input()?.keys.extend([303, 304, 305, 307, 309]);
+    assert_eq!(deliver(5, 304)?, 15);
+    assert_eq!(deliver(3, 0)?, 15);
+    assert_eq!(deliver(4, 32)?, 15);
+    assert!(!activates_control(&e)?);
+    Ok(())
 }

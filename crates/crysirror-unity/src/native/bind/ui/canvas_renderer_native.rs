@@ -11,7 +11,6 @@ use crate::native::{
 };
 use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey};
 
-#[cfg(test)]
 const CORE: &str = "UnityEngine.CoreModule";
 const OWNER: &str = "UnityEngine.CanvasRenderer";
 const COLOR: &str = "UnityEngine.Color";
@@ -156,6 +155,7 @@ pub(super) fn replace_mesh(
 ) -> R<()> {
     let old = {
         let mut gfx = e.gfx()?;
+        gfx.canvas_positions.remove(&id);
         let state = gfx.renderers.entry(id).or_default();
         state.mesh = mesh;
         state.mesh_view.take()
@@ -260,11 +260,40 @@ pub(super) fn install_mesh(vm: &mut Runtime, e: &Shared) {
     install_direct_mesh(vm, e);
     const GET: &str = "GetMesh_Injected";
     // A procedural submission has no dependency on globalgamemanagers.
-    // Require the player target and both exact managed modules.
-    if e.build_target != Some(24) {
-        return;
-    }
-    let Some((ui, core)) = super::canvas_abi::modules(vm, &e.unity_version) else {
+    // The 2023.2 Win64 wrapper uses the same borrowed GCHandle as
+    // ContentLoadModule. Require the matching setter and CIL wrapper.
+    let windows = e.build_target == Some(19)
+        && e.unity_version == "2023.2.22f1"
+        && !crate::native::bind::props::mono6::conflicting_core_target(vm, e);
+    let (ui, core) = if windows {
+        let module = |name: &str| {
+            vm.assemblies()
+                .find(|(_, m)| m.name == name)
+                .map(|(id, _)| id)
+        };
+        let (Some(ui), Some(core)) = (module("UnityEngine.UIModule"), module(CORE)) else {
+            return;
+        };
+        let Ok(renderer) = vm.find_type(ui, OWNER) else {
+            return;
+        };
+        if !vm.find_method(ui, OWNER, "SetMesh_Injected", 2)
+            .and_then(|h| vm.assembly(ui)?.method(h.token))
+            .is_ok_and(|m| m.owner == renderer.token && matches_call(m, &[TypeSig::I, TypeSig::I], &TypeSig::Void))
+            || !vm.find_method(ui, OWNER, "GetMesh", 0)
+                .and_then(|h| vm.assembly(ui)?.method(h.token))
+                .is_ok_and(|m| m.owner == renderer.token && m.body.is_some() && m.signature.has_this
+                    && matches!(m.signature.return_type, TypeSig::Class(token)
+                        if vm.assembly(ui).and_then(|a| a.type_name(token)).ok().as_deref() == Some("UnityEngine.Mesh"))) {
+            return;
+        }
+        (ui, core)
+    } else if e.build_target == Some(24) {
+        let Some(pair) = super::canvas_abi::modules(vm, &e.unity_version) else {
+            return;
+        };
+        pair
+    } else {
         return;
     };
     let Ok(owner) = vm.find_type(ui, OWNER) else {
@@ -285,7 +314,11 @@ pub(super) fn install_mesh(vm: &mut Runtime, e: &Shared) {
                 && matches_call(m, &[TypeSig::I], &TypeSig::I)
         })
         || vm.has_any_binding(OWNER, GET, 1, true)
-        || !crate::native::bind::props::mono6::install_owned_handle_marshaller(vm, e)
+        || !(if windows {
+            crate::native::bind::props::mono6::install_win64_content_marshaller(vm, e, core)
+        } else {
+            crate::native::bind::props::mono6::install_owned_handle_marshaller(vm, e)
+        })
     {
         return;
     }

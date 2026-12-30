@@ -1209,24 +1209,7 @@ pub(super) fn style_line_height(e: &Engine, vm: &mut Runtime, font: &Value, size
     })
 }
 
-/// Advance widths of each UTF-16 unit (0 for unmeasurable units).
-pub(super) fn unit_advances(e: &Engine, vm: &mut Runtime, font: &Value, size: i32, style: u8, units: &[u16]) -> R<Vec<f32>> {
-    if font.is_null() || units.is_empty() {
-        return Ok(vec![0.0; units.len()]);
-    }
-    let id = font_id(e, vm, font)?;
-    let size = if size > 0 { size as f32 } else {
-        e.fonts()?.fonts.get(&id).ok_or_else(|| host("font state"))?.size
-    };
-    let mut out = Vec::with_capacity(units.len());
-    for &unit in units {
-        out.push(match char::from_u32(u32::from(unit)) {
-            Some(ch) => glyph(e, id, ch, size.clamp(1., 500.) as u16, style)?.map_or(0., |g| g.advance),
-            None => 0.0,
-        });
-    }
-    Ok(out)
-}
+pub(super) mod gui_units;
 
 /// IMGUI text: glyph quads (top-left, top-right, bottom-right,
 /// bottom-left; y-up from the rect's top-left corner) with their rich-text
@@ -1239,7 +1222,8 @@ pub(super) fn gui_text(e: &Engine, vm: &mut Runtime, font: &Value, text: &str, s
     }
     let id = font_id(e, vm, font)?;
     let settings = gui_settings(size,style,rich,wrap,anchor,extents);
-    let g = generate(e, id, text, &settings)?;
+    let markup = gui_units::links::parse(text, rich);
+    let g = generate(e, id, &markup.text, &settings)?;
     let Some(texture) = e.fonts()?.fonts.get(&id).and_then(|f| f.atlas.as_ref().map(|a| a.texture)) else {
         return Ok(None);
     };
@@ -1267,12 +1251,11 @@ pub(super) fn fitting_units(e: &Engine, vm: &mut Runtime, font: &Value, size: i3
     Ok(units.len() as i32)
 }
 
-/// 2019 UIElements TextNative over the shared GUI text layout: extents,
-/// cursor positions, anchor offsets and glyph vertices of a
-/// TextNativeSettings (text, font, size, scaling, style, color, anchor,
-/// wordWrap, wordWrapWidth, richText).
-fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
-    const TN: &str = "UnityEngine.UIElements.TextNative";
+pub(super) mod element;
+
+/// Both UIElements namespaces use the same GUI text layout and glyph atlas.
+/// The raw vertex ABI is position, Color32, and uv0.
+fn install_text_native(vm: &mut Runtime, e: &Shared, owner: &'static str) {
     struct Native {
         text: String,
         font: Value,
@@ -1308,16 +1291,19 @@ fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
         })
     }
     fn extents(s: &Native) -> Vec2 {
-        Vec2::new(if s.wrap { s.width.max(0.) } else { f32::INFINITY }, f32::INFINITY)
+        // GUI layout already represents unbounded width/height with the
+        // overflow flags. Infinity makes the top-left pivot 0 * inf = NaN
+        // and poisons both the cursor and all emitted vertices.
+        Vec2::new(if s.wrap && s.width.is_finite() { s.width.max(0.) } else { 0. }, 0.)
     }
     fn size(e: &Engine, vm: &mut Runtime, s: &Native) -> R<Vec2> {
         gui_metrics(e, vm, &s.font, &s.text, s.size, s.style, s.rich, s.wrap, 0, extents(s), None)
     }
-    on(vm, e, TN, &["DoComputeTextWidth_Injected"], 1, true, |e, vm, a| {
+    on(vm, e, owner, &["DoComputeTextWidth_Injected"], 1, true, |e, vm, a| {
         let s = settings(e, vm, &a[0])?;
         Ok(Some(Value::F32(size(e, vm, &s)?.x)))
     });
-    on(vm, e, TN, &["DoComputeTextHeight_Injected"], 1, true, |e, vm, a| {
+    on(vm, e, owner, &["DoComputeTextHeight_Injected"], 1, true, |e, vm, a| {
         let s = settings(e, vm, &a[0])?;
         Ok(Some(Value::F32(size(e, vm, &s)?.y)))
     });
@@ -1327,7 +1313,7 @@ fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
         let (hx, hy) = ((s.anchor % 3) as f32 * 0.5, (s.anchor / 3) as f32 * 0.5);
         Ok(Vec2::new(rect[0] + (rect[2] - laid.x) * hx, rect[1] + (rect[3] - laid.y) * hy))
     }
-    on(vm, e, TN, &["DoGetOffset_Injected"], 3, true, |e, vm, a| {
+    on(vm, e, owner, &["DoGetOffset_Injected"], 3, true, |e, vm, a| {
         let s = settings(e, vm, &a[0])?;
         let rect = e.layouts.rect(vm, &a[1])?;
         let o = offset(e, vm, &s, rect)?;
@@ -1335,7 +1321,7 @@ fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
         crate::native::math::put(vm, &a[2], v)?;
         Ok(None)
     });
-    on(vm, e, TN, &["DoGetCursorPosition_Injected"], 4, true, |e, vm, a| {
+    on(vm, e, owner, &["DoGetCursorPosition_Injected"], 4, true, |e, vm, a| {
         let s = settings(e, vm, &a[0])?;
         let rect = e.layouts.rect(vm, &a[1])?;
         let cursor = usize::try_from(a[2].as_i32()?).unwrap_or(0);
@@ -1351,9 +1337,14 @@ fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
     });
     // TextVertex: position (12), Color32 (4), uv0 (8). A null buffer
     // queries the vertex count; otherwise at most the given count is written.
-    on(vm, e, TN, &["GetVertices_Injected"], 4, true, |e, vm, a| {
+    on(vm, e, owner, &["GetVertices_Injected"], 4, true, move |e, vm, a| {
         let s = settings(e, vm, &a[0])?;
-        let (buffer, stride) = (a[1].as_native_int()? as usize, a[2].as_i32()?.max(24) as usize);
+        let buffer = a[1].as_native_int()? as usize;
+        let requested = a[2].as_i32()?;
+        if owner == element::TEXT && buffer != 0 && requested != 24 {
+            return Err(host("invalid UIElements TextVertex stride"));
+        }
+        let stride = requested.max(24) as usize;
         let verts = if s.text.is_empty() {
             Vec::new()
         } else {
@@ -1392,7 +1383,10 @@ fn install_text_native_2019(vm: &mut Runtime, e: &Shared) {
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     if e.since(2019, 1) {
-        install_text_native_2019(vm, e);
+        install_text_native(vm, e, "UnityEngine.UIElements.TextNative");
+    }
+    if element::text(vm).is_some() {
+        install_text_native(vm, e, element::TEXT);
     }
     const FT: &str = "UnityEngine.Font";
     on(vm, e, FT, &["get_material"], 0, false, |e, vm, a| {

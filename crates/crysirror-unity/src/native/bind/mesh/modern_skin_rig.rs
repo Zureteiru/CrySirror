@@ -11,12 +11,39 @@ use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runti
 use std::sync::Arc;
 
 const MESH: &str = "UnityEngine.Mesh";
-const CORE: &str = "UnityEngine.CoreModule";
 const SPAN: &str = "UnityEngine.Bindings.ManagedSpanWrapper";
 const COUNT: &str = "get_bindposeCount_Injected";
 const HAS_WEIGHTS: &str = "HasBoneWeights_Injected";
 const MATRICES: &str = "set_bindposes_Injected";
 const WEIGHTS: &str = "SetBoneWeightsImpl_Injected";
+
+/// Matrix elements are column-major. BoneWeight stores the four floats
+/// followed by the four signed joint indices, not four interleaved pairs.
+pub(super) fn record_layout(vm: &Runtime, asm: usize, name: &str) -> bool {
+    let (Ok(module), Ok(ty)) = (vm.assembly(asm), vm.find_type(asm, name)) else {
+        return false;
+    };
+    let Ok(def) = module.type_def(ty.token) else { return false };
+    let (names, floats): (&[&str], usize) = match name {
+        "UnityEngine.Matrix4x4" => (&[
+            "m00", "m10", "m20", "m30", "m01", "m11", "m21", "m31",
+            "m02", "m12", "m22", "m32", "m03", "m13", "m23", "m33",
+        ], 16),
+        "UnityEngine.BoneWeight" => (&[
+            "m_Weight0", "m_Weight1", "m_Weight2", "m_Weight3",
+            "m_BoneIndex0", "m_BoneIndex1", "m_BoneIndex2", "m_BoneIndex3",
+        ], 4),
+        "UnityEngine.BoneWeight1" => (&["m_Weight", "m_BoneIndex"], 1),
+        _ => return false,
+    };
+    def.flags & 0x18 == 8 && def.fields.iter()
+        .filter_map(|&id| module.field(id).ok())
+        .filter(|field| field.flags & 0x10 == 0)
+        .map(|field| (field.name.as_str(), &field.ty))
+        .eq(names.iter().enumerate().map(|(i, &field)| {
+            (field, if i < floats { &TypeSig::R4 } else { &TypeSig::I4 })
+        }))
+}
 
 fn decode_span<T, const WIDTH: usize>(
     vm: &mut Runtime,
@@ -85,23 +112,28 @@ fn matrix_row(row: [u8; 64]) -> R<[f32; 16]> {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == CORE && mono6::verified_linux_core(e, a.module_version_id))
-    else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let Ok(owner) = vm.find_type(asm, MESH) else {
         return;
     };
+    install_native_bindposes(vm, e, asm, &owner);
+    install_skin_spans(vm, e, asm, owner);
+}
+
+pub(super) fn install_native_bindposes(
+    vm: &mut Runtime, e: &Shared, asm: usize, owner: &TypeHandle,
+) {
     // SetBindposes(NativeArray<Matrix4x4>) checks IsCreated and Length
     // in CIL and passes a borrowed buffer, not a ManagedSpanWrapper.
     const NATIVE: &str = "SetBindposesFromScript_NativeArray_Injected";
-    if vm
+    if record_layout(vm, asm, "UnityEngine.Matrix4x4") && vm
         .find_method(asm, MESH, NATIVE, 3)
         .and_then(|h| vm.assembly(asm)?.method(h.token))
         .is_ok_and(|m| {
-            mono6::matches_call(m, &[TypeSig::I, TypeSig::I, TypeSig::I4], &TypeSig::Void)
+            m.owner == owner.token
+                && mono6::matches_call(m, &[TypeSig::I, TypeSig::I, TypeSig::I4], &TypeSig::Void)
         })
         && !vm.has_any_binding(MESH, NATIVE, 3, true)
     {
@@ -135,6 +167,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             },
         );
     }
+}
+
+fn install_skin_spans(vm: &mut Runtime, e: &Shared, asm: usize, owner: TypeHandle) {
     for (query, count) in [(COUNT, true), (HAS_WEIGHTS, false)] {
         let ret = if count { TypeSig::I4 } else { TypeSig::Bool };
         if !vm
@@ -167,6 +202,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         );
     }
     for (setter, is_pose) in [(MATRICES, true), (WEIGHTS, false)] {
+        if !record_layout(vm, asm, if is_pose { "UnityEngine.Matrix4x4" } else { "UnityEngine.BoneWeight" }) {
+            continue;
+        }
         let Ok(method) = vm
             .find_method(asm, MESH, setter, 2)
             .and_then(|h| vm.assembly(asm)?.method(h.token))
@@ -186,7 +224,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let Ok(span_ty) = vm.signature_type(asm, &span, &[], &[]) else {
             continue;
         };
-        if vm.type_name(&span_ty).ok().as_deref() != Some(SPAN) {
+        if vm.type_name(&span_ty).ok().as_deref() != Some(SPAN)
+            || !super::managed_buffer::declared_vertex_span_module(vm, e, asm, &span_ty)
+        {
             continue;
         }
         let (e, owner) = (e.clone(), owner.clone());

@@ -84,6 +84,46 @@ pub(super) use polygon::{compose, partition_paths};
 mod shapes;
 mod sweep;
 
+// Reuse the same area, centroid and central moment integrals for classic
+// Collider2D fixtures. Their world-space points must first enter body space.
+pub(super) fn classic_mass(
+    p: &super::Prim,
+    density: f32,
+    local: impl Fn(Vec2) -> Vec2,
+) -> Option<(f32, Vec2, f32)> {
+    match p {
+        super::Prim::Capsule(a, b, r) if *r > 0. => {
+            let kind = if a == b {
+                shapes::Kind::Circle
+            } else {
+                shapes::Kind::Capsule
+            };
+            Some(
+                shapes::Shape {
+                    a: local(*a),
+                    b: local(*b),
+                    r: *r,
+                    kind,
+                }
+                .mass(density),
+            )
+        }
+        super::Prim::Poly(vertices)
+            if (3..=8).contains(&vertices.len()) && super::twice_area(vertices) > 0. =>
+        {
+            let mut polygon = polygon::Polygon {
+                count: vertices.len(),
+                ..Default::default()
+            };
+            for (dst, src) in polygon.v.iter_mut().zip(vertices) {
+                *dst = local(*src);
+            }
+            Some(polygon.mass(density))
+        }
+        _ => None,
+    }
+}
+
 fn bounds(e: &Engine, vm: &mut Runtime, value: &Value) -> R<(Vec2, Vec2)> {
     Ok((
         vec_field(e, vm, value, "m_LowerBound")?,

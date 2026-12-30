@@ -13,6 +13,21 @@ pub(crate) struct SubMesh {
     pub base_vertex: u32,
 }
 
+impl SubMesh {
+    /// Raw indices, so callers apply base_vertex once when fetching vertices.
+    /// None for a non-face topology or an incomplete final primitive.
+    pub(crate) fn triangles(&self) -> Option<impl ExactSizeIterator<Item = [u32; 3]> + '_> {
+        self.triangles_in(&self.indices)
+    }
+
+    pub(crate) fn triangles_in<'a>(
+        &self,
+        indices: &'a [u32],
+    ) -> Option<impl ExactSizeIterator<Item = [u32; 3]> + 'a> {
+        crate::gltf::face_triangles(self.topology, indices)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MeshChannelSite {
     pub attribute: i32,
@@ -236,6 +251,13 @@ pub(crate) struct Pixels {
     pub revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CanvasPosition {
+    pub parent: Option<i32>,
+    pub matrix: glam::Mat4,
+    pub rect: Option<[f32; 4]>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasRendererState {
     // Renderer-owned Mesh wrapper, distinct from the input of SetMesh.
@@ -255,7 +277,6 @@ pub(crate) struct CanvasRendererState {
     pub cull: bool,
     pub is_mask: bool,
     pub has_pop: bool,
-    pub cull_transparent: bool,
 }
 
 impl Default for CanvasRendererState {
@@ -274,8 +295,47 @@ impl Default for CanvasRendererState {
             cull: false,
             is_mask: false,
             has_pop: false,
-            cull_transparent: false,
         }
+    }
+}
+
+// Shader.GetGlobalTexture returns the object. A compute SRV additionally
+// needs the selected RenderTextureSubElement. Store them in one entry so
+// even a plain texture write (including a pooled RT) resets the old view.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GlobalTextures(HashMap<String, (i32, i32)>);
+
+impl GlobalTextures {
+    pub(crate) fn insert(&mut self, name: String, id: i32) {
+        self.insert_view(name, id, 3); // RenderTextureSubElement.Default
+    }
+    pub(crate) fn insert_view(&mut self, name: String, id: i32, element: i32) {
+        self.0.insert(name, (id, element));
+    }
+    pub(crate) fn get(&self, name: &str) -> Option<&i32> {
+        self.0.get(name).map(|(id, _)| id)
+    }
+    pub(crate) fn view(&self, name: &str) -> Option<(i32, i32)> {
+        self.0.get(name).copied()
+    }
+    pub(crate) fn remove(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+    pub(crate) fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+    fn forget(&mut self, texture: i32) {
+        self.0.retain(|_, (id, _)| *id != texture);
+    }
+}
+
+impl std::ops::Index<&str> for GlobalTextures {
+    type Output = i32;
+    fn index(&self, name: &str) -> &Self::Output {
+        &self.0[name].0
     }
 }
 
@@ -336,12 +396,22 @@ pub(crate) struct Gfx {
     pub mip_chains: HashMap<i32, crate::native::bind::material::mips::Chain>,
     pub volumes: HashMap<i32, crate::native::bind::material::volume::Volume>,
     pub renderers: HashMap<i32, CanvasRendererState>,
+    /// Geometry consumed by the most recent canvas layout/rebuild.
+    pub canvas_positions: HashMap<i32, (u64, CanvasPosition)>,
     pub canvas_depths: HashMap<i32, (i32, i32)>,
     pub canvas_render_order: HashMap<i32, i32>,
     pub property_ids: HashMap<String, i32>,
     pub property_names: Vec<String>,
     pub shader_names: HashMap<i32, String>,
     pub parsed_shaders: HashMap<i32, std::sync::Arc<crate::shader::ShaderInfo>>,
+    /// Whether every colour pass reads _Color as RGB only. Shader objects
+    /// are immutable, so even the negative result can be shared by materials.
+    pub rgb_only_tints: HashMap<i32, bool>,
+    pub graph_dielectrics: HashMap<i32, bool>,
+    pub graph_primary_normals: HashMap<i32, bool>,
+    pub canvas_programs: HashMap<(i32, u32, u32), Option<std::sync::Arc<super::render::canvas_pass::Linked>>>,
+    /// Parsed depth and forward stages per shader and selected vertex/pixel program pair.
+    pub surface_programs: HashMap<(i32, u32, u32), Option<std::sync::Arc<crate::shader::SurfaceProgram>>>,
     /// Signature checks for encountered Enviro weather shader variants.
     pub weather_programs: HashMap<i32, bool>,
     /// Inputs and resulting target revision of the last weather pass per
@@ -351,12 +421,13 @@ pub(crate) struct Gfx {
     pub offscreen_mips: Option<(i32, std::sync::Arc<Vec<crysirror_image::ImageSurface>>)>,
     pub sky_samples: Option<super::render::static_world::programs::sky::ambient::SkySamples>,
     pub texture_borders: HashMap<i32, [f32; 4]>,
+    pub offscreen_samples: HashMap<i32, crate::native::bind::rendertexture::msaa::Surface>,
     pub offscreen_depth: HashMap<i32, Vec<f32>>,
     pub offscreen_stencil: HashMap<i32, Vec<u8>>,
     pub global_floats: HashMap<String, f32>,
     pub global_integers: HashMap<String, i32>,
     pub global_vectors: HashMap<String, Vec4>,
-    pub global_textures: HashMap<String, i32>,
+    pub global_textures: GlobalTextures,
     pub global_texgen: HashMap<String, i32>,
     pub global_texture_matrices: HashMap<String, String>,
     pub material_buffers: HashMap<(i32, String), isize>,
@@ -391,6 +462,8 @@ pub(crate) struct Gfx {
     pub next_revision: u64,
     /// Uploaded image paths by (texture id, revision).
     pub uploads: HashMap<i32, (u64, String)>,
+    /// Immutable canvas imports whose decoded pixels live in a host lease.
+    pub ui_uploads: HashMap<i32, super::session::ui_upload::Lease>,
     pub alpha_pages: HashMap<i32, std::sync::Arc<super::render::alpha_pages::Page>>,
     pub white: Option<i32>,
     pub black: Option<i32>,
@@ -426,28 +499,53 @@ impl Gfx {
                 }
             }
         }
-        let mut rgba = Vec::new();
-        rgba.try_reserve_exact(len).map_err(|_| super::host("texture pixel allocation failed"))?;
-        rgba.resize(len, 0);
-        Ok(rgba.into())
+        // Keep the Texture2D dimension limit here. RenderTexture also
+        // checks its (smaller) per-attachment budget before calling us.
+        if len > 16384 * 16384 * 4 {
+            return Err(super::host("texture pixel allocation exceeds maximum dimensions"));
+        }
+        // Collect the exact-length iterator directly into the shared block.
+        // Converting a Vec into Arc<[u8]> would copy the whole image.
+        Ok(std::iter::repeat_n(0u8, len).collect())
     }
 
     /// A source binding, a render target and its copy may refer to the
     /// same bytes. Keep per-object revisions, mip chains and uploads.
     pub(super) fn share_image(&self, pixels: &mut Pixels) {
+        if let Some(bytes) = self.matching_image(pixels, None) {
+            pixels.rgba = bytes;
+        }
+    }
+
+    fn matching_image(&self, pixels: &Pixels, skip: Option<i32>) -> Option<std::sync::Arc<[u8]>> {
         let n = pixels.rgba.len();
-        if n < 1 << 20 { return; }
-        for other in self.textures.values() {
-            if other.rgba.len() != n { continue; }
-            if std::sync::Arc::ptr_eq(&pixels.rgba, &other.rgba) { return; }
+        if n < 1 << 20 { return None; }
+        let candidates = self.textures.iter()
+            .filter(|(id, p)| Some(**id) != skip && p.rgba.len() == n)
+            .map(|(_, p)| p.rgba.clone())
+            .chain(self.ui_uploads.values().filter_map(|p| p.rgba.upgrade()).filter(|p| p.len() == n));
+        for other in candidates {
+            if std::sync::Arc::ptr_eq(&pixels.rgba, &other) { return None; }
             // Quick rejects are only a filter. Require exact byte equality.
             if [0, n / 4, n / 2, n - 64].into_iter().all(|i|
-                other.rgba[i..i + 64] == pixels.rgba[i..i + 64])
-                && other.rgba == pixels.rgba
+                other[i..i + 64] == pixels.rgba[i..i + 64])
+                && other == pixels.rgba
             {
-                pixels.rgba = other.rgba.clone();
-                return;
+                return Some(other);
             }
+        }
+        None
+    }
+
+    /// Blending writes in place, so exclude the destination itself. Only
+    /// check the initial draw, never a continuously updated render target.
+    pub(super) fn share_first_blit(&mut self, id: i32) {
+        if self.texture_updates.contains_key(&id) { return; }
+        if let Some(p) = self.textures.get(&id)
+            && std::sync::Arc::strong_count(&p.rgba) == 1
+            && let Some(bytes) = self.matching_image(p, Some(id))
+        {
+            self.textures.get_mut(&id).unwrap().rgba = bytes;
         }
     }
 
@@ -526,6 +624,11 @@ impl Gfx {
             | rendertexture::CLASS_CUSTOM_RENDER_TEXTURE => self.forget_texture(id),
             material::CLASS_SHADER => {
                 self.parsed_shaders.remove(&id);
+                self.rgb_only_tints.remove(&id);
+                self.graph_dielectrics.remove(&id);
+                self.graph_primary_normals.remove(&id);
+                self.canvas_programs.retain(|(shader, _, _), _| *shader != id);
+                self.surface_programs.retain(|(shader, _, _), _| *shader != id);
                 self.local_keywords_2019.remove(&id);
                 self.shader_names.remove(&id);
                 self.moon_programs.remove(&id);
@@ -543,6 +646,7 @@ impl Gfx {
         }
         self.movies.remove(&id);
         self.texture_borders.remove(&id);
+        self.offscreen_samples.remove(&id);
         self.offscreen_depth.remove(&id);
         self.offscreen_stencil.remove(&id);
         if self.offscreen_mips.as_ref().is_some_and(|(tex, _)| *tex == id) {
@@ -553,9 +657,10 @@ impl Gfx {
         self.mip_chains.remove(&id);
         self.texture_updates.remove(&id);
         self.texture_settings.remove(id);
+        self.ui_uploads.remove(&id);
         self.textures.remove(&id);
         self.temporary_textures.remove(&id);
-        self.global_textures.retain(|_, bound| *bound != id);
+        self.global_textures.forget(id);
         self.compute_textures.retain(|_, binding| !binding.references(id));
         if self.active_render_texture == Some(id) {
             self.set_active_render_texture(None);
@@ -622,9 +727,7 @@ pub(crate) fn material_from_fields(f: &Fields, resolve: &mut dyn FnMut(crate::PP
     if let Some(p) = f.pptr("m_Shader") {
         m.shader = resolve(p);
     }
-    if let Some(k) = f.string("m_ShaderKeywords") {
-        m.keywords = k.split_whitespace().map(str::to_owned).collect();
-    }
+    m.keywords = crate::world6::material_keywords(f);
     let Some(props) = f.fields("m_SavedProperties") else { return m };
     let pairs = |name: &str| -> Vec<(String, managed::Value)> {
         props
@@ -705,7 +808,18 @@ fn retired_material_clears_only_matching_canvas_slots() {
 fn live_large_surfaces_share_only_identical_pixels_and_detach_on_write() -> super::R<()> {
     use std::sync::Arc;
     let mut gfx = Gfx::default();
+    assert_eq!(gfx.transparent(0)?.len(), 0);
+    assert!(gfx.transparent(usize::MAX).is_err());
+    assert!(gfx.transparent(16384 * 16384 * 4 + 1).is_err());
     let size = 1024 * 1024;
+    let odd = size + 4;
+    let mut pixels = Pixels { width: (odd / 4) as u32, height: 1, revision: 1, rgba: gfx.transparent(odd)? };
+    assert_eq!(pixels.rgba.len(), odd);
+    assert!(pixels.rgba.iter().all(|&b| b == 0));
+    Arc::make_mut(&mut pixels.rgba)[odd - 1] = 1;
+    gfx.textures.insert(3, pixels);
+    assert_eq!(gfx.transparent(odd)?[odd - 1], 0);
+    gfx.forget_texture(3);
     let mut first = Pixels { width: 512, height: 512, revision: 1, rgba: gfx.transparent(size)? };
     gfx.textures.insert(1, first.clone());
     let mut other = Pixels { width: 512, height: 512, revision: 2, rgba: gfx.transparent(size)? };
@@ -720,6 +834,17 @@ fn live_large_surfaces_share_only_identical_pixels_and_detach_on_write() -> supe
     assert!(Arc::ptr_eq(&first.rgba, &other.rgba));
     assert_eq!(other.revision, 2);
     assert_eq!(gfx.transparent(size)?[777], 0);
+    gfx.textures.insert(2, Pixels { rgba: other.rgba.to_vec().into(), ..other.clone() });
+    gfx.share_first_blit(2);
+    assert!(Arc::ptr_eq(&first.rgba, &gfx.textures[&2].rgba));
+    assert_eq!(gfx.textures[&2].revision, 2);
+    gfx.texture_updated(2);
+    let bytes = Arc::make_mut(&mut gfx.textures.get_mut(&2).unwrap().rgba);
+    bytes[777] = 42;
+    assert_eq!(first.rgba[777], 123);
+    bytes[777] = 123;
+    gfx.share_first_blit(2);
+    assert!(!Arc::ptr_eq(&first.rgba, &gfx.textures[&2].rgba));
     gfx.forget_texture(1);
     assert_eq!(Arc::strong_count(&first.rgba), 2);
     Ok(())

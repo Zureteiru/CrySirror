@@ -25,7 +25,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, ty, &[name], 1, true, |e, vm, a| {
             let id = super::entity_ids::decode(vm, &a[0])?;
             let w = e.world()?;
-            Ok(Some(w.wrapper_opt(w.physics_colliders.contains(&id).then_some(id))))
+            let collider = w.generation_from_instance_id(id).filter(|g| w.physics_colliders.contains(g));
+            Ok(Some(w.wrapper_opt(collider)))
         });
     }
 
@@ -42,7 +43,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     for (ty, method) in [("UnityEngine.Coroutine", "ReleaseCoroutine"), ("UnityEngine.AsyncOperation", "InternalDestroy")] {
         on(vm, e, ty, &[method], 0, false, move |e, vm, a| {
             let obj = a[0].as_object()?;
-            let field = if ty == "UnityEngine.Coroutine" { "m_Ptr" } else { super::scenes::operation_pointer_field(e, vm) };
+            let field = if ty == "UnityEngine.Coroutine" { "m_Ptr" } else { super::scenes::operation_pointer_field(e, vm)? };
             let Value::NativeInt(ptr) = vm.get_field(obj, field)? else { return Err(host("Unity wrapper handle")); };
             if ty == "UnityEngine.Coroutine" {
                 crate::native::lifecycle::release_coroutine_handle(e, ptr)?;
@@ -121,10 +122,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, D, &["OpenConsoleFile"], 0, true, |_, _, _| Ok(None));
 
     // The scene's RenderSettings object (class 104).
-    on(vm, e, "UnityEngine.RenderSettings", &["GetRenderSettings"], 0, true, |e, _, _| {
-        let w = e.world()?;
-        let id = w.order.iter().copied().find(|i| w.objects.get(i).is_some_and(|o| o.class == 104));
-        Ok(Some(w.wrapper_opt(id)))
+    on(vm, e, "UnityEngine.RenderSettings", &["GetRenderSettings"], 0, true, |e, vm, _| {
+        Ok(Some(super::auto::render_settings_object(e, vm)?))
     });
     // Not rendering for a VR device.
     on(vm, e, "UnityEngine.RenderTexture", &["GetActiveVRUsage"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));

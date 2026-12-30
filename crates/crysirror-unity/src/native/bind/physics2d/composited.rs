@@ -9,6 +9,10 @@ const NATIVE: &str = "GetCompositedColliders_Internal_Injected";
 
 fn members(e: &Engine, raw: &Value) -> R<Vec<i32>> {
     let id = i32::try_from(raw.as_native_int()?).map_err(|_| crate::native::world::destroyed())?;
+    ids(e,id)
+}
+
+fn ids(e: &Engine, id: i32) -> R<Vec<i32>> {
     let w = e.world()?;
     let obj = w.obj(id)?;
     if obj.class != 66 {
@@ -58,6 +62,11 @@ fn members(e: &Engine, raw: &Value) -> R<Vec<i32>> {
     found.sort_by_key(|entry| entry.0);
     Ok(found.into_iter().map(|(_, id)| id).collect())
 }
+#[path = "composite_geometry.rs"]
+mod composite_geometry;
+pub(super) use composite_geometry::paths;
+pub(in super::super) use composite_geometry::apply_composites;
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let Ok(ty) = e.managed_type(vm, OWNER) else {
         return;

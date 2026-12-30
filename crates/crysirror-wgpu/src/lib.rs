@@ -1434,6 +1434,10 @@ impl Renderer {
             self.upload(key.to_owned(), s.width, s.height, &s.rgba)?;
             return Ok(true);
         }
+        if let Some(s) = assets.uploaded_rgba(ClientId(owner), asset) {
+            self.upload(key.to_owned(), s.width, s.height, &s.rgba)?;
+            return Ok(true);
+        }
         let Some(image) = assets.image_for(ClientId(owner), asset)? else {
             return Ok(false);
         };
@@ -2087,7 +2091,19 @@ impl Renderer {
         canvas: [u32; 2],
         background: [u8; 4],
     ) -> Result<()> {
-        self.render_into(scene, assets, target, canvas, background, None)
+        self.render_submission(scene, assets, target, canvas, background).map(drop)
+    }
+
+    fn render_submission(
+        &mut self,
+        scene: &SceneState,
+        assets: &mut Assets,
+        target: RenderTarget<'_>,
+        canvas: [u32; 2],
+        background: [u8; 4],
+    ) -> Result<wgpu::SubmissionIndex> {
+        self.render_into(scene, assets, target, canvas, background, None)?
+            .context("standalone render did not submit a frame")
     }
 
     // The isolated compositor can supply a bounded tile encoder. Normal frames
@@ -2100,7 +2116,7 @@ impl Renderer {
         canvas: [u32; 2],
         background: [u8; 4],
         external: Option<&mut wgpu::CommandEncoder>,
-    ) -> Result<()> {
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         ensure!(
             target.size.iter().all(|n| *n > 0) && canvas.iter().all(|n| *n > 0),
             "zero-size render target"
@@ -2558,9 +2574,12 @@ impl Renderer {
             canvas,
         ); }
         self.gpu_timings.end(encoder, gpu_sample);
-        if let Some(frame) = owned {
-            self.gpu.queue.submit(Some(frame.finish()));
-        }
+        let submission = owned.map(|frame| {
+            profile::residency(&self.gpu, "encoded");
+            let index = self.gpu.queue.submit(Some(frame.finish()));
+            profile::residency(&self.gpu, "submitted");
+            index
+        });
         for draw in &draws {
             if let Some((key,_,revision)) = &draw.output { self.target_write_revisions.insert(key.clone(),*revision); }
         }
@@ -2575,7 +2594,7 @@ impl Renderer {
                 p.after_submit()?;
             }
         }
-        Ok(())
+        Ok(submission)
     }
     /// Renders through the same GPU pipelines, then maps a padded COPY_SRC readback.
     /// No fake/software-only screenshot is substituted when GPU initialization fails.
@@ -2615,6 +2634,7 @@ impl Renderer {
             width > 0 && height > 0 && width <= limit && height <= limit,
             "capture size"
         );
+        profile::residency(&self.gpu, "capture-begin");
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("capture"),
             size: wgpu::Extent3d {
@@ -2640,8 +2660,19 @@ impl Renderer {
                 .map_or(1, |p| p.warmup_frames())
         };
         self.movie_warmed = self.pbr.as_ref().is_some_and(|p| p.active());
-        for _ in 0..passes {
-            self.render(
+        // A capture has no swapchain to bound in-flight transient buffers.
+        // Keep the GPU busy with a second frame while retiring the first.
+        // Poll only our own submissions. Preserve every history update.
+        let mut in_flight = [None, None];
+        for pass in 0..passes {
+            let slot = &mut in_flight[pass as usize % 2];
+            if let Some(submission) = slot.take() {
+                self.gpu.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: None,
+                })?;
+            }
+            *slot = Some(self.render_submission(
                 scene,
                 assets,
                 RenderTarget {
@@ -2650,9 +2681,11 @@ impl Renderer {
                 },
                 canvas,
                 background,
-            )?;
+            )?);
         }
-        self.read_texture(&texture, width, height)
+        let pixels = self.read_texture(&texture, width, height);
+        profile::residency(&self.gpu, "readback");
+        pixels
     }
     /// Render an isolated World view. Its color/depth and animation history are independent
     /// of the main camera. The returned reader holds the GPU target until its worker fence.

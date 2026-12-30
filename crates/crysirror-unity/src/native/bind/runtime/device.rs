@@ -113,21 +113,25 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     const L: &str = "UnityEngine.Light";
     // Lights of `type` whose culling mask includes `layer`, in load order.
     on(vm, e, L, &["GetLights"], 2, true, |e, vm, a| {
-        let (ty, layer) = (a[0].as_i64()?, a[1].as_i32()?);
-        let candidates: Vec<i32> = {
-            let w = e.world()?;
-            w.order.iter().copied().filter(|i| w.objects.get(i).is_some_and(|o| o.class == LIGHT_CLASS)).collect()
-        };
-        let mut found = Vec::new();
-        for id in candidates {
-            let (light_type, mask) = crate::native::bind::props::with_fields(e, id, |f, _| (f.int("m_Type").unwrap_or(1), f.int("m_CullingMask.m_Bits").unwrap_or(-1)))?;
-            let active = { let w = e.world()?; w.owner(id).is_ok_and(|g| w.active_in_hierarchy(g)) };
-            if active && light_type == ty && (0..32).contains(&layer) && (mask >> layer) & 1 == 1 {
-                found.push(id);
-            }
-        }
+        let (ty, layer) = (i64::from(a[0].as_i32()?), a[1].as_i32()?);
+        // Unity 2019.4 Win64 93FDEA: filter the live light list by
+        // LightType and (cullingMask & layerBit), not the light object's layer.
         let element = e.managed_type(vm, "UnityEngine.Light")?;
-        let values: Vec<Value> = { let w = e.world()?; found.iter().filter_map(|&i| w.wrapper(i).ok()).collect() };
+        let values = {
+            let w = e.world()?;
+            let mut list = vec![];
+            for &id in w.component_ids(LIGHT_CLASS) {
+                let crate::native::world::Kind::Component(c) = &w.obj(id)?.kind else { continue };
+                if !c.enabled || !w.active_in_hierarchy(c.go)
+                    || w.go(c.go)?.scene == crate::native::loader::ASSET_SCENE
+                    || c.fields.int("m_Type").unwrap_or(2) != ty { continue; }
+                let mask = crate::native::bind::srp::mask(&c.fields, "m_CullingMask");
+                if mask & 1u32.wrapping_shl(layer as u32) != 0 {
+                    list.push(w.wrapper(id)?);
+                }
+            }
+            list
+        };
         Ok(Some(Value::Object(vm.new_array(element, values)?)))
     });
     for name in ["SetAllLightsFalloffToInverseSquared", "SetAllLightsFalloffToUnityLegacy"] {

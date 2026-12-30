@@ -253,35 +253,34 @@ impl Op {
     }
 }
 
-pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    // Linux x64 2021.3.45f2 (7ae1c0..7ae2b3) and 2022.3.62f3
-    // (724400..7244f3) use the same fifteen injected ABIs. The handles
-    // are byref without the later [in] metadata flag. Dequeue bodies
-    // 1855740/18f9050 consume the same 72-byte completion rows.
-    let lts = match e.unity_version.as_str() {
-        "2021.3.45f2" => Some([
-            0x15, 0x48, 0x3e, 0x67, 0x6b, 0x1d, 0x82, 0x4f, 0xb5, 0x9a, 0xb0, 0x75, 0x7a, 0x77,
-            0x4a, 0x1d,
-        ]),
-        "2022.3.62f3" => Some([
-            0x22, 0x28, 0xa8, 0xc3, 0xa5, 0x90, 0x81, 0x4e, 0x98, 0xee, 0xe7, 0x53, 0x62, 0x86,
-            0x28, 0x10,
-        ]),
-        _ => None,
+// The asynchronous ABI publishes raw rows. Validate the guest's union,
+// request stride and nested error code before writing to guest buffers.
+fn file_abi(vm: &mut Runtime) -> R<bool> {
+    let Some((asm, _)) = vm.assemblies().find(|(_, a)| a.name == "UnityEngine.CoreModule") else {
+        return Ok(false);
     };
-    // Linux 2023.1 / 2023.2 retain the same 15 injected signatures and
-    // completion layouts as 2022.3. The readonly byrefs gain [in].
-    let linux_2023 = e.unity_version.starts_with("2023.") && vm.assemblies().any(|(_, a)| {
-        a.name == "UnityEngine.CoreModule"
-            && super::super::props::mono6::verified_linux_core(e, a.module_version_id)
-    });
-    if e.build_target != Some(24)
-        || !(e.since(6000, 0)
-            || linux_2023
-            || lts.is_some_and(|mvid| {
-                vm.assemblies()
-                    .any(|(_, a)| a.name == "UnityEngine.CoreModule" && a.module_version_id == mvid)
-            }))
+    for (name, size, fields) in [
+        ("FileIO_SyncFile", 8, &[("handle", 0)][..]),
+        ("FileIO_AsyncFile", 8, &[("handle", 0)]),
+        ("FileIO_EventQueue", 8, &[("handle", 0)]),
+        ("ErrorState", 48, &[("code", 40)]),
+        ("FileIO_ReadRequest", 24, &[("offset", 0), ("buffer", 8), ("size", 16)]),
+        ("FileIO_EventQueue_Result", 72, &[
+            ("type", 0), ("userdata", 8), ("errorState", 16),
+            ("callback", 64), ("openFile", 64), ("readFile", 64),
+        ]),
+    ] {
+        if !crate::native::bind::native_row_matches(vm, asm, &format!("{OWNER}+Baselib_{name}"), size, fields) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    if !matches!(e.build_target, Some(19 | 24))
+        || !cfg!(target_pointer_width = "64")
+        || !matches!(file_abi(vm), Ok(true))
     {
         return;
     }
@@ -321,25 +320,28 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         },
     );
-    on(
-        vm,
-        e,
-        OWNER,
-        &["Baselib_FileIO_SyncFileFromNativeHandle_Injected"],
-        3,
-        true,
-        |e, vm, a| {
-            // Linux takes the low word of the native descriptor for type 1.
-            // It is looked up only in our domain at use time, never passed to libc.
-            let raw = a[0].as_i64()? as u32;
-            let fd = if a[1].as_i32()? == 1 && raw != u32::MAX {
-                raw as isize
-            } else {
-                -1
-            };
-            publish(e, vm, &a[2], fd)
-        },
-    );
+    // The POSIX descriptor conversion has no Win32 HANDLE semantics.
+    if e.build_target == Some(24) {
+        on(
+            vm,
+            e,
+            OWNER,
+            &["Baselib_FileIO_SyncFileFromNativeHandle_Injected"],
+            3,
+            true,
+            |e, vm, a| {
+                // Linux takes the low word of the native descriptor for type 1.
+                // It is looked up only in our domain at use time, never passed to libc.
+                let raw = a[0].as_i64()? as u32;
+                let fd = if a[1].as_i32()? == 1 && raw != u32::MAX {
+                    raw as isize
+                } else {
+                    -1
+                };
+                publish(e, vm, &a[2], fd)
+            },
+        );
+    }
     for (name, n, op) in [
         ("Baselib_FileIO_SyncRead_Injected", 5, Op::Read),
         ("Baselib_FileIO_SyncWrite_Injected", 5, Op::Write),
@@ -366,7 +368,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to a supported Linux Mono player"]
+#[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to a supported x64 Mono player"]
 fn original_baselib_sync_files() -> anyhow::Result<()> {
     use crysirror_core::state::ClientId;
     use std::{env, fs, path::PathBuf};
@@ -401,7 +403,10 @@ fn original_baselib_sync_files() -> anyhow::Result<()> {
         [320, 180],
         vfs.storage(ClientId(1))?,
     );
-    Arc::get_mut(&mut e).unwrap().build_target = Some(24);
+    let target = crate::native::bind::x64_framework_target()?;
+    let win64 = target == 19;
+    Arc::get_mut(&mut e).unwrap().build_target = Some(target);
+    assert!(file_abi(&mut vm)?);
     crate::native::bind::install(&mut vm, &e);
     event_queue::exercise(&e, &mut vm, core)?;
     let status = vm.allocate_domain_storage(48, 8)?;
@@ -433,9 +438,13 @@ fn original_baselib_sync_files() -> anyhow::Result<()> {
             &[Value::I64(fd as i64), Value::I32(kind)],
         )
     };
-    let invalid = from_native(&mut vm, 2)?.unwrap();
-    assert_eq!(member(&vm, &invalid, "handle")?.as_native_int()?, -1);
-    let alias = from_native(&mut vm, 1)?.unwrap();
+    let alias = if win64 {
+        f.clone()
+    } else {
+        let invalid = from_native(&mut vm, 2)?.unwrap();
+        assert_eq!(member(&vm, &invalid, "handle")?.as_native_int()?, -1);
+        from_native(&mut vm, 1)?.unwrap()
+    };
     let xfer = |vm: &mut Runtime, f: &Value, op: &str, offset, count| -> R<i64> {
         call(
             vm,

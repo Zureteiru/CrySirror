@@ -15,18 +15,12 @@ struct Space {
 
 fn space(world: Mat4, absolute: bool, face: Vec3, options: i32) -> R<Space> {
     // ParticleSystemBakeMeshOptions. The earlier bool occupies bit zero.
-    let translation = world.w_axis.truncate();
-    let mut rs = world;
-    rs.w_axis = Vec4::W;
-    let mut transform = if options & 1 != 0 { rs } else { Mat4::IDENTITY };
-    if options & 2 != 0 {
-        transform.w_axis = translation.extend(1.);
-    }
+    let mut transform = baking::renderer_matrix(world, options);
     let facing = if absolute {
         transform *= world.inverse();
         face
     } else {
-        rs.inverse().transform_vector3(face)
+        world.inverse().transform_vector3(face)
     };
     if !transform.is_finite() || !facing.is_finite() {
         return Err(host("singular particle trail transform"));
@@ -123,31 +117,8 @@ pub(in crate::native::bind::particles) fn bake(
     vm: &mut Runtime,
     a: &[Value],
 ) -> R<Option<Value>> {
-    let (mesh, ps, world, face) = {
-        let w = e.world()?;
-        let go = w.owner(w.id(&a[0])?)?;
-        let mesh = w.id(&a[1])?;
-        let camera = w.id(&a[2])?;
-        if w.obj(mesh)?.class != 43 || w.obj(camera)?.class != 20 {
-            return Err(host("BakeTrailsMesh requires a mesh and camera"));
-        }
-        let ps = w
-            .go(go)?
-            .components
-            .iter()
-            .copied()
-            .find(|&c| {
-                w.obj(c)
-                    .is_ok_and(|o| o.class == crate::particles::PARTICLE_SYSTEM)
-            })
-            .ok_or_else(|| host("BakeTrailsMesh renderer has no ParticleSystem"))?;
-        (
-            mesh,
-            ps,
-            w.world_matrix(w.transform_of(go)?)?,
-            w.world_rotation(w.transform_of(w.owner(camera)?)?)? * Vec3::Z,
-        )
-    };
+    let (mesh, ps, world, camera) = baking::target(e, a)?;
+    let face = camera * Vec3::Z;
     let out = baked_mesh(e, vm, ps, world, face, a[3].as_i32()?)?;
     e.gfx()?.store_mesh(mesh, out);
     Ok(None)
@@ -168,22 +139,34 @@ pub(in crate::native::bind::particles) fn baked_mesh(
         if module.int("mode").unwrap_or(0) != 0 {
             return Err(host("BakeTrailsMesh ribbon mode is not implemented"));
         }
-        advance(e, ps, module)?;
-        let data = e
-            .particles()?
-            .trails
-            .get(&ps)
-            .map(|h| h.data.clone())
-            .unwrap_or_default();
-        let absolute = module.bool("worldSpace").unwrap_or(false)
-            || published_frame(e, ps)?
-                .map_or(fields.int("moveWithTransform") == Some(1), |f| !f.local);
-        geometry(
-            &data,
-            module,
-            &live(e, ps)?,
-            space(world, absolute, face, options)?,
-        )?
+        history::sample_module(e, vm, ps, &fields, module)?;
+        let (data, mut rows) = {
+            let state = e.particles()?;
+            let Some(h) = state.trails.get(&ps) else {
+                return Ok(MeshData::default());
+            };
+            (h.data.clone(), h.particles().cloned().collect::<Vec<_>>())
+        };
+        // SetTrails restores slots, not particle attributes. Until the next
+        // simulation tick, those slots address the currently live particles.
+        if rows.is_empty() {
+            rows = live(e, ps)?;
+        }
+        let frame = particle_io_frame(e, vm, ps)?;
+        let absolute = module.bool("worldSpace").unwrap_or(false) || !frame.local;
+        let custom = !absolute && fields.int("moveWithTransform") == Some(2);
+        let mut output = space(world, absolute || custom, face, options)?;
+        if custom {
+            // The trail points live in the simulation transform, while
+            // bake options control the renderer GameObject's transform.
+            output.transform *= frame.unity;
+            output.facing = frame
+                .unity
+                .inverse()
+                .transform_vector3(face)
+                .normalize_or_zero();
+        }
+        geometry(&data, module, &rows, output)?
     } else {
         MeshData::default()
     };

@@ -48,16 +48,22 @@ fn trigger(
         return Ok(None);
     }
     let flags = entry.int("properties").unwrap_or(0);
-    let frame = match published_frame(e, id)? {
-        Some(frame) => frame,
-        None => unpublished_frame(e, vm, id)?,
-    };
+    let frame = particle_io_frame(e, vm, id)?;
+    let fields = effective_fields(e, vm, id)?;
+    let color = flags & 1 != 0;
+    let size = flags & 2 != 0;
     let parents = match supplied {
-        None => live(e, id)?,
+        None => {
+            collision::advance(e, vm, id)?;
+            current::rows(e, id, &frame, &fields, color, size)?
+        }
         Some(rows) => {
+            let seed = current::emitter_seed(e, id)?;
             let mut particles = Vec::with_capacity(rows.len());
-            for (i, value) in rows.iter().enumerate() {
-                if let Some(p) = read_particle(e, vm, &frame, value, i as u64, true)? {
+            for value in &rows {
+                let sample = current::sample(e, vm, seed, value)?;
+                if let Some(mut p) = read_particle(e, vm, &frame, value, sample.particle, true)? {
+                    current::apply(&fields, sample, color, size, &mut p)?;
                     particles.push(p);
                 }
             }
@@ -71,6 +77,8 @@ fn trigger(
     if !script::prepare_system(e, vm, child, Some(time))? {
         return Err(host("manual sub-emitter has no initialization module"));
     }
+    let child_frame = particle_io_frame(e, vm, child)?;
+    let birth = space::birth(e, vm, child, &child_frame)?;
     let mut state = e.particles()?;
     state.trigger_sequence = state.trigger_sequence.wrapping_add(1);
     let event = state.trigger_sequence;
@@ -78,7 +86,7 @@ fn trigger(
         .scripted
         .get_mut(&child)
         .ok_or_else(|| host("missing sub-emitter simulation"))?;
-    sim.trigger(
+    let spawned = sim.trigger(
         &parents,
         if frame.local {
             frame.engine
@@ -88,7 +96,17 @@ fn trigger(
         flags,
         probability,
         event,
+        birth,
     )?;
+    let live = sim.identities();
+    if !spawned.is_empty() {
+        trails::changed(&mut state, child);
+    }
+    let attributes = state.attributes.entry(child).or_default();
+    attributes.retain(|key, _| live.contains(key));
+    for (key, parent_seed) in spawned {
+        attributes.entry(key).or_default().parent_seed = Some(parent_seed);
+    }
     Ok(None)
 }
 
@@ -243,10 +261,23 @@ mod tests {
         fire(&mut vm, 1)?;
         assert_eq!(read(&mut vm)?, Some(Value::I32(2)));
         configure(1., &mut entry)?;
+        props::update_fields(&e, parent, |f| {
+            props::set_field(f, "SizeModule.enabled", Field::Bool(true));
+            props::set_field(f, "SizeModule.curve.minMaxState", Field::Int(0));
+            props::set_field(f, "SizeModule.curve.scalar", Field::Float(0.25));
+            props::set_field(f, "ColorModule.enabled", Field::Bool(true));
+            props::set_field(f, "ColorModule.gradient.minMaxState", Field::Int(0));
+            props::set_field(
+                f,
+                "ColorModule.gradient.maxColor",
+                Field::Floats(vec![1., 1., 1., 0.5]),
+            );
+        })?;
         let layout = particle_layout(&e, &mut vm)?;
         let mut other = p.clone();
+        other.id = 0xf123_4567;
         other.position = [7., -8., 11.];
-        let row = to_unity_in_frame(&e, &mut vm, &layout, &frame, &other)?;
+        let row = to_unity_in_frame(&e, &mut vm, &layout, &frame, &other, None)?;
         let mut lt = vm.builtin("System.Collections.Generic.List`1");
         lt.generic_args = vec![layout.ty.clone()].into();
         let list = vm.new_list(&lt, vec![row])?;
@@ -263,7 +294,15 @@ mod tests {
             glam::Vec3::from_array(other.position)
                 .abs_diff_eq(glam::Vec3::from_array(position), 1e-6)
         };
-        assert!(at_other(drawn()?[2].position));
+        let rows = drawn()?;
+        assert!(at_other(rows[2].position));
+        assert_eq!(rows[2].color, [1., 0., 0., 0.5]);
+        assert_eq!(rows[2].size, [0.5, 0.5]);
+        assert_eq!(rows[0].size, p.size);
+        assert_eq!(
+            e.particles()?.attributes[&child][&rows[2].id].parent_seed,
+            Some(other.id as u32 as i32)
+        );
         let one = vm.list_values(list)?[0].clone();
         assert_eq!(vm.list_values(list)?.len(), 1);
         let mut single = all.clone();

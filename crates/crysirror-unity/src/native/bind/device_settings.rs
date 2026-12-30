@@ -41,7 +41,62 @@ pub(crate) struct DeviceSettings {
 
 const VERSION: &str = "2019.4.9f1";
 
+// 2018.3/4 have MemorylessManager and release diagnostics but no
+// GraphicsDeviceDebugSettings. 2019.4.41 retains the display APIs.
+fn lts_display(vm: &Runtime, display: bool) -> Option<()> {
+    use crysirror_dotnet::clr::metadata::TypeSig::{Bool, ByRef, R4, String, ValueType, Void};
+    let (asm, module) = vm.assemblies().find(|(_, a)| a.name == "UnityEngine.CoreModule")?;
+    let mode = ValueType(vm.find_type(asm, "UnityEngineInternal.MemorylessMode").ok()?.token);
+    let category = ValueType(vm.find_type(asm, "UnityEngine.Diagnostics.ForcedCrashCategory").ok()?.token);
+    const MM: &str = "UnityEngineInternal.MemorylessManager";
+    const DEBUG: &str = "UnityEngineInternal.GraphicsDeviceDebug";
+    const UTILS: &str = "UnityEngine.Diagnostics.Utils";
+    let mut methods = vec![
+        (MM, "GetFramebufferDepthMemorylessMode", vec![], mode.clone()),
+        (MM, "SetFramebufferDepthMemorylessMode", vec![mode], Void),
+        (UTILS, "ForceCrash", vec![category], Void),
+        (UTILS, "NativeAssert", vec![String], Void),
+        (UTILS, "NativeError", vec![String], Void),
+        (UTILS, "NativeWarning", vec![String], Void),
+    ];
+    if display {
+        let debug = vm.find_type(asm, "UnityEngineInternal.GraphicsDeviceDebugSettings").ok()?;
+        if !module.type_def(debug.token).ok()?.fields.iter()
+            .filter_map(|&token| module.field(token).ok())
+            .filter(|f| f.flags & 0x10 == 0)
+            .map(|f| (f.name.as_str(), &f.ty))
+            .eq([("sleepAtStartOfGraphicsJobs", &R4), ("sleepBeforeTextureUpload", &R4)]) {
+            return None;
+        }
+        let out = ByRef(Box::new(ValueType(debug.token)));
+        methods.extend([
+            ("UnityEngine.Rendering.GraphicsSettings", "AllowEnlightenSupportForUpgradedProject", vec![], Bool),
+            ("UnityEngine.HDROutputSettings", "SetPaperWhiteInNits", vec![R4], Void),
+            (DEBUG, "get_settings_Injected", vec![out.clone()], Void),
+            (DEBUG, "set_settings_Injected", vec![out], Void),
+        ]);
+    }
+    for (owner, name, args, ret) in methods {
+        let method = vm.find_method(asm, owner, name, args.len()).ok()?;
+        if !super::matches_static_icall(module.method(method.token).ok()?, &args, &ret) {
+            return None;
+        }
+    }
+    Some(())
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    if matches!(e.unity_version.as_str(), "2018.3.14f1" | "2018.4.36f1")
+        && e.build_target == Some(19) && lts_display(vm, false).is_some() {
+        install_depth_mode(vm, e);
+        install_diagnostics(vm, e);
+        return;
+    }
+    if e.unity_version == "2019.4.41f2" && e.build_target == Some(19) && lts_display(vm, true).is_some() {
+        install_legacy_display(vm, e);
+        install_common(vm, e);
+        return;
+    }
     if e.since(2020, 1) {
         install_framebuffer(vm, e);
         return;
@@ -160,6 +215,16 @@ fn install_framebuffer(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
 
+    install_depth_mode(vm, e);
+    // 6000.7 Linux +0x2c8a7b0. The host currently preserves depth
+    // across passes. Automatic therefore selects stored depth. Forced
+    // describes the player policy, not a GPU allocation guarantee.
+    on(vm, e, "UnityEngineInternal.MemorylessManager", &["IsFramebufferDepthMemoryless"], 0, true, |e, _, _| {
+        Ok(boolean(memoryless(depth_mode(e)?, false)))
+    });
+}
+
+fn install_depth_mode(vm: &mut Runtime, e: &Shared) {
     const MEMORYLESS: &str = "UnityEngineInternal.MemorylessManager";
     on(
         vm,
@@ -183,16 +248,14 @@ fn install_framebuffer(vm: &mut Runtime, e: &Shared) {
         },
     );
 
-    // 6000.7 Linux +0x2c8a7b0. The host currently preserves depth
-    // across passes. Automatic therefore selects stored depth. Forced
-    // describes the player policy, not a GPU allocation guarantee.
-    on(vm, e, MEMORYLESS, &["IsFramebufferDepthMemoryless"], 0, true, |e, _, _| {
-        Ok(boolean(memoryless(depth_mode(e)?, false)))
-    });
 }
 
 fn install_common(vm: &mut Runtime, e: &Shared) {
     install_framebuffer(vm, e);
+    install_diagnostics(vm, e);
+}
+
+fn install_diagnostics(vm: &mut Runtime, e: &Shared) {
     const UTILS: &str = "UnityEngine.Diagnostics.Utils";
     on(vm, e, UTILS, &["NativeAssert"], 1, true, |_, vm, a| {
         if !a[0].is_null() {
@@ -289,7 +352,7 @@ fn installed_kks_2019_device_settings_diagnostics_and_coverage() -> anyhow::Resu
 
 
 #[test]
-#[ignore = "UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION for an original Win64 2019 Mono player"]
+#[ignore = "UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION for an original Win64 2018.3 through 2019 Mono player"]
 fn original_2019_diagnostics_and_device_properties() -> anyhow::Result<()> {
     let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
@@ -302,7 +365,7 @@ fn original_2019_diagnostics_and_device_properties() -> anyhow::Result<()> {
         vm.invoke_static(core, MM, "set_depthMemorylessMode", &[Value::I32(mode)])?;
         assert_eq!(vm.invoke_static(core, MM, "get_depthMemorylessMode", &[])?, Some(Value::I32(mode)));
     }
-    if !version.starts_with("2019.1.") {
+    if e.since(2019, 2) {
         const DEBUG: &str = "UnityEngineInternal.GraphicsDeviceDebug";
         let changed = super::physics::named(&e, &mut vm, "UnityEngineInternal.GraphicsDeviceDebugSettings", &[
             ("sleepAtStartOfGraphicsJobs", Value::F32(0.75)),

@@ -116,7 +116,16 @@ pub use encoding::{pack_instruction, unpack_instruction};
 ///
 /// The input arguments must represent a valid instruction.
 pub unsafe extern "C" fn run_interpreter(cpu: &mut Cpu, a: u64, b: u64, c: u64, d: u64) {
-    cpu.interpret_unchecked(unpack_instruction([a, b, c, d]));
+    let words = [a, b, c, d];
+    if let Some((id, output, inputs)) = encoding::unpack_helper(words) {
+        // Match UncheckedExecutor::call_helper. Helpers can change after
+        // translation, even between invocations of the same cached code.
+        let helper = cpu.helpers.get(usize::from(id)).copied()
+            .unwrap_or(icicle_cpu::exec::helpers::unknown_operation);
+        helper(cpu, output, inputs);
+    } else {
+        cpu.interpret_unchecked(unpack_instruction(words));
+    }
 }
 
 pub extern "C" fn push_shadow_stack(cpu: &mut Cpu, addr: u64) {
@@ -125,6 +134,65 @@ pub extern "C" fn push_shadow_stack(cpu: &mut Cpu, addr: u64) {
 
 pub extern "C" fn pop_shadow_stack(cpu: &mut Cpu, target: u64) {
     cpu.pop_shadow_stack(target);
+}
+
+#[test]
+fn packed_helper_matches_interpreter_with_live_replacement_and_exceptions() {
+    use icicle_cpu::{Arch, ValueSource};
+    use pcode::{Inputs, Instruction, Op, Value, VarNode};
+
+    fn add(cpu: &mut Cpu, out: VarNode, [a, b]: [Value; 2]) {
+        let sum = cpu.read::<u64>(a).wrapping_add(cpu.read::<u64>(b));
+        cpu.write_var(out, sum);
+    }
+    fn trap(cpu: &mut Cpu, _: VarNode, [a, b]: [Value; 2]) {
+        cpu.exception.code = ExceptionCode::CpuStateChanged as u32;
+        cpu.exception.value = cpu.read::<u64>(a) ^ cpu.read::<u64>(b);
+    }
+
+    let mut reference = Cpu::new_boxed(Arch::none());
+    let mut actual = Cpu::new_boxed(Arch::none());
+    let src = reference.arch.sleigh.get_varnode("a").unwrap();
+    let dst = reference.arch.sleigh.get_varnode("b").unwrap();
+    let helper = Instruction {
+        op: Op::PcodeOp(257),
+        output: dst,
+        inputs: Inputs::new(src, 3_u64),
+    };
+    let compare = |reference: &mut Cpu, actual: &mut Cpu, inst: Instruction| {
+        let [a, b, c, d] = pack_instruction(inst);
+        unsafe {
+            reference.interpret_unchecked(inst);
+            run_interpreter(actual, a, b, c, d);
+        }
+        assert_eq!(actual.read_var::<u64>(dst), reference.read_var::<u64>(dst));
+        assert_eq!(actual.exception, reference.exception);
+    };
+    for cpu in [&mut reference, &mut actual] {
+        cpu.write_var(src, 10_u64);
+        cpu.set_helper(257, add);
+    }
+    compare(&mut reference, &mut actual, helper);
+    assert_eq!(actual.read_var::<u64>(dst), 13);
+
+    // Reuse the same packed call after changing the CPU's table.
+    for cpu in [&mut reference, &mut actual] {
+        cpu.set_helper(257, trap);
+    }
+    compare(&mut reference, &mut actual, helper);
+    assert_eq!(actual.exception.code, ExceptionCode::CpuStateChanged as u32);
+    assert_eq!(actual.exception.value, 9);
+
+    // An unregistered helper sets only the code, preserving the prior value.
+    compare(&mut reference, &mut actual, Instruction::from(Op::PcodeOp(u16::MAX)));
+    assert_eq!(actual.exception.code, ExceptionCode::UnimplementedOp as u32);
+    assert_eq!(actual.exception.value, 9);
+
+    reference.exception.clear();
+    actual.exception.clear();
+    compare(&mut reference, &mut actual, Instruction { op: Op::IntSub, ..helper });
+    assert_eq!(actual.read_var::<u64>(dst), 7);
+    assert_eq!(actual.exception.code, ExceptionCode::None as u32);
 }
 
 #[test]

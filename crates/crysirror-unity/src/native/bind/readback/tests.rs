@@ -4,6 +4,40 @@ use crate::native::{bind, session};
 use crysirror_dotnet::clr::value::ManagedByRef;
 
 #[test]
+fn readback_wait_is_scoped_to_the_issuing_queue() -> anyhow::Result<()> {
+    let mut vm = Runtime::with_game_config(Default::default());
+    let e = session::empty_engine("", [48, 48]);
+    let other = session::empty_engine("", [48, 48]);
+    let enqueue = |vm: &mut Runtime, engine: &Engine, bytes: Vec<u8>| -> R<Handle> {
+        let mut q = requests(engine)?;
+        let h = q.issue()?;
+        let source = Source::Texture(vec![bytes], [1, 1, 1]);
+        q.live.insert(h, stage(vm, Some(source), None)?);
+        Ok(h)
+    };
+    let first = enqueue(&mut vm, &e, vec![1, 2, 3, 4])?;
+    let second = enqueue(&mut vm, &e, vec![5, 6, 7, 8])?;
+    let foreign = enqueue(&mut vm, &other, vec![9, 10, 11, 12])?;
+    assert_eq!(first.slot, foreign.slot);
+    assert_ne!(first.generation, foreign.generation);
+    complete(&e, &mut vm, Some(foreign))?;
+    assert!(requests(&e)?.live[&first].completed.is_none());
+    complete(&e, &mut vm, Some(first))?;
+    assert!(requests(&e)?.live[&second].completed.is_none());
+    assert!(requests(&other)?.live[&foreign].completed.is_none());
+    let address = requests(&e)?.live.get_mut(&first).unwrap().address(&e, &mut vm, 0)?;
+    assert_eq!(vm.read_native(address, 4)?, [1, 2, 3, 4]);
+    for engine in [&e, &other] {
+        complete(engine, &mut vm, None)?;
+        engine.clock.lock().unwrap().frame += 2;
+        frame(engine, &mut vm)?;
+        assert!(requests(engine)?.live.is_empty());
+    }
+    assert!(vm.read_native(address, 1).is_err());
+    Ok(())
+}
+
+#[test]
 fn readback_borrow_cannot_write_reused_or_short_storage() -> anyhow::Result<()> {
     let mut vm = Runtime::with_game_config(Default::default());
     let e = session::empty_engine("2019.4.9f1", [48, 48]);
@@ -48,7 +82,7 @@ fn readback_borrow_cannot_write_reused_or_short_storage() -> anyhow::Result<()> 
 }
 
 #[test]
-#[ignore = "original standalone CoreModule 2018.1/2 or 2019.1–4"]
+#[ignore = "original CoreModule with three-argument Request_Internal_ComputeBuffer_2"]
 fn original_readback_buffer_slice_lifetime() -> anyhow::Result<()> {
     let path = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
     let v = std::env::var("UNITY_FRAMEWORK_VERSION")?;
@@ -138,6 +172,16 @@ fn original_readback_buffer_slice_lifetime() -> anyhow::Result<()> {
     frame(&other, &mut vm)?;
     assert_eq!(query(&mut vm, &req, "IsDone")?, 0);
     let wait = vm.find_method(core, request, "WaitForCompletion", 0)?;
+    let live = handle(&vm, &req)?;
+    let foreign = Handle {
+        generation: requests(&other)?.issue()?.generation,
+        ..live
+    };
+    put_request(&mut vm, &req, foreign)?;
+    assert_eq!(query(&mut vm, &req, "HasError")?, 1);
+    vm.invoke(wait.clone(), std::slice::from_ref(&req))?;
+    put_request(&mut vm, &req, live)?;
+    assert_eq!(query(&mut vm, &req, "IsDone")?, 0);
     vm.invoke(wait, std::slice::from_ref(&req))?;
     assert_eq!(query(&mut vm, &req, "IsDone")?, 1);
     assert_eq!(query(&mut vm, &invalid, "IsDone")?, 0);
@@ -238,3 +282,5 @@ fn original_command_readback_callbacks() -> anyhow::Result<()> {
     assert_eq!(counts(&mut vm)?, before);
     Ok(())
 }
+
+mod native_array;

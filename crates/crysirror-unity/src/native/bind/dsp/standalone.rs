@@ -7,16 +7,22 @@ use crysirror_dotnet::clr::metadata::{Assembly, TypeSig};
 /// array with a 48-byte stride. Check these layouts before sharing the
 /// 64-bit implementation. The 2019.1 AtomicAudioNode ABI is separate.
 pub(super) fn compatible(vm: &Runtime, e: &Engine) -> bool {
-    if e.build_target != Some(24) || !e.since(2020, 1) || e.since(2023, 1) {
+    if !matches!(e.build_target, Some(19 | 24)) || !e.since(2020, 1)
+        || (e.build_target == Some(24) && e.since(2023, 1))
+        || (e.since(2024, 1) && !e.unity_version.starts_with("6000."))
+        || super::super::props::mono6::conflicting_core_target(vm, e)
+    {
         return false;
     }
-    vm.assemblies()
-        .any(|(_, a)| a.name == "UnityEngine.DSPGraphModule" && matches_layout(a))
+    let Some((_, graph)) = vm.assemblies().find(|(_, a)| a.name == "UnityEngine.DSPGraphModule") else {
+        return false;
+    };
+    matches_layout(vm, graph)
 }
 
-fn matches_layout(a: &Assembly) -> bool {
+fn matches_layout(vm: &Runtime, graph: &Assembly) -> bool {
     use TypeSig::*;
-    let fields = |owner: &str, expected: &[(&str, TypeSig)]| {
+    let fields = |a: &Assembly, owner: &str, expected: &[(&str, TypeSig)]| {
         let Some(t) = a
             .type_def_by_name(owner)
             .and_then(|token| a.type_def(token).ok())
@@ -31,17 +37,19 @@ fn matches_layout(a: &Assembly) -> bool {
             .eq(expected.iter().map(|(name, ty)| (*name, ty)))
     };
     let ptr = || Ptr(Box::new(Void));
-    fields("Unity.Audio.Handle", &[("m_Node", I), ("Version", I4)])
-        && fields(
-            "Unity.Audio.Handle+Node",
-            &[
-                ("Next", I8),
-                ("Id", I4),
-                ("Version", I4),
-                ("DidAllocate", I4),
-            ],
-        )
-        && fields(
+    // In 6000.3 Handle moved to AudioModule. The pointer-sized link
+    // and the 32-bit allocation flags keep the same offsets on x64.
+    let (handles, next, allocation) = if graph.type_def_by_name("Unity.Audio.Handle").is_some() {
+        (graph, I8, "DidAllocate")
+    } else if let Some((_, audio)) = vm.assemblies().find(|(_, a)| a.name == "UnityEngine.AudioModule") {
+        (audio, ptr(), "AllocationFlags")
+    } else {
+        return false;
+    };
+    fields(handles, "Unity.Audio.Handle", &[("m_Node", I), ("Version", I4)])
+        && fields(handles, "Unity.Audio.Handle+Node",
+            &[("Next", next), ("Id", I4), ("Version", I4), (allocation, I4)])
+        && fields(graph,
             "Unity.Audio.DSPGraphExecutionNode",
             &[
                 ("ReflectionData", ptr()),
@@ -84,18 +92,23 @@ mod tests {
             }
         }
         let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.DSPGraphModule.dll"))?)?;
-        let e = empty_engine_for_target(&version, [160, 90], Some(24));
-        assert!(matches_layout(vm.assembly(module)?));
+        let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+            Ok("win64") => 19,
+            Ok("linux64") | Err(env::VarError::NotPresent) => 24,
+            _ => anyhow::bail!("expected an x64 standalone DSP graph"),
+        };
+        let e = empty_engine_for_target(&version, [160, 90], Some(target));
+        assert!(matches_layout(&vm, vm.assembly(module)?));
         assert!(!compatible(
             &vm,
-            &empty_engine_for_target(&version, [160, 90], Some(19))
+            &empty_engine_for_target(&version, [160, 90], Some(5))
         ));
         bind::install(&mut vm, &e);
         Ok((vm, e, module))
     }
 
     #[test]
-    #[ignore = "original standalone Linux Mono 2020.3–2023.2 or 6000.0 modules"]
+    #[ignore = "original standalone Win64 or Linux Mono 2020–6000.x modules"]
     fn original_dsp_block_generations_and_mix() -> anyhow::Result<()> {
         let (mut vm, e, module) = player()?;
         let ty = e.managed_type(&vm, "Unity.Audio.Handle")?;
@@ -178,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "original standalone Linux Mono 2020.3–2023.2 or 6000.0 modules"]
+    #[ignore = "original standalone Win64 or Linux Mono 2020–6000.x modules"]
     fn original_dsp_pcm_transaction() -> anyhow::Result<()> {
         use crate::native::bind::audio::provider;
         let (mut vm, e, module) = player()?;

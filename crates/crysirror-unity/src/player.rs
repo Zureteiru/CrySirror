@@ -686,13 +686,23 @@ impl Player {
                         let mut vm = live.domain.lock()?;
                         crate::native::bind::web::poll(&session.engine, &mut vm, &mut |request| host.begin_http(self.client, request), &self.pool)?;
                     }
+                    let mut timer = crate::native::session::FrameProfile::start(|| live.frame.wrapping_add(1), "player");
                     let mut output = live.update(now)?;
+                    timer.stage("update");
                     if let Some(session) = &mut live.session {
+                        let mut audio_timer = crate::native::session::FrameProfile::start(|| live.frame, "audio");
                         let mut vm = live.domain.lock()?;
+                        audio_timer.stage("lock");
                         crate::native::bind::audio::clip_provider::feed_all(&session.engine, &mut vm)?;
+                        audio_timer.stage("provider");
                         crate::native::bind::dsp::mix(&session.engine, &mut vm)?;
+                        audio_timer.stage("dsp");
                         session.sound.sync(&session.engine, host, self.client, &self.pool)?;
+                        audio_timer.stage("sync");
+                        drop(audio_timer);
+                        timer.stage("audio");
                         let batches = session.present(&mut vm, host, self.client)?;
+                        timer.stage("present");
                         drop(vm);
                         for batch in batches {
                             // The native session presents its own camera clears.
@@ -713,6 +723,7 @@ impl Player {
                             host.submit_engine(self.client, 1, &batch)?;
                         }
                     }
+                    timer.stage("submit");
                     if let Some(batch) = &live.display.batch {
                         host.submit_engine(self.client, 1, batch)?;
                         live.display.batch = None;

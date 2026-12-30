@@ -61,6 +61,16 @@ fn chain(w: &World, mut tr: Option<i32>) -> R<Vec<(i32, i32)>> {
     path.reverse();
     Ok(path)
 }
+
+// Include the group's own transform when looking for its parent. A group
+// with sortAtRoot terminates the path before any ancestor can be visited.
+fn group_parent(w: &World, id: i32) -> R<Option<i32>> {
+    let tr = w.transform_of(w.owner(id)?)?;
+    Ok(chain(w, Some(tr))?.into_iter().rev().find_map(|(group, _)| {
+        (group != id).then_some(group)
+    }))
+}
+
 /// Transparency sort distance of a camera: larger values draw first.
 pub(crate) struct Depth {
     view: Mat4,
@@ -164,9 +174,16 @@ fn packed_key(layer: i32, order: i32) -> u32 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod hierarchy_tests;
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.since(2022, 3) {
+    let early_key = e.unity_version == "2022.2.23f1" && vm.assemblies().any(|(asm, m)| {
+        m.name == "UnityEngine.CoreModule"
+            && super::native_entry(vm, asm, SG, "get_sortingKey", 0)
+                .is_some_and(|s| s.has_this && s.return_type == crysirror_dotnet::clr::metadata::TypeSig::U4)
+    });
+    if early_key || e.since(2022, 3) {
         on(vm, e, SG, &["set_sortingOrder"], 1, false, |e, _, a| {
             let id = e.world()?.id(&a[0])?;
             let order = a[1].as_i32()? as i16;
@@ -202,19 +219,17 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, SG, &[member], 0, false, move |e, _, a| {
             let w = e.world()?;
             let id = w.id(&a[0])?;
-            let tr = w.transform_of(w.owner(id)?)?;
-            let parent = chain(&w, w.tr(tr)?.parent)?.last().copied();
             let n = match what {
                 0 => index(&w, id),
-                1 => parent.map_or(INVALID, |(p, _)| index(&w, p)),
+                1 => group_parent(&w, id)?.map_or(INVALID, |p| index(&w, p)),
                 _ => {
+                    let parent = group_parent(&w, id)?;
                     let mut siblings = vec![];
                     for &other in w.component_ids(CLASS) {
                         if !enabled(&w, other) {
                             continue;
                         }
-                        let t = w.transform_of(w.owner(other)?)?;
-                        if chain(&w, w.tr(t)?.parent)?.last().copied() == parent
+                        if group_parent(&w, other)? == parent
                             && let Kind::Component(c) = &w.obj(other)?.kind
                         {
                             siblings.push((misc_core::sorting_key(e, &c.fields), other));

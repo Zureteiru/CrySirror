@@ -5,6 +5,9 @@ use super::*;
 use managed::{Fields, Value as Field};
 
 mod curves;
+mod routing;
+use routing::ensure;
+pub(super) use routing::{contains, group_route, levels};
 
 const MIX: &str = "UnityEngine.Audio.AudioMixer";
 const GROUP: &str = "UnityEngine.Audio.AudioMixerGroup";
@@ -102,6 +105,7 @@ struct Snapshot {
 }
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) output: Option<(i32, usize)>,
     exposed: HashMap<u32, usize>,
     overrides: HashMap<usize, f32>,
     snapshots: HashMap<[u32; 4], Snapshot>,
@@ -300,13 +304,6 @@ fn object_guid(e: &Engine, id: i32, key: &str) -> R<[u32; 4]> {
             .ok_or_else(|| host(format!("missing {key}")))?,
     )
 }
-fn ensure(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
-    if !e.audio()?.mixers.contains_key(&id) {
-        let state = State::load(e, vm, id)?;
-        e.audio()?.mixers.insert(id, state);
-    }
-    Ok(())
-}
 fn switch(e: &Engine, vm: &mut Runtime, id: i32, entries: &[(Value, f32)], seconds: f32, weighted: bool) -> R<()> {
     ensure(e, vm, id)?;
     let mut keys = Vec::new();
@@ -331,56 +328,6 @@ pub(super) fn route(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<(i32, usi
         return Ok(None);
     };
     group_route(e, vm, group).map(Some)
-}
-pub(super) fn group_route(e: &Engine, vm: &mut Runtime, group: i32) -> R<(i32, usize)> {
-    let Some(mix) = props::object_id(e, vm, group, "m_AudioMixer")? else {
-        return Err(host("unowned audio group"));
-    };
-    ensure(e, vm, mix)?;
-    let key = object_guid(e, group, "m_GroupID")?;
-    let audio = e.audio()?;
-    let row = audio.mixers[&mix]
-        .ids
-        .iter()
-        .position(|v| *v == key)
-        .ok_or_else(|| host("missing mixer group row"))?;
-    Ok((mix, row))
-}
-pub(super) fn contains(
-    e: &Engine,
-    (owner, row): (i32, usize),
-    route: Option<(i32, usize)>,
-) -> R<bool> {
-    let Some((mix, mut index)) = route else {
-        return Ok(false);
-    };
-    if owner != mix {
-        return Ok(false);
-    }
-    let audio = e.audio()?;
-    let Some(s) = audio.mixers.get(&mix) else {
-        return Ok(false);
-    };
-    for _ in 0..s.groups.len() {
-        if index == row {
-            return Ok(true);
-        }
-        let Some(parent) = s.groups.get(index).and_then(|g| g.parent) else {
-            return Ok(false);
-        };
-        index = parent;
-    }
-    Err(host("cyclic mixer group hierarchy"))
-}
-pub(super) fn levels(e: &Engine, voice: &Voice) -> R<(f32, f32)> {
-    let Some((owner, index)) = voice.route else {
-        return Ok((1., 1.));
-    };
-    let audio = e.audio()?;
-    let Some(s) = audio.mixers.get(&owner) else {
-        return Ok((1., 1.));
-    };
-    group_levels(s, index, s.time(e)?)
 }
 
 // The player's mixer reads channel audibility, independent of any individual
@@ -428,12 +375,7 @@ fn group_levels(s: &State, mut index: usize, now: f64) -> R<(f32, f32)> {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    table(
-        vm,
-        e,
-        MIX,
-        &[("outputAudioMixerGroup", "m_OutputGroup", P::Object)],
-    );
+    routing::install(vm, e);
     for ty in [GROUP, SNAP] {
         on(vm, e, ty, &["get_audioMixer"], 0, false, |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
@@ -461,19 +403,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         false,
         |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
-            let previous = props::get_object(e, vm, id, "OutputAudioMixerGroup")?;
+            if !(e.build_target == Some(24) && e.since(2023, 2))
+                && !e.audio()?.voices.contains_key(&id)
+            {
+                props::set_object(e, id, "OutputAudioMixerGroup", &a[1])?;
+                return Ok(None);
+            }
+            let target = if a[1].is_null() {
+                None
+            } else {
+                let group = e.world()?.id(&a[1])?;
+                Some(group_route(e, vm, group)?)
+            };
             props::set_object(e, id, "OutputAudioMixerGroup", &a[1])?;
-            if e.audio()?.voices.contains_key(&id) {
-                let next = match route(e, vm, id) {
-                    Ok(next) => next,
-                    Err(err) => {
-                        props::set_object(e, id, "OutputAudioMixerGroup", &previous)?;
-                        return Err(err);
-                    }
-                };
-                if let Some(v) = e.audio()?.voices.get_mut(&id) {
-                    v.route = next;
-                }
+            // Playable outputs can use this target without ever starting
+            // the primary clip. Carry its route independently of playback.
+            let mut a = e.audio()?;
+            if target.is_some() || a.voices.contains_key(&id) {
+                a.voices.entry(id).or_default().route = target;
             }
             Ok(None)
         },
@@ -608,7 +555,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::native::{bind, session};
     use std::{fs, path::PathBuf};
@@ -635,6 +582,109 @@ mod tests {
             "values",
             Field::Array(vec![Field::Float(db), Field::Float(1.)]),
         )]))
+    }
+
+    pub(in crate::native::bind::audio) fn test_bus(e: &Engine, vm: &mut Runtime, db: f64, output: i32) -> R<(i32, i32)> {
+        let asset = |vm: &mut Runtime, class, name, fields| -> R<i32> {
+            let ty = crate::native::classes::managed(class).unwrap();
+            let obj = vm.new_object(&e.managed_type(vm, &ty)?)?;
+            bind::material::new_asset(e, vm, obj, class, name, fields)
+        };
+        let params = record([
+            ("groupGUIDs", Field::Array(vec![key(1)])),
+            ("groups", Field::Array(vec![Field::Struct(record([
+                ("volumeIndex", Field::Int(0)), ("pitchIndex", Field::Int(1)),
+            ]))])),
+            ("snapshotGUIDs", Field::Array(vec![key(2)])),
+            ("snapshots", Field::Array(vec![row(db)])),
+            ("exposedParameterNames", Field::Array(vec![Field::Int(crc32fast::hash(b"gain") as i64)])),
+            ("exposedParameterIndices", Field::Array(vec![Field::Int(0)])),
+        ]);
+        let mixer = asset(vm, 240, "Mixer", record([
+            ("m_MixerConstant", Field::Struct(params)), ("m_OutputGroup", ptr(output)),
+        ]))?;
+        let group = asset(vm, 273, "Group", record([
+            ("m_GroupID", key(1)), ("m_AudioMixer", ptr(mixer)),
+        ]))?;
+        let start = asset(vm, 272, "Start", record([
+            ("m_SnapshotID", key(2)), ("m_AudioMixer", ptr(mixer)),
+        ]))?;
+        props::update_fields(e, mixer, |f| {
+            props::set_field(f, "m_Snapshots", Field::Array(vec![ptr(start)]));
+        })?;
+        Ok((mixer, group))
+    }
+
+    #[test]
+    #[ignore = "requires original Linux 2023/6000.x Mono CoreModule and AudioModule"]
+    fn original_audio_transport_mixer_output_routes_live_pcm() -> anyhow::Result<()> {
+        let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+        let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+        let mut vm = Runtime::with_game_config(Default::default());
+        for name in [
+            "Unity.Scripting", "UnityEngine.SharedInternalsModule", "UnityEngine.ManagedKernelModule",
+            "UnityEngine.ScriptingModule", "UnityEngine.CoreModule",
+        ] {
+            let path = dir.join(format!("{name}.dll"));
+            if path.is_file() { vm.load_assembly(&fs::read(path)?)?; }
+        }
+        let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.AudioModule.dll"))?)?;
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        bind::install(&mut vm, &e);
+        let asset = |vm: &mut Runtime, class, name, fields| -> R<i32> {
+            let ty = crate::native::classes::managed(class).unwrap();
+            let obj = vm.new_object(&e.managed_type(vm, &ty)?)?;
+            bind::material::new_asset(&e, vm, obj, class, name, fields)
+        };
+        let (bus, parent) = test_bus(&e, &mut vm, -14., 0)?;
+        let (mix, group) = test_bus(&e, &mut vm, -6., parent)?;
+        let scene = e.world()?.new_scene("Audio", "Audio.unity", 0);
+        e.world()?.active_scene = scene;
+        let go = bind::core::create_game_object(&e, &mut vm, None, "speaker", false)?;
+        let source = "UnityEngine.AudioSource";
+        let ty = vm.find_type(module, source)?;
+        let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+        let key = asset(&mut vm, 83, "Signal", Fields::default())?;
+        set_runtime_stereo(&e, key, 48000, vec![[0.5, -0.25]; 512])?;
+        let object = |id| e.world()?.wrapper(id);
+        macro_rules! invoke {
+            ($ty:expr, $id:expr, $name:literal $(, $arg:expr)*) => {{
+                let args = [object($id)? $(, $arg)*];
+                let m = vm.find_method(module, $ty, $name, args.len() - 1)?;
+                vm.invoke(m, &args)?
+            }};
+        }
+        invoke!(source, id, "set_clip", object(key)?);
+        invoke!(source, id, "set_outputAudioMixerGroup", object(group)?);
+        invoke!(source, id, "Play");
+        let mut capture = output::capture::Capture::default();
+        let mut check = |db: f32, routed| -> anyhow::Result<()> {
+            e.clock.lock().unwrap().realtime += 16. / 48000.;
+            let block = capture.mix(&e, 16)?;
+            let target = 10f32.powf(db / 20.);
+            for &[l, r] in &block[0] {
+                assert!((l - 0.5 * target).abs() < 1e-6 && (r + 0.25 * target).abs() < 1e-6);
+            }
+            assert_eq!(contains(&e, (bus, 0), Some((mix, 0)))?, routed);
+            Ok(())
+        };
+        check(-20., true)?;
+        let name = Value::Object(vm.string("gain")?);
+        let _root = vm.root(name.as_object()?)?;
+        assert_eq!(invoke!(MIX, bus, "SetFloat", name.clone(), Value::F32(-24.)), Some(Value::I32(1)));
+        check(-30., true)?;
+        assert_eq!(invoke!(MIX, bus, "ClearFloat", name), Some(Value::I32(1)));
+        check(-20., true)?;
+        invoke!(MIX, mix, "set_outputAudioMixerGroup", Value::Null);
+        assert_eq!(invoke!(MIX, mix, "get_outputAudioMixerGroup"), Some(Value::Null));
+        check(-6., false)?;
+        invoke!(MIX, mix, "set_outputAudioMixerGroup", object(parent)?);
+        assert_eq!(invoke!(MIX, mix, "get_outputAudioMixerGroup"), Some(object(parent)?));
+        let cycle = vm.find_method(module, MIX, "set_outputAudioMixerGroup", 1)?;
+        assert!(vm.invoke(cycle, &[object(bus)?, object(group)?]).is_err());
+        assert_eq!(invoke!(MIX, bus, "get_outputAudioMixerGroup"), Some(Value::Null));
+        check(-20., true)?;
+        Ok(())
     }
     #[test]
     fn sparse_mixer_curves_validate_offsets_and_order() {

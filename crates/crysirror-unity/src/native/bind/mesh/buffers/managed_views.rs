@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The 2022.3 instance and 2023.1 injected calls return a managed
+//! The 2022.2/3 instance and 2023.1 injected calls return a managed
 //! GraphicsBuffer. Later injected ABIs instead return its native pointer.
 use super::*;
 use crate::native::{bind::props::mono6, math::put};
@@ -25,9 +25,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     else {
         return;
     };
-    let ptr =
-        mono6::verified_linux_core(e, module.module_version_id) && e.unity_version == "2023.1.22f1";
-    if !ptr && !instance_profile(e, module.module_version_id) {
+    let windows = e.build_target == Some(19) && !mono6::conflicting_core_target(vm, e);
+    let ptr = (windows || mono6::verified_linux_core(e, module.module_version_id))
+        && e.unity_version == "2023.1.22f1";
+    if !(ptr
+        || instance_profile(e, module.module_version_id)
+        || (windows && matches!(e.unity_version.as_str(), "2022.2.23f1" | "2022.3.62f3")))
+    {
         return;
     }
     let (Ok(ty), Ok(buffer), Ok(shape)) = (
@@ -37,6 +41,37 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     ) else {
         return;
     };
+    let native_pointer = |token, name: &str| {
+        module.type_def(token).is_ok_and(|d| {
+            d.fields
+                .iter()
+                .filter_map(|&id| module.field(id).ok())
+                .any(|f| f.name == name && f.ty == TypeSig::I && f.flags & 0x10 == 0)
+        })
+    };
+    if !native_pointer(buffer.token, "m_Ptr")
+        || !vm
+            .find_type(asm, "UnityEngine.Object")
+            .is_ok_and(|obj| native_pointer(obj.token, "m_CachedPtr"))
+    {
+        return;
+    }
+    let shape_layout = module.type_def(shape.token).is_ok_and(|d| {
+        d.fields
+            .iter()
+            .filter_map(|&id| module.field(id).ok())
+            .filter(|f| f.flags & 0x10 == 0)
+            .map(|f| (f.name.as_str(), &f.ty))
+            .eq([
+                ("m_FirstVertex", &TypeSig::U4),
+                ("m_VertexCount", &TypeSig::U4),
+                ("m_HasNormals", &TypeSig::Bool),
+                ("m_HasTangents", &TypeSig::Bool),
+            ])
+    });
+    if ptr && windows {
+        super::super::modern_skin_rig::install_native_bindposes(vm, e, asm, &ty);
+    }
     for method in [
         "GetVertexBufferImpl",
         "GetIndexBufferImpl",
@@ -45,10 +80,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         "GetBoneWeightBufferLayoutInternal",
         "GetBlendShapeOffsetInternal",
     ] {
-        // 2022 vertex/index and 2023.1 integer-layout access already use
-        // the ordinary device and pointer handlers respectively.
+        // 2022 vertex/index use the ordinary device handlers. Linux
+        // 2023.1 has the pointer-based weight layout query installed.
         if (!ptr && matches!(method, "GetVertexBufferImpl" | "GetIndexBufferImpl"))
-            || (ptr && method == "GetBoneWeightBufferLayoutInternal")
+            || (ptr && !windows && method == "GetBoneWeightBufferLayoutInternal")
+            || (!shape_layout && method == "GetBlendShapeOffsetInternal")
         {
             continue;
         }
@@ -149,7 +185,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "requires the original 2022.3 or 2023.1 Linux Mono CoreModule"]
+#[ignore = "requires the original 2022.2/3 or 2023.1 standalone Mono CoreModule"]
 fn original_managed_mesh_views() -> anyhow::Result<()> {
     use crate::native::{
         bind::{self, compute},
@@ -163,7 +199,7 @@ fn original_managed_mesh_views() -> anyhow::Result<()> {
     let e = session::empty_engine_for_target(
         &std::env::var("UNITY_FRAMEWORK_VERSION")?,
         [128, 128],
-        Some(24),
+        Some(super::super::modern_mono::test_target()?),
     );
     bind::install(&mut vm, &e);
     let obj = vm.new_object(&vm.find_type(asm, M)?)?;
@@ -226,5 +262,28 @@ fn original_managed_mesh_views() -> anyhow::Result<()> {
         2u32.to_le_bytes().repeat(3)
     );
     blend::exercise(&e, &mut vm, asm, id, &asset)?;
+    if e.unity_version == "2023.1.22f1" {
+        let upload = vm.find_method(asm, M, "SetBindposesFromScript_NativeArray", 2)?;
+        let rows = [
+            glam::Mat4::IDENTITY.to_cols_array(),
+            glam::Mat4::from_translation(Vec3::new(9., -5., 1.)).to_cols_array(),
+        ];
+        let raw = vm.allocate_domain_storage(128, 16)?;
+        vm.write_native(
+            raw,
+            &rows
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let args = [asset.clone(), Value::NativeInt(raw as isize), Value::I32(2)];
+        vm.invoke(upload.clone(), &args)?;
+        let mut invalid = args;
+        invalid[2] = Value::I32(3);
+        assert!(vm.invoke(upload, &invalid).is_err());
+        vm.release_domain_storage(raw)?;
+        assert_eq!(mesh(&e, id)?.skin.as_ref().unwrap().bind_poses, rows);
+    }
     Ok(())
 }

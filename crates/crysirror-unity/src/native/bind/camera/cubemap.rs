@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Standalone 2018.1 renders the requested RenderTexture faces through
-//! Camera.RenderToCubemapImpl(texture, faceMask, eye). Mesh clipping and
+//! Camera capture to CPU Cubemap or RenderTexture faces. Mesh clipping and
 //! the sky must use the same 90-degree view, not the camera's normal lens.
 use super::*;
 use crate::native::{
@@ -10,35 +9,41 @@ use crate::native::{
 };
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !e.unity_version.starts_with("2018.1.") {
-        return;
+    for (method, arity) in [
+        ("Internal_RenderToCubemapRT", 2),
+        ("Internal_RenderToCubemapTexture", 2),
+        ("RenderToCubemapImpl", 2),
+        ("RenderToCubemapImpl", 3),
+        ("RenderToCubemapEyeImpl", 3),
+    ] {
+        on(
+            vm,
+            e,
+            "UnityEngine.Camera",
+            &[method],
+            arity,
+            false,
+            |e, vm, a| {
+                if a[1].is_null() {
+                    return Ok(boolean(false));
+                }
+                let (cam, target) = {
+                    let w = e.world()?;
+                    (w.id(&a[0])?, w.id(&a[1])?)
+                };
+                let eye = a.get(3).map(Value::as_i32).transpose()?.unwrap_or(2);
+                Ok(boolean(capture(
+                    e,
+                    vm,
+                    cam,
+                    target,
+                    a[2].as_i32()?,
+                    eye,
+                    false,
+                )?))
+            },
+        );
     }
-    on(
-        vm,
-        e,
-        "UnityEngine.Camera",
-        &["RenderToCubemapImpl"],
-        3,
-        false,
-        |e, vm, a| {
-            if a[1].is_null() {
-                return Ok(boolean(false));
-            }
-            let (cam, target) = {
-                let w = e.world()?;
-                (w.id(&a[0])?, w.id(&a[1])?)
-            };
-            Ok(boolean(capture(
-                e,
-                vm,
-                cam,
-                target,
-                a[2].as_i32()?,
-                a[3].as_i32()?,
-                false,
-            )?))
-        },
-    );
 }
 
 // Unity cubemaps use +X,-X,+Y,-Y,+Z,-Z. Render surfaces are top-down,
@@ -71,12 +76,14 @@ pub(in crate::native::bind) fn capture(
     eye: i32,
     probe: bool,
 ) -> R<bool> {
-    if !rendertexture::is_render_texture(e.world()?.obj(target)?.class) {
+    let class = e.world()?.obj(target)?.class;
+    let cpu = class == crate::native::bind::material::volume::CUBE_CLASS && !probe;
+    if !cpu && !rendertexture::is_render_texture(class) {
         return Ok(false);
     }
     let (rt, _) = props::component_fields(e, target)?;
     let size = rt.int("m_Width").unwrap_or_default();
-    if rt.int("m_Dimension") != Some(3)
+    if (!cpu && rt.int("m_Dimension") != Some(4))
         || rt.int("m_Height") != Some(size)
         || !(1..=2048).contains(&size)
         || faces & 63 == 0
@@ -120,6 +127,58 @@ pub(in crate::native::bind) fn capture(
         .as_slice()
         .try_into()
         .map_err(|_| host("invalid cubemap background color"))?;
+    if cpu {
+        // Render into a reusable surface. Only publish the CPU copy once
+        // all requested faces succeeded, including when the sky fails.
+        let Some(mut pixels) = e
+            .gfx()?
+            .volumes
+            .get(&target)
+            .and_then(|v| v.capture_pixels(side))
+        else {
+            return Ok(false);
+        };
+        let srgb = rt.int("m_ColorSpace").unwrap_or(1) == 1;
+        let temp = rendertexture::temporary(
+            e,
+            vm,
+            vec![
+                ("m_Width", size),
+                ("m_Height", size),
+                ("m_Dimension", 2),
+                ("m_Flags", if srgb { 4 } else { 0 }),
+            ],
+        )?
+        .ok_or_else(|| host("cubemap capture surface"))?;
+        let surface = e.world()?.id(&temp)?;
+        let result = render_faces(
+            e,
+            vm,
+            source,
+            surface,
+            faces,
+            origin,
+            side,
+            near,
+            far,
+            flags,
+            mask,
+            color,
+            &mut pixels,
+        );
+        let frame = e.clock()?.frame;
+        if let Some(t) = e.gfx()?.temporary_textures.get_mut(&surface) {
+            t.release(frame);
+        }
+        result?;
+        let mut gfx = e.gfx()?;
+        gfx.volumes
+            .get_mut(&target)
+            .ok_or_else(|| host("cubemap released during capture"))?
+            .publish_capture(pixels)?;
+        gfx.texture_updated(target);
+        return Ok(true);
+    }
     rendertexture::ensure_pixels(e, target)?;
     let area = side * side;
     let mut pixels = e
@@ -130,6 +189,51 @@ pub(in crate::native::bind) fn capture(
         .filter(|(d, _)| *d == [side, side, 6])
         .map(|(_, p)| p.as_ref().clone())
         .unwrap_or_else(|| vec![[0; 4]; area * 6]);
+    render_faces(
+        e,
+        vm,
+        source,
+        target,
+        faces,
+        origin,
+        side,
+        near,
+        far,
+        flags,
+        mask,
+        color,
+        &mut pixels,
+    )?;
+    let cube = Volume::rendered_cube(
+        size as i32,
+        rendertexture::mip_count(&rt),
+        pixels,
+        rendertexture::auto_mips(e, target)?,
+    )?;
+    let mut gfx = e.gfx()?;
+    gfx.volumes.insert(target, cube);
+    gfx.texture_updated(target);
+    let rev = gfx.revision();
+    gfx.textures.get_mut(&target).unwrap().revision = rev;
+    Ok(true)
+}
+
+fn render_faces(
+    e: &Engine,
+    vm: &mut Runtime,
+    source: i32,
+    target: i32,
+    faces: i32,
+    origin: Vec3,
+    side: usize,
+    near: f32,
+    far: f32,
+    flags: i32,
+    mask: u32,
+    color: [f32; 4],
+    pixels: &mut [[u8; 4]],
+) -> R<()> {
+    let area = side * side;
     for (face, dst) in pixels.chunks_exact_mut(area).enumerate() {
         if faces & (1 << face) == 0 {
             continue;
@@ -166,17 +270,7 @@ pub(in crate::native::bind) fn capture(
             row.as_flattened_mut().copy_from_slice(rgba);
         }
     }
-    let cube = Volume::rendered_cube(
-        size as i32,
-        rendertexture::mip_count(&rt),
-        pixels,
-        rendertexture::auto_mips(e, target)?,
-    )?;
-    let mut gfx = e.gfx()?;
-    gfx.volumes.insert(target, cube);
-    let rev = gfx.revision();
-    gfx.textures.get_mut(&target).unwrap().revision = rev;
-    Ok(true)
+    Ok(())
 }
 
 #[test]

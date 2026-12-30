@@ -72,7 +72,7 @@ use crysirror_dotnet::clr::{
     value::{FieldHandle, ManagedByRef, ObjectData},
 };
 use crysirror_guest_x64::{
-    Machine, Out, Pause, Res, Stop,
+    Machine, Out, Res, SharedPause, Stop,
     il2cpp::{Handle, Il2Cpp, InvokeArg, Outcome},
 };
 use std::{
@@ -194,7 +194,7 @@ pub(crate) fn restored_fields(
         if !std::ptr::eq(engine, bridge.engine.as_ref()) {
             return None;
         }
-        bridge.managed.borrow().restored.get(&object).cloned()
+        bridge.managed.borrow().restored.get(&object).map(|s| s.to_vec())
     })
 }
 
@@ -215,13 +215,9 @@ pub(crate) fn publish_restore(
     let value = Value::Object(object);
     {
         let mut mirrors = bridge.managed.borrow_mut();
-        let schema = mirrors.restored.entry(object).or_default();
-        for field in fields {
-            let def = vm.assembly(field.assembly)?.field(field.token)?;
-            if def.flags & 0xf0 == 0 && !schema.contains(field) {
-                schema.push(field.clone());
-            }
-        }
+        mirrors.record_fields(object, fields, |field| {
+            Ok(vm.assembly(field.assembly)?.field(field.token)?.flags & 0xf0 == 0)
+        })?;
     }
     let id = engine.world()?.try_id(&value);
     let known = bridge.managed.borrow().handle(object);
@@ -347,7 +343,10 @@ pub(super) struct Coverage {
     pub(super) unconverted: Vec<String>,
 }
 
+mod transform;
+
 struct BoundCall {
+    transform: Option<transform::Transfer>,
     signature: String,
     shapes: Vec<Shape>,
     result: Shape,
@@ -383,6 +382,8 @@ pub(super) struct GuestBridge {
     native_wrappers: RefCell<HashMap<(u64, u64), Handle>>,
     synced_scripts: RefCell<HashSet<i32>>,
     script_fields: RefCell<script_fields::Layouts>,
+    // Closed managed type identity, local to this guest and CLR domain.
+    pointer_fields: RefCell<HashMap<TypeHandle, Option<&'static str>>>,
     cached_ptr: u64,
     handlers: RefCell<HashMap<String, BoundCall>>,
     custom_handlers: RefCell<HashMap<String, CustomHandler>>,
@@ -661,28 +662,45 @@ fn owner_ref_shape(
 }
 
 fn native_ptr_field(vm: &mut Runtime, ty: &TypeHandle) -> Option<String> {
-    let fields = vm.instance_fields(ty).ok()?;
+    resolve_native_ptr(vm, ty).ok()?.map(str::to_owned)
+}
+
+// A missing field is stable for a loaded type. A metadata lookup failure
+// (for example a base assembly still being loaded) must remain retryable.
+fn resolve_native_ptr(vm: &mut Runtime, ty: &TypeHandle) -> Result<Option<&'static str>, ClrError> {
+    let fields = vm.instance_fields(ty)?;
     for f in fields {
-        let name = vm.assembly(f.assembly).ok()?.field(f.token).ok()?.name.clone();
+        let name = &vm.assembly(f.assembly)?.field(f.token)?.name;
         if name == "m_Ptr" {
-            return Some(name);
+            return Ok(Some("m_Ptr"));
         }
         // Win64 2020.3: capture resources use m_NativePtr, unlike the
         // ordinary m_Ptr wrappers. A similarly named field on a script is
         // not a native handle. Never use the cached frame properties as one.
         if name == "m_NativePtr"
             && matches!(
-                vm.type_name(ty).ok()?.as_str(),
+                vm.type_name(ty)?.as_str(),
                 "UnityEngine.Windows.WebCam.PhotoCapture"
                     | "UnityEngine.Windows.WebCam.VideoCapture"
                     | "UnityEngine.Windows.WebCam.PhotoCaptureFrame"
             )
-            && vm.field_type(&f).ok()? == vm.builtin("System.IntPtr")
+            && vm.field_type(&f)? == vm.builtin("System.IntPtr")
         {
-            return Some(name);
+            return Ok(Some("m_NativePtr"));
         }
     }
-    None
+    Ok(None)
+}
+
+impl GuestBridge {
+    fn pointer_field(&self, vm: &mut Runtime, ty: &TypeHandle) -> Option<&'static str> {
+        if let Some(field) = self.pointer_fields.borrow().get(ty) {
+            return *field;
+        }
+        let field = resolve_native_ptr(vm, ty).ok()?;
+        self.pointer_fields.borrow_mut().insert(ty.clone(), field);
+        field
+    }
 }
 
 fn integer(bits: u64, size: u8, signed: bool) -> Value {
@@ -850,7 +868,8 @@ impl GuestBridge {
         // approximate symbol names when tracing or sampling. These addresses must never
         // enter the PE resolver or select a method for execution.
         let trace_calls = std::env::var_os("CRYSIRROR_IL2CPP_TRACE_CALLS").is_some();
-        if trace_calls || (cfg!(target_os = "macos")
+        if trace_calls || std::env::var_os("CRYSIRROR_UNITY_INVALID_TRANSFORM_TRACE").is_some()
+            || (cfg!(target_os = "macos")
             && std::env::var_os("CRYSIRROR_GUEST_JIT_MAP").is_some())
         {
             let (base,len)=machine.image;
@@ -1053,10 +1072,16 @@ impl GuestBridge {
                     machine.provide(&call.short, release);
                 }
             }
+            let transform = transform::Transfer::behaviour(
+                vm, &call.signature, is_static, &result_name, &shapes, &result,
+            ).or_else(|| transform::Transfer::bind(
+                vm, &engine, &call.owner, &call.name, &shapes, &result,
+            ));
             guest.intercept(&mut machine, &call.signature)?;
             bound.insert(
                 call.signature.clone(),
                 BoundCall {
+                    transform,
                     signature: call.signature.clone(),
                     shapes: shapes.clone(),
                     result: result.clone(),
@@ -1070,6 +1095,7 @@ impl GuestBridge {
                 bound.insert(
                     call.short.clone(),
                     BoundCall {
+                        transform,
                         signature: call.signature,
                         shapes,
                         result,
@@ -1097,6 +1123,7 @@ impl GuestBridge {
             native_wrappers: RefCell::new(HashMap::new()),
             synced_scripts: RefCell::new(HashSet::new()),
             script_fields: RefCell::default(),
+            pointer_fields: RefCell::default(),
             cached_ptr,
             handlers: RefCell::new(bound),
             custom_handlers: RefCell::new(custom),
@@ -1165,10 +1192,20 @@ impl GuestBridge {
 
     /// Drives a raw guest function call using `begin_call` / `resume_call`.
     pub(super) fn drive_guest_call(&self, entry: u64, args: &[u64]) -> Res<u64> {
+        self.drive_with_caller(entry, args, None)
+    }
+
+    /// When the CLR is already parked the outer owner retains the guard.
+    /// Otherwise the borrowed caller stays in place until an import needs
+    /// the bridge, including imports made from a guest static initializer.
+    fn drive_with_caller(&self, entry: u64, args: &[u64], caller: Option<&mut Runtime>) -> Res<u64> {
+        let mut handoff = self.runtime_slot.defer(caller)
+            .ok_or_else(|| Stop::Error("guest CLR already parked".into()))?;
         self.retire_world_objects()?;
         let mut frame = self.machine.borrow_mut().begin_call(entry, args)?;
         loop {
-            let res = self.machine.borrow_mut().resume_call(&mut frame);
+            let res = crate::native::session::bridge_time::measure("guest", ||
+                self.machine.borrow_mut().resume_call_shared(&mut frame));
             let pause = match res {
                 Ok(pause) => pause,
                 Err(e) => {
@@ -1179,14 +1216,19 @@ impl GuestBridge {
                 }
             };
             match pause {
-                Pause::Returned(val) => {
+                SharedPause::Returned(val) => {
                     self.machine.borrow_mut().end_call(frame);
                     return Ok(val);
                 }
-                Pause::Import(name) => {
-                    let out = self.dispatch_import(&name).and_then(|result| {
-                        self.retire_world_objects()?;
-                        Ok(result)
+                SharedPause::Import(name) => {
+                    let out = crate::native::session::bridge_time::measure(&name, || {
+                        if !handoff.enter_host() {
+                            return Err(Stop::Error("guest CLR already parked".into()));
+                        }
+                        self.dispatch_import(&name).and_then(|result| {
+                            self.retire_world_objects()?;
+                            Ok(result)
+                        })
                     });
                     let done = self.machine.borrow_mut().complete_import(&mut frame, out);
                     if let Err(e) = done {
@@ -1207,16 +1249,16 @@ impl GuestBridge {
         if let Some(custom) = self.custom_handlers.borrow().get(name).cloned() {
             return custom(self);
         }
-        let bound = self.handlers.borrow().get(name).map(|b| {
-            (
-                b.signature.clone(),
-                b.shapes.clone(),
-                b.result.clone(),
-                b.handler.clone(),
-            )
-        });
-        if let Some((signature, shapes, result_shape, handler)) = bound {
-            return self.dispatch_bound_call(&signature, &shapes, &result_shape, &handler);
+        // The bound table is immutable after bridge creation. A nested call
+        // may read it again or register a separate custom handler. Borrow the
+        // ABI description instead of copying it on every engine transition.
+        if let Some(b) = self.handlers.borrow().get(name) {
+            if let Some(op) = b.transform
+                && let Some(out) = op.invoke(self)?
+            {
+                return Ok(out);
+            }
+            return self.dispatch_bound_call(&b.signature, &b.shapes, &b.result, &b.handler);
         }
         let mut m = self.machine.borrow_mut();
         match m.call_provided(name) {
@@ -1242,23 +1284,26 @@ impl GuestBridge {
                 0
             };
             let arg_offset = usize::from(has_sret);
-            let mut values = Vec::with_capacity(shapes.len());
+            // Most accessors use just self and one value. Storage is per
+            // invocation so synchronous callbacks cannot clobber their caller.
+            let mut local = [const { Value::Null }; 4];
+            let mut spill;
+            let values: &mut [Value] = if shapes.len() <= local.len() {
+                &mut local[..shapes.len()]
+            } else {
+                spill = vec![Value::Null; shapes.len()];
+                &mut spill
+            };
             let mut after = Vec::new();
             {
                 let mut m = self.machine.borrow_mut();
-                for (i, shape) in shapes.iter().enumerate() {
-                    values.push(self.argument(
-                        &mut m,
-                        rt,
-                        i + arg_offset,
-                        shape,
-                        &mut after,
-                    )?);
+                for (i, (shape, value)) in shapes.iter().zip(values.iter_mut()).enumerate() {
+                    *value = self.argument(&mut m, rt, i + arg_offset, shape, &mut after)?;
                 }
                 // Unity retains this array by reference. A one-off copy would
                 // stop noticing positions changed by scripts after registration.
                 if signature == "UnityEngine.CullingGroup::SetBoundingSpheres(UnityEngine.BoundingSphere[])"
-                    && let [_, Value::Object(spheres)] = values.as_slice()
+                    && let [_, Value::Object(spheres)] = &*values
                 {
                     let raw = m.arg(1)?;
                     self.remember_managed(&mut m, *spheres, raw)?;
@@ -1269,7 +1314,7 @@ impl GuestBridge {
             // Win64 player 2021.3.33f1, GameObject thunk RVA 0x76070
             // (store target at 0x7619d). The later one-argument form
             // returns a component directly and must use normal dispatch.
-            let slot = match (signature, values.as_slice()) {
+            let slot = match (signature, &*values) {
                 ("UnityEngine.GameObject::GetComponentFastPath(System.Type,System.IntPtr)"
                 | "UnityEngine.GameObject::TryGetComponentFastPath(System.Type,System.IntPtr)"
                 | "UnityEngine.Component::GetComponentFastPath(System.Type,System.IntPtr)",
@@ -1279,7 +1324,7 @@ impl GuestBridge {
             let result = if slot.is_some() {
                 crate::native::bind::core::fast_component(&self.engine, rt, &values[0], &values[1]).map(Some)
             } else {
-                handler(rt, &values)
+                handler(rt, values)
             };
             let value = match result {
                 Ok(v) => v,
@@ -1509,13 +1554,8 @@ impl GuestBridge {
             })
             .collect();
 
-        // Park `vm` into `runtime_slot` so guest engine calls can borrow it,
-        // then run `il2cpp_runtime_invoke` reentrantly.
-        let outcome = {
-            let _swap = self.runtime_slot.park(vm).ok_or_else(|| ClrError::Host("guest CLR already parked".into()))?;
-            self.invoke_with_refs(resolved_method, guest_this, &invoke_args, &mut refs)
-                .map_err(map_stop)?
-        };
+        let outcome = self.invoke_with_refs(vm, resolved_method, guest_this, &invoke_args, &mut refs)
+            .map_err(map_stop)?;
         // Managed side effects precede even a managed exception.
         for slot in refs {
             slot.write_back(vm)?;
@@ -1536,9 +1576,9 @@ impl GuestBridge {
                 // Publish it to the CLR mirror before restore or Instantiate.
                 if method_name == ".ctor" && guest_this != 0
                     && let Some(Value::Object(obj)) = args.first()
-                    && let Some(ptr_field) = native_ptr_field(vm, &owner_ty)
+                    && let Some(ptr_field) = self.pointer_field(vm, &owner_ty)
                 {
-                    self.sync_native_constructor(vm, *obj, guest_this, &ptr_field).map_err(map_stop)?;
+                    self.sync_native_constructor(vm, *obj, guest_this, ptr_field).map_err(map_stop)?;
                 }
                 if ret_sig.is_void() {
                     return Ok(None);
@@ -1602,7 +1642,7 @@ impl GuestBridge {
                 let ty = clr(vm.runtime_type(value))?;
                 if self.metadata.type_to_class.contains_key(&ty)
                     && !clr(vm.value_type_handle(&ty))?
-                    && native_ptr_field(vm, &ty).is_none()
+                    && self.pointer_field(vm, &ty).is_none()
                     && let Some(base) = find(vm, "UnityEngine.Object")
                     && !clr(vm.type_assignable(&ty, &base))?
                 {
@@ -1637,8 +1677,7 @@ impl GuestBridge {
 
     fn allocate_receiver(&self, vm: &mut Runtime, class: u64) -> Res<u64> {
         let entry = Il2Cpp::export_addr(&self.machine.borrow(), "il2cpp_object_new")?;
-        let _parked = self.runtime_slot.park(vm).ok_or_else(|| Stop::Error("guest CLR already parked".into()))?;
-        let ptr = self.drive_guest_call(entry, &[class])?;
+        let ptr = self.drive_with_caller(entry, &[class], Some(vm))?;
         if ptr == 0 {
             return Err(Stop::Error("guest object allocation failed".into()));
         }
@@ -1673,11 +1712,11 @@ impl GuestBridge {
         {
             return self.engine_value_to_guest(m, vm, value);
         }
-        if let Some(ptr_field) = native_ptr_field(vm, &ty)
+        if let Some(ptr_field) = self.pointer_field(vm, &ty)
             && let Ok(Some(class)) = self.metadata.class_for_type(vm, &self.guest, m, &ty)
-            && let Ok(Some(guest_offset)) = self.guest.field_offset_opt(m, class, &ptr_field)
+            && let Ok(Some(guest_offset)) = self.guest.field_offset_opt(m, class, ptr_field)
         {
-            return self.native_ptr_value_to_guest(m, vm, value, &ty, &ptr_field, guest_offset);
+            return self.native_ptr_value_to_guest(m, vm, value, &ty, ptr_field, guest_offset);
         }
         if let Some(class) = self.metadata.class_for_type(vm, &self.guest, m, &ty)? {
             let ptr = self.guest.new_object(m, class)?;

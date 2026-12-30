@@ -339,7 +339,7 @@ fn unity_mono_canvas_renderer_real_cil_draw_and_owned_negatives() -> anyhow::Res
 }
 
 #[test]
-#[ignore = "requires original 2022.3 Linux Mono UIModule"]
+#[ignore = "requires original 2022.3 Linux or 2023.2 Windows Mono UIModule"]
 fn original_direct_canvas_mesh() -> anyhow::Result<()> {
     let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
     let mut vm = Runtime::with_game_config(Default::default());
@@ -355,10 +355,15 @@ fn original_direct_canvas_mesh() -> anyhow::Result<()> {
             vm.load_assembly(&std::fs::read(file)?)?;
         }
     }
+    let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
     let engine = crate::native::session::empty_engine_for_target(
         &std::env::var("UNITY_FRAMEWORK_VERSION")?,
         [640, 360],
-        Some(24),
+        Some(target),
     );
     crate::native::bind::install(&mut vm, &engine);
     let ty = engine.managed_type(&vm, OWNER)?;

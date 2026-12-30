@@ -30,6 +30,7 @@ struct Graph {
     name: String,
     playing: bool,
     update_mode: i32,
+    frame_step: Option<f32>,
     resolver: Option<Arc<RootedObject>>,
     playables: Vec<isize>,
     outputs: Vec<(isize, String)>,
@@ -45,6 +46,9 @@ struct Playable {
     outputs: Vec<isize>,
     time: f64,
     previous: f64,
+    // Keep the unwrapped traversal for motion extraction. GetTime still
+    // returns the wrapped clock, and seeks do not create displacement.
+    traversal_end: f64,
     duration: f64,
     speed: f64,
     delay: f64,
@@ -125,10 +129,11 @@ fn advance_node(p: &mut Playable, delta: f64) {
     if !p.playing {return;}
     p.previous = p.time;
     p.time += delta * p.speed;
+    p.traversal_end = p.time;
     if p.duration.is_finite() && p.duration > 0.0 && p.time >= p.duration {
         match p.wrap {
             1 => p.time %= p.duration, // Loop
-            0 => { p.time = p.duration; p.done = true; } // Hold
+            0 => { p.time = p.duration; p.traversal_end = p.time; p.done = true; } // Hold
             _ => p.done = true,         // None
         }
     }
@@ -151,7 +156,7 @@ fn add_node(t: &mut Tables, g: isize) -> R<isize> {
     t.next += 1;
     let h = t.next;
     t.playables.insert(h, Playable {
-        data_payload: false, audio: None, graph: g, script: None, inputs: Vec::new(), outputs: Vec::new(), time: 0.0, previous: 0.0,
+        data_payload: false, audio: None, graph: g, script: None, inputs: Vec::new(), outputs: Vec::new(), time: 0.0, previous: 0.0, traversal_end: 0.0,
         duration: f64::INFINITY, speed: 1.0, delay: 0.0, lead: 0.0, done: false, playing: true,
         wrap: 0, traversal: 0, propagate: false, kind: None, props: HashMap::new(),
     });
@@ -181,10 +186,11 @@ pub(crate) fn owned_graph(owner: i32, name: &str, playing: bool) -> R<isize> {
 }
 
 /// Destroy the graph standing for `owner`'s native graph.
-pub(crate) fn release_owned_graph(owner: i32) -> R<()> {
+pub(crate) fn release_owned_graph(e: &Engine, vm: &mut Runtime, owner: i32) -> R<()> {
     let mut t = tables()?;
     if let Some(h) = t.owned.remove(&owner) {
         t.drop_graph(h);
+        t.release_jobs(e, vm)?;
     }
     Ok(())
 }
@@ -206,15 +212,21 @@ pub(crate) fn put_handle_value(vm: &mut Runtime, out: &Value, h: isize) -> R<()>
 pub(crate) struct NodeView {
     pub kind: Option<&'static str>,
     pub time: f64,
+    pub motion_interval: (f32, f32),
+    pub clip_loop: Option<bool>,
+    pub remove_start: bool,
+    pub offset: Option<(glam::Vec3, glam::Quat)>,
     pub inputs: Vec<(isize, f32)>,
     pub clip: Option<Arc<RootedObject>>,
-    /// Job reflection data and job storage of an AnimationScriptPlayable.
+    /// Reflection handle only. Storage belongs to the evaluating domain.
     pub job: isize,
-    pub job_data: isize,
     pub process_inputs: bool,
+    pub foot_ik: bool,
+    pub playable_ik: bool,
     pub normalize: bool,
     /// Per-input additive flags of a layer mixer.
     pub additive: Vec<bool>,
+    pub masks: Vec<Option<Arc<super::animation::stream::mask::AvatarMask>>>,
 }
 
 pub(crate) fn node(h: isize) -> R<Option<NodeView>> {
@@ -225,13 +237,51 @@ pub(crate) fn node(h: isize) -> R<Option<NodeView>> {
     Ok(Some(NodeView {
         kind: p.kind,
         time: p.time,
+        motion_interval: if p.playing { (p.previous as f32, p.traversal_end as f32) }
+                         else { (p.time as f32, p.time as f32) },
+        clip_loop: flag("overrideLoopTime", false).then(|| flag("loopTime", false)),
+        remove_start: flag("removeStartOffset", false),
+        offset: if p.kind == Some("UnityEngine.Animations.AnimationOffsetPlayable") {
+            // Experimental.Director creates the node before setting its fields.
+            let position = match p.props.get("position") {
+                None => glam::Vec3::ZERO,
+                Some(kinds::Prop::Floats(pos)) if pos.len() == 3 => glam::Vec3::from_slice(pos),
+                _ => return Err(host("invalid AnimationOffsetPlayable position")),
+            };
+            let rotation = match p.props.get("rotation") {
+                None => glam::Quat::IDENTITY,
+                Some(kinds::Prop::Floats(rot)) if rot.len() == 4 => glam::Quat::from_slice(rot),
+                _ => return Err(host("invalid AnimationOffsetPlayable rotation")),
+            };
+            Some((position, rotation))
+        } else { None },
         inputs: p.inputs.clone(),
         clip: match p.props.get("clip") { Some(kinds::Prop::Obj(o)) => o.clone(), _ => None },
         job: ptr("job"),
-        job_data: ptr("jobData"),
         process_inputs: flag("processInputs", true),
+        foot_ik: flag("footIK", false),
+        playable_ik: flag("playableIK", false),
         normalize: flag("normalize", false),
-        additive: (0..p.inputs.len()).map(|i| flag(&format!("additive:{i}"), false)).collect(),
+        additive: if p.kind == Some("UnityEngine.Animations.AnimationLayerMixerPlayable") {
+            (0..p.inputs.len()).map(|i| flag(&format!("additive:{i}"), false)).collect()
+        } else { Vec::new() },
+        masks: if p.kind == Some("UnityEngine.Animations.AnimationLayerMixerPlayable") {
+            (0..p.inputs.len()).map(|i| match p.props.get(&format!("mask:{i}")) {
+                Some(kinds::Prop::Mask(mask)) => Some(mask.clone()),
+                _ => None,
+            }).collect()
+        } else { Vec::new() },
+    }))
+}
+
+/// A paused graph still owns its output. Output weight only affects
+/// evaluation and does not detach the assigned Animator.
+pub(super) fn has_animation_output(target: &Value) -> R<bool> {
+    let t = tables()?;
+    Ok(t.outputs.values().any(|o| {
+        o.kind == outputs::OutputKind::Animation
+            && t.playables.contains_key(&o.source)
+            && o.target.as_ref().is_some_and(|v| *target == Value::Object(v.object()))
     }))
 }
 
@@ -257,16 +307,32 @@ pub(crate) fn system_stage(e: &Engine, vm: &mut Runtime, stage: u8) -> R<()> {
     outputs::data::systems::dispatch(e, vm, &graphs, stage..stage + 1)
 }
 
-/// Playing graphs in game-time mode advance with the frame.
-pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
-    let delta = f64::from(e.clock()?.delta);
-    if e.unity_version.starts_with("5.") {legacy::frame(e, vm, delta)?;}
-    let mut t = tables()?;
-    let graphs: Vec<isize> = t.graphs.iter().filter(|(_, g)| g.playing && g.update_mode == 1).map(|(&h, _)| h).collect();
-    for &g in &graphs {
-        advance(&mut t, g, delta);
+// Capture the step once per graph so that stream jobs and clip samplers
+// see the same time even if managed code changes the clock mid-frame.
+fn advance_playing(t: &mut Tables, clock: &crate::native::Clock) -> R<()> {
+    let mut graphs = Vec::new();
+    for (&h, g) in &mut t.graphs {
+        g.frame_step = None;
+        if g.playing && let Some(dt) = clock.director_delta(g.update_mode)? {
+            g.frame_step = Some(dt as f32);
+            graphs.push((h, dt));
+        }
     }
-    drop(t);
+    graphs.sort_unstable_by_key(|&(h, _)| h);
+    for (g, dt) in graphs {
+        advance(t, g, dt);
+    }
+    Ok(())
+}
+
+pub(crate) fn output_step(graph: isize) -> R<Option<f32>> {
+    Ok(tables()?.graphs.get(&graph).and_then(|g| g.frame_step))
+}
+
+pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
+    let clock = e.clock()?;
+    if e.unity_version.starts_with("5.") {legacy::frame(e, vm)?;}
+    advance_playing(&mut *tables()?, &clock)?;
     // This entry is the DirectorUpdateAnimationBegin tick.
     system_stage(e, vm, 3)
 }
@@ -329,10 +395,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         put_handle(vm, &a[0], h)?;
         Ok(None)
     });
-    on(vm, e, GRAPH, &["Destroy_Injected"], 1, true, |_, vm, a| {
+    on(vm, e, GRAPH, &["Destroy_Injected"], 1, true, |e, vm, a| {
         let h = handle(vm, &a[0])?;
         let mut t = tables()?;
         t.drop_graph(h);
+        t.release_jobs(e, vm)?;
         Ok(None)
     });
     on(vm, e, GRAPH, &["IsValid_Injected"], 1, true, |_, vm, a| Ok(boolean(tables()?.graphs.contains_key(&handle(vm, &a[0])?))));
@@ -389,9 +456,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     for (name, recursive) in [("DestroyPlayableInternal_Injected",false), ("DestroySubgraphInternal_Injected",true)] {
-        on(vm, e, GRAPH, &[name], 2, true, move |_, vm, a| {
+        on(vm, e, GRAPH, &[name], 2, true, move |e, vm, a| {
             let (graph, id) = (handle(vm, &a[0])?, handle(vm, &a[1])?);
-            tables()?.remove_nodes(graph, id, recursive)?;
+            let mut t = tables()?;
+            t.remove_nodes(graph, id, recursive)?;
+            t.release_jobs(e, vm)?;
             Ok(None)
         });
     }
@@ -504,7 +573,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, HANDLE, &[name], 2, true, move |_, vm, a| {
             let v = match a[1] { Value::F64(v) => v, Value::F32(v) => f64::from(v), _ => return Err(host("expected double")) };
             playable(vm, &a[0], |p| match which {
-                0 => { p.previous = v; p.time = v; p.done = false; if let Some(a) = &mut p.audio { a.seek(v); } }
+                0 => { p.previous = v; p.time = v; p.traversal_end = v; p.done = false; if let Some(a) = &mut p.audio { a.seek(v); } }
                 2 => p.duration = v,
                 3 => p.speed = v,
                 _ => p.delay = v,
@@ -553,10 +622,12 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         };
         Ok(Some(Value::Object(vm.type_object(&ty)?)))
     });
-    on(vm, e, HANDLE, &["GetAdditionalPayload_Injected"], 1, true, |_, _, _| Ok(Some(Value::NativeInt(0))));
-    // AnimationScriptPlayable job storage and its job struct type.
-    on(vm, e, HANDLE, &["GetJobData_Injected"], 1, true, |_, vm, a| {
-        Ok(Some(Value::NativeInt(playable(vm, &a[0], |p| match p.props.get("jobData") { Some(kinds::Prop::Ptr(v)) => *v, _ => 0 })?)))
+    // The experimental AnimationScriptPlayable reads and writes the same
+    // job storage via GetAdditionalPayload; newer modules call GetJobData.
+    on(vm, e, HANDLE, &["GetAdditionalPayload_Injected", "GetJobData_Injected"], 1, true, |e, vm, a| {
+        let h = handle(vm, &a[0])?;
+        if !playable_exists(h)? { return Err(kinds::invalid(h)); }
+        Ok(Some(Value::NativeInt(super::animation::stream::job_data(e, h)?)))
     });
     on(vm, e, HANDLE, &["GetJobType_Injected"], 1, true, |e, vm, a| {
         let job = playable(vm, &a[0], |p| match p.props.get("job") { Some(kinds::Prop::Ptr(v)) => *v, _ => 0 })?;

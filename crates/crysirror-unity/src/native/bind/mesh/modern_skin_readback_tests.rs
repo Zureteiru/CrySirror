@@ -23,7 +23,7 @@ fn original_mesh_skin_readback_preserves_record_width_and_releases_native_copy()
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&v, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&v, [640, 480], Some(super::super::modern_mono::test_target()?));
     bind::install(&mut vm, &e);
     let mesh_ty = vm.find_type(asm, MESH)?;
     let obj = Value::Object(vm.new_object(&mesh_ty)?);
@@ -227,7 +227,7 @@ fn original_mesh_skin_nonalloc_keeps_owned_array_and_list_backing() -> anyhow::R
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&v, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&v, [640, 480], Some(super::super::modern_mono::test_target()?));
     bind::install(&mut vm, &e);
     let mesh_ty = vm.find_type(asm, MESH)?;
     let obj = Value::Object(vm.new_object(&mesh_ty)?);

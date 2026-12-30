@@ -148,16 +148,56 @@ fn query(
     )?)))
 }
 
+// Direct Object + Int64[] (2022.2/3), IntPtr + Int64[] (2023.1), and
+// IntPtr + out BlittableArrayWrapper (2023.2). In all three contracts the
+// nested serializable object itself remains a managed System.Object.
+fn desktop_layout(vm: &Runtime, e: &Engine) -> Option<(bool, bool)> {
+    use crysirror_dotnet::clr::metadata::TypeSig::{Bool, ByRef, Class, I, I8, Object, SzArray, ValueType, Void};
+    if e.build_target != Some(19) || !e.since(2022, 2) || e.since(6000, 0)
+        || super::props::mono6::conflicting_core_target(vm, e)
+    {
+        return None;
+    }
+    let (_, m) = vm.assemblies().find(|(_, a)| a.name == "UnityEngine.CoreModule")?;
+    let obj = m.type_def_by_name("UnityEngine.Object")?;
+    let methods = &m.type_def(m.type_def_by_name(OWNER)?).ok()?.methods;
+    let call = |name: &str, args: &[_], result| {
+        methods.iter().filter_map(|&t| m.method(t).ok())
+            .any(|d| d.name == name && super::matches_static_icall(d, args, &result))
+    };
+    let injected = !call(SET, &[Class(obj), Object, I8], Bool);
+    if injected && !m.type_def(obj).ok()?.fields.iter().filter_map(|&t| m.field(t).ok())
+        .any(|f| f.name == "m_CachedPtr" && f.flags & 0x10 == 0 && f.ty == I)
+    {
+        return None;
+    }
+    let receiver = if injected { I } else { Class(obj) };
+    let name = |op: &str| if injected { format!("{op}_Injected") } else { op.to_owned() };
+    if !call(&name(SET), &[receiver.clone(), Object, I8], Bool)
+        || !call(&name(ID), &[receiver.clone(), Object], I8)
+        || !call(&name(GET), &[receiver.clone(), I8], Object)
+    {
+        return None;
+    }
+    if call(&name(IDS), &[receiver], SzArray(Box::new(I8))) {
+        return Some((injected, false));
+    }
+    let out = m.type_def_by_name("UnityEngine.Bindings.BlittableArrayWrapper")?;
+    (injected && call(&name(IDS), &[I, ByRef(Box::new(ValueType(out)))], Void))
+        .then_some((true, true))
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared, arrays: Option<&ArrayCapsule>) {
+    let windows = desktop_layout(vm, e);
     let direct = e.unity_version == "2022.3.62f3" && super::diagnostic_switch::profile(vm, e);
     let injected = vm.assemblies().any(|(_, a)| {
         a.name == "UnityEngine.CoreModule"
             && super::props::mono6::verified_linux_core(e, a.module_version_id)
     });
-    if !direct && !injected {
+    if windows.is_none() && !direct && !injected {
         return;
     }
-    let wrapped = injected && e.unity_version != "2023.1.22f1";
+    let (injected, wrapped) = windows.unwrap_or((injected, injected && e.unity_version != "2023.1.22f1"));
     for (op, n) in [
         (SET, 3),
         (ID, 2),
@@ -209,8 +249,19 @@ fn original_managed_reference_registry() -> anyhow::Result<()> {
             vm.load_assembly(&fs::read(s)?)?;
         }
     }
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("expected win64 or linux64"),
+    };
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(target));
     super::install(&mut vm, &e);
+    assert!(enabled(&vm));
+    if target == 19 {
+        let (injected, wrapped) = desktop_layout(&vm, &e).expect("managed-reference desktop ABI");
+        assert_eq!(injected, e.since(2023, 1));
+        assert_eq!(wrapped, e.since(2023, 2));
+    }
     let host_ty = vm.find_type(asm, "UnityEngine.ScriptableObject")?;
     let make_host = |vm: &mut Runtime| -> R<Value> {
         let object = vm.new_object(&host_ty)?;
@@ -326,5 +377,11 @@ fn original_managed_reference_registry() -> anyhow::Result<()> {
     let owner = e.world()?.id(&h2)?;
     e.world()?.forget(&mut vm, owner)?;
     assert!(!e.world()?.managed_references.contains_key(&owner));
+    let h3 = make_host(&mut vm)?;
+    assert_eq!(get(&mut vm, &h3, big)?, Value::Null);
+    assert_eq!(get(&mut vm, &h, big)?, x);
+    assert_eq!(set(&mut vm, &h3, &y, big)?, yes);
+    assert_eq!(get(&mut vm, &h3, big)?, y);
+    assert_eq!(get(&mut vm, &h, big)?, x);
     Ok(())
 }

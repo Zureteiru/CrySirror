@@ -257,14 +257,6 @@ fn gui(vm: &mut Runtime, e: &Shared) {
             n => Err(crate::native::host(format!("built-in editor skin {n} is unavailable in a player"))),
         });
     }
-    // 5.6 added the calling script's instance ID after the window ID.
-    const G: &str = "UnityEngine.GUI";
-    for (old, new, arity) in [
-        ("INTERNAL_CALL_DoWindow", "INTERNAL_CALL_Internal_DoWindow", 8),
-        ("INTERNAL_CALL_DoModalWindow", "INTERNAL_CALL_Internal_DoModalWindow", 7),
-    ] {
-        alias(vm, e, (G, old, arity, STATIC), (G, new, arity + 1, STATIC), |a| a.insert(1, Value::I32(0)));
-    }
 }
 
 fn services(vm: &mut Runtime, e: &Shared) {

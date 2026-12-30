@@ -2,17 +2,31 @@
 //! Bind an Animator to its own controller, clips and target hierarchy.
 //! Controller parameters and Humanoid retargeting are separate capabilities.
 mod blend;
+mod clip_batch;
+mod sampled;
+pub(crate) use sampled::Samples;
 mod avatar;
 mod human_pose;
 mod clips;
 mod constraints;
+pub(crate) mod pose_trace;
+
+pub(crate) fn constraints_frame(e: &Engine, vm: &mut Runtime) -> R<()> {
+    pose_trace::stage(e, "before_constraints", 0);
+    constraints::evaluate(e, vm)?;
+    pose_trace::stage(e, "after_constraints", 0);
+    Ok(())
+}
 mod human_trait;
 mod director;
+pub(super) mod disable;
 mod info;
 mod commands_mono;
 mod evaluation_mono;
-pub(super) fn install_modern_queries(vm: &mut Runtime, e: &Shared, spans: super::binding_spans::Allocator) {
-    legacy::install_event_info(vm, e, spans.clone());
+pub(super) fn install_modern_queries(vm: &mut Runtime, e: &Shared, spans: Option<super::binding_spans::Allocator>) {
+    if let Some(allocator) = &spans {
+        legacy::install_event_info(vm, e, allocator.clone());
+    }
     info::install_modern_queries(vm, e, spans);
 }
 mod layers;
@@ -25,6 +39,9 @@ mod pose;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use pose::verify_raycast_target;
 mod runtime_state;
+mod root_match;
+mod offset;
+mod root_motion;
 mod slots;
 pub(crate) use slots::{ObjectTable, generic::BoundProperties};
 /// Resolved bindings by animated root GameObject.
@@ -44,41 +61,71 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct Animators {
     legacy: legacy::Registry,
+    constraints: constraints::Registry,
     poses: HashMap<isize, Arc<human_pose::Handler>>,
     poses_2017: HashMap<isize, human_pose::lifetime2017::Resources>,
     next_pose: isize,
     overrides: HashMap<overrides::Asset, overrides::Config>,
     instances: HashMap<i32, Instance>,
+    // Also used by graph outputs without a RuntimeAnimatorController.
+    root_outputs: HashMap<i32, root_motion::Output>,
+    // Evaluated world pose while a script owns root motion.
+    root_targets: HashMap<i32, (glam::Vec3, glam::Quat)>,
+    clip_rigs: HashMap<i32, human_pose::lifetime2017::CachedRig>,
     directors: HashMap<i32, director::play::Player>,
     enabled_directors: std::collections::HashSet<i32>,
     controllers: HashMap<Source, Result<Arc<Motion>, String>>,
     reported: HashMap<i32, Source>,
+    reported_curves: std::collections::HashSet<clips::AnimatorCurve>,
     extras: HashMap<i32, runtime_state::Extras>,
+    behaviours: runtime_state::callbacks::Registry,
 }
 
 struct Motion {
     controller: Controller,
     defaults: blend::Values,
+    // Float curves are scoped to the states and blend trees of each layer.
+    curve_parameters: Vec<Vec<crate::animator::Binding>>,
     parameters: parameters::Table,
     trees: Vec<blend::Tree>,
     layers: Vec<info::LayerData>,
     clips: Vec<Option<Clip>>,
+    trajectories: Vec<Option<root_motion::Track>>,
     clip_assets: Vec<Option<overrides::Asset>>,
     /// MonoScript identities belong to the clip's serialized file.
     script_types: Vec<String>,
-    /// Per state of the base layer: the channels other states animate and
-    /// this one returns to their defaults.
-    defaulted: Vec<Vec<layers::Channel>>,
+    /// All instances sharing this motion use one immutable binding order.
+    channels: std::sync::OnceLock<layers::Channels>,
 }
 struct Instance {
     source: Source,
     override_version: Option<(overrides::Asset, u64)>,
+    // Animator.SetTarget is controller state, separate from OnAnimatorMove.
+    root_query: Option<root_motion::RootQuery>,
     motion: Arc<Motion>,
     playback: Playback,
     params: blend::Values,
     scalars: parameters::Scalars,
     mixer: layers::Mixer,
     pending_play: std::collections::BTreeMap<usize, commands_mono::Pending>,
+}
+
+impl Instance {
+    fn change_state(&mut self, change: crate::animator::StateChange) -> R<bool> {
+        let motion = &self.motion;
+        self.playback.change_state_sampled(
+            &motion.controller,
+            &|i| motion.length(i, &self.params),
+            change,
+            Some(&|layer, state, slot, time| {
+                let mut pose = motion.pose(slot, time, &self.params, layer);
+                if layer == 0 {
+                    self.mixer.write_defaults(motion, state, &mut pose);
+                }
+                pose
+            }),
+        ).map_err(anyhow_err)
+    }
 }
 
 impl Engine {
@@ -98,14 +145,43 @@ fn resolve(files: &mut crate::native::assets::Files, file: usize, ptr: PPtr) -> 
     }))
 }
 
+/// Runtime-created and legacy clips keep their original curve arrays.
+/// Serialized Mecanim clips only need expanded fields for descriptor queries;
+/// sampling already decodes directly from the CAB, even after Unload(false).
+fn clip_fields(e: &Engine, id: i32) -> R<(crate::managed::Fields, Option<usize>)> {
+    let (mut fields, file) = props::component_fields(e, id)?;
+    if file.is_some() && fields.bool("m_Legacy") == Some(false)
+        && fields.get("m_ClipBindingConstant").is_none()
+        && fields.fields("m_MuscleClip").is_some_and(|m| m.get("m_Clip").is_none())
+    {
+        let source = match &e.world()?.obj(id)?.kind {
+            Kind::Asset(a) => a.source,
+            _ => None,
+        };
+        if let Some(src) = source {
+            e.files()?.restore_clip_payload(src, &mut fields).map_err(anyhow_err)?;
+        }
+    }
+    Ok((fields, file))
+}
+
 fn read_clip(
     files: &mut crate::native::assets::Files,
     src: Source,
     script_slots: &mut HashMap<Source, usize>,
     script_types: &mut Vec<String>,
 ) -> R<Clip> {
-    let f = files.decode(src).map_err(anyhow_err)?;
-    let mut clip = Clip::decode(&f).map_err(anyhow_err)?;
+    let clip = clip_batch::decode(files, src).map_err(anyhow_err)?;
+    bind_clip(files, src, clip, script_slots, script_types)
+}
+
+fn bind_clip(
+    files: &mut crate::native::assets::Files,
+    src: Source,
+    mut clip: Clip,
+    script_slots: &mut HashMap<Source, usize>,
+    script_types: &mut Vec<String>,
+) -> R<Clip> {
     slots::intern(files, Some(src.file), &mut clip);
     for b in &mut clip.bindings {
         if b.script.is_null() {
@@ -153,46 +229,53 @@ fn read_motion(
     let mut clip_assets = Vec::new();
     let mut script_slots = HashMap::new();
     let mut script_types = Vec::new();
-    for ptr in &controller.clips {
-        let Some(src) = resolve(&mut files, source.file, *ptr)? else {
-            clips.push(None);
-            clip_assets.push(None);
-            continue;
-        };
-        let original = overrides::Asset::File(src);
-        let effective = replacements.get(&original).copied().unwrap_or(original);
-        let clip = match effective {
-            overrides::Asset::File(src) => {
-                read_clip(&mut files, src, &mut script_slots, &mut script_types)?
+    for &ptr in &controller.clips {
+        let asset = resolve(&mut files, source.file, ptr)?.map(|src| {
+            let original = overrides::Asset::File(src);
+            replacements.get(&original).copied().unwrap_or(original)
+        });
+        clip_assets.push(asset);
+    }
+    while clips.len() < clip_assets.len() {
+        let pending = &clip_assets[clips.len()..];
+        match pending[0] {
+            None => clips.push(None),
+            Some(overrides::Asset::File(_)) => {
+                for (src, clip) in clip_batch::prefix(&files, pending) {
+                    let clip = bind_clip(&mut files, src, clip.map_err(anyhow_err)?, &mut script_slots, &mut script_types)?;
+                    clips.push(Some(clip));
+                }
             }
-            overrides::Asset::Live(id) => {
+            Some(overrides::Asset::Live(id)) => {
                 let (f, _) = props::component_fields(e, id)?;
                 let mut clip = Clip::decode(&f).map_err(anyhow_err)?;
                 slots::intern(&mut files, None, &mut clip);
                 if clip.bindings.iter().any(|b| !b.script.is_null()) {
                     return Err(host("runtime clip requires live script bindings"));
                 }
-                clip
+                clips.push(Some(clip));
             }
-        };
-        clip_assets.push(Some(effective));
-        clips.push(Some(clip));
+        }
     }
     let (defaults, trees) = blend::decode(&fields, &mut controller)?;
     let parameters = parameters::Table::decode(&fields, &controller, &defaults)?;
     let layers = info::layers(&fields, &controller)?;
     let mut motion = Motion {
-        defaulted: Vec::new(),
+        channels: Default::default(),
+        curve_parameters: Vec::new(),
         controller,
         defaults,
         parameters,
         trees,
         layers,
+        trajectories: clips.iter().map(|clip| clip.as_ref().and_then(root_motion::Track::read)).collect(),
         clips,
         clip_assets,
         script_types,
     };
-    motion.defaulted = motion.defaulted_channels();
+    motion.curve_parameters = motion.parameter_channels();
+    drop(files);
+    e.animators()?.behaviours.register(source, &fields);
     Ok(motion)
 }
 
@@ -217,7 +300,12 @@ pub(super) const ANIMATOR: &str = "UnityEngine.Animator";
 pub(super) const ACP: &str = "UnityEngine.Animations.AnimatorControllerPlayable";
 
 pub(super) fn create_controller_node(e: &Engine, graph: isize, value: &Value) -> R<isize> {
-    let controller = if value.is_null() { None } else { Some(overrides::Asset::id(e, e.world()?.id(value)?)?) };
+    let controller = if value.is_null() {
+        None
+    } else {
+        let id = e.world()?.id(value)?;
+        Some(overrides::Asset::id(e, id)?)
+    };
     let h = super::playables::create_playable(graph)?;
     super::playables::controller_kind(h, ACP)?;
     {
@@ -281,13 +369,22 @@ fn controller_asset(e: &Engine, id: i32) -> R<Option<overrides::Asset>> {
     };
     overrides::Asset::pointer(e, file, ptr)
 }
+fn controlled(e: &Engine, id: i32, hash: u32) -> R<bool> {
+    // Only float parameter bindings in the controller's clips count. Other
+    // tracks can have the same attribute hash without driving a parameter.
+    Ok(prepare(e, id)? && e.animators()?.instances[&id].motion.curve_parameters
+        .iter().flatten().any(|b| b.attribute == hash))
+}
+
 fn prepare(e: &Engine, id: i32) -> R<bool> {
     let Some((source, override_version)) = controller_asset(e, id)?
         .map(|key| overrides::binding(e, key))
         .transpose()?
         .flatten()
     else {
-        e.animators()?.instances.remove(&id);
+        let mut animators = e.animators()?;
+        animators.instances.remove(&id);
+        runtime_state::callbacks::bind(&mut animators, id, None);
         return Ok(false);
     };
     if e.animators()?
@@ -335,17 +432,20 @@ fn prepare(e: &Engine, id: i32) -> R<bool> {
     {
         instance
             .mixer
-            .rebind(&instance.motion.script_types, &motion.script_types);
+            .rebind(&instance.motion, &motion);
         instance.motion = motion;
         instance.override_version = override_version;
         return Ok(true);
     }
     let playback = Playback::new(&motion.controller);
-    e.animators()?.instances.insert(
+    let mut animators = e.animators()?;
+    runtime_state::callbacks::bind(&mut animators, id, Some(source));
+    animators.instances.insert(
         id,
         Instance {
             source,
             override_version,
+            root_query: None,
             params: motion.defaults.clone(),
             scalars: motion.parameters.initial(),
             mixer: layers::Mixer::new(&motion.controller),
@@ -357,69 +457,123 @@ fn prepare(e: &Engine, id: i32) -> R<bool> {
     Ok(true)
 }
 
+/// Reset the binding and controller cursor separately from the values in
+/// the scene. Restore through the old path map before resolving any new
+/// children with the same names. No animation clock or callback is stepped.
+fn rebind(e: &Engine, vm: &mut Runtime, id: i32, write: bool) -> R<()> {
+    let root = e.world()?.owner(id)?;
+    let previous = {
+        let mut a = e.animators()?;
+        a.root_outputs.remove(&id);
+        a.clip_rigs.remove(&id);
+        a.instances.remove(&id)
+    };
+    if write && let Some(instance) = previous {
+        let pose = instance.mixer.bound_defaults(&instance.motion);
+        pose::apply(e, vm, root, &instance.motion.script_types, &pose)?;
+    }
+    crate::native::lock(&e.animated, "animated")?.remove(&root);
+    stream::refresh_bound_pose(e, id)
+}
+
 fn update(e: &Engine, vm: &mut Runtime, id: i32, delta: f32) -> R<()> {
     if !prepare(e, id)? {
         return Ok(());
     }
-    let (speed, go) = {
+    let (speed, go, auto) = {
         let w = e.world()?;
         let Kind::Component(c) = &w.obj(id)?.kind else {
             return Err(host("expected Animator component"));
         };
-        (c.fields.float("m_Speed").unwrap_or(1.) as f32, c.go)
+        (c.fields.float("m_Speed").unwrap_or(1.) as f32, c.go, c.fields.bool("m_ApplyRootMotion").unwrap_or(false))
     };
-    let (motion, values) = {
-        let mut animators = e.animators()?;
-        let instance = animators
-            .instances
-            .get_mut(&id)
-            .ok_or_else(|| host("Animator component released"))?;
-        let commanded = commands_mono::consume(e, instance)?;
-        let motion = &instance.motion;
-        instance.mixer.capture(e, vm, go, motion)?;
+    pose_trace::stage(e, "before_sample", id);
+    let (motion, mut values, mut step) = sample_controller(e, vm, id, go, delta * speed)?;
+    let mut states = runtime_state::callbacks::Frame::default();
+    if !runtime_state::callbacks::dispatch(e, vm, id, delta * speed, &mut states)? {
+        // Script code destroyed the Animator or replaced its controller.
+        return Ok(());
+    }
+    pose_trace::stage(e, "after_state_callbacks", id);
+    human_pose::lifetime2017::retarget_motion(e, id, go, &mut values, Some(&mut step))?;
+    let ik = stream::controller_ik::requests(e, id, &motion, &mut values)?;
+    pose::apply(e, vm, go, &motion.script_types, &values)?;
+    pose_trace::stage(e, "after_pose", id);
+    if states.attached(e, id)? {
+        root_motion::finish_with_states(e, vm, id, go, step, delta, auto, &states)?;
+        pose_trace::stage(e, "after_move", id);
+    }
+    if states.attached(e, id)? {
+        stream::controller_ik::finish_with_states(e, vm, id, ik, &states)?;
+        pose_trace::stage(e, "after_ik", id);
+    }
+    Ok(())
+}
+
+type ControllerSample = (Arc<Motion>, Vec<(crate::animator::Binding, usize, f32)>, root_motion::Step);
+
+/// Evaluate the state machine separately from publishing its result. An
+/// AnimatorControllerPlayable feeds its parent mixer before any world write.
+fn sample_controller(e: &Engine, vm: &mut Runtime, id: i32, go: i32, elapsed: f32) -> R<ControllerSample> {
+    let mut animators = e.animators()?;
+    let instance = animators
+        .instances
+        .get_mut(&id)
+        .ok_or_else(|| host("Animator component released"))?;
+    let commanded = commands_mono::consume(e, instance)?;
+    let motion = &instance.motion;
+    instance.mixer.capture(e, vm, go, motion)?;
+    let sample = |i: usize, state, slot, t| {
+        let mut pose = motion.pose(slot, t, &instance.params, i);
+        if i == 0 {
+            instance.mixer.write_defaults(motion, state, &mut pose);
+        }
+        pose
+    };
+    motion.parameters.evaluate(&instance.params, &mut instance.scalars, |test| {
         instance.playback.advance_without_conditions_on(
             &motion.controller,
             &|i| motion.length(i, &instance.params),
-            delta * speed,
+            elapsed,
             &commanded,
-            &mut |li, si, ti| {
-                motion
-                    .parameters
-                    .test(li, si, ti, &instance.params, &mut instance.scalars)
-            },
+            Some(&sample),
+            test,
         );
-        let poses = instance
-            .mixer
-            .weights
-            .iter()
-            .enumerate()
-            .filter(|(i, w)| *i == 0 || **w > 0.)
-            .map(|(i, _)| {
-                (
-                    i,
-                    instance
-                        .playback
-                        .sample_layer(&motion.controller, i, &|state, slot, t| {
-                            let mut pose = slot.map(|s| motion.pose(s, t, &instance.params)).unwrap_or_default();
-                            if i == 0 {
-                                instance.mixer.write_defaults(motion, state, &mut pose);
-                            }
-                            pose
-                        }),
-                )
-            })
-            .collect();
-        let values = instance.mixer.sample(e, vm, go, motion, poses)?;
-        (motion.clone(), values)
-    };
-    pose::apply(e, vm, go, &motion.script_types, &values)
+    });
+    let poses = instance
+        .mixer
+        .weights
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| *i == 0 || **w > 0.)
+        .map(|(i, _)| {
+            (
+                i,
+                instance
+                    .playback
+                    .sample_layer(&motion.controller, i, &|state, slot, t| sample(i, state, slot, t)),
+            )
+        })
+        .collect();
+    let mut values = instance.mixer.sample(e, vm, go, motion, poses)?;
+    // These tracks drive the Animator object, not a Transform property.
+    values.retain(|(binding, _, _)| root_motion::lane(binding).is_none());
+    let mut step = root_motion::evaluate(instance, elapsed)?;
+    if let Some(mut query) = instance.root_query {
+        query.pose = root_motion::target_pose(e, id, go, instance, elapsed, &mut query, &mut step)?;
+        instance.root_query = Some(query);
+    }
+    // Publish only after all pose and motion tracks have sampled the
+    // same input parameters. Changes can drive the next transition.
+    pose_trace::sample(e, id, go, instance, elapsed, &values, &step);
+    motion.publish_parameters(&mut values, &mut instance.params);
+    Ok((motion.clone(), values, step))
 }
 
 pub(crate) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
     tick(e, vm, false)?;
     legacy::frame(e, vm, false)?;
-    director::play::frame(e, vm)?;
-    constraints::evaluate(e, vm)
+    director::play::frame(e, vm)
 }
 
 pub(crate) fn fixed_frame(e: &Engine, vm: &mut Runtime) -> R<()> {
@@ -431,9 +585,17 @@ fn tick(e: &Engine, vm: &mut Runtime, fixed: bool) -> R<()> {
     let (active, alive) = {
         let w = e.world()?;
         let mut animators = e.animators()?;
-        animators
-            .instances
-            .retain(|id, _| w.objects.contains_key(id));
+        // Playable subjects are handles, never World object IDs. Preserve
+        // their cursor until the graph destroys the corresponding handle.
+        {
+            let playables = controller_playables()?;
+            animators.instances.retain(|id, _| {
+                if is_playable_subject(*id) { playables.controllers.contains_key(id) }
+                else { w.objects.contains_key(id) }
+            });
+        }
+        animators.root_outputs.retain(|id, _| w.objects.contains_key(id));
+        animators.clip_rigs.retain(|id, _| w.objects.contains_key(id));
         animators.overrides.retain(|key, _| {
             matches!(key, overrides::Asset::File(_))
                 || matches!(key,overrides::Asset::Live(id) if w.objects.contains_key(id))
@@ -458,22 +620,22 @@ fn tick(e: &Engine, vm: &mut Runtime, fixed: bool) -> R<()> {
             }
             if c.enabled && w.active_in_hierarchy(c.go) {
                 active.push((*id, c.fields.int("m_UpdateMode").unwrap_or(0)));
-            } else if !c
-                .fields
-                .bool("m_KeepAnimatorStateOnDisable")
-                .or_else(|| c.fields.bool("m_KeepAnimatorControllerStateOnDisable"))
-                .unwrap_or(false)
-            {
+            } else if !disable::keep_state(&c.fields) {
                 animators.instances.remove(id);
+                animators.root_outputs.remove(id);
             }
             if let Some(instance) = animators.instances.get(id) {
                 alive.insert(instance.source);
             }
         }
+        alive.extend(animators.instances.iter().filter_map(|(&id, instance)| {
+            is_playable_subject(id).then_some(instance.source)
+        }));
         alive.extend(animators.reported.values().copied());
         (active, alive)
     };
     // Drop decoded data when its last cursor or failed component disappears.
+    runtime_state::callbacks::collect(e, vm, &alive)?;
     e.animators()?
         .controllers
         .retain(|src, _| alive.contains(src));
@@ -557,8 +719,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         false,
         |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
+            let scripted = super::playables::has_animation_output(&a[0])?;
             Ok(Some(Value::I32(i32::from(
-                director::play::has_bound_animator(e, vm, id)?,
+                scripted || director::play::has_bound_animator(e, vm, id)?,
             ))))
         },
     );
@@ -577,17 +740,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             None => Ok(Some(Value::Null)),
         }
     });
-    // Parameters are never curve-driven here (as for the Animator).
     for (name, by_name) in [("IsParameterControlledByCurveString", true), ("IsParameterControlledByCurveID", false)] {
         on_twin(vm, e, &[name], 1, &[name], move |e, vm, a| {
             let id = subject(e, vm, &a[0])?;
             let hash = if by_name {
                 crc32fast::hash(crate::native::text(vm, &a[1])?.as_bytes())
             } else { a[1].as_i32()? as u32 };
-            // Animator parameters are bound against the controller's clip set,
-            // not Transform bindings which happen to have the same attribute.
-            let bound = prepare(e, id)? && e.animators()?.instances[&id].motion.clips.iter().flatten()
-                .any(|c| c.bindings.iter().any(|b| b.class_id == 95 && b.attribute == hash));
+            let bound = controlled(e, id, hash)?;
             Ok(Some(Value::I32(i32::from(bound))))
         });
     }
@@ -636,15 +795,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                         .instances
                         .get_mut(&id)
                         .ok_or_else(|| host("Animator component released"))?;
-                    let motion = &inst.motion;
-                    let found = inst
-                        .playback
-                        .change_state(
-                            &motion.controller,
-                            &|i| motion.length(i, &inst.params),
-                            change,
-                        )
-                        .map_err(anyhow_err)?;
+                    let found = inst.change_state(change)?;
                     if !found {
                         e.warn(format!(
                             "Animator.{method}: state {hash} not found in layer {layer}"

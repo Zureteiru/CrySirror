@@ -69,6 +69,38 @@ fn read(e: &Engine, dst: isize, index: Option<i32>) -> R<Option<Value>> {
     Ok(index.is_none().then_some(Value::I32(1)))
 }
 
+// The Windows 2023.2 wrappers pass the same Event.m_Ptr to the queue
+// operations (MethodDefs 114–116). Check the pointer and all four entry
+// points together so a managed-object PopEvent cannot claim this path.
+fn windows_queue(vm: &Runtime, e: &Engine) -> Option<usize> {
+    use TypeSig::{Bool, I, I4, Void};
+    if e.build_target != Some(19) || !e.since(2023, 2) || e.since(6000, 0)
+        || mono6::conflicting_core_target(vm, e)
+    {
+        return None;
+    }
+    let (asm, m) = vm.assemblies().find(|(_, m)| m.name == "UnityEngine.IMGUIModule")?;
+    let event = m.type_def(m.type_def_by_name(EVENT)?).ok()?;
+    if !event.fields.iter().filter_map(|&f| m.field(f).ok())
+        .any(|f| f.name == "m_Ptr" && f.ty == I && f.flags & 0x10 == 0)
+    {
+        return None;
+    }
+    for (name, args, ret) in [
+        ("GetEventCount", vec![], I4),
+        ("QueueEvent_Injected", vec![I], Void),
+        ("PopEvent_Injected", vec![I], Bool),
+        ("GetEventAtIndex_Injected", vec![I4, I], Void),
+    ] {
+        if !event.methods.iter().filter_map(|&t| m.method(t).ok())
+            .any(|d| d.name == name && matches_static_icall(d, &args, &ret))
+        {
+            return None;
+        }
+    }
+    Some(asm)
+}
+
 pub(in crate::native::bind::imgui) fn install(vm: &mut Runtime, e: &Shared) {
     let verified = vm.assemblies().any(|(_, a)| {
         a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
@@ -85,7 +117,7 @@ pub(in crate::native::bind::imgui) fn install(vm: &mut Runtime, e: &Shared) {
             )))
         .then_some(asm)
     });
-    let Some(asm) = image else {
+    let Some(asm) = image.or_else(|| windows_queue(vm, e)) else {
         // The older API takes the managed object itself. Do not intercept
         // a newer player's managed QueueEvent wrapper around the pointer ABI.
         if let Ok(owner) = e.managed_type(vm, EVENT)
@@ -228,7 +260,7 @@ fn event_queue_owns_payload_and_isolates_domains() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires matching Linux Mono framework modules"]
+#[ignore = "requires matching Linux or Windows Mono framework modules"]
 fn original_imgui_event_queue() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use std::{env, fs, path::PathBuf};
@@ -250,7 +282,8 @@ fn original_imgui_event_queue() -> anyhow::Result<()> {
             vm.load_assembly(&fs::read(file)?)?;
         }
     }
-    let e = session::empty_engine_for_target(&version, [640, 360], Some(24));
+    let target = bind::x64_framework_target()?;
+    let e = session::empty_engine_for_target(&version, [640, 360], Some(target));
     bind::install(&mut vm, &e);
     let ty = e.managed_type(&vm, EVENT)?;
     let invoke = |vm: &mut Runtime, receiver: &Value, method: &str, args: &[Value]| {

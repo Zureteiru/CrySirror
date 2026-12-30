@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Mesh LOD ranges in the original Unity 6.2+ Linux Mono API.
+//! Mesh LOD ranges in the original Unity 6.2+ standalone Mono API.
 //! LOD 0 is implicit until the second level is allocated. The backing
 //! submesh still describes *all* indices until the count returns to one.
 use super::{
     CLASS_MESH, buffers, managed_buffer, mesh,
     modern_skin_readback::Pin,
-    modern_submesh_buffer::core,
     modern_triangle_readback::{ArrayCapsule, edit_struct},
     update,
 };
@@ -32,6 +31,60 @@ const INT: &str = "System.Int32";
 const PTR: &str = "System.IntPtr";
 const WRAP: &str = "UnityEngine.Bindings.BlittableArrayWrapper&";
 const SPAN: &str = "UnityEngine.Bindings.ManagedSpanWrapper&";
+
+/// Both Mesh and MeshData use these two-word records. Treat the range as
+/// unsigned, including in older 6.2 players with no companion assembly.
+pub(super) fn core(vm: &Runtime, e: &Shared) -> Option<usize> {
+    let asm = super::modern_mono::core(vm, e)?;
+    let module = vm.assembly(asm).ok()?;
+    for (record, names, ty) in [
+        (CURVE, ["m_LodSlope", "m_LodBias"], TypeSig::R4),
+        (RANGE, ["m_IndexStart", "m_IndexCount"], TypeSig::U4),
+    ] {
+        let def = module.type_def(vm.find_type(asm, record).ok()?.token).ok()?;
+        if def.fields.iter().filter_map(|&id| module.field(id).ok())
+            .filter(|field| field.flags & 0x10 == 0)
+            .map(|field| (field.name.as_str(), &field.ty))
+            .ne(names.map(|name| (name, &ty)))
+        {
+            return None;
+        }
+    }
+    Some(asm)
+}
+
+pub(super) fn matches_lod_call(
+    vm: &mut Runtime,
+    asm: usize,
+    owner: &str,
+    name: &str,
+    keys: &[&str],
+    carriers: Option<(&TypeHandle, &TypeHandle)>,
+) -> bool {
+    let Ok(m) = vm.find_method(asm, owner, name, keys.len())
+        .and_then(|m| vm.assembly(asm)?.method(m.token)).cloned()
+    else { return false };
+    let ret = if name == "GetLodCount" { TypeSig::I4 } else { TypeSig::Void };
+    let args = &m.signature.params;
+    if !mono6::matches_call(&m, args, &ret) || args.len() != keys.len() {
+        return false;
+    }
+    args.iter().zip(keys).all(|(ty, &key)| match (ty, key) {
+        (TypeSig::I, PTR) | (TypeSig::I4, INT) => true,
+        (TypeSig::ValueType(t), FLAGS) => vm.find_type(asm, FLAGS).is_ok_and(|f| f.token == *t),
+        (TypeSig::ByRef(inner), key) if matches!(**inner, TypeSig::ValueType(_)) => {
+            let Ok(actual) = vm.signature_type(asm, inner, &[], &[]) else { return false };
+            match key {
+                SPAN => carriers.is_some_and(|(span, _)| *span == actual),
+                WRAP => carriers.is_some_and(|(_, wrap)| *wrap == actual),
+                _ => key.strip_suffix('&').is_some_and(|name| {
+                    vm.find_type(asm, name).is_ok_and(|ty| ty == actual)
+                }),
+            }
+        }
+        _ => false,
+    })
+}
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::Managed {
@@ -405,14 +458,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsul
         ("GetLodsAlloc_Injected", &[PTR, INT, WRAP]),
         ("GetLodsNonAlloc_Injected", &[PTR, WRAP, INT]),
     ] {
-        let Ok(h) = vm.find_method(asm, MESH, name, args.len()) else {
-            continue;
-        };
-        if !vm
-            .assembly(asm)
-            .and_then(|a| a.method(h.token))
-            .is_ok_and(|m| mono6::matches_call(m, &m.signature.params, &TypeSig::Void))
-        {
+        if !matches_lod_call(vm, asm, MESH, name, args, Some((&layout.span, &capsule.ty))) {
             continue;
         }
         let l = layout.clone();

@@ -76,10 +76,12 @@ fn copy(e: &Engine, vm: &mut Runtime, id: i32, out: &Value) -> R<i32> {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some(asm) = vm.assemblies().find_map(|(i, a)| {
-        (a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id))
-            .then_some(i)
-    }) else {
+    if !matches!(e.build_target, Some(19 | 24))
+        || mono6::conflicting_core_target(vm, e)
+    {
+        return;
+    }
+    let Some((asm, _)) = vm.assemblies().find(|(_, a)| a.name == "UnityEngine.CoreModule") else {
         return;
     };
     let (Ok(sprite), Ok(obj)) = (vm.find_type(asm, OWNER), vm.find_type(asm, OBJECT)) else {
@@ -168,7 +170,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "requires original Linux Mono player assemblies"]
+#[ignore = "requires original desktop x64 Mono player assemblies"]
 fn original_sprite_scriptable_objects() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use std::{env, fs, path::PathBuf};
@@ -186,7 +188,7 @@ fn original_sprite_scriptable_objects() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(bind::x64_framework_target()?));
     bind::install(&mut vm, &e);
     let obj = vm.find_type(asm, OBJECT)?;
     let mut create = |name: &str, class: i32| -> anyhow::Result<Value> {

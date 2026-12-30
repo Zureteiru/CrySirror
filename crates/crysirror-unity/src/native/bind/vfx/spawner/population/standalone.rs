@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux Mono VFX queries and per-camera shader context.
+//! Standalone Mono VFX queries and per-camera shader context.
 //! Exact player VFXModule identities. Keep release-only profiling
 //! behavior confined to the paired binary inspected below.
 use super::*;
@@ -171,21 +171,126 @@ fn process_camera(
     Ok(())
 }
 
+// Win64 VFXModule 2021.2–2023.2. The two managed objects in the camera
+// command became IntPtrs separately (Camera first, CommandBuffer second).
+// Verify actual signatures including referenced CoreModule types.
+pub(in crate::native::bind::vfx::spawner) fn windows_abi(
+    vm: &Runtime,
+    e: &Engine,
+) -> Option<usize> {
+    use crate::native::bind::native_entry;
+    use crysirror_dotnet::clr::metadata::TypeSig::{self, *};
+    if e.build_target != Some(19)
+        || mono6::conflicting_core_target(vm, e)
+        || !matches!(
+            e.unity_version.as_str(),
+            "2021.2.20f1"
+                | "2021.3.45f2"
+                | "2022.1.25f1"
+                | "2022.2.23f1"
+                | "2022.3.62f3"
+                | "2023.1.22f1"
+                | "2023.2.22f1"
+        )
+    {
+        return None;
+    }
+    let (id, module) = vm
+        .assemblies()
+        .find(|(_, m)| m.name == "UnityEngine.VFXModule")?;
+    let check = |ty, name, n, instance, ret| {
+        let sig = native_entry(vm, id, ty, name, n)?;
+        (sig.has_this == instance
+            && !sig.explicit_this
+            && sig.sentinel.is_none()
+            && sig.calling_convention == 0
+            && sig.return_type == ret)
+            .then_some(sig.params)
+    };
+    let reference = |ty: &TypeSig, name: &str| matches!(ty,ByRef(t) if matches!(**t, ValueType(token) if module.type_name(token).ok().as_deref()==Some(name)));
+    let class = |ty: &TypeSig, name: &str| matches!(ty,Class(token) if module.type_name(*token).ok().as_deref()==Some(name));
+    let ptr = e.since(2023, 1);
+    let padding = if e.since(2022, 2) {
+        "GetCurrentBoundsPadding_Injected"
+    } else {
+        "GetCurrentPadding_Injected"
+    };
+    for (call, out) in [
+        ("GetComputedBounds_Injected", "UnityEngine.Bounds"),
+        (padding, "UnityEngine.Vector3"),
+    ] {
+        let args = check(FX, call, if ptr { 3 } else { 2 }, !ptr, Void)?;
+        let i = usize::from(ptr);
+        if (ptr && args[0] != I) || args[i] != I4 || !reference(&args[i + 1], out) {
+            return None;
+        }
+    }
+    if e.since(2022, 2) {
+        check(FX, "RecreateData", 0, true, Void)?;
+        let args = check(
+            MAN,
+            "Internal_ProcessCameraCommand_Injected",
+            4,
+            false,
+            Void,
+        )?;
+        let cam_ok = if ptr {
+            args[0] == I
+        } else {
+            class(&args[0], "UnityEngine.Camera")
+        };
+        let cmd_ok = if e.since(2023, 2) {
+            args[1] == I
+        } else {
+            class(&args[1], "UnityEngine.Rendering.CommandBuffer")
+        };
+        if !cam_ok || !cmd_ok || !reference(&args[2], XR) || args[3] != I {
+            return None;
+        }
+        let xr = vm.find_type(id, XR).ok()?;
+        if !module
+            .type_def(xr.token)
+            .ok()?
+            .fields
+            .iter()
+            .filter_map(|&key| module.field(key).ok())
+            .filter(|f| f.flags & 0x10 == 0)
+            .map(|f| (f.name.as_str(), &f.ty))
+            .eq([("viewTotal", &U4), ("viewCount", &U4), ("viewOffset", &U4)])
+        {
+            return None;
+        }
+    }
+    if ptr {
+        check(MAN, "RequestRtasAabbConstruction", 0, false, Void)?;
+        check(MAN, "get_maxCapacity", 0, false, U4)?;
+        if check(MAN, "SetRayTracingEnabled", 1, false, Void)? != [Bool]
+            || check(MAN, "set_maxCapacity", 1, false, Void)? != [U4]
+        {
+            return None;
+        }
+    }
+    Some(id)
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.build_target != Some(24) {
+    let windows = windows_abi(vm, e);
+    if windows.is_none() && e.build_target != Some(24) {
         return;
     }
-    let Some((asm, _)) = vm.assemblies().find(|(_, m)| {
-        m.name == "UnityEngine.VFXModule"
-            && PROFILES.contains(&(
-                e.unity_version.as_str(),
-                u128::from_be_bytes(m.module_version_id),
-            ))
+    let Some((asm, _)) = vm.assemblies().find(|(i, m)| {
+        Some(*i) == windows
+            || m.name == "UnityEngine.VFXModule"
+                && PROFILES.contains(&(
+                    e.unity_version.as_str(),
+                    u128::from_be_bytes(m.module_version_id),
+                ))
     }) else {
         return;
     };
-    let modern = e.since(2023, 2);
+    let modern = e.since(2023, 1);
     if modern
+        && windows.is_none()
         && !vm.assemblies().any(|(_, m)| {
             m.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, m.module_version_id)
         })
@@ -208,7 +313,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         },
     );
-    if e.since(2022, 3) {
+    if e.since(2022, 2) {
         let (Ok(camera), Ok(xr)) = (
             e.managed_type(vm, "UnityEngine.Camera"),
             vm.find_type(asm, XR),
@@ -301,7 +406,7 @@ pub(super) fn check(
         let value = bounds(vm, key)?.unwrap();
         assert_eq!(e.layouts.read(vm, "UnityEngine.Bounds", &value)?, [0.; 6]);
     }
-    if !e.since(2022, 3) {
+    if !e.since(2022, 2) {
         return Ok(());
     }
     let asset = e.world()?.id(&Value::Object(handle))?;
@@ -367,7 +472,7 @@ pub(super) fn check(
             .map(f32::to_bits),
         [7, 3, 2, 0]
     );
-    if e.since(2023, 2) {
+    if e.since(2023, 1) {
         vm.invoke_static(ty.assembly, MAN, "SetRayTracingEnabled", &[I(1)])?;
         vm.invoke_static(ty.assembly, MAN, "RequestRtasAabbConstruction", &[])?;
         {

@@ -83,6 +83,9 @@ fn numeric_texels_convert_every_channel_layout() {
     assert_eq!(numeric_texels(&[7, 9], 62), [7, 9, 0, 255]);
 }
 
+#[cfg(all(feature = "player", not(target_arch = "wasm32")))]
+mod block_rows;
+
 pub(crate) fn decode_texture_level(w: u32, h: u32, format: i32, data: Vec<u8>) -> Result<ImageSurface> {
     let block = |b: Block| -> Result<ImageSurface> { crysirror_image::block_compressed::decode(b, w, h, &data) };
     let mut surface = match format {
@@ -113,6 +116,8 @@ pub(crate) fn decode_texture_level(w: u32, h: u32, format: i32, data: Vec<u8>) -
         63 => ImageSurface { width: w, height: h, rgba: data.iter().flat_map(|&r| [r, 0, 0, 255]).collect() },
         9 | 15..=20 | 62 | 72..=74 => ImageSurface { width: w, height: h, rgba: numeric_texels(&data, format) },
         24 => block(Block::Bc6hUnsigned)?,
+        #[cfg(all(feature = "player", not(target_arch = "wasm32")))]
+        25 if block_rows::can_split(w, h) => return block_rows::bc7(w, h, &data),
         25 => block(Block::Bc7)?,
         26 => block(Block::Bc4)?,
         27 => block(Block::Bc5)?,

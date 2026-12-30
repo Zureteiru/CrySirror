@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact caller-owned vertex descriptor lists in modern Linux Mono.
+//! Exact caller-owned vertex descriptor lists in modern standalone Mono.
 //! Respect the original List wrapper and native-memory retirement paths.
 use super::{
     CLASS_MESH, managed_buffer, modern_skin_list,
@@ -25,11 +25,12 @@ const ROW: usize = 16;
 
 fn reset_size(
     vm: &mut Runtime,
-    version: &str,
+    e: &Shared,
     asm: usize,
     descriptor: &TypeHandle,
     list: &TypeHandle,
 ) -> bool {
+    let version = e.unity_version.as_str();
     let (t, hash) = match version {
         "2023.2.22f1" => (0x06001ff7, 0xfb4f63535f96239e),
         "6000.0.85f2" => (0x06002193, 0xdfb32a35805cc3d0),
@@ -41,6 +42,14 @@ fn reset_size(
         "6000.6.12f1" => (0x0600004a, 0x359d4477423bcdd3),
         "6000.7.0f1" => (0x06000062, 0x8c9677847b963f95),
         _ => return false,
+    };
+    // As with EnsureListElemCount, the exception strings have different
+    // #US offsets on Windows 6.3–6.5. All resolved instructions agree.
+    let hash = match (e.build_target, version) {
+        (Some(19), "6000.3.30f1") => 0xd5e16dd0069055ff,
+        (Some(19), "6000.4.12f1") => 0x19a8ba3121b7cb30,
+        (Some(19), "6000.5.11f1") => 0x05958d627431b496,
+        _ => hash,
     };
     let (Ok(module), Ok(owner)) = (vm.assembly(asm), vm.find_type(asm, HELPERS)) else {
         return false;
@@ -292,7 +301,7 @@ pub(in crate::native::bind) fn word_output(
     if vm.unmanaged_size(&int).ok()?? != 4 { return None; }
     let mut list = vm.builtin("System.Collections.Generic.List`1");
     list.generic_args = vec![int.clone()].into();
-    if !reset_size(vm, &e.unity_version, wrapper.assembly, &int, &list) {
+    if !reset_size(vm, e, wrapper.assembly, &int, &list) {
         return None;
     }
     modern_skin_list::install(vm, e, &[element]);
@@ -386,7 +395,7 @@ pub(super) fn vector_list(
     }
     let mut list = vm.builtin("System.Collections.Generic.List`1");
     list.generic_args = vec![vector.clone()].into();
-    if !reset_size(vm, &e.unity_version, wrapper.assembly, &vector, &list)
+    if !reset_size(vm, e, wrapper.assembly, &vector, &list)
         || !reset_contents(
             vm,
             &e.unity_version,
@@ -410,12 +419,35 @@ pub(super) fn vector_list(
     })
 }
 
+/// A BlittableListWrapper contains the *same* verified array record as
+/// GetTriangles, plus listSize only before MarshalledArray was introduced.
+fn list_layout(vm: &Runtime, list: &TypeHandle, array: &TypeHandle, late: bool) -> bool {
+    if list.assembly != array.assembly {
+        return false;
+    }
+    let Ok(module) = vm.assembly(list.assembly) else { return false };
+    let field = |token, name: &str| {
+        module.type_def(token).ok()?.fields.iter()
+            .filter_map(|&id| module.field(id).ok())
+            .find(|f| f.name == name && f.flags & 0x10 == 0)
+    };
+    let Some(wrapper) = field(list.token, "arrayWrapper") else { return false };
+    if late {
+        field(array.token, "arrayWrapper").is_some_and(|f| f.ty == wrapper.ty)
+            && field(list.token, "listSize").is_none()
+    } else {
+        wrapper.ty == TypeSig::ValueType(array.token)
+            && field(list.token, "listSize").is_some_and(|f| f.ty == TypeSig::I4)
+    }
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared, allocator: Option<&ArrayCapsule>) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
+    if !super::modern_vertex_layout::descriptor_shape(vm, asm) {
+        return;
+    }
     let (Ok(owner), Ok(descriptor), Ok(m)) = (
         vm.find_type(asm, MESH),
         vm.find_type(asm, DESC),
@@ -457,8 +489,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, allocator: Option<&ArrayCaps
             return;
         };
         if vm.type_name(&wrapper).ok().as_deref() != Some(WRAPPER)
-            || !managed_buffer::declared_vertex_span_module(vm, e, asm, &wrapper)
-            || !reset_size(vm, &e.unity_version, wrapper.assembly, &descriptor, &list)
+            || !list_layout(vm, &wrapper, &allocator.ty, late)
+            || !reset_size(vm, e, wrapper.assembly, &descriptor, &list)
             || !reset_contents(
                 vm,
                 &e.unity_version,

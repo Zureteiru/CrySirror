@@ -13,8 +13,12 @@ const OWNER: &str = "UnityEngine.Texture2D";
 const CREATE: &str = "Internal_CreateEmptyImpl";
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    let windows = e.build_target == Some(19)
+        && matches!(e.unity_version.as_str(), "2023.1.22f1" | "2023.2.22f1")
+        && !mono6::conflicting_core_target(vm,e);
     let Some((module, asm)) = vm.assemblies().find(|(_, asm)| {
-        asm.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, asm.module_version_id)
+        asm.name == "UnityEngine.CoreModule"
+            && (windows || mono6::verified_linux_core(e, asm.module_version_id))
     }) else {
         return;
     };
@@ -49,7 +53,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "requires original Linux Mono Unity 2023.1, 2023.2 or 6 CoreModule"]
+#[ignore = "requires original standalone Mono Unity 2023.1, 2023.2 or 6 CoreModule"]
 fn original_empty_texture_constructor_and_image_upload() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use std::{env, fs, path::PathBuf};
@@ -67,7 +71,12 @@ fn original_empty_texture_constructor_and_image_upload() -> anyhow::Result<()> {
         }
     }
     let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [64, 64], Some(24));
+    let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
+    let e = session::empty_engine_for_target(&version, [64, 64], Some(target));
     bind::install(&mut vm, &e);
     let ty = vm.find_type(module, OWNER)?;
     let ctor = vm.find_method(module, OWNER, ".ctor", 2)?;

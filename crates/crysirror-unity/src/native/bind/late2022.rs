@@ -213,7 +213,6 @@ fn services(vm: &mut Runtime, e: &Shared) {
         constant(vm, e, PARTICLES, name, arity, false, None);
     }
     constant(vm, e, PARTICLES, "UserJobCanBeScheduled", 0, true, boolean(true));
-    constant(vm, e, "UnityEngine.WheelCollider", "ResetSprungMasses", 0, false, None);
     on(vm, e, "UnityEngine.Playables.PlayableGraph", &["SynchronizeEvaluation_Injected"], 2, true, |e, _, _| {
         e.warn("PlayableGraph.SynchronizeEvaluation: graphs are evaluated independently");
         Ok(None)

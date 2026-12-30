@@ -236,7 +236,7 @@ fn installed_shader_passes_translate() -> Result<()> {
                         let Some(ps) = pass.fragment.iter().find(|f| f.keywords == vs.keywords && f.tier == vs.tier) else { continue };
                         let label = format!("{} sub{si} pass{pi} [{}]", info.name, vs.keywords.iter().cloned().collect::<Vec<_>>().join(" "));
                         let r = (|| -> Result<()> {
-                            let (vs, ps) = (&vs.resolved(&blob)?, &ps.resolved(&blob)?);
+                            let (vs, ps) = (&vs.resolved(&blob)?, &ps.resolved_d3d11(&blob)?);
                             ensure!(!pass.extra_stages, "unsupported: pass with geometry/tessellation programs");
                             let v = Shader::parse(program(&blob, vs.blob_index)?)?;
                             let f = Shader::parse(program(&blob, ps.blob_index)?)?;

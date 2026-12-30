@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux x64 Baselib socket ABI. As in registered_net_2019, the runtime
+//! Standalone x64 Baselib socket ABI. As in registered_net_2019, the runtime
 //! exposes only other endpoints of the same managed domain.
 //! Contracts: UnityCsReference, External/baselib/baselib/CSharp/BindingsUnity/
 //! Baselib_Socket.gen.binding.cs and the matching CoreModule declarations.
@@ -253,7 +253,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Arc<Net> {
 }
 
 fn bind_sockets(vm: &mut Runtime, e: &Shared, net: Arc<Net>) {
-    if e.build_target != Some(24) || !e.since(2020, 1) || !cfg!(target_pointer_width = "64") {
+    if !matches!(e.build_target, Some(19 | 24)) || !e.since(2020, 1) || !cfg!(target_pointer_width = "64") {
         return;
     }
     let Some((asm, _)) = vm
@@ -269,11 +269,15 @@ fn bind_sockets(vm: &mut Runtime, e: &Shared, net: Arc<Net>) {
     let Some(addr_len @ (20 | 24)) = layout(vm, "NetworkAddress") else {
         return;
     };
-    if layout(vm, "Socket_Handle") != Some(8)
-        || layout(vm, "Socket_Message") != Some(ROW)
-        || layout(vm, "Socket_PollFd") != Some(ROW)
-    {
-        return;
+    for (name, size, fields) in [
+        ("Socket_Handle", 8, &[("handle", 0)][..]),
+        ("Socket_Message", ROW, &[("address", 0), ("data", 8), ("dataLen", 16)]),
+        ("Socket_PollFd", ROW, &[("handle", 0), ("requestedEvents", 8), ("resultEvents", 12), ("errorState", 16)]),
+        ("NetworkAddress", addr_len, &[("port0", 16), ("port1", 17), ("family", 18)]),
+    ] {
+        if !crate::native::bind::native_row_matches(vm, asm, &format!("{OWNER}+Baselib_{name}"), size, fields) {
+            return;
+        }
     }
     for (name, n, create) in [
         ("Baselib_Socket_Create_Injected", 4, true),

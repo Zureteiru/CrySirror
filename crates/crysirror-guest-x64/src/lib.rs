@@ -11,5 +11,5 @@ mod unwind;
 mod win32;
 
 pub use machine::{
-    CallFrame, Files, Import, Machine, Object, Out, Pause, Res, Stat, Stop, Thread, Wait, bad,
+    CallFrame, Files, Import, Machine, Object, Out, Pause, Res, SharedPause, Stat, Stop, Thread, Wait, bad,
 };

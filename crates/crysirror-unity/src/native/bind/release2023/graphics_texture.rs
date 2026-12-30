@@ -210,16 +210,102 @@ fn upload(e: &Engine, vm: &mut Runtime, id: i32, ptr: usize, len: u64) -> R<()> 
     }
     material::mips::copy_levels(e, id, copies)
 }
+// 2023.1 marshals GraphicsTexture itself and stores mipCount before
+// dimension. 2023.2 marshals m_Ptr and adds numSamples and flags.
+fn windows_abi(vm: &Runtime, asm: usize, legacy: bool) -> Option<bool> {
+    use crysirror_dotnet::clr::metadata::TypeSig::*;
+    let module = vm.assembly(asm).ok()?;
+    let token = |name| vm.find_type(asm, name).ok().map(|h| h.token);
+    let gt = token(GT)?;
+    let dt = token("UnityEngine.Rendering.GraphicsTextureDescriptor")?;
+    let state = ValueType(token("UnityEngine.Rendering.GraphicsTextureState")?);
+    if !module.type_def(gt).ok()?.fields.iter().any(|&id| {
+        module
+            .field(id)
+            .is_ok_and(|f| f.name == "m_Ptr" && f.ty == I && f.flags & 0x10 == 0)
+    }) {
+        return None;
+    }
+    let count = if legacy { 7 } else { 9 };
+    let fields = &module.type_def(dt).ok()?.fields;
+    if fields.len() != count {
+        return None;
+    }
+    for &key in NAMES.iter().take(count) {
+        let ty = match key {
+            "format" => ValueType(token("UnityEngine.Experimental.Rendering.GraphicsFormat")?),
+            "dimension" => ValueType(token("UnityEngine.Rendering.TextureDimension")?),
+            "flags" => ValueType(token(
+                "UnityEngine.Rendering.GraphicsTextureDescriptorFlags",
+            )?),
+            _ => I4,
+        };
+        if !fields.iter().any(|&id| {
+            module
+                .field(id)
+                .is_ok_and(|f| f.name == key && f.ty == ty && f.flags & 0x10 == 0)
+        }) {
+            return None;
+        }
+    }
+    let record = ByRef(Box::new(ValueType(dt)));
+    let receiver = if legacy { Class(gt) } else { I };
+    let methods = [
+        ("InitBuffer_Injected", vec![record.clone()], I, false),
+        (
+            "get_descriptor_Injected",
+            vec![receiver, record],
+            Void,
+            false,
+        ),
+        if legacy {
+            ("get_state", vec![], state, true)
+        } else {
+            ("get_state_Injected", vec![I], state, false)
+        },
+        if legacy {
+            ("ReleaseBuffer", vec![], Void, true)
+        } else {
+            ("ReleaseBuffer_Injected", vec![I], Void, false)
+        },
+    ];
+    for (name, args, ret, instance) in methods {
+        let m = module
+            .method(vm.find_method(asm, GT, name, args.len()).ok()?.token)
+            .ok()?;
+        let sig = &m.signature;
+        if m.owner != gt
+            || m.body.is_some()
+            || m.impl_flags != 0x1000
+            || m.flags & 0x2410 != if instance { 0 } else { 0x10 }
+            || sig.has_this != instance
+            || sig.explicit_this
+            || sig.generic_arity != 0
+            || sig.sentinel.is_some()
+            || sig.calling_convention != 0
+            || sig.return_type != ret
+            || sig.params != args
+        {
+            return None;
+        }
+    }
+    Some(true)
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Owners {
     let owners = Owners::default();
+    let legacy = e.unity_version == "2023.1.22f1";
+    let windows = e.build_target == Some(19)
+        && (legacy || e.unity_version == "2023.2.22f1")
+        && !props::mono6::conflicting_core_target(vm, e);
     let Some(module) = vm.assemblies().find_map(|(i, a)| {
         (a.name == "UnityEngine.CoreModule"
-            && props::mono6::verified_linux_core(e, a.module_version_id))
+            && (props::mono6::verified_linux_core(e, a.module_version_id)
+                || windows && windows_abi(vm, i, legacy) == Some(true)))
         .then_some(i)
     }) else {
         return owners;
     };
-    let legacy = e.unity_version == "2023.1.22f1";
     for (name, n) in [
         ("get_state", 0),
         ("ReleaseBuffer", 0),
@@ -232,6 +318,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Owners {
         ("UploadBuffer_Array_Injected", 2),
     ] {
         let instance = n == 0;
+        if windows
+            && !matches!(name, "InitBuffer_Injected" | "get_descriptor_Injected")
+            && !matches!(
+                (legacy, name),
+                (true, "get_state" | "ReleaseBuffer")
+                    | (false, "get_state_Injected" | "ReleaseBuffer_Injected")
+            )
+        {
+            continue;
+        }
         if !bind::native_entry(vm, module, GT, name, n).is_some_and(|s| s.has_this == instance) {
             continue;
         }
@@ -298,7 +394,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Owners {
 }
 
 #[test]
-#[ignore = "requires an original Linux Mono CoreModule"]
+#[ignore = "requires an original standalone Mono CoreModule"]
 fn original_graphics_texture_lifetime() -> anyhow::Result<()> {
     use crate::native::session;
     let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
@@ -315,7 +411,12 @@ fn original_graphics_texture_lifetime() -> anyhow::Result<()> {
             vm.load_assembly(&std::fs::read(path)?)?;
         }
     }
-    let e = session::empty_engine_for_target(&ver, [320, 180], Some(24));
+    let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
+    let e = session::empty_engine_for_target(&ver, [320, 180], Some(target));
     bind::install(&mut vm, &e);
     let gt = e.managed_type(&vm, GT)?;
     let dt = "UnityEngine.Rendering.GraphicsTextureDescriptor";
@@ -331,7 +432,7 @@ fn original_graphics_texture_lifetime() -> anyhow::Result<()> {
     let create = |vm: &mut Runtime, w: i32, flag: i32| -> R<Value> {
         let fields = NAMES
             .into_iter()
-            .zip([w, 2, 1, 1, 8, 2, 2, 1, flag].map(Value::I32))
+            .zip([w, 2, 1, 1, 8, 2, if count == 7 { 3 } else { 2 }, 1, flag].map(Value::I32))
             .take(count)
             .collect::<Vec<_>>();
         let desc = bind::text::make_struct(&e, vm, dt, &fields)?;
@@ -340,13 +441,23 @@ fn original_graphics_texture_lifetime() -> anyhow::Result<()> {
         Ok(obj)
     };
     assert!(create(&mut vm, 0, 0).is_err());
-    let obj = create(&mut vm, 2, 0)?;
+    let obj = create(&mut vm, if count == 7 { 4 } else { 2 }, 0)?;
     let _root = vm.root(obj.as_object()?)?;
     let id = vm.get_field(obj.as_object()?, "m_Ptr")?.as_native_int()? as i32;
     let desc = instance(&mut vm, &obj, "get_descriptor")?;
     for (k, v) in NAMES
         .into_iter()
-        .zip([2, 2, 1, 1, 8, 2, 2, 1, 0])
+        .zip([
+            if count == 7 { 4 } else { 2 },
+            2,
+            1,
+            1,
+            8,
+            2,
+            if count == 7 { 3 } else { 2 },
+            1,
+            0,
+        ])
         .take(count)
     {
         assert_eq!(get_field(&vm, &desc, k)?, Value::I32(v), "{k}");

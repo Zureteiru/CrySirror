@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The Linux standalone Mono players do not create platform accessibility
+//! The desktop standalone Mono players do not create platform accessibility
 //! nodes. The managed hierarchy remains authoritative. In particular, a
 //! failed create must never grant focus or install a synthetic node.
 use super::{binding_spans::Allocator, extras::get_field, managed_utf16};
@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod desktop;
 mod record;
 
 const MODULE: &str = "UnityEngine.AccessibilityModule";
@@ -20,7 +21,6 @@ const ACTION: &str = "UnityEngine.Accessibility.AccessibilityAction";
 const SERVICE: &str = "UnityEngine.Accessibility.AccessibilityManager";
 // Mono AccessibilityModule MVID bytes, paired with the matching Linux CoreModule.
 const PROFILES: &[(&str, u128)] = &[
-    ("2023.2.22f1", 0x475d8dc759628d45a449f9333e5cd731),
     ("6000.0.85f2", 0x48bd06693078744faa823050cd6c74f0),
     ("6000.1.17f1", 0x7ceb44ca4f51bd4286ca0f4778bda94e),
     ("6000.2.15f1", 0x8296e453ab69e442bdf12a1ac92f3558),
@@ -31,14 +31,21 @@ const PROFILES: &[(&str, u128)] = &[
     ("6000.7.0f1", 0xbfb6196dc355e74f9fe289aff291ecda),
 ];
 
-fn legacy(version: &str) -> bool {
-    matches!(
-        version,
-        "2023.2.22f1" | "6000.0.85f2" | "6000.1.17f1" | "6000.2.15f1"
-    )
+fn legacy(vm: &Runtime) -> bool {
+    use crysirror_dotnet::clr::metadata::TypeSig::{I4, Void};
+    vm.assemblies().filter(|(_, m)| m.name == MODULE).any(|(_, asm)| {
+        asm.type_def_by_name(MANAGER).and_then(|t| asm.type_def(t).ok()).is_some_and(|owner| {
+            owner.methods.iter().filter_map(|&t| asm.method(t).ok()).any(|m| {
+                m.name == "DestroyNativeNode" && super::matches_static_icall(m, &[I4, I4], &Void)
+            })
+        })
+    })
 }
 
 fn profile(vm: &Runtime, e: &Shared) -> bool {
+    if desktop::compatible(vm, e).is_some() {
+        return true;
+    }
     e.build_target == Some(24)
         && vm.assemblies().any(|(_, m)| {
             m.name == MODULE
@@ -89,7 +96,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, spans: Option<&Allocator>) {
     let Ok(span) = e.managed_type(vm, managed_utf16::SPAN) else {
         return;
     };
-    let old = legacy(&e.unity_version);
+    let old = legacy(vm);
     install_service(vm, e, &span, spans);
     if e.unity_version == "6000.7.0f1" {
         record::install(vm, e, data.clone());
@@ -215,7 +222,6 @@ impl Exclusive {
 }
 
 fn install_service(vm: &mut Runtime, e: &Shared, span: &TypeHandle, spans: Option<&Allocator>) {
-    let version = e.unity_version.as_str();
     let state = Arc::new(Mutex::new(Exclusive::default()));
     let enter = state.clone();
     vm.bind_named(SERVICE, "Lock", 0, true, move |vm, _| {
@@ -236,8 +242,8 @@ fn install_service(vm: &mut Runtime, e: &Shared, span: &TypeHandle, spans: Optio
     vm.bind_named(SERVICE, "IsScreenReaderEnabled", 0, true, |_, _| {
         Ok(Some(Value::I32(0)))
     });
-    if legacy(version) {
-        if version == "2023.2.22f1" {
+    if legacy(vm) {
+        if e.build_target == Some(24) && desktop::compatible(vm, e).is_some() {
             // Linux 2023.2 0xf8bea0 discards the enum and does not alter
             // the adjacent getter. Later players changed the return type.
             vm.bind_named(
@@ -420,8 +426,17 @@ fn install_actions(vm: &mut Runtime, allocator: Allocator, span: TypeHandle) {
     });
 }
 
+#[cfg(test)]
+fn desktop_target() -> anyhow::Result<i32> {
+    match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => Ok(19),
+        Ok("linux64") | Err(_) => Ok(24),
+        Ok(other) => anyhow::bail!("unsupported accessibility test target {other}"),
+    }
+}
+
 #[test]
-#[ignore = "requires original Linux Mono 2023.2 or Unity 6 modules"]
+#[ignore = "requires original desktop Mono 2023.2 or Linux Unity 6 modules"]
 fn original_accessibility_nodes() -> anyhow::Result<()> {
     use crysirror_dotnet::clr::value::ManagedByRef;
     use std::{env, fs, path::PathBuf};
@@ -441,12 +456,13 @@ fn original_accessibility_nodes() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join(format!("{MODULE}.dll")))?)?;
-    let e = crate::native::session::empty_engine_for_target(&version, [320, 240], Some(24));
+    let target = desktop_target()?;
+    let e = crate::native::session::empty_engine_for_target(&version, [320, 240], Some(target));
     assert!(profile(&vm, &e));
-    let wrong = crate::native::session::empty_engine_for_target(&version, [320, 240], Some(19));
+    let wrong = crate::native::session::empty_engine_for_target(&version, [320, 240], Some(if target == 24 { 19 } else { 24 }));
     assert!(!profile(&vm, &wrong));
     super::install(&mut vm, &e);
-    let old = legacy(&version);
+    let old = legacy(&vm);
     let node = |vm: &mut Runtime, name: &str, args: &[Value]| -> R<Option<Value>> {
         let method = vm.find_method(asm, MANAGER, name, args.len())?;
         vm.invoke(method, args)
@@ -481,7 +497,7 @@ fn original_accessibility_nodes() -> anyhow::Result<()> {
             "SendAccessibilityNotification",
             &[Value::ByRef(r)],
         )?;
-        if version == "2023.2.22f1" {
+        if target == 24 && version == "2023.2.22f1" {
             vm.invoke_static(
                 asm,
                 SERVICE,
@@ -594,7 +610,7 @@ fn original_accessibility_nodes() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires original Linux Mono 2023.2 or Unity 6 modules with mscorlib"]
+#[ignore = "requires original desktop Mono 2023.2 or Linux Unity 6 modules with mscorlib"]
 fn original_accessibility_hierarchy() -> anyhow::Result<()> {
     use std::{env, fs, path::PathBuf};
     const TREE: &str = "UnityEngine.Accessibility.AccessibilityHierarchy";
@@ -619,7 +635,7 @@ fn original_accessibility_hierarchy() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join(format!("{MODULE}.dll")))?)?;
-    let e = crate::native::session::empty_engine_for_target(&version, [320, 240], Some(24));
+    let e = crate::native::session::empty_engine_for_target(&version, [320, 240], Some(desktop_target()?));
     assert!(profile(&vm, &e));
     super::install(&mut vm, &e);
     let ty = vm.find_type(asm, TREE)?;
@@ -638,6 +654,16 @@ fn original_accessibility_hierarchy() -> anyhow::Result<()> {
         vm.invoke(method, &full)
     };
     call(&mut vm, &tree, ".ctor", &[])?;
+    if desktop::compatible(&vm, &e).is_some() {
+        const SUPPORT: &str = "UnityEngine.Accessibility.AssistiveSupport";
+        let err = vm.invoke_static(asm, SUPPORT, "set_activeHierarchy", std::slice::from_ref(&tree))
+            .expect_err("the standalone player must reject a mobile-only screen reader");
+        assert!(
+            matches!(&err, crysirror_dotnet::clr::Error::Managed { type_name, .. }
+                if type_name == "System.PlatformNotSupportedException"),
+            "{err:?}"
+        );
+    }
     let add = |vm: &mut Runtime, label: &str, parent: &Value| -> R<Value> {
         let text = Value::Object(vm.string(label)?);
         call(vm, &tree, "AddNode", &[text, parent.clone()])?

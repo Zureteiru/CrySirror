@@ -59,9 +59,7 @@ impl Output {
                     }
                 }
             };
-            if let Some(source) = e.audio()?.voices.get(&t.plan.source) {
-                t.voice.route = source.route;
-            }
+            t.voice.route = e.audio()?.voices.get(&t.plan.source).and_then(|source| source.route);
             let paused = t.plan.paused || (t.plan.end > 0. && now >= t.epoch + t.plan.end);
             t.voice.paused_at = paused.then_some(now);
             if !t.submitted && !paused && now >= t.epoch + t.plan.delay {
@@ -81,7 +79,7 @@ impl Output {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::native::{bind, session};
     use crysirror_audio::channels::ChannelAudio;
@@ -93,7 +91,7 @@ mod tests {
     use crysirror_dotnet::clr::{Runtime, Value, value::ManagedByRef};
     use std::{env, fs, path::PathBuf};
     #[derive(Default)]
-    struct Mixer(ChannelAudio);
+    pub(in super::super) struct Mixer(pub(in super::super) ChannelAudio);
     impl FileSystem for Mixer {
         fn read(&mut self, _: ClientId, _: &VfsPath) -> H<Vec<u8>> {
             Err(Error::NotFound)
@@ -125,18 +123,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires original Linux 2023.2/6000.x Mono AudioModule"]
+    #[ignore = "requires original x64 2023.2/6000.x Mono AudioModule"]
     fn original_audio_playable_pcm_position() -> Result<()> {
-        run_audio_playable(false)
+        run_audio_playable(false, false)
     }
 
     #[test]
-    #[ignore = "requires original Linux 2023.2/6000.x Mono AudioModule"]
+    #[ignore = "requires original x64 2023.2/6000.x Mono AudioModule"]
     fn original_audio_playable_mixer() -> Result<()> {
-        run_audio_playable(true)
+        run_audio_playable(true, false)
     }
 
-    fn run_audio_playable(nested: bool) -> Result<()> {
+    #[test]
+    #[ignore = "requires original x64 2023.2/6000.x Mono AudioModule"]
+    fn original_audio_transport_playable_uses_target_group_without_primary() -> Result<()> {
+        run_audio_playable(false, true)
+    }
+
+    fn run_audio_playable(nested: bool, routed: bool) -> Result<()> {
         let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
         let ver = env::var("UNITY_FRAMEWORK_VERSION")?;
         let mut vm = Runtime::with_game_config(Default::default());
@@ -155,7 +159,7 @@ mod tests {
             }
         }
         let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.AudioModule.dll"))?)?;
-        let e = session::empty_engine_for_target(&ver, [160, 90], Some(24));
+        let e = session::empty_engine_for_target(&ver, [160, 90], Some(bind::x64_framework_target()?));
         bind::install(&mut vm, &e);
         let scene = e.world()?.new_scene("Audio", "Audio.unity", 0);
         e.world()?.active_scene = scene;
@@ -163,6 +167,15 @@ mod tests {
         let source = vm.find_type(module, "UnityEngine.AudioSource")?;
         let id = bind::core::add_component(&e, &mut vm, go, &source)?;
         let target = e.world()?.wrapper(id)?;
+        let group = if routed {
+            let (_, group) = bind::audio::mixer::tests::test_bus(&e, &mut vm, -20., 0)?;
+            let group = e.world()?.wrapper(group)?;
+            props::set_object(&e, id, "OutputAudioMixerGroup", &group)?;
+            bind::audio::activate_sources(&e, &mut vm)?;
+            Some(group)
+        } else {
+            None
+        };
         let clip_ty = vm.find_type(module, "UnityEngine.AudioClip")?;
         let clip = vm.new_object(&clip_ty)?;
         let mut fields = crate::managed::Fields::default();
@@ -323,6 +336,21 @@ mod tests {
         let pos = vm.invoke(position.clone(), receiver)?.unwrap().as_f32()?;
         assert!((pos - 0.1).abs() < 0.001, "PCM cursor {pos}");
         assert!(!e.audio()?.voices.get(&id).is_some_and(|v| v.playing));
+        if let Some(group) = group {
+            let set = vm.find_method(module, "UnityEngine.AudioSource", "set_outputAudioMixerGroup", 1)?;
+            assert!((first - 0.0125).abs() < 1e-5, "initial routed signal {first}");
+            for (next, expected, seconds) in [(Value::Null, 0.125, 0.2), (group, 0.0125, 0.3)] {
+                let speaker = e.world()?.wrapper(id)?;
+                vm.invoke(set.clone(), &[speaker, next])?;
+                output.sync(&e, &mut mixer, client, &pool)?;
+                mixer.0.render(100)?;
+                let actual = peak(&mut mixer);
+                assert!((actual - expected).abs() < 1e-5, "routed signal {actual}");
+                output.observe_transport(&e, &mixer, client)?;
+                let pos = vm.invoke(position.clone(), receiver)?.unwrap().as_f32()?;
+                assert!((pos - seconds).abs() < 0.001, "reroute restarted graph voice {pos}");
+            }
+        }
         if let Some((inner, outer)) = layers {
             let gains = |output: &Output| {
                 let mut values = output

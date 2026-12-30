@@ -198,41 +198,8 @@ fn overlap(
     );
 }
 
-/// Rigidbody.SweepTest: the body's colliders swept along `direction`
-/// against every other collider on a layer its layer collides with.
-fn body_sweep(e: &Engine, vm: &mut Runtime, body: i32, direction: Vec3, max: f32, triggers: bool) -> R<Vec<(i32, SurfaceHit)>> {
-    let layer = { let w = e.world()?; w.go(w.owner(body)?)?.layer };
-    let mask = super::body::collision_mask(e, layer.clamp(0, 31) as u32)? as i32;
-    let all = geometry::eligible(e, -1, true)?;
-    let mut own = Vec::new();
-    for &c in &all {
-        if super::body::body_of(e, c)? == Some(body) && let Some(q) = geometry::placed(e, vm, c)? {
-            own.push(q);
-        }
-    }
-    let mut hits: Vec<(i32, SurfaceHit)> = Vec::new();
-    if max < 0.0 || direction.try_normalize().is_none() {
-        return Ok(hits);
-    }
-    for id in geometry::eligible(e, mask, triggers)? {
-        if super::body::body_of(e, id)? == Some(body) {
-            continue;
-        }
-        let Some(target) = geometry::placed(e, vm, id)? else { continue };
-        let mut best: Option<SurfaceHit> = None;
-        for q in &own {
-            if let Some(hit) = q.sweep(direction, max, &target).map_err(anyhow_err)?
-                && best.as_ref().is_none_or(|b| hit.distance < b.distance)
-            {
-                best = Some(hit);
-            }
-        }
-        if let Some(hit) = best {
-            hits.push((id, hit));
-        }
-    }
-    Ok(hits)
-}
+mod rigidbody;
+use rigidbody::body_sweep;
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     const RB: &str = "UnityEngine.Rigidbody";
@@ -244,7 +211,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let include = triggers(e, vm, &a[3])?;
         let hits = body_sweep(e, vm, id, dir, f32_arg(&a[2])?, include)?;
         let found = return_hits(e, vm, Output::First, &hits, Some(&a[5]))?;
-        put(vm, &a[4], found.unwrap_or(Value::I32(0)))?;
+        put(vm, &a[4], found.ok_or_else(|| host("missing SweepTest flag"))?)?;
         Ok(None)
     });
     on(vm, e, RB, &["INTERNAL_CALL_SweepTest"], 5, true, |e, vm, a| {

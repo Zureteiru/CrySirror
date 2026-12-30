@@ -248,7 +248,10 @@ fn device(vm: &mut Runtime, e: &Shared) {
     }
     on(vm, e, INFO, &["SupportsRandomWriteOnRenderTextureFormatNative"], 1, true, |_, _, _| Ok(boolean(false)));
     // Offscreen targets hold one sample per pixel.
-    on(vm, e, INFO, &["GetRenderTextureSupportedMSAASampleCount_Injected"], 1, true, |_, _, _| Ok(Some(Value::I32(1))));
+    on(vm, e, INFO, &["GetRenderTextureSupportedMSAASampleCount_Injected"], 1, true, |e, vm, a| {
+        let desc = super::rendertexture::read_descriptor(e, vm, &a[0])?;
+        Ok(Some(Value::I32(super::rendertexture::msaa::supported(&desc))))
+    });
 }
 
 fn objects(vm: &mut Runtime, e: &Shared) {

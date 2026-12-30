@@ -29,7 +29,7 @@ pub(super) fn execute(
     if matches!(op, 178 | 179) {
         let reg = &o[1];
         ensure!(
-            reg.ty == Reg::Uav && l.outputs.get(&reg.reg()).is_some_and(|&stride| stride != 0),
+            reg.ty == Reg::Uav && matches!(l.outputs.get(&reg.reg()), Some(BufferView::Structured(_))),
             "expected structured UAV counter"
         );
         let counter = counters
@@ -65,12 +65,13 @@ pub(super) fn execute(
             Some(buffer_word(data, stride, address)?.context("atomic group address out of range")?)
         }
         Reg::Uav => {
-            if let Some(&stride) = l.outputs.get(&slot) {
-                buffer_word(
-                    outputs.get_mut(&slot).context("unknown atomic UAV")?,
-                    stride,
-                    address,
-                )?
+            if let Some(&view) = l.outputs.get(&slot) {
+                let buffer = outputs.get_mut(&slot).context("unknown atomic UAV")?;
+                match view {
+                    BufferView::Raw => buffer_word(buffer, 0, address)?,
+                    BufferView::Structured(stride) => buffer_word(buffer, stride, address)?,
+                    BufferView::R32Uint => buffer.data.get_mut(address[0] as usize),
+                }
             } else {
                 l.images.atomic(images, slot, address)?
             }

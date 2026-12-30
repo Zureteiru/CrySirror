@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! 2018.2 InputModule. The managed callback takes (mode, count, data).
-//! 2017.4 and 2018.3 on have independent packet/callback ABIs.
+//! 2017.4/2018.1 and 2018.3 on have independent packet/callback ABIs.
 use super::*;
 mod legacy17;
 mod legacy19;
@@ -69,7 +69,7 @@ impl Events {
 }
 
 pub(crate) fn controller(e: &Engine, vm: &mut Runtime, name: &str) -> R<()> {
-    if legacy17::enabled(e) {
+    if legacy17::active(e)? {
         return legacy17::controller(e, name);
     }
     if legacy19::enabled(e) {
@@ -97,7 +97,7 @@ pub(crate) fn controller(e: &Engine, vm: &mut Runtime, name: &str) -> R<()> {
 }
 
 pub(crate) fn phase(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
-    if legacy17::enabled(e) {
+    if legacy17::active(e)? {
         return legacy17::phase(e, vm, mode);
     }
     if legacy19::enabled(e) {
@@ -123,7 +123,7 @@ pub(crate) fn phase(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
 }
 
 pub(crate) fn legacy_end_phase(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
-    if legacy17::enabled(e) {
+    if legacy17::active(e)? {
         legacy17::phase(e, vm, mode)?;
     }
     Ok(())
@@ -240,6 +240,7 @@ fn install_queue(vm: &mut Runtime, e: &Shared) {
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if legacy17::enabled(e) {
         legacy17::install(vm, e);
+        legacy17::install_queue(vm, e);
         return;
     }
     if matches!(e.unity_version.as_str(), "5.2.5f1" | "5.3.8f2" | "5.4.6f3" | "5.5.6f1") {
@@ -250,10 +251,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         legacy19::install(vm, e);
         return;
     }
-    // CoreModule's queue getter already returns IntPtr directly in 2018.1.
-    // Do not assume its separate InputModule has the 2018.2 packet ABI.
+    // The direct IntPtr queue arrived before the new packet ABI.
     if e.unity_version.starts_with("2018.1.") || e.unity_version.starts_with("2018.2.") {
         install_queue(vm, e);
+    }
+    if legacy17::packed_module(vm) {
+        legacy17::install(vm, e);
+        return;
     }
     if !e.unity_version.starts_with("2018.2.") {
         return;

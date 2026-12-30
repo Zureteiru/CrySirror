@@ -226,6 +226,8 @@ pub(crate) fn prepare(
             .flat_map(|g| &g.parts)
             .filter(|p| p.texture == Some(id))
         {
+            // Multi-image programs need the original UV domain for the mask.
+            if !p.auxiliary.is_empty() { continue 'image; }
             for tri in p.part.indices.chunks_exact(3) {
                 let Some(r) = rect(&p.part, tri, src) else {
                     continue 'image;

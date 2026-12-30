@@ -7,10 +7,48 @@ use super::*;
 pub(in super::super) struct StepState {
     acceleration: [f32; 6],
     drive: [f32; 6],
+    pub(super) force: [f32; 6],
 }
 
-pub(in super::super) fn velocities(sim: &Dynamics) -> R<Vec<(i32, [f32; 6])>> {
-    sim.joints
+/// Project the last assignment once, at the current joint frame. Keeping
+/// these loads separate until the step prevents repeated SetJointForces
+/// calls from adding to each other or to the external force queries.
+pub(in super::super) fn prepare_step(sim: &mut Dynamics) -> R<Vec<(i32, [f32; 6])>> {
+    let mut loads = Vec::new();
+    for (&id, link) in &sim.joints {
+        let Some(state) = &link.reduced else { continue };
+        if state.force == [0.; 6] {
+            continue;
+        }
+        let parent = link.ends[1];
+        let parent_id = sim
+            .bodies
+            .iter()
+            .find(|(_, body)| body.handle == parent)
+            .map(|(&id, _)| id)
+            .ok_or_else(|| host("missing articulation parent"))?;
+        let pose = sim.world.state(parent).map_err(anyhow_err)?.pose;
+        let frame = joints::compose(pose, link.frames[1]);
+        for (components, torque) in [(&state.force[..3], false), (&state.force[3..], true)] {
+            let vector = frame.rotation * Vec3::from_slice(components);
+            if vector == Vec3::ZERO {
+                continue;
+            }
+            for (body, sign) in [(id, 1.), (parent_id, -1.)] {
+                loads.push((
+                    body,
+                    Effort {
+                        vector: vector * sign,
+                        mode: 0,
+                        torque,
+                        position: (!torque).then_some(frame.translation),
+                    },
+                ));
+            }
+        }
+    }
+    let before = sim
+        .joints
         .iter()
         .filter(|(_, link)| link.reduced.is_some())
         .map(|(&id, link)| {
@@ -22,7 +60,9 @@ pub(in super::super) fn velocities(sim: &Dynamics) -> R<Vec<(i32, [f32; 6])>> {
                     .velocity,
             ))
         })
-        .collect()
+        .collect::<R<Vec<_>>>()?;
+    sim.pending.extend(loads);
+    Ok(before)
 }
 
 pub(in super::super) fn publish_step(
@@ -42,6 +82,7 @@ pub(in super::super) fn publish_step(
             .axis_joint_state(link.joint)
             .map_err(anyhow_err)?
             .velocity;
+        state.force = [0.; 6];
         state.acceleration = std::array::from_fn(|i| (current[i] - old[i]) / dt);
         state.drive = sim
             .world
@@ -73,17 +114,21 @@ pub(super) fn read_cache(
 ) -> R<Vec<f32>> {
     let order = axes(e, id, all)?;
     joints::with_joints(e, vm, |sim| {
-        Ok(order
+        order
             .into_iter()
-            .filter_map(|(link, i)| {
-                let state = sim.joints.get(&link)?.reduced.as_ref()?;
-                Some(if drive {
+            .map(|(link, i)| {
+                let state = sim
+                    .joints
+                    .get(&link)
+                    .and_then(|l| l.reduced.as_ref())
+                    .ok_or_else(|| host("missing articulation cache"))?;
+                Ok(if drive {
                     state.drive[i]
                 } else {
                     state.acceleration[i]
                 })
             })
-            .collect())
+            .collect()
     })
 }
 
@@ -96,7 +141,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         ),
         ("get_driveForce_Injected", "GetDriveForces", true),
     ] {
-        if drive && e.unity_version != "2022.3.62f3" && !modern::verified(vm, e) {
+        if drive && modern::receiver(vm, e, property, 1).is_none() {
             continue;
         }
         modern::link_call(vm, e, property, 1, move |e, vm, a| {
@@ -139,7 +184,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             } else {
                 // d2126a: native reads the inbound joint's DOFs from the
                 // fixed buffer, independent of the caller's dofCount.
-                let ty = e.managed_type(vm, REDUCED)?;
+                let ty = reduced_layout(e, vm)?;
                 let value = deref(vm, &a[1])?;
                 let image = vm.native_value_image(&ty, &value)?;
                 image

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bounded execution of SM5 buffers and typed 2D texture views.
+//! Bounded execution of SM5 buffers and typed plane, array and volume views.
 //! Reject unsupported operations before publishing any scratch results.
 mod atomic;
 mod groups;
 mod images;
+mod validate;
 use crate::decode::{Operand, Program, RegType as Reg, Stage};
 use anyhow::{Context, Result, bail, ensure};
-pub use images::{AddressMode, Encoding, Filter, Image, Images, Sampler};
+pub use images::{
+    sample_cube_linear, AddressMode, Attachment, AttachmentSamples, Comparison, Encoding, Filter,
+    Image, ImageKind, Images, Sampler,
+};
 use std::collections::BTreeMap;
 
 type Vec4 = [u32; 4];
@@ -21,6 +25,8 @@ pub struct Bindings {
 }
 
 pub struct Buffer {
+    /// Bytes per element of the bound view. An R32_UINT UAV exposes
+    /// four-byte elements even when the backing allocation groups words.
     pub stride: usize,
     pub data: Vec<u32>,
 }
@@ -29,6 +35,13 @@ struct TempArray {
     start: usize,
     len: usize,
     width: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferView {
+    Raw,
+    Structured(u32),
+    R32Uint,
 }
 
 #[derive(Default)]
@@ -40,12 +53,19 @@ struct Layout {
     images: images::Declarations,
     temps: usize,
     group: [u32; 3],
-    // A stride of zero denotes a raw view.
-    inputs: BTreeMap<u32, u32>,
-    outputs: BTreeMap<u32, u32>,
+    inputs: BTreeMap<u32, BufferView>,
+    outputs: BTreeMap<u32, BufferView>,
 }
 
-fn layout(p: &Program, b: &Bindings, images: &Images) -> Result<Layout> {
+/// Check a kernel's executable form without allocating or binding any views.
+/// Actual formats, extents, group counts, indirect addresses and divergent
+/// control flow still need the checks performed at dispatch time.
+pub fn validate_kernel(p: &Program) -> Result<()> {
+    let layout = layout(p, None)?;
+    validate::operands(p, &layout)
+}
+
+fn layout(p: &Program, bound: Option<(&Bindings, &Images)>) -> Result<Layout> {
     ensure!(
         p.stage == Stage::Compute && p.major == 5 && p.minor == 0,
         "requires cs_5_0"
@@ -56,9 +76,9 @@ fn layout(p: &Program, b: &Bindings, images: &Images) -> Result<Layout> {
         let o = &ins.operands;
         ensure!(
             (!ins.saturate
-                || matches!(ins.opcode,0|14..=17|25|26|43|47|50..=52|54..=56|64..=68|72|75|77|86|88|129|156|190))
+                || matches!(ins.opcode,0|14..=17|25|26|43|47|50..=52|54..=56|64..=68|71|72|75|77|86|88|129|156|190))
                 && o.iter()
-                    .all(|v| (!v.abs || float_op(ins.opcode) || ins.opcode == 72)
+                    .all(|v| (!v.abs || float_op(ins.opcode) || matches!(ins.opcode, 71 | 72))
                         && v.indices
                             .iter()
                             .enumerate()
@@ -129,55 +149,83 @@ fn layout(p: &Program, b: &Bindings, images: &Images) -> Result<Layout> {
             89 => {
                 let v = o.first().context("constant buffer declaration")?;
                 ensure!(
-                    v.ty == Reg::ConstantBuffer && b.constants.contains_key(&v.reg()),
+                    v.ty == Reg::ConstantBuffer
+                        && bound.is_none_or(|(b, _)| b.constants.contains_key(&v.reg())),
                     "missing b{}",
                     v.reg()
                 );
                 1
             }
             95 => 1,
+            // dcl_uav_typed_buffer. The DXBC declaration specifies the
+            // returned component type, the host supplies the R32_UINT view.
+            156 if ins.controls & 31 == 1 => {
+                let u = o.first().context("typed buffer declaration")?;
+                let slot = u.reg();
+                ensure!(
+                    ins.controls == 1 && ins.extra.as_slice() == [0x4444]
+                        && u.ty == Reg::Uav && u.indices.len() == 1,
+                    "unsupported typed buffer declaration"
+                );
+                if let Some((b, images)) = bound {
+                    let buf = b.outputs.get(&slot).context("unbound typed buffer UAV")?;
+                    ensure!(
+                        buf.stride == 4 && !b.counters.contains_key(&slot)
+                            && !images.outputs.contains_key(&slot),
+                        "invalid or duplicate R32_UINT buffer u{slot}"
+                    );
+                }
+                ensure!(l.outputs.insert(slot, BufferView::R32Uint).is_none(),
+                    "invalid or duplicate R32_UINT buffer u{slot}");
+                1
+            }
             88 | 156 => {
-                l.images.declare(ins, b, images)?;
+                l.images.declare(ins, bound)?;
                 1
             }
             90 => {
                 let s = o.first().context("missing sampler register")?;
                 ensure!(
                     s.ty == Reg::Sampler
-                        && ins.controls == 0
-                        && images.samplers.contains_key(&s.reg())
+                        && ins.controls <= 1
+                        && bound.is_none_or(|(_, images)| {
+                            ins.controls == u32::from(images.comparisons.contains_key(&s.reg()))
+                                && images.samplers.contains_key(&s.reg())
+                        })
                         && l.images.samplers.insert(s.reg()),
-                    "invalid, comparison or unbound sampler s{}",
+                    "invalid, mismatched or unbound sampler s{}",
                     s.reg()
                 );
                 1
             }
-            72 => 5,
+            71 | 72 => 5,
             109 => 4,
-            45 | 163 | 164 => 3,
+            45 | 61 | 110 | 163 | 164 => 3,
+            46 => 4,
+            111 => 2,
             157 | 158 | 161 | 162 => {
                 let v = o.first().context("buffer declaration")?;
                 let (slots, views, kind) = if ins.opcode <= 158 {
-                    (&mut l.outputs, &b.outputs, Reg::Uav)
+                    (&mut l.outputs, bound.map(|(b, _)| &b.outputs), Reg::Uav)
                 } else {
-                    (&mut l.inputs, &b.inputs, Reg::Resource)
+                    (&mut l.inputs, bound.map(|(b, _)| &b.inputs), Reg::Resource)
                 };
-                let buf = views.get(&v.reg()).context("unbound buffer")?;
-                let stride = if matches!(ins.opcode, 158 | 162) {
+                let buf = views.map(|views| views.get(&v.reg()).context("unbound buffer")).transpose()?;
+                let view = if matches!(ins.opcode, 158 | 162) {
                     let s = *ins.extra.first().context("structured stride")?;
                     ensure!(
                         s > 0
                             && s % 4 == 0
-                            && buf.stride == s as usize
-                            && buf.data.len() % (s as usize / 4) == 0,
+                            && buf.is_none_or(|buf| buf.stride == s as usize
+                                && buf.data.len() % (s as usize / 4) == 0),
                         "structured stride mismatch"
                     );
-                    s
+                    BufferView::Structured(s)
                 } else {
-                    0
+                    BufferView::Raw
                 };
                 ensure!(
-                    v.ty == kind && slots.insert(v.reg(), stride).is_none(),
+                    v.ty == kind && slots.insert(v.reg(), view).is_none(),
                     "invalid buffer declaration"
                 );
                 1
@@ -228,6 +276,9 @@ fn layout(p: &Program, b: &Bindings, images: &Images) -> Result<Layout> {
         x > 0 && y > 0 && z > 0 && x <= 1024 && y <= 1024 && z <= 64 && x * y * z <= 1024,
         "invalid SM5 group"
     );
+    if let Some((_, images)) = bound {
+        l.images.check_attachment_slots(images)?;
+    }
     Ok(l)
 }
 
@@ -370,16 +421,22 @@ fn floating(t: &mut Thread<'_>, i: &crate::decode::Instruction) -> Result<()> {
         t.write(&o[0], pairs.map(|(sin, _)| store(sin)))?;
         return t.write(&o[1], pairs.map(|(_, cos)| store(cos)));
     }
-    let out = std::array::from_fn(|j| {
+    t.write(&o[0], float_lanes(i.opcode, i.saturate, a, b, c))
+}
+
+// Shared SM4/5 ALU. The caller validates the opcode and handles multi-result
+// operations (sincos) separately. Comparisons produce bit masks, not 1.0.
+pub(super) fn float_lanes(opcode: u32, saturate: bool, a: Vec4, b: Vec4, c: Vec4) -> Vec4 {
+    std::array::from_fn(|j| {
         let (x, y, z) = (
             f32::from_bits(a[j]),
             f32::from_bits(b[j]),
             f32::from_bits(c[j]),
         );
-        let n = match i.opcode {
+        let n = match opcode {
             0 => x + y,
             14 => x / y,
-            15..=17 => (0..(i.opcode - 13) as usize)
+            15..=17 => (0..(opcode - 13) as usize)
                 .map(|lane| f32::from_bits(a[lane]) * f32::from_bits(b[lane]))
                 .sum(),
             24 => return 0u32.wrapping_sub((x == y) as u32),
@@ -414,13 +471,12 @@ fn floating(t: &mut Thread<'_>, i: &crate::decode::Instruction) -> Result<()> {
             56 => x * y,
             _ => unreachable!(),
         };
-        if i.saturate {
+        if saturate {
             n.max(0.).min(1.).to_bits()
         } else {
             n.to_bits()
         }
-    });
-    t.write(&o[0], out)
+    })
 }
 
 fn alu(t: &mut Thread<'_>, ins: &crate::decode::Instruction, o: &[Operand]) -> Result<()> {
@@ -521,6 +577,50 @@ fn alu(t: &mut Thread<'_>, ins: &crate::decode::Instruction, o: &[Operand]) -> R
     Ok(())
 }
 
+/// SM5 typed UAV addresses count elements. R32_UINT uses only the first
+/// coordinate and red channel, including when all four lanes are supplied.
+fn typed_buffer_access(
+    t: &mut Thread<'_>,
+    store: bool,
+    o: &[Operand],
+    buffer: &mut Buffer,
+) -> Result<()> {
+    let index = t.read(&o[1])?[0] as usize;
+    if store {
+        ensure!(o[0].ty == Reg::Uav && o[0].mask() == 15, "invalid typed buffer store");
+        let value = t.read(&o[2])?[0];
+        if let Some(word) = buffer.data.get_mut(index) {
+            *word = value;
+        }
+        Ok(())
+    } else {
+        ensure!(o[2].ty == Reg::Uav, "invalid typed buffer load");
+        // Absent components take their format defaults even out of bounds.
+        let value = [buffer.data.get(index).copied().unwrap_or(0), 0, 0, 1];
+        t.write(&o[0], o[2].swizzle().map(|lane| value[lane as usize]))
+    }
+}
+
+fn access_stride(l: &Layout, view: &Operand, op: u32) -> Result<u32> {
+    let slot = view.reg();
+    let stride = if view.ty == Reg::ThreadGroupSharedMemory {
+        l.plan.stride(slot)?
+    } else {
+        let strides = match view.ty {
+            Reg::Resource if matches!(op, 165 | 167) => &l.inputs,
+            Reg::Uav => &l.outputs,
+            _ => bail!("invalid buffer operand"),
+        };
+        match *strides.get(&slot).context("undeclared buffer")? {
+            BufferView::Raw => 0,
+            BufferView::Structured(s) => s,
+            BufferView::R32Uint => bail!("raw/structured access to typed UAV"),
+        }
+    };
+    ensure!((stride != 0) == (op >= 167), "raw/structured mismatch");
+    Ok(stride)
+}
+
 /// D3D buffer access outside the view reads zero or discards the write.
 /// Indexing beyond a structured element is undefined and is rejected.
 fn access(
@@ -535,17 +635,7 @@ fn access(
     let store = matches!(op, 166 | 168);
     let view = if store { &o[0] } else { &o[o.len() - 1] };
     let slot = view.reg();
-    let stride = if view.ty == Reg::ThreadGroupSharedMemory {
-        l.plan.stride(slot)?
-    } else {
-        let strides = match view.ty {
-            Reg::Resource if !store => &l.inputs,
-            Reg::Uav => &l.outputs,
-            _ => bail!("invalid buffer operand"),
-        };
-        *strides.get(&slot).context("undeclared buffer")?
-    };
-    ensure!((stride != 0) == (op >= 167), "raw/structured mismatch");
+    let stride = access_stride(l, view, op)?;
     let addr = t.read(&o[1])?[0];
     let (base, offset) = if stride != 0 {
         (addr as u64 * (stride / 4) as u64, t.read(&o[2])?[0])
@@ -618,7 +708,7 @@ pub fn dispatch_resources(
     mut b: Bindings,
     mut images: Images,
 ) -> Result<Outputs> {
-    let l = layout(p, &b, &images)?;
+    let l = layout(p, Some((&b, &images)))?;
     ensure!(groups.iter().all(|&n| n <= 65535), "dispatch dimension");
     if groups.contains(&0) {
         return Ok(Outputs {
@@ -698,6 +788,58 @@ mod tests {
             dispatch(&fill(), [0, 1, 1], bindings()).unwrap()[&0].data,
             [99; 10]
         );
+    }
+    #[test]
+    fn validate_kernel_separates_static_requirements_from_bound_buffers() {
+        let mut p = fill();
+        validate_kernel(&p).unwrap();
+        assert!(dispatch(&p, [1; 3], Bindings::default()).is_err());
+        assert!(dispatch(&p, [65535; 3], bindings()).is_err());
+        p.minor = 1;
+        assert!(validate_kernel(&p).is_err());
+        p.minor = 0;
+        p.instructions[0].extra = vec![32, 32, 2];
+        assert!(validate_kernel(&p).is_err());
+        p.instructions[0].extra = vec![32, 32, 1];
+        validate_kernel(&p).unwrap();
+        p.instructions[2].operands[2].imm[0] = 8;
+        assert!(validate_kernel(&p).is_err());
+        p.instructions[2].operands[2].imm[0] = 4;
+        p.instructions[1].extra[0] = 7;
+        assert!(validate_kernel(&p).is_err());
+        p.instructions[1].extra[0] = 8;
+        p.instructions[2].opcode = 73;
+        assert!(validate_kernel(&p).is_err());
+    }
+
+    #[test]
+    fn validate_kernel_checks_typed_views_without_fabricating_images() {
+        // sample_c_lz r0, vThreadID, t2.rrrr, s5, l(0)
+        let mut code = [
+            0x50050u32, 0,
+            4 << 24 | 3 << 11 | 88, 0x107002, 2, 0x5555,
+            3 << 24 | 1 << 11 | 90, 0x106000, 5,
+            2 << 24 | 104, 1,
+            4 << 24 | 155, 8, 8, 1,
+            10 << 24 | 71, 0x1000f2, 0, 0x20e46, 0x107006, 2, 0x106000, 5, 0x4001, 0,
+            1 << 24 | 62,
+        ];
+        code[1] = code.len() as u32;
+        let bytes = code.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let mut p = decode(&bytes).unwrap();
+        validate_kernel(&p).unwrap();
+        assert!(dispatch(&p, [1; 3], Bindings::default()).is_err());
+        p.instructions[0].controls = 5;
+        assert!(validate_kernel(&p).is_err());
+        p.instructions[0].controls = 3;
+        p.instructions[0].extra[0] = 0x5455;
+        assert!(validate_kernel(&p).is_err());
+        p.instructions[0].extra[0] = 0x5555;
+        p.instructions[1].controls = 0;
+        assert!(validate_kernel(&p).is_err());
+        p.instructions[1].controls = 1;
+        p.instructions[4].operands[0].indices[0].imm = 1;
+        assert!(validate_kernel(&p).is_err());
     }
     #[test]
     fn unsupported_or_malformed_programs_do_not_publish_a_result() {

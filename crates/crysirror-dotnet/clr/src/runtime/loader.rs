@@ -1,4 +1,17 @@
 use super::*;
+
+// Reserved for core-library statics fully materialized by resolve_field.
+// Other synthetic fields (including ones with fallible initialization)
+// must still go through the ordinary field access path.
+const CORE_READONLY_STATIC: u32 = 0xfe00_0000;
+
+pub(super) fn is_core_readonly_static(field: &FieldHandle) -> bool {
+    field.assembly == usize::MAX
+        && field.token & 0xff00_0000 == CORE_READONLY_STATIC
+        && field.owner.is_builtin()
+        && field.owner.generic_args.is_empty()
+}
+
 impl Runtime {
     pub(crate) fn is_vector_type(&self, ty: &TypeHandle) -> bool {
         matches!(
@@ -944,7 +957,7 @@ impl Runtime {
                         m.name
                     )));
                 }
-                let key = FieldHandle::new(usize::MAX, 0xfe00_0000 | slot, owner);
+                let key = FieldHandle::new(usize::MAX, CORE_READONLY_STATIC | slot, owner);
                 if !self.statics.contains_key(&key) {
                     let value = if element == 14 {
                         let units: Vec<_> = text.encode_utf16().collect();

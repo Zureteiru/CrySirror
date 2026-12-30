@@ -109,7 +109,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Unity 2019.1 or 2019.2 Mono framework DLLs"]
+    #[ignore = "requires Unity 2018.3–2019.2 Mono framework DLLs"]
     fn original_experimental_camera_buffers() -> anyhow::Result<()> {
         let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
         let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
@@ -187,6 +187,20 @@ mod tests {
         assert_eq!(read(&mut vm, 1)?, Some(Value::I32(0)));
         e.gfx()?.visible_world.remove(&other);
 
+        if version.starts_with("2018.") {
+            // No camera buffer request API until 2019.1. Verify the older
+            // component list against hierarchy activity and both renderers.
+            let components = |vm: &mut Runtime| -> anyhow::Result<_> {
+                let value = vm.invoke_static(ty.assembly, man, "GetComponents", &[])?.unwrap();
+                Ok(vm.array_values(&value)?.len())
+            };
+            assert_eq!(components(&mut vm)?, 2);
+            let go = e.world()?.wrapper(effects[1].0)?;
+            let active = vm.find_method(camera.assembly, "UnityEngine.GameObject", "SetActive", 1)?;
+            vm.invoke(active, &[go, Value::I32(0)])?;
+            assert_eq!(components(&mut vm)?, 1);
+            return Ok(());
+        }
         let request = |vm: &mut Runtime, cam: &Value| {
             vm.invoke_static(
                 ty.assembly,

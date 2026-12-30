@@ -10,6 +10,7 @@
 //! translated vertex stage returns standard depth for the world renderer.
 pub(crate) mod sky;
 mod shared;
+use crate::native::bind::light_probes::ProbeSample;
 mod billboards;
 pub(crate) mod reflections;
 pub(crate) use reflections::Reflections;
@@ -70,7 +71,7 @@ pub(crate) struct Programs {
     // it at frame completion. Parsed metadata is shared with the script API.
     blobs: HashMap<i32, shader::ProgramBlob>,
     translations: HashMap<(i32, Vec<String>, PassChoice), Option<Arc<Translated>>>,
-    packages: HashMap<(i32, u64, (usize, usize), bool, i32, Vec<String>, PassChoice), String>,
+    packages: HashMap<(i32, u64, (usize, usize), Option<super::skin::Influences>, i32, Vec<String>, PassChoice), String>,
     pub(crate) failures: BTreeSet<String>,
     draws: Draws,
     cubes: HashMap<i32, String>,
@@ -419,16 +420,23 @@ impl Programs {
                 PassChoice::Forward => select_pass(&info).with_context(|| format!("{}: no forward or unlit pass", info.name))?,
             };
             let pass = info.sub_shaders.get(si).and_then(|s| s.passes.get(pi)).context("missing shader pass")?;
-            let vs = shader::select(&pass.vertex, keywords).context("no vertex variant")?.clone();
-            // The fragment variant of the chosen vertex variant: its keywords, or
-            // the best subset of them (stages may strip unused keywords).
-            let ps = pass.fragment.iter().find(|f| f.keywords == vs.keywords && f.tier == vs.tier).or_else(|| shader::select(&pass.fragment, &vs.keywords)).context("no fragment variant")?.clone();
+            // Forward here draws dynamic, non-instanced geometry. Neither
+            // stage can access a lightmap, shadowmask atlas or SH instance array.
+            let forward = matches!(choice, PassChoice::Forward);
+            let compatible = |v: &shader::SubProgram| !forward || dynamic_variant(&v.keywords);
+            let vs = shader::select_compatible(&pass.vertex, keywords, compatible).context("no compatible vertex variant")?.clone();
+            let ps = if forward {
+                shader::select_compatible(&pass.fragment, keywords, compatible)
+            } else {
+                pass.fragment.iter().find(|f| f.keywords == vs.keywords && f.tier == vs.tier)
+                    .or_else(|| shader::select(&pass.fragment, &vs.keywords))
+            }.context("no compatible fragment variant")?.clone();
             if !self.blobs.contains_key(&shader_id) {
                 let bytes = props::with_fields(e,shader_id,|f,_| shader::d3d11_blob(f))??;
                 self.blobs.insert(shader_id,bytes);
             }
             let blob = &self.blobs[&shader_id];
-            let (vs, ps) = (vs.resolved(blob)?, ps.resolved(blob)?);
+            let (vs, ps) = (vs.resolved(blob)?, ps.resolved_d3d11(blob)?);
             let v = Shader::parse(shader::program(blob, vs.blob_index)?)?;
             let f = Shader::parse(shader::program(blob, ps.blob_index)?)?;
             let unlinked = Linkage::unlinked(&v.outputs, &f.inputs);
@@ -482,6 +490,8 @@ pub(crate) struct Frame {
     points: Vec<lights::Point>,
     /// Additional light indices of each renderer a pipeline draws.
     object_lights: std::collections::HashMap<i32, Arc<[i32]>>,
+    shadowmask_mode: Option<ProbeMask>,
+    shadow_distance: Option<f32>,
     anisotropic: i64,
     soft_particles: bool,
     scene: i32,
@@ -591,7 +601,8 @@ impl Frame {
         let projection = d3d_projection(view.projection);
         let quality = super::super::super::bind::auto::static_fields(e, "UnityEngine.QualitySettings")?.0;
         let anisotropic = quality.int("anisotropicTextures").unwrap_or(1);
-        let points = lights::points(e, linear, super::linear_intensity(e)?)?;
+        let clip = props::with_fields(e, cam, |f, _| camera::culling(f, &view))?;
+        let points = lights::points(e, linear, clip)?;
         let object_lights = e.gfx()?.srp.submitted.lights.get(&cam).cloned().unwrap_or_default();
         Ok(Self {
             wind: wind::zones(e)?,
@@ -605,6 +616,8 @@ impl Frame {
             time,
             delta,
             directionals,
+            shadowmask_mode: ProbeMask::quality(quality.int("shadowmaskMode")),
+            shadow_distance: quality.float("shadowDistance").map(|v| (v as f32).min(far)),
             shadows,
             scene: e.world()?.active_scene,
             ambient,
@@ -712,7 +725,15 @@ fn water_depth_and_named_grab_use_the_camera_dimensions() {
 }
 
 /// A constant by Unity name for one draw.
-fn builtin(name: &str, f: &Frame, light: Option<super::DirectionalLight>, object: Mat4, probe: &[Vec4; 7]) -> Option<Value> {
+// Only the shader knows which mixed light consumes each occlusion channel.
+fn split_probe(sample: Option<ProbeSample>) -> (Option<[f32; 27]>, Vec4) {
+    match sample {
+        Some((sh, mask)) => (Some(sh), Vec4::from_array(mask)),
+        None => (None, Vec4::ONE),
+    }
+}
+
+fn builtin(name: &str, f: &Frame, light: Option<super::DirectionalLight>, object: Mat4, probe: &[Vec4; 7], occlusion: Vec4) -> Option<Value> {
     let vp = f.projection * f.view;
     let (n, fa) = (f.near, f.far);
     let t = f.time;
@@ -724,7 +745,8 @@ fn builtin(name: &str, f: &Frame, light: Option<super::DirectionalLight>, object
         "unity_MatrixInvV" => Value::M(f.view.inverse()),
         "unity_MatrixInvP" => Value::M(f.camera_projection.inverse()),
         "unity_MatrixInvVP" => Value::M((f.camera_projection * f.view).inverse()),
-        "unity_ProbesOcclusion" => Value::V(Vec4::ONE),
+        "unity_ProbesOcclusion" => Value::V(occlusion),
+        "unity_OcclusionMaskSelector" => Value::V(mask_selector(light.and_then(|l| l.shadowmask_channel))),
         "_MainLightShadowParams" => Value::V(Vec4::new(light.and_then(|l| l.shadow).unwrap_or(0.), 0., 0., 0.)),
         "glstate_matrix_projection" => Value::M(f.projection),
         "unity_CameraProjection" => Value::M(f.camera_projection),
@@ -947,9 +969,56 @@ fn write(words: &mut [u32], p: &Param, v: &Value) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbeMask {
+    Shadowmask,
+    Distance,
+}
+
+impl ProbeMask {
+    fn quality(mode: Option<i64>) -> Option<Self> {
+        match mode {
+            Some(0) => Some(Self::Shadowmask),
+            Some(1) => Some(Self::Distance),
+            _ => None,
+        }
+    }
+
+    fn visibility(self, mask: [f32; 4], channel: usize, realtime: bool, distance: f32, limit: Option<f32>) -> f32 {
+        if self == Self::Distance && realtime && limit.is_none_or(|end| distance < end) {
+            return 1.;
+        }
+        mask.get(channel).copied().filter(|x| x.is_finite()).unwrap_or(1.).clamp(0., 1.)
+    }
+
+    fn apply(self, keywords: &mut BTreeSet<String>) {
+        // UnityShadowLibrary.cginc, dynamic ForwardBase. Only LPPV or
+        // lightmapped receivers sample the shadowmask texture.
+        keywords.remove("SHADOWS_SHADOWMASK");
+        match self {
+            Self::Shadowmask => { keywords.insert("LIGHTMAP_SHADOW_MIXING".into()); }
+            Self::Distance => { keywords.remove("LIGHTMAP_SHADOW_MIXING"); }
+        }
+    }
+}
+
+fn mask_selector(channel: Option<usize>) -> Vec4 {
+    let mut v = Vec4::ZERO;
+    if let Some(i @ 0..=3) = channel {
+        v[i] = 1.;
+    }
+    v
+}
+
+fn dynamic_variant(keys: &BTreeSet<String>) -> bool {
+    !["LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON", "SHADOWS_SHADOWMASK", "INSTANCING_ON"]
+        .iter().any(|k| keys.contains(*k))
+}
+
 /// The resource part of one (mesh, submesh, material) draw, reused while
 /// its material, mesh, keywords and textures are unchanged.
 struct Resolved {
+    probe_mask: Option<ProbeMask>,
     material: Arc<MaterialData>,
     /// The renderer's property block over the material, if any.
     block: Option<Arc<MaterialData>>,
@@ -968,11 +1037,12 @@ struct Resolved {
 
 /// Resolved draws by (mesh, submesh, deformed, material, pass).
 #[derive(Default)]
-pub(crate) struct Draws(HashMap<(i32, (usize, usize), bool, i32, PassChoice), Resolved>);
+pub(crate) struct Draws(HashMap<(i32, (usize, usize), Option<super::skin::Influences>, i32, PassChoice), Resolved>);
 
 /// The deformation of a SkinnedMeshRenderer draw: its bone palette into
 /// the draw's object space and active blend shape (channel, frame, weight).
 pub(crate) struct Deformation {
+    pub(super) influences: super::skin::Influences,
     pub palette: Vec<[f32; 16]>,
     pub frames: Vec<(usize, usize, f32)>,
 }
@@ -1004,7 +1074,7 @@ pub(crate) fn draw(
     deformation: Option<&Deformation>,
     receive_shadows: bool,
     renderer: (i32, usize),
-    local_probe: Option<[f32; 27]>,
+    local_probe: Option<ProbeSample>,
     layer: i32,
     reflections: &Reflections,
     usage: i64,
@@ -1039,15 +1109,21 @@ pub(crate) fn draw(
     let size = object.x_axis.truncate().abs() * extent.x + object.y_axis.truncate().abs() * extent.y + object.z_axis.truncate().abs() * extent.z;
     let center = object.transform_point3(center);
     let reflection = reflections.select(usage, center, size);
-    let deformed = deformation.is_some();
+    let deformed = deformation.map(|d| d.influences);
     let light = frame.directionals.for_layer(layer);
+    // SRP supplies its own variant keywords. Built-in ForwardBase without
+    // lightmaps samples the interpolated probe mask using the main light.
+    let probe_mask = frame.shadowmask_mode.filter(|_| {
+        matches!(choice, PassChoice::Forward) && receive_shadows && local_probe.is_some()
+            && light.is_some_and(|l| l.shadowmask_channel.is_some())
+    });
     let receive_shadows = receive_shadows && light.is_some_and(|l| l.shadow.is_some());
     let key = (mesh_id, selection, deformed, material_id, choice);
     let fresh = programs.draws.0.get(&key).is_some_and(|r| {
-        Arc::ptr_eq(&r.material, &base) && r.block.as_ref().map(Arc::as_ptr) == block.as_ref().map(Arc::as_ptr) && r.mesh_revision == data.revision && r.keywords == frame.keywords && r.receive_shadows == receive_shadows && r.texture_ids.iter().all(|(n, id)| texture_id(e, &m, n, reflection) == *id)
+        Arc::ptr_eq(&r.material, &base) && r.block.as_ref().map(Arc::as_ptr) == block.as_ref().map(Arc::as_ptr) && r.mesh_revision == data.revision && r.keywords == frame.keywords && r.receive_shadows == receive_shadows && r.probe_mask == probe_mask && r.texture_ids.iter().all(|(n, id)| texture_id(e, &m, n, reflection) == *id)
     });
     if !fresh {
-        match resolve(programs, e, host, client, frame, &m, &data, mesh_id, selection, deformed, receive_shadows, choice, reflection)? {
+        match resolve(programs, e, host, client, frame, &m, &data, mesh_id, selection, deformed, receive_shadows, probe_mask, choice, reflection)? {
             Some(mut r) => {
                 r.material = base.clone();
                 r.block = block.clone();
@@ -1075,6 +1151,16 @@ pub(crate) fn draw(
         lights::Packed::new(&frame.points, layer, center, size)
     });
     let translated = r.translated.clone();
+    // Non-instanced ForwardBase applies baked visibility to the main
+    // light color on the CPU. Keep this out of the cached material and
+    // leave the ambient SH and every other light untouched.
+    let mut light = light;
+    if let (Some(mode), Some((_, mask)), Some(l)) = (probe_mask, local_probe, &mut light)
+        && let Some(channel) = l.shadowmask_channel
+    {
+        l.color *= mode.visibility(mask, channel, receive_shadows && frame.shadows.is_some(),
+            center.distance(frame.camera), frame.shadow_distance);
+    }
     let shared = shared::bindings(&mut programs.blocks, e, vm, &translated, material_id, block.as_deref())?;
     let r = &programs.draws.0[&key];
     let uniforms = lit_constants(e, &r.translated, &shared, Some(renderer.0), frame, light, object, &m, local_probe, wind.as_ref(), lights.as_ref(), reflection)?;
@@ -1092,7 +1178,7 @@ pub(crate) fn draw(
 }
 
 
-fn constants(e: &Engine, t: &Translated, frame: &Frame, object: Mat4, m: &MaterialData, local_probe: Option<[f32; 27]>, wind: Option<&wind::Sample>, lights: Option<&lights::Packed>, reflection: reflections::Blend) -> Result<Vec<sp::UniformData>> {
+fn constants(e: &Engine, t: &Translated, frame: &Frame, object: Mat4, m: &MaterialData, local_probe: Option<ProbeSample>, wind: Option<&wind::Sample>, lights: Option<&lights::Packed>, reflection: reflections::Blend) -> Result<Vec<sp::UniformData>> {
     lit_constants(e, t, &[], None, frame, frame.directionals.scene, object, m, local_probe, wind, lights, reflection)
 }
 
@@ -1113,7 +1199,7 @@ pub(crate) fn renderer_layer_uniform(e: &Engine, id: i32) -> [u32; 4] {
     words
 }
 
-fn lit_constants(e: &Engine, t: &Translated, shared: &[sp::SharedData], renderer: Option<i32>, frame: &Frame, light: Option<super::DirectionalLight>, object: Mat4, m: &MaterialData, local_probe: Option<[f32; 27]>, wind: Option<&wind::Sample>, lights: Option<&lights::Packed>, reflection: reflections::Blend) -> Result<Vec<sp::UniformData>> {
+fn lit_constants(e: &Engine, t: &Translated, shared: &[sp::SharedData], renderer: Option<i32>, frame: &Frame, light: Option<super::DirectionalLight>, object: Mat4, m: &MaterialData, local_probe: Option<ProbeSample>, wind: Option<&wind::Sample>, lights: Option<&lights::Packed>, reflection: reflections::Blend) -> Result<Vec<sp::UniformData>> {
     // Constants, per draw and frame.
     let additional = renderer.and_then(|id| frame.object_lights.get(&id)).map_or(&[][..], |l| &l[..]);
     let behind = crate::shader::queue_of(t.queue_tag.as_deref(), m.render_queue) > 2500;
@@ -1135,7 +1221,8 @@ fn lit_constants(e: &Engine, t: &Translated, shared: &[sp::SharedData], renderer
         }
         renderer_layer_words(e, renderer)
     };
-    let probe = gfx.indirect.probe_with_radiance(frame.ambient,local_probe.or_else(||gfx.indirect.environment(frame.scene)).or(frame.radiance),object.w_axis.truncate(),frame.scene);
+    let (local_sh, occlusion) = split_probe(local_probe);
+    let probe = gfx.indirect.probe_with_radiance(frame.ambient,local_sh.or_else(||gfx.indirect.environment(frame.scene)).or(frame.radiance),object.w_axis.truncate(),frame.scene);
     let mut uniforms = Vec::new();
     for (group, sub, tr) in [(0u32, &t.vs, &t.vertex), (1, &t.ps, &t.fragment)] {
         for b in &tr.bindings {
@@ -1158,7 +1245,7 @@ fn lit_constants(e: &Engine, t: &Translated, shared: &[sp::SharedData], renderer
                         continue;
                     }
                     let debug = if p.name == "_Color" {gfx.indirect.inspect().map(Value::V)}else{None};
-                    let value = frame_texel_size(&p.name, &t.grab_names, frame.screen).map(Value::V).or_else(|| reflection.uniform(&p.name)).or(debug).or_else(|| wind.and_then(|s| s.uniform(&p.name))).or_else(|| (p.name == "unity_RenderingLayer").then(|| Value::V(rendering_layers()))).or_else(|| builtin(&p.name, frame, light, object, &probe)).or_else(|| property(&p.name, m, &gfx, frame.linear, &t.gamma_properties, &t.declared, &sizes));
+                    let value = frame_texel_size(&p.name, &t.grab_names, frame.screen).map(Value::V).or_else(|| reflection.uniform(&p.name)).or(debug).or_else(|| wind.and_then(|s| s.uniform(&p.name))).or_else(|| (p.name == "unity_RenderingLayer").then(|| Value::V(rendering_layers()))).or_else(|| builtin(&p.name, frame, light, object, &probe, occlusion)).or_else(|| property(&p.name, m, &gfx, frame.linear, &t.gamma_properties, &t.declared, &sizes));
                     if let Some(v) = value {
                         write(&mut words, p, &v);
                         set = true;
@@ -1184,8 +1271,9 @@ fn resolve(
     data: &super::super::super::gfx::MeshData,
     mesh_id: i32,
     (submesh, level): (usize, usize),
-    deformed: bool,
+    deformed: Option<super::skin::Influences>,
     receive_shadows: bool,
+    probe_mask: Option<ProbeMask>,
     choice: PassChoice,
     reflection: reflections::Blend,
 ) -> Result<Option<Resolved>> {
@@ -1212,6 +1300,7 @@ fn resolve(
     } else if !sky {
         keywords.insert("DIRECTIONAL".into());
         keywords.insert("LIGHTPROBE_SH".into());
+        if let Some(mask) = probe_mask { mask.apply(&mut keywords); }
         if !frame.points.is_empty() { keywords.insert("VERTEXLIGHT_ON".into()); }
     }
     if !frame.linear {
@@ -1222,14 +1311,14 @@ fn resolve(
     }
     let Some(t) = programs.translate(e, shader_id, &keywords, choice) else { return Ok(None) };
     let Some(sub) = data.submeshes.get(if sky { 0 } else { submesh }) else { return Ok(None) };
-    ensure!(sub.topology == 0, "program draws need triangle submeshes");
     let indices = data.lod_indices(if sky { 0 } else { submesh }, level).context("invalid mesh LOD interval")?;
+    let triangles = sub.triangles_in(indices).context("program draws need complete triangle or quad faces")?;
     // Package: one tight stream per vertex input, the submesh indices.
     let pkey = (mesh_id, data.revision, (submesh, level), deformed, shader_id, keywords.iter().cloned().collect::<Vec<_>>(), choice);
     let package = match programs.packages.get(&pkey).cloned() {
         Some(p) => p,
         // Positions etc. as 16-byte streams plus 4-byte indices.
-        None if !programs.reserve((data.positions.len() * 16 * t.vertex.inputs.len() + indices.len() * 4 + if deformed { data.positions.len() * 32 + data.skin.as_ref().map_or(0, |k| k.shapes.iter().flat_map(|s| &s.frames).map(|(_, d)| d.len() * 40).sum()) } else { 0 }) as u64) => return Ok(None),
+        None if !programs.reserve((data.positions.len() * 16 * t.vertex.inputs.len() + triangles.len() * 12 + if deformed.is_some() { data.positions.len() * 32 + data.skin.as_ref().map_or(0, |k| k.shapes.iter().flat_map(|s| &s.frames).map(|(_, d)| d.len() * 40).sum()) } else { 0 }) as u64) => return Ok(None),
         None => {
             let mut bin = Vec::new();
             let mut streams = Vec::new();
@@ -1270,12 +1359,15 @@ fn resolve(
                 streams.push(sp::VertexStream { stride: 16, attributes: vec![sp::Attribute { location, format: sp::AttributeFormat::Float32x4, offset: 0 }], bytes: [start, bin.len() as u32] });
             }
             let start = bin.len() as u32;
-            for &i in indices {
-                bin.extend_from_slice(&(i + sub.base_vertex).to_le_bytes());
+            for i in triangles.flatten() {
+                let vertex = i.checked_add(sub.base_vertex)
+                    .filter(|&index| (index as usize) < n)
+                    .context("program mesh index exceeds the vertex stream")?;
+                bin.extend_from_slice(&vertex.to_le_bytes());
             }
             let indices = Some([start, bin.len() as u32]);
             let skin = match (deformed, data.skin.as_ref()) {
-                (true, Some(k)) => {
+                (Some(influences), Some(k)) => {
                     let positions = deform_streams[0].context("a deformed draw needs a position input")?;
                     let range = |bin: &mut Vec<u8>, write: &dyn Fn(&mut Vec<u8>)| {
                         let start = bin.len() as u32;
@@ -1285,15 +1377,15 @@ fn resolve(
                     let skinned = !k.bind_poses.is_empty() && k.joints.len() == n && k.weights.len() == n;
                     let joints = range(&mut bin, &|b| {
                         if skinned {
-                            for j in &k.joints {
+                            for (j, _) in influences.rows(k) {
                                 b.extend_from_slice(bytemuck::cast_slice(&j.map(u32::from)));
                             }
                         }
                     });
                     let weights = range(&mut bin, &|b| {
                         if skinned {
-                            for w in &k.weights {
-                                b.extend_from_slice(bytemuck::cast_slice(w));
+                            for (_, w) in influences.rows(k) {
+                                b.extend_from_slice(bytemuck::cast_slice(&w));
                             }
                         }
                     });
@@ -1317,7 +1409,12 @@ fn resolve(
             let bindings = layouts(&t.vertex, 0).chain(layouts(&t.fragment, 1)).collect();
             let package = ProgramPackage { vertex: t.vertex.wgsl.clone(), fragment: t.fragment.wgsl.clone(), streams, indices, vertex_count: n as u32, bindings, skin };
             let glb = sp::encode_package(&package, &bin)?;
-            let id = if mesh_id == i32::MIN { 0x6400_0000 + programs.packages.len() as u32 } else if mesh_id == i32::MIN + 1 { 0x6300_0100 } else if let PassChoice::Sky(pass) = choice { 0x6300_0000 + pass as u32 } else { 0x6100_0000u32 ^ ((mesh_id as u32).wrapping_mul(31).wrapping_add(submesh as u32).wrapping_add((level as u32).wrapping_mul(0x10001)) & 0x007f_ffff) ^ (u32::from(deformed) << 23) };
+            let id = if mesh_id == i32::MIN { 0x6400_0000 + programs.packages.len() as u32 } else if mesh_id == i32::MIN + 1 { 0x6300_0100 } else if let PassChoice::Sky(pass) = choice { 0x6300_0000 + pass as u32 } else { 0x6100_0000u32 ^ ((mesh_id as u32).wrapping_mul(31).wrapping_add(submesh as u32).wrapping_add((level as u32).wrapping_mul(0x10001)) & 0x007f_ffff) ^ (u32::from(deformed.is_some()) << 23) };
+            let id = id ^ match deformed {
+                Some(super::skin::Influences::One) => 0x0040_0000,
+                Some(super::skin::Influences::Two) => 0x0020_0000,
+                _ => 0,
+            };
             let path = match host.upload_model(client, id, &glb) {
                 Ok(p) => p.relative().to_owned(),
                 // The host's per-frame upload budget: retry next frame.
@@ -1391,7 +1488,7 @@ fn resolve(
     }
     let queue = crate::shader::queue_of(t.queue_tag.as_deref(), m.render_queue);
     let state = state(&t.state, m, &t.declared);
-    Ok(Some(Resolved { material: m.clone(), block: None, mesh_revision: data.revision, keywords: frame.keywords, receive_shadows, translated: t, texture_ids, package, textures, samplers, state, queue }))
+    Ok(Some(Resolved { probe_mask, material: m.clone(), block: None, mesh_revision: data.revision, keywords: frame.keywords, receive_shadows, translated: t, texture_ids, package, textures, samplers, state, queue }))
 }
 
 fn layouts(t: &Translation, group: u32) -> impl Iterator<Item = BindingLayout> + '_ {

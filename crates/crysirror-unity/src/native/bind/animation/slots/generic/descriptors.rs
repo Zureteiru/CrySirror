@@ -158,7 +158,7 @@ fn clip_script(e: &Engine, vm: &mut Runtime, file: Option<usize>, fields: &Field
 
 pub(super) fn curves(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     let id = e.world()?.id(&a[0])?;
-    let (fields, file) = props::component_fields(e, id)?;
+    let (fields, file) = crate::native::bind::animation::clip_fields(e, id)?;
     let mut items = Vec::new();
     if let Some(rows) = fields
         .fields("m_ClipBindingConstant")

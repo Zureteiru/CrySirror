@@ -7,11 +7,53 @@ use super::*;
 pub(super) struct Mirrors {
     objects: HashMap<ObjectRef, (u64, Handle)>,
     pointers: HashMap<u64, ObjectRef>,
-    pub(super) restored: HashMap<ObjectRef, Vec<FieldHandle>>,
+    pub(super) restored: HashMap<ObjectRef, Rc<[FieldHandle]>>,
+    schemas: HashSet<Rc<[FieldHandle]>>,
     collections: u64,
 }
 
 impl Mirrors {
+    // Most deserialized elements in an array have identical writes. Share
+    // the ordered handles, including the complete closed generic owner.
+    // Missing fields, repeated restores and a different write order remain
+    // observable by Instantiate. Only validated instance fields are interned.
+    pub(super) fn record_fields(
+        &mut self,
+        object: ObjectRef,
+        fields: &[FieldHandle],
+        mut instance: impl FnMut(&FieldHandle) -> crysirror_dotnet::clr::Result<bool>,
+    ) -> crysirror_dotnet::clr::Result<()> {
+        let old = self.restored.get(&object);
+        if old.is_none() && let Some(schema) = self.schemas.get(fields) {
+            self.restored.insert(object, schema.clone());
+            return Ok(());
+        }
+        let mut handles = old.map_or_else(|| Vec::with_capacity(fields.len()), |s| s.to_vec());
+        for field in fields {
+            if instance(field)? && !handles.contains(field) {
+                handles.push(field.clone());
+            }
+        }
+        let schema = if let Some(schema) = self.schemas.get(handles.as_slice()) {
+            schema.clone()
+        } else {
+            let schema = Rc::<[FieldHandle]>::from(handles);
+            self.schemas.insert(schema.clone());
+            schema
+        };
+        if let Some(previous) = self.restored.insert(object, schema)
+            && Rc::strong_count(&previous) == 2
+        {
+            self.schemas.remove(&previous);
+        }
+        Ok(())
+    }
+
+    fn retain_fields(&mut self, mut live: impl FnMut(ObjectRef) -> bool) {
+        self.restored.retain(|&o, _| live(o));
+        self.schemas.retain(|s| Rc::strong_count(s) > 1);
+    }
+
     pub(super) fn handle(&self, object: ObjectRef) -> Option<Handle> {
         self.objects.get(&object).map(|pair| pair.1)
     }
@@ -161,12 +203,12 @@ impl GuestBridge {
 
     pub(in crate::player_il2cpp) fn retire_managed(&self, vm: &Runtime) -> Res<()> {
         self.retire_world_objects()?;
-        let collections = vm.heap.stats().collections;
+        let collections = vm.heap.collection_count();
         let mut state = self.managed.borrow_mut();
         if state.collections == collections {
             return Ok(());
         }
-        state.restored.retain(|&o, _| vm.heap.is_live(o));
+        state.retain_fields(|o| vm.heap.is_live(o));
         let dead: Vec<_> = state
             .objects
             .keys()
@@ -375,4 +417,27 @@ fn original_guest_camera_request_identity() -> Res<()> {
     assert_eq!(result, raw);
     assert_eq!(m.r32(result + offset)?, 42);
     Ok(())
+}
+
+#[test]
+fn restored_schema_shares_only_equal_ordered_writes_and_reclaims_dead_shapes() {
+    let mut m = Mirrors::default();
+    let id = |slot| ObjectRef { heap_id: 1, slot, generation: 0 };
+    let a = FieldHandle::new(1, 1, TypeHandle::new(1, 2));
+    let b = FieldHandle::new(1, 2, TypeHandle::new(1, 2));
+    let other = FieldHandle::new(1, 2, TypeHandle::new(1, 3));
+    let first = [a.clone(), b.clone()];
+    m.record_fields(id(0), &[a.clone(), a.clone(), other.clone(), b.clone()], |f| Ok(*f != other)).unwrap();
+    m.record_fields(id(1), &first, |_| panic!("already validated")).unwrap();
+    assert!(Rc::ptr_eq(&m.restored[&id(0)], &m.restored[&id(1)]));
+    m.record_fields(id(2), &[b.clone(), a.clone()], |_| Ok(true)).unwrap();
+    m.record_fields(id(3), &[a.clone(), other.clone()], |_| Ok(true)).unwrap();
+    assert_eq!(m.schemas.len(), 3);
+    m.record_fields(id(0), &[a.clone(), other.clone()], |_| Ok(true)).unwrap();
+    assert_eq!(&*m.restored[&id(0)], &[a, b, other]);
+    assert_eq!(&*m.restored[&id(1)], &first);
+    m.retain_fields(|o| o == id(1));
+    assert_eq!((m.restored.len(), m.schemas.len()), (1, 1));
+    m.retain_fields(|_| false);
+    assert!(m.schemas.is_empty());
 }

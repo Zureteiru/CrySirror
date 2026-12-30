@@ -17,14 +17,26 @@ const GET: &str = "GetPtrFromInstanceID";
 const INJECTED: &str = "GetPtrFromInstanceID_Injected";
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((module, asm)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some((module, asm)) = vm
+        .assemblies()
+        .find(|(_, a)| a.name == "UnityEngine.CoreModule")
+    else {
         return;
     };
     let Ok(owner) = vm.find_type(module, OWNER) else {
         return;
     };
+    // The desktop Int32 overload returns the same native-int receiver that
+    // Object.GetCachedPtr loads from the instance field. The EntityId overload
+    // below has a separate by-reference ABI.
+    let desktop_pointer = matches!(e.build_target, Some(19 | 24))
+        && !mono6::conflicting_core_target(vm, e)
+        && asm.type_def(owner.token).is_ok_and(|o| {
+            o.fields
+                .iter()
+                .filter_map(|&t| asm.field(t).ok())
+                .any(|f| f.name == "m_CachedPtr" && f.flags & 0x10 == 0 && f.ty == TypeSig::I)
+        });
     let id_ty = vm.find_type(module, "UnityEngine.EntityId").ok();
     let call = [GET, INJECTED].into_iter().find(|&name| {
         let Ok(m) = vm
@@ -40,9 +52,20 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             return false;
         }
         let id = if name == INJECTED {
+            if !mono6::verified_linux_core(e, asm.module_version_id) {
+                return false;
+            }
             let Some(t) = &id_ty else { return false };
             TypeSig::ByRef(Box::new(TypeSig::ValueType(t.token)))
         } else {
+            if !desktop_pointer
+                || !asm
+                    .params
+                    .iter()
+                    .any(|p| p.method == m.token && p.sequence == 3 && p.flags & 0x02 != 0)
+            {
+                return false;
+            }
             TypeSig::I4
         };
         matches_static_icall(
@@ -87,15 +110,15 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             } else {
                 entity_ids::decode(vm, &key)?
             };
-            let Some(id) = engine.world()?.generation_from_instance_id(instance) else {
-                return Ok(Some(Value::NativeInt(0)));
+            let (id, ty, script) = {
+                let world = engine.world()?;
+                let Some(id) = world.generation_from_instance_id(instance) else {
+                    return Ok(Some(Value::NativeInt(0)));
+                };
+                let o = world.obj(id)?;
+                (id, o.ty.clone(), o.class == world::CLASS_MONO_BEHAVIOUR)
             };
             let expected = type_arg(vm, &args[1])?;
-            let (ty, script) = {
-                let world = engine.world()?;
-                let o = world.obj(id)?;
-                (o.ty.clone(), o.class == world::CLASS_MONO_BEHAVIOUR)
-            };
             if !vm.type_assignable(&expected, &owner)? || !vm.type_assignable(&ty, &expected)? {
                 return Ok(Some(Value::NativeInt(0)));
             }
@@ -106,7 +129,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 #[test]
-#[ignore = "requires original Linux Mono 2023.1, 2023.2 or 6000.x CoreModule"]
+#[ignore = "requires original desktop Mono CoreModule with Object.GetPtrFromInstanceID"]
 fn original_instance_pointer_and_script_flag() -> anyhow::Result<()> {
     use crate::native::{assets::Source, bind, session};
     use crysirror_dotnet::clr::value::ManagedByRef;
@@ -125,7 +148,8 @@ fn original_instance_pointer_and_script_flag() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [64, 64], Some(24));
+    let e =
+        session::empty_engine_for_target(&version, [64, 64], Some(bind::x64_framework_target()?));
     bind::install(&mut vm, &e);
     let scene = e.world()?.new_scene("Object", "Object.unity", 0);
     e.world()?.active_scene = scene;
@@ -135,6 +159,13 @@ fn original_instance_pointer_and_script_flag() -> anyhow::Result<()> {
     let tr = e.world()?.transform_of(go)?;
     let mono = vm.find_type(asm, "UnityEngine.MonoBehaviour")?;
     let script = add_component(&e, &mut vm, go, &mono)?;
+    let so = "UnityEngine.ScriptableObject";
+    let asset_type = vm.find_type(asm, so)?;
+    let asset = vm.new_object(&asset_type)?;
+    let _asset_root = vm.root(asset)?;
+    let ctor = vm.find_method(asm, so, ".ctor", 0)?;
+    vm.invoke(ctor, &[Value::Object(asset)])?;
+    let asset_id = e.world()?.id(&Value::Object(asset))?;
     let probe = |vm: &mut Runtime,
                  instance: i32,
                  name: &str,
@@ -184,6 +215,9 @@ fn original_instance_pointer_and_script_flag() -> anyhow::Result<()> {
         false,
     )?;
     probe(&mut vm, script, "UnityEngine.GameObject", 0, false, false)?;
+    probe(&mut vm, asset_id, so, asset_id, true, false)?;
+    probe(&mut vm, asset_id, "UnityEngine.Component", 0, false, false)?;
+    probe(&mut vm, script, so, 0, false, false)?;
     probe(&mut vm, 0, OWNER, 0, false, false)?;
     if let TypeSig::ValueType(_) = first {
         let ty = vm.find_type(asm, "UnityEngine.EntityId")?;
@@ -201,6 +235,11 @@ fn original_instance_pointer_and_script_flag() -> anyhow::Result<()> {
     };
     e.world()?.retain_resource_instance_id(source, go);
     e.world()?.publish_resource_instance_id(source, replacement);
+    let wrapper = e.world()?.wrapper(replacement)?.as_object()?;
+    assert_eq!(
+        vm.get_field(wrapper, "m_CachedPtr")?,
+        Value::NativeInt(replacement as isize)
+    );
     probe(&mut vm, go, OWNER, replacement, false, false)?;
     probe(&mut vm, replacement, OWNER, 0, false, false)?;
     Ok(())

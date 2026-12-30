@@ -95,7 +95,7 @@ fn wrap(vm: &mut Runtime, error: Trap, message: &str) -> Trap {
 fn safe_point(vm: &mut Runtime) -> Result<()> {
     work(vm, 1)?;
     vm.thread_safepoint()?;
-    if vm.config.gc_stress || vm.config.gc_threshold > 0 && vm.heap.stats().live_objects >= vm.config.gc_threshold {
+    if vm.config.gc_stress || vm.config.gc_threshold > 0 && vm.heap.live_object_count() >= vm.config.gc_threshold {
         vm.collect_garbage_automatic()?;
     }
     Ok(())

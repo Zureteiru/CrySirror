@@ -80,7 +80,7 @@ const OLD_GUARDED: &[(&str, &str, usize)] = &[
 ];
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !e.since(2020, 3) {
+    if !e.since(2020, 1) {
         return;
     }
     let Some(module) = vm
@@ -97,8 +97,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 u128::from_be_bytes(a.module_version_id),
             ))
         });
-    if linux {
-        player::install(vm, e, module);
+    let standalone_resources = e.build_target == Some(19) && !e.since(6000, 0)
+        && player::resource_abi(vm, module);
+    if linux || standalone_resources {
+        player::install_resources(vm, e, module);
+        if linux {
+            player::install_requests(vm, e, module);
+        }
         // The actual device has no VT provider, even for a VT-enabled project.
         // The managed constructors check this before calling InitNative/Create.
         #[cfg(test)]
@@ -115,6 +120,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     } else if !e.since(6000, 0) {
         return;
     }
+    // The resolver and layer ABI does not establish how the standalone
+    // player services a live procedural stack.
+    if standalone_resources { return; }
     for &(owner, name, arity) in GUARDED.iter().chain(OLD_GUARDED) {
         if vm.has_any_binding(owner, name, arity, true)
             || !native_entry(vm, module, owner, name, arity).is_some_and(|sig| !sig.has_this)
@@ -161,7 +169,17 @@ mod tests {
         profile(true)
     }
 
+    #[test]
+    #[ignore = "original standalone Windows Mono VirtualTexturingModule"]
+    fn original_virtual_texture_windows_resources() -> anyhow::Result<()> {
+        probe(true, 19)
+    }
+
     fn profile(player_calls: bool) -> anyhow::Result<()> {
+        probe(player_calls, 24)
+    }
+
+    fn probe(player_calls: bool, platform: i32) -> anyhow::Result<()> {
         let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
         let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
         let mut vm = Runtime::with_game_config(Default::default());
@@ -180,12 +198,16 @@ mod tests {
         let module = vm.load_assembly(&std::fs::read(
             dir.join("UnityEngine.VirtualTexturingModule.dll"),
         )?)?;
-        let e = session::empty_engine_for_target(&version, [128, 128], Some(24));
+        let e = session::empty_engine_for_target(&version, [128, 128], Some(platform));
         bind::install(&mut vm, &e);
         assert_eq!(
             vm.invoke_static(module, SYSTEM, "get_enabled", &[])?,
             Some(Value::I32(0))
         );
+        if platform == 19 {
+            assert!(player::resource_abi(&vm, module));
+            return player::check_resources(&e, &mut vm, module);
+        }
         let mut guarded = 0;
         for &(owner, name, arity) in GUARDED.iter().chain(OLD_GUARDED) {
             let Some(sig) = native_entry(&vm, module, owner, name, arity) else {

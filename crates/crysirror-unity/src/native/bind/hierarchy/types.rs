@@ -209,7 +209,7 @@ fn original_hierarchy_node_types() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.HierarchyCoreModule.dll"))?)?;
-    let engine = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let engine = session::empty_engine_for_target(&version, [320, 180], Some(crate::native::bind::hierarchy::test_target()?));
     bind::install(&mut vm, &engine);
     let node = vm.find_type(asm, NODE)?;
     let kind = vm.find_type(asm, KIND)?;

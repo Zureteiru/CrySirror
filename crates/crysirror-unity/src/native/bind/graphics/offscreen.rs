@@ -2,7 +2,10 @@
 //! Synchronous Camera.Render and command-buffer passes. Use shared clipping, depth and sampling
 //! for unlit meshes, built-in UI, soft masks and the two recognized moon programs.
 pub(super) mod composite;
+mod trace;
 mod ui_default;
+#[cfg(test)]
+pub(crate) mod multisample_tests;
 use crate::native::{
     Engine, R, anyhow_err,
     bind::{camera, material, mesh, props, renderer, rendertexture},
@@ -19,6 +22,7 @@ use crysirror_image::{
 };
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::sync::Arc;
+use rendertexture::msaa::Depth;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Program {
@@ -58,8 +62,17 @@ fn wrap(n: i64) -> R<Wrap> {
     }
 }
 
+// A published level pins its current byte revision through the draw.
+// A later write to the same texture has to detach, just as it would for
+// any other outstanding Pixels reader.
+enum Levels {
+    Single(Pixels),
+    Published(Vec<Pixels>),
+    Chain(Arc<Vec<ImageSurface>>),
+}
+
 struct Texture {
-    levels: Arc<Vec<ImageSurface>>,
+    levels: Levels,
     wrap: [Wrap; 2],
     filter: Filter,
     bias: f32,
@@ -68,7 +81,26 @@ struct Texture {
     border: Option<[f32; 4]>,
 }
 
-fn sampling(e: &Engine, id: i32) -> R<([Wrap; 2], Filter, f32, bool)> {
+impl Texture {
+    fn sampler(&self) -> R<Sampler<'_>> {
+        let mut s = match &self.levels {
+            Levels::Single(p) => Sampler::from_rgba8(p.width, p.height, &p.rgba),
+            Levels::Chain(images) => Sampler::new(images),
+            Levels::Published(levels) => Sampler::from_rgba8_chain(
+                levels.iter().map(|p| (p.width, p.height, p.rgba.as_ref()))
+            ),
+        }.map_err(anyhow_err)?;
+        s.wrap = self.wrap;
+        s.filter = self.filter;
+        s.srgb = self.srgb;
+        s.bias = self.bias;
+        s.bottom_up = self.bottom_up;
+        s.border = self.border;
+        Ok(s)
+    }
+}
+
+pub(crate) fn sampling(e: &Engine, id: i32) -> R<([Wrap; 2], Filter, f32, bool)> {
     let linear = e.settings()?.quality.color_space == 1;
     let target = rendertexture::is_render_texture(e.world()?.obj(id)?.class);
     props::with_fields(e, id, |f, _| {
@@ -118,14 +150,138 @@ fn full_4k_mip_chain_keeps_per_surface_limits() {
     assert!(validate_mips(1, 8192, 14).is_ok());
 }
 
+// Do not turn a large serialized blit input into permanent runtime storage.
+// Existing published surfaces (including writes and sparse pages) always win.
+// Small frequently reused sources stay in the normal texture cache.
+pub(super) fn source_pixels(e: &Engine, id: i32) -> R<Option<Pixels>> {
+    let (w, h) = material::texture_size(e, id)?;
+    if i64::from(w) * i64::from(h) >= 512 * 512 {
+        return material::model_pixels(e, id);
+    }
+    material::pixels(e, id)
+}
+
+fn sampled_level(e: &Engine, id: i32, level: i32) -> R<Pixels> {
+    if level == 0 {
+        return source_pixels(e, id)?.ok_or_else(|| host("offscreen texture has no pixels"));
+    }
+    material::mips::published(e, id, level)
+}
+
+#[test]
+#[ignore = "installed Unity CoreModule"]
+fn installed_read_pixels_snapshot_clips_and_waits_for_apply() -> anyhow::Result<()> {
+    use crate::managed::{Fields, Value as M};
+    use crate::native::{bind, session};
+    use crysirror_dotnet::clr::Value;
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine(&std::env::var("UNITY_FRAMEWORK_VERSION")?, [64, 64]);
+    bind::install(&mut vm, &e);
+    let tex = vm.find_type(asm, "UnityEngine.Texture2D")?;
+    let rt = vm.find_type(asm, "UnityEngine.RenderTexture")?;
+    let obj = vm.new_object(&tex)?;
+    let dst = material::new_asset(&e, &mut vm, obj, 28, "dst", Fields(vec![
+        ("m_Width".into(), M::Int(3)), ("m_Height".into(), M::Int(2)),
+        ("m_TextureFormat".into(), M::Int(4)), ("m_IsReadable".into(), M::Bool(true)),
+        ("m_MipCount".into(), M::Int(1)),
+    ]))?;
+    let rt_obj = vm.new_object(&rt)?;
+    let src = material::new_asset(&e, &mut vm, rt_obj, 84, "src", rendertexture::defaults(3, 2))?;
+    let image = |values: [u8; 6]| Pixels {
+        width: 3, height: 2, revision: 0,
+        rgba: values.map(|n| [n; 4]).as_flattened().into(),
+    };
+    let old = image([9; 6]);
+    let snap = image([1, 2, 3, 4, 5, 6]);
+    {
+        let mut g = e.gfx()?;
+        g.active_render_texture = Some(src);
+        g.textures.insert(src, snap.clone());
+        g.textures.insert(dst, old.clone());
+    }
+    let read = vm.find_method(asm, "UnityEngine.Texture2D", "ReadPixels", 4)?;
+    let apply = vm.find_method(asm, "UnityEngine.Texture2D", "Apply", 2)?;
+    let mut copy = |rect, x, y| -> anyhow::Result<()> {
+        let r = e.layouts.new_rect(&mut vm, rect)?;
+        vm.invoke(read.clone(), &[Value::Object(obj), r, Value::I32(x), Value::I32(y), Value::I32(0)])?;
+        Ok(())
+    };
+    copy([0., 0., 3., 2.], 0, 0)?;
+    assert!(Arc::ptr_eq(&e.gfx()?.texture_edits[&dst].rgba, &snap.rgba));
+    Arc::make_mut(&mut e.gfx()?.textures.get_mut(&src).unwrap().rgba)[0..4].fill(7);
+    assert_eq!(material::cpu_pixels(&e, dst)?.rgba, snap.rgba);
+    copy([-2., 1., 4., 2.], -1, 0)?;
+    assert_eq!(material::cpu_pixels(&e, dst)?.rgba, image([0, 0, 0, 0, 7, 2]).rgba);
+    copy([2., -1., 3., 2.], 1, -1)?;
+    let expected = image([0, 0, 0, 0, 6, 0]);
+    assert_eq!(material::cpu_pixels(&e, dst)?.rgba, expected.rgba);
+    copy([0., 0., 1e10, 1e10], i32::MAX, i32::MAX)?;
+    assert_eq!(sampled_level(&e, dst, 0)?.rgba, old.rgba);
+    assert_eq!(sampled_level(&e, src, 0)?.rgba, image([7, 2, 3, 4, 5, 6]).rgba);
+    vm.invoke(apply, &[Value::Object(obj), Value::I32(0), Value::I32(0)])?;
+    assert_eq!(sampled_level(&e, dst, 0)?.rgba, expected.rgba);
+    assert!(!e.gfx()?.texture_edits.contains_key(&dst));
+    Ok(())
+}
+
+#[test]
+#[ignore = "installed Unity CoreModule"]
+fn installed_blit_releases_read_only_base_and_preserves_live_edits() -> anyhow::Result<()> {
+    use crate::managed::{Fields, Value as M};
+    use crate::native::{bind, session};
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine(&std::env::var("UNITY_FRAMEWORK_VERSION")?, [64, 64]);
+    bind::install(&mut vm, &e);
+    let tex = vm.find_type(asm, "UnityEngine.Texture2D")?;
+    let rt = vm.find_type(asm, "UnityEngine.RenderTexture")?;
+    let mut data = [255, 0, 0, 255].repeat(512 * 512);
+    data.extend([0, 255, 0, 255].repeat(256 * 256));
+    let f = Fields(vec![
+        ("m_Width".into(), M::Int(512)),
+        ("m_Height".into(), M::Int(512)),
+        ("m_ImageCount".into(), M::Int(1)),
+        ("m_MipCount".into(), M::Int(2)),
+        ("m_TextureFormat".into(), M::Int(4)),
+        ("m_ColorSpace".into(), M::Int(0)),
+        ("image data".into(), M::Bytes(data.into())),
+    ]);
+    let obj = vm.new_object(&tex)?;
+    let src = material::new_asset(&e, &mut vm, obj, 28, "source", f)?;
+    let obj = vm.new_object(&rt)?;
+    let dst = material::new_asset(&e, &mut vm, obj, 84, "target", rendertexture::defaults(512, 512))?;
+    let probe = sampled_level(&e, src, 0)?;
+    let weak = Arc::downgrade(&probe.rgba);
+    drop(probe);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(&sampled_level(&e, src, 1)?.rgba[..4], &[0, 255, 0, 255]);
+    super::blit(&e, Some(src), Some(dst), Vec2::ONE, Vec2::ZERO)?;
+    assert!(!e.gfx()?.textures.contains_key(&src));
+    let first = sampled_level(&e, dst, 0)?;
+    assert_eq!(&first.rgba[..4], &[255, 0, 0, 255]);
+
+    let mut live = material::pixels(&e, src)?.unwrap();
+    live.rgba = [0, 0, 255, 255].repeat(512 * 512).into();
+    e.gfx()?.textures.insert(src, live.clone());
+    super::blit(&e, Some(src), Some(dst), Vec2::ONE, Vec2::ZERO)?;
+    assert_eq!(&sampled_level(&e, dst, 0)?.rgba[..4], &[0, 0, 255, 255]);
+    assert_eq!(&first.rgba[..4], &[255, 0, 0, 255]);
+    assert!(Arc::ptr_eq(&sampled_level(&e, src, 0)?.rgba, &live.rgba));
+    Ok(())
+}
+
 fn texture(e: &Engine, id: Option<i32>) -> R<Texture> {
     let Some(id) = id else {
         return Ok(Texture {
-            levels: Arc::new(vec![ImageSurface {
+            levels: Levels::Single(Pixels {
                 width: 1,
                 height: 1,
-                rgba: vec![255; 4],
-            }]),
+                rgba: vec![255; 4].into(),
+                revision: 0,
+            }),
             wrap: [Wrap::Repeat; 2],
             filter: Filter::Point,
             bias: 0.,
@@ -152,14 +308,10 @@ fn texture(e: &Engine, id: Option<i32>) -> R<Texture> {
         validate_mips(w as u32, h as u32, count)?;
         let mut levels = Vec::with_capacity(count as usize);
         for level in 0..count as i32 {
-            let p = material::mips::published(e, id, level)?;
-            levels.push(ImageSurface {
-                width: p.width,
-                height: p.height,
-                rgba: p.rgba.to_vec(),
-            });
+            let p = sampled_level(e, id, level)?;
+            levels.push(p);
         }
-        Arc::new(levels)
+        Levels::Published(levels)
     } else if let (Some(block), Some(file), true) = (bc, file, bottom_up) {
         let cached = e
             .gfx()?
@@ -168,7 +320,7 @@ fn texture(e: &Engine, id: Option<i32>) -> R<Texture> {
             .filter(|(k, _)| *k == id)
             .map(|(_, v)| v.clone());
         if let Some(levels) = cached {
-            levels
+            Levels::Chain(levels)
         } else {
             let mut width = u32::try_from(f.int("m_Width").unwrap_or(0)).unwrap_or(0);
             let mut height = u32::try_from(f.int("m_Height").unwrap_or(0)).unwrap_or(0);
@@ -212,16 +364,10 @@ fn texture(e: &Engine, id: Option<i32>) -> R<Texture> {
             }
             let levels = Arc::new(levels);
             e.gfx()?.offscreen_mips = Some((id, levels.clone()));
-            levels
+            Levels::Chain(levels)
         }
     } else {
-        let p =
-            material::pixels(e, id)?.ok_or_else(|| host("offscreen mesh has no texture pixels"))?;
-        Arc::new(vec![ImageSurface {
-            width: p.width,
-            height: p.height,
-            rgba: p.rgba.to_vec(),
-        }])
+        Levels::Single(sampled_level(e, id, 0)?)
     };
     Ok(Texture {
         levels,
@@ -261,6 +407,7 @@ fn centered_mip(p: &Pixels, decode: bool, encode: bool) -> Arc<[u8]> {
 pub(super) fn resample(
     e: &Engine,
     src: i32,
+    base: &Pixels,
     dst: i32,
     w: u32,
     h: u32,
@@ -287,7 +434,7 @@ pub(super) fn resample(
     let mut levels = Vec::with_capacity(2);
     let mut bytes = 0usize;
     for level in lo..=hi {
-        let p = material::mips::published(e, src, level)?;
+        let p = if level == 0 { base.clone() } else { material::mips::published(e, src, level)? };
         bytes = bytes
             .checked_add(p.rgba.len())
             .ok_or_else(|| host("Blit source size"))?;
@@ -304,13 +451,11 @@ pub(super) fn resample(
         {
             return Ok(centered_mip(&p, srgb, encode));
         }
-        levels.push(ImageSurface {
-            width: p.width,
-            height: p.height,
-            rgba: p.rgba.to_vec(),
-        });
+        levels.push(p);
     }
-    let mut sampler = Sampler::new(&levels).map_err(anyhow_err)?;
+    let mut sampler = Sampler::from_rgba8_chain(
+        levels.iter().map(|p| (p.width, p.height, p.rgba.as_ref()))
+    ).map_err(anyhow_err)?;
     sampler.wrap = wrap;
     sampler.border = e.gfx()?.texture_borders.get(&src).copied();
     sampler.filter = filter;
@@ -394,6 +539,7 @@ fn phase_mask(uv: Vec2, phase: f32) -> f32 {
 }
 
 struct Draw {
+    trace: Option<Box<trace::Inputs>>,
     viewport: Option<[f32; 4]>,
     scissor: Option<[f32; 4]>,
     mesh: std::sync::Arc<MeshData>,
@@ -405,6 +551,20 @@ struct Draw {
     offset: Vec2,
     texture: Option<i32>,
     cull: Cull,
+}
+
+/// These draw APIs carry no mesh LOD operand. Decode only the base
+/// interval, even if the buffer contains alternative levels of detail.
+pub(in crate::native::bind) fn faces(mesh: &MeshData, group: usize)
+    -> R<impl Iterator<Item = [u32; 3]> + '_>
+{
+    let sub = mesh.submeshes.get(group).ok_or_else(|| host("missing draw submesh"))?;
+    let indices = mesh.lod_indices(group, 0)
+        .ok_or_else(|| host(format!("invalid draw LOD range in submesh {group}")))?;
+    sub.triangles_in(indices).ok_or_else(|| host(format!(
+        "draw submesh {group}: unsupported or incomplete topology {} ({} indices)",
+        sub.topology, indices.len()
+    )))
 }
 
 impl Draw {
@@ -419,19 +579,37 @@ impl Draw {
         stencil: &mut [u8],
         tex: &Texture,
         srgb: bool,
-    ) -> R<()> {
-        let mut sampler = Sampler::new(&tex.levels).map_err(anyhow_err)?;
-        sampler.wrap = tex.wrap;
-        sampler.border = tex.border;
-        sampler.filter = tex.filter;
-        sampler.bias = tex.bias;
-        sampler.srgb = tex.srgb;
-        sampler.bottom_up = tex.bottom_up;
-        let mesh = &self.mesh;
-        let group = &mesh.submeshes[self.group];
-        if group.topology != 0 || group.indices.len() % 3 != 0 {
-            return Err(host("offscreen pass requires triangle topology"));
+        offset: [f32; 2],
+        depth_format: Depth,
+    ) -> R<trace::Writes> {
+        // Specialize once per plane. Normal rendering does not read back or
+        // count destination pixels and has no per-fragment diagnostic branch.
+        if self.trace.is_some() {
+            self.raster::<true>(vp, projection, camera_world, dst, depth, stencil, tex, srgb, offset, depth_format)
+        } else {
+            self.raster::<false>(vp, projection, camera_world, dst, depth, stencil, tex, srgb, offset, depth_format)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn raster<const TRACE: bool>(
+        &self,
+        vp: Mat4,
+        projection: Mat4,
+        camera_world: Vec3,
+        dst: &mut Pixels,
+        depth: &mut [f32],
+        stencil: &mut [u8],
+        tex: &Texture,
+        srgb: bool,
+        offset: [f32; 2],
+        depth_format: Depth,
+    ) -> R<trace::Writes> {
+        let mut writes = trace::Writes::default();
+        let sampler = tex.sampler()?;
+        let mesh = &self.mesh;
+        let triangles = faces(mesh, self.group)?;
+        let group = &mesh.submeshes[self.group];
         // Unity viewport coordinates start at the bottom left. Clip projected
         // triangles to the viewport as well as the target and optional scissor.
         let width = dst.width as f32;
@@ -439,7 +617,7 @@ impl Draw {
         let [x, y, w, h] = self.viewport.unwrap_or([0., 0., width, height]);
         let [sx, sy, sw, sh] = self.scissor.unwrap_or([0., 0., width, height]);
         if w <= 0. || h <= 0. || sw <= 0. || sh <= 0. {
-            return Ok(());
+            return Ok(writes);
         }
         let region = Mat4::from_cols(
             Vec4::X * (w / width),
@@ -497,18 +675,19 @@ impl Draw {
         }));
         let cull = self.cull;
         let pixels = Arc::make_mut(&mut dst.rgba);
-        for t in group.indices.chunks_exact(3) {
+        for t in triangles {
             let vertex = |i: u32| {
                 i.checked_add(group.base_vertex)
                     .and_then(|j| vertices.get(j as usize))
                     .copied()
                     .ok_or_else(|| host("offscreen mesh index out of range"))
             };
-            clip_triangle::rasterize(
+            clip_triangle::rasterize_sample(
                 [vertex(t[0])?, vertex(t[1])?, vertex(t[2])?],
                 dst.width as usize,
                 dst.height as usize,
                 cull,
+                offset,
                 |i, z, a, dx, dy| {
                     if self.viewport.is_some() || self.scissor.is_some() {
                         let px = (i % dst.width as usize) as f32 + 0.5;
@@ -521,6 +700,7 @@ impl Draw {
                             return;
                         }
                     }
+                    let z = depth_format.raster(z);
                     if let Some(d) = depth.get_mut(i) {
                         if match self.shading {
                             Shading::Ui(ui) => !ui.passes(z, *d),
@@ -535,12 +715,18 @@ impl Draw {
                     let texel = sampler.sample(uv.to_array(), [dx[3], dx[4]], [dy[3], dy[4]]);
                     let rgb = Vec3::from_slice(&texel);
                     let pixel = &mut pixels[i * 4..i * 4 + 4];
+                    let prior = if TRACE { [pixel[0], pixel[1], pixel[2], pixel[3]] } else { [0; 4] };
                     if let Shading::Ui(ui) = self.shading {
-                        ui.shade(a, texel, pixel, srgb, stencil.get_mut(i));
+                        if ui.shade(a, texel, pixel, srgb, stencil.get_mut(i)) && TRACE {
+                            writes.record(prior, pixel);
+                        }
                         return;
                     }
                     if let Shading::SoftMask(mask) = self.shading {
                         mask.shade(texel[3], pixel, srgb);
+                        if TRACE && mask.channels & 15 != 0 {
+                            writes.record(prior, pixel);
+                        }
                         return;
                     }
                     if let Shading::Surface { tint, cutoff } = self.shading {
@@ -558,6 +744,7 @@ impl Draw {
                                 (color[k].clamp(0., 1.) * 255.).round() as u8
                             };
                         }
+                        if TRACE { writes.record(prior, pixel); }
                         return;
                     }
                     if let Some(d) = depth.get_mut(i) {
@@ -591,10 +778,11 @@ impl Draw {
                             .to_array()
                             .map(|v| (255. * v.clamp(0., 1.)).round() as u8),
                     );
+                    if TRACE { writes.record(prior, pixel); }
                 },
             );
         }
-        Ok(())
+        Ok(writes)
     }
 }
 
@@ -638,7 +826,7 @@ pub(crate) fn render_from_view(
         }
     };
     let linear = e.settings()?.quality.color_space == 1;
-    let srgb = linear && props::get_num(e, target, "m_Flags", 0.)? as i64 & 4 != 0;
+    let srgb = linear && rendertexture::msaa::srgb_format(e, target)?;
     let mask = face.map(|(_, mask)| mask).unwrap_or_else(|| cam_fields
         .fields("m_CullingMask")
         .and_then(|s| s.int("m_Bits"))
@@ -666,15 +854,19 @@ pub(crate) fn render_from_view(
             {
                 continue;
             }
-            out.push((id, w.world_matrix(w.transform_of(c.go)?)?));
+            out.push(id);
         }
         out
     };
     let mut draws = Vec::new();
-    for (id, model) in renderers {
+    for id in renderers {
         let Some(mid) = renderer::renderer_mesh(e, vm, id)? else {
             continue;
         };
+        let (batch, root, file) = props::with_fields(e, id, |fields, file| {
+            (renderer::static_batch_range(fields), fields.pptr("m_StaticBatchRoot"), file)
+        })?;
+        let model = renderer::draw_from_root(e, vm, id, root, file, batch.is_some())?;
         let mesh = mesh::draw_mesh(e, mid)?;
         if crate::native::render::static_world::lod::outside(clip * model, mesh.bounds) {
             continue;
@@ -684,8 +876,12 @@ pub(crate) fn render_from_view(
             Some(v) => v,
             None => renderer::shared_materials(e, vm, id)?,
         };
-        for (group, mat) in mats.into_iter().enumerate() {
-            let Some(mat) = mat else { continue };
+        let range = match batch {
+            Some((first, n)) => first..first.saturating_add(n).min(mesh.submeshes.len()),
+            None => 0..mesh.submeshes.len(),
+        };
+        for (slot, group) in crate::gltf::renderer_layers(range, mats.len()) {
+            let Some(mat) = mats.get(slot).or(mats.last()).copied().flatten() else { continue };
 
             if let Some(draw) = prepare(
                 e,
@@ -693,6 +889,7 @@ pub(crate) fn render_from_view(
                 target,
                 &mesh,
                 group,
+                slot,
                 model,
                 mat,
                 Some(id),
@@ -700,6 +897,8 @@ pub(crate) fn render_from_view(
                 linear,
                 invert,
                 RasterRegion::default(),
+                trace::Origin::Camera { id: cam, cubemap: face.is_some() },
+                mid,
             )? {
                 draws.push(draw);
             }
@@ -769,11 +968,12 @@ pub(crate) fn command(
         )
     };
     let linear = e.settings()?.quality.color_space == 1;
-    let srgb = linear && props::get_num(e, target, "m_Flags", 0.)? as i64 & 4 != 0;
+    let srgb = linear && rendertexture::msaa::srgb_format(e, target)?;
     let mut draws = Vec::new();
     for &model in models {
         if let Some(draw) = prepare(
-            e, vm, target, &mesh, group, model, mat, renderer, block, linear, invert, state,
+            e, vm, target, &mesh, group, group, model, mat, renderer, block, linear, invert, state,
+            trace::Origin::Command { pass }, mid,
         )? {
             draws.push(draw);
         }
@@ -799,6 +999,7 @@ fn prepare(
     target: i32,
     mesh: &Arc<MeshData>,
     group: usize,
+    slot: usize,
     model: Mat4,
     mat: i32,
     renderer: Option<i32>,
@@ -806,16 +1007,21 @@ fn prepare(
     linear: bool,
     invert: bool,
     state: RasterRegion,
+    origin: trace::Origin,
+    mesh_id: i32,
 ) -> R<Option<Draw>> {
     let m = material::material(e, vm, mat)?;
     let program = program(e, &m)?;
     let Some(sub) = mesh.submeshes.get(group) else {
         return Ok(None);
     };
-    if sub.topology != 0 {
-        e.warn("offscreen draw: non-triangle surface not drawn");
+    if !matches!(sub.topology, 0 | 2) {
+        e.warn(format!("offscreen draw: submesh {group} topology {} not supported", sub.topology));
         return Ok(None);
     }
+    // Reject an incomplete face before submit takes the target's depth
+    // and stencil buffers. Do not silently drop a trailing index.
+    let _ = faces(mesh, group)?;
     let shader = m
         .shader
         .map(|id| material::shader_name(e, id))
@@ -836,7 +1042,7 @@ fn prepare(
     let block = match renderer {
         Some(id) => g
             .property_blocks
-            .get(&(id, group as i32))
+            .get(&(id, slot as i32))
             .or_else(|| g.property_blocks.get(&(id, -1)))
             .map(Arc::as_ref),
         None => block,
@@ -870,6 +1076,7 @@ fn prepare(
         } else {
             5.
         });
+    let mut fallback = false;
     let shading = match program {
         None if shader == "UI/Default" => {
             let prop = |k: &str| float(k).or_else(|| g.global_floats.get(k).copied());
@@ -880,6 +1087,7 @@ fn prepare(
                 shader.as_str(),
                 "Unlit/Texture" | "Unlit/Color" | "Unlit/Transparent Cutout"
             ) {
+                fallback = true;
                 e.warn(format!(
                     "offscreen draw: {shader} sampled as base color only, no shader execution"
                 ));
@@ -947,6 +1155,10 @@ fn prepare(
     // This mask vertex program uses UV0 directly, without _MainTex_ST.
     let transform = tex.filter(|_| !soft_mask);
     Ok(Some(Draw {
+        trace: trace::enabled().then(|| Box::new(trace::Inputs {
+            origin, active_camera: g.cameras.current, renderer, mesh_id, mat, slot,
+            material: m.clone(), fallback,
+        })),
         viewport: state.viewport,
         scissor: state.scissor,
         mesh: mesh.clone(),
@@ -986,7 +1198,12 @@ fn submit(
         }
         return Ok(());
     }
-    let has_depth = props::get_num(e, target, "m_Depth", 0.)? > 0.;
+    let samples = rendertexture::msaa::count(e, target)?;
+    let pattern = rendertexture::msaa::positions(samples)?;
+    let plane = w as usize * h as usize;
+    let total = rendertexture::sample_len(w, h, samples)?;
+    let depth_format = Depth::target(e, target)?;
+    let has_depth = depth_format != Depth::Disabled;
     let has_stencil = rendertexture::has_stencil(e, target)?;
     let mut g = e.gfx()?;
     let mut depth = g.offscreen_depth.remove(&target).unwrap_or_default();
@@ -997,7 +1214,7 @@ fn submit(
             .any(|d| matches!(d.shading,Shading::Ui(ui) if ui.needs_stencil()))
             || !stencil.is_empty())
     {
-        let length = w as usize * h as usize;
+        let length = total;
         if flags != 4 || stencil.len() != length {
             stencil.clear();
             stencil
@@ -1009,7 +1226,7 @@ fn submit(
         stencil.clear();
     }
     if has_depth {
-        let len = w as usize * h as usize;
+        let len = total;
         if depth.len() != len {
             depth
                 .try_reserve(len.saturating_sub(depth.len()))
@@ -1037,22 +1254,43 @@ fn submit(
             }
         }
         let Some((_, source)) = &last else { continue };
-        let mut g = e.gfx()?;
+        let mut graphics = e.gfx()?;
+        let g = &mut *graphics;
         let revision = g.revision();
-        let dst = g
-            .textures
-            .get_mut(&target)
-            .ok_or_else(|| host("missing render target"))?;
-        draw.draw(
-            vp,
-            projection,
-            eye,
-            dst,
-            &mut depth,
-            &mut stencil,
-            source,
-            srgb,
-        )?;
+        let dst = g.textures.get_mut(&target).ok_or_else(|| host("missing render target"))?;
+        let writes = if samples == 1 {
+            let writes = draw.draw(vp, projection, eye, dst, &mut depth, &mut stencil, source, srgb, [0.; 2], depth_format)?;
+            dst.revision = revision;
+            writes
+        } else {
+            let surface = g.offscreen_samples.get_mut(&target)
+                .ok_or_else(|| host("missing multisampled color surface"))?;
+            surface.check(dst, samples)?;
+            let mut writes = trace::Writes::default();
+            for (n, (color, &offset)) in surface.planes.iter_mut().zip(pattern).enumerate() {
+                let range = (n * plane)..((n + 1) * plane);
+                writes.add(draw.draw(vp, projection, eye, color,
+                    depth.get_mut(range.clone()).unwrap_or_default(),
+                    stencil.get_mut(range).unwrap_or_default(), source, srgb, offset, depth_format)?);
+                color.revision = revision;
+            }
+            writes
+        };
+        drop(graphics);
+        if let Some(info) = draw.trace.as_deref() {
+            info.report(e, &draw, target, [w, h], samples, writes);
+        }
+    }
+    if samples > 1 && !rendertexture::msaa::bind_samples(e, target)? {
+        let mut graphics = e.gfx()?;
+        let g = &mut *graphics;
+        let revision = g.revision();
+        let dst = g.textures.get_mut(&target).ok_or_else(|| host("missing render target"))?;
+        let surface = g.offscreen_samples.get_mut(&target)
+            .ok_or_else(|| host("missing multisampled color surface"))?;
+        surface.check(dst, samples)?;
+        surface.resolve(dst, srgb);
+        surface.revision = revision;
         dst.revision = revision;
     }
     if has_depth {
@@ -1061,6 +1299,112 @@ fn submit(
     if !stencil.is_empty() {
         e.gfx()?.offscreen_stencil.insert(target, stencil);
     }
+    Ok(())
+}
+
+/// A left triangle and a right quad, with independent index origins.
+#[cfg(test)]
+pub(crate) fn mixed_face_mesh() -> MeshData {
+    use crate::native::gfx::SubMesh;
+    let mut mesh = MeshData {
+        positions: vec![
+            Vec3::new(-1., -1., -0.5), Vec3::new(-1., 1., -0.5), Vec3::new(0., -1., -0.5),
+            Vec3::new(0., -1., 0.), Vec3::new(0., 1., 0.),
+            Vec3::new(1., 1., 0.), Vec3::new(1., -1., 0.),
+        ],
+        colors: vec![[0., 1., 0., 1.]; 3],
+        submeshes: vec![
+            SubMesh { indices: vec![0, 1, 2], topology: 0, base_vertex: 0 },
+            SubMesh { indices: vec![0, 1, 2, 3], topology: 2, base_vertex: 3 },
+        ],
+        ..Default::default()
+    };
+    mesh.colors.extend([[1., 0., 0., 1.]; 4]);
+    mesh.recalculate_bounds();
+    mesh
+}
+
+#[test]
+fn layered_translucent_slots_composite_in_order_inside_batch() -> R<()> {
+    let e = crate::native::session::empty_engine("2019.4.9f1", [8, 8]);
+    let tex = texture(&e, None)?;
+    let mut pixels = Pixels { width: 8, height: 8, revision: 0, rgba: vec![0; 256].into() };
+    let mut depth = [1.; 64];
+    let mut mesh = mixed_face_mesh();
+    mesh.colors.clear();
+    let mesh = Arc::new(mesh);
+    let colors = [Vec4::new(1., 0., 0., 0.5), Vec4::new(0., 0., 1., 0.5)];
+    for (slot, group) in crate::gltf::renderer_layers(1..2, colors.len()) {
+        let ui = ui_default::Ui::new(
+            &e.unity_version, false, &MaterialData::default(), |_| None,
+            |key, default| if key == "_Color" { colors[slot] } else { default },
+        );
+        let draw = Draw {
+            trace: None, viewport: None, scissor: None, mesh: mesh.clone(), group,
+            model: Mat4::IDENTITY, shading: Shading::Ui(ui),
+            brightness: 1., scale: Vec2::ONE, offset: Vec2::ZERO, texture: None,
+            cull: Cull::CounterClockwise,
+        };
+        draw.draw(Mat4::IDENTITY, Mat4::IDENTITY, Vec3::ZERO, &mut pixels, &mut depth,
+            &mut [], &tex, false, [0.; 2], Depth::D32)?;
+    }
+    for (i, rgba) in pixels.rgba.chunks_exact(4).enumerate() {
+        // SrcAlpha, OneMinusSrcAlpha on all four channels before Unity 2020.
+        assert_eq!(rgba, if i % 8 < 4 { [0; 4] } else { [64, 0, 128, 96] });
+    }
+    Ok(())
+}
+
+#[test]
+fn offscreen_quad_topology_draws_only_requested_group_and_checks_base() -> R<()> {
+    let e = crate::native::session::empty_engine("2018.2.21f1", [8, 8]);
+    let tex = texture(&e, None)?;
+    let mut draw = Draw {
+        trace: None,
+        viewport: None, scissor: None, mesh: Arc::new(mixed_face_mesh()), group: 1,
+        model: Mat4::IDENTITY, shading: Shading::Surface { tint: Vec4::ONE, cutoff: 0. },
+        brightness: 1., scale: Vec2::ONE, offset: Vec2::ZERO, texture: None,
+        cull: Cull::CounterClockwise,
+    };
+    let render = |draw: &Draw| -> R<_> {
+        let mut pixels = Pixels { width: 8, height: 8, revision: 0, rgba: vec![0; 256].into() };
+        let mut depth = vec![1.; 64];
+        draw.draw(Mat4::IDENTITY, Mat4::IDENTITY, Vec3::ZERO, &mut pixels, &mut depth,
+            &mut [], &tex, false, [0.; 2], Depth::D32)?;
+        Ok((pixels.rgba, depth))
+    };
+    let (rgba, depth) = render(&draw)?;
+    for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+        if i % 8 < 4 {
+            assert_eq!(pixel, [0; 4]);
+            assert_eq!(depth[i], 1.);
+        } else {
+            assert_eq!(pixel, [255; 4]);
+            assert_eq!(depth[i], 0.5);
+        }
+    }
+    draw.cull = Cull::Clockwise;
+    assert!(render(&draw)?.0.iter().all(|&b| b == 0));
+    draw.cull = Cull::CounterClockwise;
+    for (topology, indices, base_vertex) in [
+        (3, vec![0, 1, 2, 2, 3, 0], 3),
+        (2, vec![0, 1, 2], 3),
+        (0, vec![0, 1, 2, 3], 3),
+        (2, vec![1, 2, 3, 4], u32::MAX),
+    ] {
+        Arc::make_mut(&mut draw.mesh).submeshes[1] =
+            crate::native::gfx::SubMesh { topology, indices, base_vertex };
+        assert!(render(&draw).is_err());
+    }
+    let mesh = Arc::make_mut(&mut draw.mesh);
+    mesh.submeshes[1] = crate::native::gfx::SubMesh {
+        topology: 2, indices: vec![0, 1, 2, 3, 3, 2, 1, 0], base_vertex: 3,
+    };
+    mesh.lods = Some(Box::new(crate::native::gfx::MeshLods {
+        count: 2, ranges: vec![vec![[0, 3], [0, 3]], vec![[4, 4], [0, 4]]],
+    }));
+    // LOD 0 reverses the winding. Drawing the whole buffer would leak LOD 1.
+    assert!(render(&draw)?.0.iter().all(|&b| b == 0));
     Ok(())
 }
 
@@ -1075,11 +1419,12 @@ fn mirrored_target_tracks_motion_culling_cutout_and_depth() -> R<()> {
     };
     let mut depth = vec![1.; 1024];
     let source = Texture {
-        levels: Arc::new(vec![ImageSurface {
+        levels: Levels::Single(Pixels {
             width: 1,
             height: 1,
-            rgba: vec![255, 128, 64, 255],
-        }]),
+            rgba: vec![255, 128, 64, 255].into(),
+            revision: 0,
+        }),
         wrap: [Wrap::Clamp; 2],
         filter: Filter::Point,
         bias: 0.,
@@ -1101,6 +1446,7 @@ fn mirrored_target_tracks_motion_culling_cutout_and_depth() -> R<()> {
         ..Default::default()
     };
     let mut draw = Draw {
+        trace: None,
         viewport: None,
         scissor: None,
         mesh: Arc::new(mesh),
@@ -1127,6 +1473,8 @@ fn mirrored_target_tracks_motion_culling_cutout_and_depth() -> R<()> {
         &mut [],
         &source,
         false,
+        [0.; 2],
+        Depth::D32,
     )?;
     assert!(dst.rgba.iter().all(|b| *b == 0));
     draw.cull = culling(draw.model, true, 2);
@@ -1139,6 +1487,8 @@ fn mirrored_target_tracks_motion_culling_cutout_and_depth() -> R<()> {
         &mut [],
         &source,
         false,
+        [0.; 2],
+        Depth::D32,
     )?;
     assert_eq!(&dst.rgba[pixel(24)..pixel(24) + 4], &[255, 128, 64, 255]);
     assert_eq!(dst.rgba[pixel(8)], 0);
@@ -1156,6 +1506,8 @@ fn mirrored_target_tracks_motion_culling_cutout_and_depth() -> R<()> {
         &mut [],
         &source,
         false,
+        [0.; 2],
+        Depth::D32,
     )?;
     assert_eq!(dst.rgba[pixel(24)], 255);
     draw.model = Mat4::from_translation(Vec3::X);
@@ -1172,6 +1524,8 @@ fn mirrored_target_tracks_motion_culling_cutout_and_depth() -> R<()> {
         &mut [],
         &source,
         false,
+        [0.; 2],
+        Depth::D32,
     )?;
     assert_eq!(depth[pixel(8) / 4], 1.);
     draw.shading = Shading::Surface {
@@ -1187,6 +1541,8 @@ fn mirrored_target_tracks_motion_culling_cutout_and_depth() -> R<()> {
         &mut [],
         &source,
         false,
+        [0.; 2],
+        Depth::D32,
     )?;
     assert_eq!(dst.rgba[pixel(8)], 255);
     Ok(())

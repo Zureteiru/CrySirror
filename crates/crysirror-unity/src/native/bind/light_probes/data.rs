@@ -100,7 +100,7 @@ fn write_sh(e: &Engine, vm: &mut Runtime, args: &[Value], edit: bool) -> R<Optio
     }
     let rows = items
         .iter()
-        .map(|v| e.layouts.read(vm, SH, v).map(Field::Floats))
+        .map(|v| super::super::sh::read(vm, v).map(|sh| Field::Floats(sh.to_vec())))
         .collect::<R<Vec<_>>>()?;
     props::update_fields(e, id, |f| props::set_field(f, COEFF, Field::Array(rows)))?;
     Ok(if edit { boolean(true) } else { None })
@@ -204,12 +204,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     );
     on(vm, e, LP, &["get_boundingBox"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let b = props::with_fields(e, id, |f, _| {
-            props::floats(props::field(f, BOUNDS), 6).unwrap_or_else(|| {
-                let positions = array(f, POS).iter().map(vec3).collect::<Vec<_>>();
-                bounds(f, &positions)
-            })
-        })?;
+        let b = props::with_fields(e, id, |f, _| -> R<_> {
+            if let Some(b) = props::floats(props::field(f, BOUNDS), 6) {
+                return Ok(b);
+            }
+            let positions = array(f, POS).iter().map(vec3).collect::<R<Vec<_>>>()?;
+            Ok(bounds(f, &positions))
+        })??;
         Ok(Some(e.layouts.make(vm, "UnityEngine.Bounds", &b)?))
     });
     on(vm, e, LP, &["set_boundingBox"], 1, false, |e, vm, a| {

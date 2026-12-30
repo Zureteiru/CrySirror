@@ -34,8 +34,16 @@ pub(in crate::native::bind) fn notify(
     // Never hold the log or settings lock across managed code. A listener
     // may remove itself or change the registration during the call.
     let app = e.managed_type(vm, APP)?;
-    let message = Value::Object(vm.string(message)?);
-    let stack = Value::Object(vm.string(stack)?);
+    let stack = if stack.is_empty() || super::super::core::log_trace_enabled(e, level)? {
+        stack
+    } else {
+        ""
+    };
+    let message = vm.string(message)?;
+    let _message_root = vm.root(message)?;
+    let stack = vm.string(stack)?;
+    let _stack_root = vm.root(stack)?;
+    let (message, stack) = (Value::Object(message), Value::Object(stack));
     let level = Value::I32(level);
     let on_main = main == vm.managed_thread_id();
     if let Ok(method) = vm.find_method(app.assembly, APP, "CallLogCallback", 4) {
@@ -111,7 +119,15 @@ mod tests {
         notify(&e, &mut vm, "error", "frame 1", 4)?;
         assert_eq!(string(&mut vm, "Trace")?, "frame 1");
         assert_eq!(probe(&mut vm, "Level")?, Some(Value::I32(4)));
-        let mut n = 3;
+        for (mode, expected) in [(0, ""), (1, "frame 2"), (2, "frame 2")] {
+            vm.invoke_static(
+                core, APP, "SetStackTraceLogType", &[Value::I32(4), Value::I32(mode)],
+            )?;
+            notify(&e, &mut vm, "exception", "frame 2", 4)?;
+            assert_eq!(string(&mut vm, "Trace")?, expected);
+            assert_eq!(string(&mut vm, "Message")?, "exception");
+        }
+        let mut n = 6;
         if e.since(2021, 2) {
             const SET: &str = "UnityEngine.Rendering.ShaderKeywordSet";
             let v = vm.default_value(&e.managed_type(&vm, SET)?)?;

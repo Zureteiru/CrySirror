@@ -752,7 +752,7 @@ pub(super) fn install(
 }
 
 #[test]
-#[ignore = "original Linux Mono Unity 2023.2 or Unity 6 core and hierarchy modules"]
+#[ignore = "original Win64 or Linux Mono Unity 2023.2 or Unity 6 core and hierarchy modules"]
 fn original_hierarchy_command_stream() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use std::{env, fs, path::PathBuf};
@@ -772,7 +772,7 @@ fn original_hierarchy_command_stream() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.HierarchyCoreModule.dll"))?)?;
-    let engine = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let engine = session::empty_engine_for_target(&version, [320, 180], Some(crate::native::bind::hierarchy::test_target()?));
     bind::install(&mut vm, &engine);
     let ty = vm.find_type(asm, OWNER)?;
     let obj = vm.new_object(&ty)?;

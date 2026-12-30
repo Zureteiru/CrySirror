@@ -113,7 +113,7 @@ fn original_2018_core_queue_tiers_and_probe_publication() -> anyhow::Result<()> 
     let rt_type = vm.find_type(core, "UnityEngine.RenderTexture")?;
     let rt = vm.new_object(&rt_type)?;
     let mut fields = bind::rendertexture::defaults(8, 8);
-    props::set_field(&mut fields, "m_Dimension", F::Int(3));
+    props::set_field(&mut fields, "m_Dimension", F::Int(4));
     props::set_field(&mut fields, "m_Flags", F::Int(3));
     let target = bind::material::new_asset(&e, &mut vm, rt, 84, "Cube", fields)?;
     let cam_ty = vm.find_type(core, "UnityEngine.Camera")?;

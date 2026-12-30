@@ -12,11 +12,13 @@ use crysirror_dotnet::clr::{Runtime, Value, heap::RootedObject, metadata::TypeSi
 use std::collections::HashMap;
 
 mod fences;
+#[cfg(test)]
+mod shadow_tests;
 /// Commands without a visible effect on this renderer.
 const SILENT: &[&str] = &[
     "BeginSample", "BeginSample_CustomSampler", "BeginSample_ProfilerMarker", "EndSample", "EndSample_CustomSampler", "EndSample_ProfilerMarker",
     "SetGlobalDepthBias", "SetExecutionFlags", "ValidateAgainstExecutionFlags",
-    "SetInstanceMultiplier", "ClearRandomWriteTargets", "SetShadowSamplingMode_Impl", "IncrementUpdateCount",
+    "SetInstanceMultiplier", "ClearRandomWriteTargets", "IncrementUpdateCount",
     "Internal_SetSinglePassStereo", "ConfigureFoveatedRendering", "ResetShadingRate_Impl", "SetShadingRateFragmentSize_Impl", "SetShadingRateCombiner_Impl",
     "Internal_SwitchIntoFastMemory", "Internal_SwitchOutOfFastMemory", "SetLateLatchProjectionMatrices", "MarkLateLatchMatrixShaderPropertyID", "UnmarkLateLatchMatrix", "SetFoveatedRenderingMode", "SetSinglePassStereo", "SetWireframe",
 ];
@@ -33,6 +35,7 @@ pub(crate) struct Command {
     /// The property block of a draw, whose owner may reuse it.
     block: Option<Box<crate::native::gfx::MaterialData>>,
     readback: Option<super::readback::Recorded>,
+    compute: Option<std::sync::Arc<super::compute::recorded::Recorded>>,
     _roots: Vec<RootedObject>,
 }
 
@@ -126,8 +129,14 @@ fn record(e: &Engine, vm: &mut Runtime, buffer: &Value, name: &str, args: &[Valu
         _ => None,
     };
     let readback = super::readback::Recorded::parse(e, vm, name, &values)?;
+    let compute = super::compute::recorded::Recorded::capture(e, vm, name, &values)?;
+    if compute.as_ref().is_some_and(|op| op.target_only()) {
+        // Only the destination object is needed when replaying a snapshot.
+        values.truncate(1);
+        roots.truncate(1);
+    }
     if let Some((_, list)) = e.buffers()?.lists.get_mut(&p) {
-        list.push(Command { name: name.to_owned(), args: values, numbers, elements, block, readback, _roots: roots });
+        list.push(Command { name: name.to_owned(), args: values, numbers, elements, block, readback, compute, _roots: roots });
     }
     Ok(())
 }
@@ -250,14 +259,40 @@ pub(super) fn snapshot(e: &Engine, vm: &mut Runtime, buffer: &Value) -> R<Vec<Co
 }
 
 pub(super) fn execute_snapshot(e: &Engine, vm: &mut Runtime, commands: Vec<Command>) -> R<()> {
-    for Command { name, args, numbers, elements, block, readback, _roots } in commands {
+    // SetShadowSamplingMode is local to this execution. A nested buffer,
+    // an error exit, or replay of the same recorded commands starts clean.
+    let mut shadow_modes = HashMap::new();
+    for command in &commands {
+        if let Some(op) = &command.compute {
+            op.validate(e, vm, &command.args)?;
+        }
+    }
+    for Command { name, args, numbers, elements, block, readback, compute, _roots } in commands {
+        if let Some(op) = compute && op.replay(e, vm, &args)? {
+            continue;
+        }
         if let Some(op) = readback {
             op.execute(e, vm, &args)?;
             continue;
         }
         let prop = |e: &Engine, v: &Value| -> R<String> { Ok(e.gfx()?.property_name(v.as_i32()?)) };
         // Generated wrappers record under their public name.
-        match name.strip_suffix("_Injected").unwrap_or(&name) {
+        let command = name.strip_suffix("_Injected").unwrap_or(&name);
+        match command.strip_prefix("INTERNAL_CALL_").unwrap_or(command) {
+            "SetShadowSamplingMode_Impl" if args.len() == 2 => {
+                let mode = args[1].as_i32()?;
+                if !matches!(mode, 0..=2) {
+                    return Err(host("invalid ShadowSamplingMode"));
+                }
+                if let Some(id) = super::srp::targets::global_texture(e, vm, &args[0])? {
+                    shadow_modes.insert(id, mode);
+                } else {
+                    e.warn("Shadow sampling override for an internal pipeline target is unavailable");
+                }
+            }
+            "Internal_SetComputeParamsFromMaterial" => {
+                super::compute::execute::material_params::apply(e, vm, &args)?;
+            }
             "SetComputeIntParam" | "SetComputeFloatParam" if args.len()==3 => {
                 let value=if name.starts_with("SetComputeInt") {
                     crate::managed::Value::Int(i64::from(args[2].as_i32()?))
@@ -266,22 +301,35 @@ pub(super) fn execute_snapshot(e: &Engine, vm: &mut Runtime, commands: Vec<Comma
                 };
                 super::compute::param(e,&args[0],args[1].as_i32()?.to_string(),value)?;
             }
-            "SetComputeVectorParam" | "SetComputeMatrixParam" if args.len()==3 => {
-                let values=if name.starts_with("SetComputeVector") {
+            kind @ ("SetComputeVectorParam" | "SetComputeMatrixParam") if args.len()==3 => {
+                let values=if kind == "SetComputeVectorParam" {
                     e.layouts.vec4(vm,&args[2])?.to_array().to_vec()
                 } else {
                     e.layouts.mat4(vm,&args[2])?.to_cols_array().to_vec()
                 };
                 super::compute::param(e,&args[0],args[1].as_i32()?.to_string(),crate::managed::Value::Floats(values))?;
             }
-            "Internal_SetComputeTextureParam" if matches!(args.len(), 5 | 6) => {
+            // The first RenderTargetIdentifier overload ends at rt byref.
+            // Later wrappers append a mip and then a RenderTextureSubElement.
+            "Internal_SetComputeTextureParam" if matches!(args.len(), 4..=6) => {
                 let target = super::srp::targets::global_texture(e, vm, &args[3])?;
                 super::compute::textures::set(e, &args, target)?;
             }
-            "Internal_SetComputeBufferParam" | "Internal_SetComputeGraphicsBufferParam" if args.len()==4 => {
+            "CopyBufferImpl" if args.len()==2 => {
+                super::compute::modern::copy_whole(e, vm, &args)?;
+            }
+            "CopyCounterValue" | "CopyCounterValueCC" | "CopyCounterValueGC"
+            | "CopyCounterValueCG" | "CopyCounterValueGG" if args.len()==3 => {
+                super::compute::copy_counter(e, vm, &args)?;
+            }
+            "InternalSetComputeBufferCounterValue" | "InternalSetGraphicsBufferCounterValue"
+            | "SetComputeBufferCounterValue" if args.len()==2 => {
+                super::compute::set_counter(e, vm, &args)?;
+            }
+            "SetComputeBufferParam" | "Internal_SetComputeBufferParam" | "Internal_SetComputeGraphicsBufferParam" if args.len()==4 => {
                 super::compute::bind_buffer(e,vm,&args)?;
             }
-            "Internal_SetComputeConstantComputeBufferParam" | "Internal_SetComputeConstantGraphicsBufferParam" if args.len()==5 => {
+            "SetComputeConstantBufferParam" | "Internal_SetComputeConstantComputeBufferParam" | "Internal_SetComputeConstantGraphicsBufferParam" if args.len()==5 => {
                 super::compute::bind_constant(e,vm,&args)?;
             }
             "Internal_DispatchCompute" if args.len()==5 => { super::compute::dispatch(e,vm,&args)?; }
@@ -305,20 +353,17 @@ pub(super) fn execute_snapshot(e: &Engine, vm: &mut Runtime, commands: Vec<Comma
                 e.gfx()?.global_vectors.insert(key, value);
             }
             "SetGlobalTexture_Impl" => {
-                let key = prop(e, &args[0])?;
-                if let Some(t) = super::srp::targets::global_texture(e, vm, &args[1])? {
-                    e.gfx()?.global_textures.insert(key, t);
-                }
+                let element = args.get(2).map(Value::as_i32).transpose()?.unwrap_or(3);
+                let texture = super::srp::targets::global_texture(e, vm, &args[1])?;
+                super::material::bind_global_texture(e, args[0].as_i32()?, texture, element)?;
             }
             "SetGlobalBuffer" | "SetGlobalBufferInternal" | "SetGlobalGraphicsBufferInternal" => {
-                let key = prop(e, &args[0])?;
-                let buffer = super::compute::binding_id(e, vm, &args[1])?;
-                e.gfx()?.global_buffers.insert(key, buffer);
+                super::material::global_buffers::set(e, vm, &args[0], &args[1], None)?;
             }
             "SetGlobalConstantBuffer" | "SetGlobalConstantBufferInternal" | "SetGlobalConstantGraphicsBufferInternal" => {
-                let key = prop(e, &args[1])?;
-                let range = super::compute::constant_range(e, vm, &args[0], &args[2], &args[3])?;
-                e.gfx()?.global_constants.insert(key, range);
+                super::material::global_buffers::set(
+                    e, vm, &args[1], &args[0], Some((&args[2], &args[3])),
+                )?;
             }
             "SetGlobalInteger" => {
                 let key = prop(e, &args[0])?;
@@ -355,7 +400,7 @@ pub(super) fn execute_snapshot(e: &Engine, vm: &mut Runtime, commands: Vec<Comma
             }
             "Internal_DrawRendererList" | "DrawRendererList" => super::srp::draw_list(e, vm, &args[0])?,
             command => {
-                if !super::srp::targets::execute(e, vm, command, &args, &elements, block.as_deref())? && !SILENT.contains(&command) {
+                if !super::srp::targets::execute_scoped(e, vm, command, &args, &elements, block.as_deref(), &shadow_modes)? && !SILENT.contains(&command) {
                     e.warn(format!("CommandBuffer.{command} is recorded but not executed"));
                 }
             }

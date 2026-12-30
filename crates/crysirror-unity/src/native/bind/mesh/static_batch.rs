@@ -34,8 +34,21 @@ fn append(
     matrix: Mat4,
     atlas: [Option<Vec4>; 2],
 ) -> R<()> {
+    append_range(dst, src, extra, matrix, atlas, 0..src.positions.len())
+}
+
+/// CombineMeshes copies a submesh's contiguous vertex range. Static
+/// batching uses the entire stream and may supply an extra stream.
+pub(super) fn append_range(
+    dst: &mut MeshData,
+    src: &MeshData,
+    extra: Option<&MeshData>,
+    matrix: Mat4,
+    atlas: [Option<Vec4>; 2],
+    range: std::ops::Range<usize>,
+) -> R<()> {
     let base = dst.positions.len();
-    let n = src.positions.len();
+    let n = range.len();
     if base.saturating_add(n) > 16_777_216 || !matrix.is_finite() {
         return Err(host("invalid static batch geometry"));
     }
@@ -43,13 +56,22 @@ fn append(
     let linear = Mat3::from_mat4(matrix);
     let normal = linear.inverse().transpose();
     let sign = linear.determinant().signum();
+    fn selected<'a, T>(data: &'a [T], range: &std::ops::Range<usize>, total: usize) -> R<&'a [T]> {
+        if data.is_empty() {
+            return Ok(data);
+        }
+        if data.len() != total {
+            return Err(host("static batch channel length mismatch"));
+        }
+        data.get(range.clone()).ok_or_else(|| host("Mesh vertex range out of bounds"))
+    }
     macro_rules! stream {
         ($field:ident) => {
-            if !extra.$field.is_empty() {
+            selected(if !extra.$field.is_empty() {
                 &extra.$field
             } else {
                 &src.$field
-            }
+            }, &range, src.positions.len())?
         };
     }
     channel(
@@ -99,6 +121,7 @@ fn append(
                 &src.uv[0]
             };
         }
+        let uv = selected(uv, &range, src.positions.len())?;
         channel(&mut dst.uv[i], uv, base, n, Vec4::ZERO, |mut v| {
             if let Some(t) = transform {
                 v.x = v.x * t.x + t.z;

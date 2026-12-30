@@ -5,7 +5,7 @@ use crysirror_dotnet::clr::value::ManagedByRef;
 use std::{fs, path::PathBuf, sync::Arc};
 
 #[test]
-#[ignore = "requires original Unity 2022.3+ Linux Mono modules"]
+#[ignore = "requires original Unity 2022.2+ standalone Mono modules"]
 fn original_group_sort_and_batch_filter() -> anyhow::Result<()> {
     let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
     let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
@@ -21,7 +21,12 @@ fn original_group_sort_and_batch_filter() -> anyhow::Result<()> {
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let mut e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => 24,
+        _ => anyhow::bail!("unknown framework target"),
+    };
+    let mut e = session::empty_engine_for_target(&version, [320, 180], Some(target));
     Arc::get_mut(&mut e).unwrap().sorting_layers = vec![
         ("Behind".into(), 987),
         ("Default".into(), 0),
@@ -50,7 +55,7 @@ fn original_group_sort_and_batch_filter() -> anyhow::Result<()> {
             vm.invoke(set, &[group.clone(), Value::I32(value)])?;
         }
         assert_eq!(read(&mut vm, "get_sortingOrder")?, order as i16 as i32);
-        // Added to 2022.3 LTS after 2023.1 had branched.
+        // 2022.2.23 and 2022.3.62 expose the key. 2023.1 does not.
         if version.starts_with("2023.1.") {
             assert!(vm.find_method(asm, SG, "get_sortingKey", 0).is_err());
         } else {

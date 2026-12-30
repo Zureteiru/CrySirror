@@ -27,7 +27,7 @@ fn visual_manager_hierarchy() {
 /// Run the unmodified UIElements module with its original class initializer.
 /// Register a second manager to observe synchronous callbacks in isolation.
 #[test]
-#[ignore = "original Linux Mono Unity UIElementsModule and matching CoreModule"]
+#[ignore = "original desktop Mono Unity UIElementsModule and matching CoreModule"]
 fn original_visual_manager() -> anyhow::Result<()> {
     use crate::native::{bind, session};
     use crysirror_dotnet::clr::value::ManagedByRef;
@@ -51,7 +51,17 @@ fn original_visual_manager() -> anyhow::Result<()> {
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.UIElementsModule.dll"))?)?;
     let token = vm.find_type(asm, OWNER)?.token;
-    let engine = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(_) => 24,
+        Ok(other) => anyhow::bail!("unsupported VisualManager test target {other}"),
+    };
+    let engine = session::empty_engine_for_target(&version, [320, 180], Some(target));
+    let wrong = session::empty_engine_for_target(&version, [320, 180], Some(if target == 19 { 24 } else { 19 }));
+    assert!(profile(&mut vm, &engine, asm)?);
+    assert!(!profile(&mut vm, &wrong, asm)?);
+    let core = vm.assemblies().find_map(|(i, a)| (a.name == "UnityEngine.CoreModule").then_some(i)).unwrap();
+    assert!(!profile(&mut vm, &engine, core)?);
     bind::install(&mut vm, &engine);
     let native = vm
         .assembly(asm)?

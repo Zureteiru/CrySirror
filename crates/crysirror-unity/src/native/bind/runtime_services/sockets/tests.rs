@@ -26,13 +26,18 @@ fn pollfd(h: isize, flags: u32, err: usize) -> [u8; 24] {
     v
 }
 #[test]
-#[ignore = "requires original Linux x64 Mono CoreModule"]
+#[ignore = "requires original standalone x64 Mono CoreModule"]
 fn original_baselib_socket_io() -> anyhow::Result<()> {
     let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
     let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
     let mut vm = Runtime::with_game_config(Default::default());
     let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [32, 32], Some(24));
+    let target = match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => 19,
+        Ok("linux64") | Err(_) => 24,
+        Ok(other) => anyhow::bail!("unexpected target {other}"),
+    };
+    let e = session::empty_engine_for_target(&version, [32, 32], Some(target));
     bind::install(&mut vm, &e);
     let addr_len = if version.starts_with("2020.") { 20 } else { 24 };
     let buf = vm.allocate_domain_storage(768, 8)?;
@@ -78,6 +83,14 @@ fn original_baselib_socket_io() -> anyhow::Result<()> {
     )?;
     assert_eq!(vm.read_native(a, addr_len)?, addr(1, 0)[..addr_len]);
     assert_eq!(vm.read_native(a + addr_len, 1)?, [0x55]);
+    // A sticky error must suppress subsequent writes. On both standalone
+    // targets the newer ErrorState code lives after the ABI's source fields.
+    vm.write_native(err + 40, &0x01000003i32.to_le_bytes())?;
+    vm.fill_guest_memory(b, 0x72, 32)?;
+    vm.invoke_static(asm, OWNER, "Baselib_NetworkAddress_Encode",
+                     &[pt(b), n(1), pt(ip), n(0), pt(err)])?;
+    assert_eq!(vm.read_native(b, 32)?, [0x72; 32]);
+    check(&mut vm, 0x01000003)?;
     let server = create(&mut vm, 2)?;
     let client = create(&mut vm, 2)?;
     op(&mut vm, "Bind", &[server.clone(), pt(a), n(0)])?;

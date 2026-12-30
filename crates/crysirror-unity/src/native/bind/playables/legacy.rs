@@ -173,7 +173,7 @@ fn set_play_state(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>>
     Ok(None)
 }
 
-pub(super) fn frame(e: &Engine, vm: &mut Runtime, dt: f64) -> R<()> {
+pub(super) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
     let clock = e.clock()?;
     let mut batch = Vec::new();
     {
@@ -203,11 +203,7 @@ pub(super) fn frame(e: &Engine, vm: &mut Runtime, dt: f64) -> R<()> {
             if p.root == 0 || p.mode == 3 {
                 continue;
             }
-            let delta = if p.mode == 1 {
-                dt
-            } else {
-                f64::from(clock.unscaled_delta)
-            };
+            let Some(delta) = clock.director_delta(p.mode)? else { continue };
             p.time += delta;
             visit(&mut t, p.root, |h, n| {
                 super::advance_node(n, delta);

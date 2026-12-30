@@ -90,7 +90,8 @@ fn change(e: &Engine, director: i32, key: &Value, target: Option<&Value>) -> R<(
     }
     props::update_fields(e, director, |f| {
         props::set_field(f, "m_SceneBindings", Field::Array(rows))
-    })
+    })?;
+    play::invalidate_outputs(e, director)
 }
 
 /// The `m_ExposedReferences` row for a PropertyName, matched by its string.

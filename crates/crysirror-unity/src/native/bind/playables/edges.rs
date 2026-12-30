@@ -6,6 +6,10 @@ use std::collections::HashSet;
 const MAX_PORTS: i32 = 65536;
 
 impl Tables {
+    pub(super) fn release_jobs(&self, e: &Engine, vm: &mut Runtime) -> R<()> {
+        super::super::animation::stream::release_jobs(e, vm, |h| self.playables.contains_key(&h))
+    }
+
     fn drop_node(&mut self, id: isize) {
         if let Some(node) = self.playables.remove(&id) {
             for index in 0..node.inputs.len() {
@@ -94,7 +98,10 @@ impl Tables {
         let p = self.playables.get(&id).ok_or_else(|| kinds::invalid(id))?;
         if inputs {
             for i in n..p.inputs.len() {
-                self.disconnect(id, i)
+                self.disconnect(id, i);
+                let props = &mut self.playables.get_mut(&id).unwrap().props;
+                props.remove(&format!("mask:{i}"));
+                props.remove(&format!("additive:{i}"));
             }
             self.playables
                 .get_mut(&id)
@@ -269,5 +276,37 @@ fn original_playable_opposite_ports() -> anyhow::Result<()> {
     let destroy = vm.find_method(core, GRAPH, "Destroy", 0)?;
     vm.invoke(destroy, &[graph])?;
     assert!(vm.invoke(to_in, &[src, Value::I32(2)]).is_err());
+    Ok(())
+}
+
+#[test]
+fn graph_clocks_keep_dsp_unscaled_and_manual_distinct() -> anyhow::Result<()> {
+    let mut t = Tables::default();
+    let mut clock = crate::native::Clock {
+        capture_delta: 0.125, maximum_delta: 1., time_scale: 0.,
+        ..Default::default()
+    };
+    let mut nodes = vec![];
+    for mode in 0..4 {
+        let h = 10 + mode as isize;
+        t.graphs.insert(h, Graph {
+            playing: true, update_mode: mode, ..Default::default()
+        });
+        nodes.push(add_node(&mut t, h)?);
+    }
+    clock.advance_frame(250, 250);
+    advance_playing(&mut t, &clock)?;
+    let times = |t: &Tables| nodes.iter().map(|id| t.playables[id].time).collect::<Vec<_>>();
+    assert_eq!(times(&t), [0.25, 0., 0.125, 0.]);
+    assert_eq!(t.graphs[&12].frame_step, Some(0.125));
+    assert_eq!(t.graphs[&13].frame_step, None);
+    advance(&mut t, 13, 0.5);
+    t.graphs.get_mut(&12).unwrap().playing = false;
+    clock.time_scale = 0.5;
+    clock.advance_frame(500, 750);
+    advance_playing(&mut t, &clock)?;
+    assert_eq!(times(&t), [0.75, 0.0625, 0.125, 0.5]);
+    assert_eq!(t.graphs[&12].frame_step, None);
+    assert!(clock.director_delta(-1).is_err());
     Ok(())
 }

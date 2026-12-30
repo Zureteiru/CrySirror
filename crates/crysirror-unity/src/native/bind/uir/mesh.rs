@@ -83,6 +83,8 @@ const UNUSED_ARC: f32 = -9999.9;
 const BUILDER: &str = "UnityEngine.UIElements.MeshBuilderNative";
 const JOBS: &str = "UnityEngine.UIElements.UIR.JobProcessor";
 
+mod array_vectors;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Point {
     pub p: Vec2,
@@ -600,6 +602,7 @@ fn depth(a: &[Value]) -> R<f32> {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    array_vectors::install(vm, e);
     if !e.since(2022, 1) {
         return;
     }

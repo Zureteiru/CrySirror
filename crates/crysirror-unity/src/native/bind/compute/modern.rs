@@ -5,6 +5,9 @@ use super::*;
 
 pub(in crate::native::bind) fn handle(e: &Engine, vm: &mut Runtime, p: isize) -> R<Value> {
     let id = u32::try_from(p).map_err(|_| host("graphics buffer handle"))?;
+    if p != 0 && live_handle(e, id)? != p {
+        return Err(host("released graphics buffer handle"));
+    }
     crate::native::bind::physics::named(e, vm, "UnityEngine.GraphicsBufferHandle", &[("value", Value::I32(id as i32))])
 }
 
@@ -12,19 +15,24 @@ fn owned(e: &Engine, vm: &mut Runtime, this: &Value, f: impl Fn(&Buffer) -> i32)
     Ok(Some(Value::I32(f(&lookup(e, vm, this)?))))
 }
 
-/// CPU writes go straight to the storage a shader would read.
-fn begin_write(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
-    let b = lookup(e, vm, &a[0])?;
-    let at = range(b, index(&a[1])?, index(&a[2])?)?;
-    Ok(Some(Value::NativeInt(at as isize)))
-}
-
-fn copy_whole(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
-    let (from, to) = (lookup(e, vm, &a[0])?, lookup(e, vm, &a[1])?);
-    let size = from.count * from.stride;
-    if size != to.count * to.stride {
+// Both public CopyBuffer wrappers call Graphics.ValidateCopyBuffer. The
+// element shapes can differ; it compares byte lengths and masks target bits.
+pub(super) fn copy_views(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<(Buffer, Buffer, usize)> {
+    let [source, dest] = a else { return Err(host("CopyBuffer arguments")); };
+    let (from, to) = (lookup(e, vm, source)?, lookup(e, vm, dest)?);
+    let bytes = |b: Buffer| b.count.checked_mul(b.stride).ok_or_else(|| host("CopyBuffer size overflow"));
+    let size = bytes(from)?;
+    if size != bytes(to)? {
         return Err(host("Graphics.CopyBuffer needs buffers of the same size"));
     }
+    if from.kind & 4 == 0 || to.kind & 8 == 0 {
+        return Err(host("CopyBuffer requires CopySource and CopyDestination targets"));
+    }
+    Ok((from, to, size))
+}
+
+pub(in crate::native::bind) fn copy_whole(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    let (from, to, size) = copy_views(e, vm, a)?;
     vm.move_guest_memory(to.base, from.base, size)?;
     written(e, vm, to)?;
     Ok(None)
@@ -32,24 +40,15 @@ fn copy_whole(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, GB, &["InitBuffer"], 4, true, |e, vm, a| {
-        let p = new_graphics_buffer(e, vm, a[2].as_i32()?, a[3].as_i32()?, a[0].as_i32()?)?;
-        if let Some(b) = buffers(e)?.get_mut(&p) {
-            b.usage = a[1].as_i32()?;
-        }
+        let p = allocate_graphics(e, vm, a[2].as_i32()?, a[3].as_i32()?, a[0].as_i32()?, a[1].as_i32()?)?;
         Ok(Some(Value::NativeInt(p)))
     });
     on(vm, e, GB, &["InternalGetData"], 5, false, |e, vm, a| transfer(e, vm, a, false));
     on(vm, e, GB, &["get_target"], 0, false, |e, vm, a| owned(e, vm, &a[0], |b| b.kind));
     on(vm, e, GB, &["GetUsageFlags"], 0, false, |e, vm, a| owned(e, vm, &a[0], |b| b.usage));
-    // ComputeBufferMode.Immutable; SubUpdates only selects the write path.
     on(vm, e, CB, &["get_usage"], 0, false, |e, vm, a| owned(e, vm, &a[0], |b| b.usage));
     on(vm, e, GB, &["SetName"], 1, false, |_, _, _| Ok(None));
-    on(vm, e, GB, &["SetCounterValue"], 1, false, |e, vm, a| {
-        let p = ptr(vm, &a[0])?;
-        let value = a[1].as_i32()? as u32;
-        buffers(e)?.get_mut(&p).ok_or_else(|| host("released buffer handle"))?.counter = value;
-        Ok(None)
-    });
+    on(vm, e, GB, &["SetCounterValue"], 1, false, set_counter);
     on(vm, e, GB, &["get_bufferHandle_Injected"], 1, false, |e, vm, a| {
         let p = ptr(vm, &a[0])?;
         let v = handle(e, vm, p)?;
@@ -60,22 +59,20 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, owner, &["IsValidBuffer"], 1, true, |e, vm, a| {
             Ok(Some(Value::I32(i32::from(!a[0].is_null() && binding_id(e, vm, &a[0])? != 0))))
         });
-        on(vm, e, owner, &["BeginBufferWrite"], 2, false, begin_write);
+        on(vm, e, owner, &["BeginBufferWrite"], 2, false, move |e, vm, a| {
+            let p = ptr(vm, &a[0])?;
+            let at = write_map::begin(e, vm, p, owner, index(&a[1])?, index(&a[2])?)?;
+            Ok(Some(Value::NativeInt(at as isize)))
+        });
         on(vm, e, owner, &["EndBufferWrite"], 1, false, |e, vm, a| {
-            let b = lookup(e, vm, &a[0])?;
-            written(e, vm, b)?;
+            let p = ptr(vm, &a[0])?;
+            write_map::end(e, vm, p, index(&a[1])?)?;
             Ok(None)
         });
     }
     // C is a ComputeBuffer operand, G a GraphicsBuffer.
     for name in ["CopyCountCC", "CopyCountCG", "CopyCountGC", "CopyCountGG"] {
-        on(vm, e, GB, &[name], 3, true, move |e, vm, a| {
-            let (from, to) = (lookup(e, vm, &a[0])?, lookup(e, vm, &a[1])?);
-            let counter = if from.counted { from.counter } else { 0 };
-            vm.write_native(range(to, index(&a[2])?, 4)?, &counter.to_le_bytes())?;
-            written(e, vm, to)?;
-            Ok(None)
-        });
+        on(vm, e, GB, &[name], 3, true, copy_counter);
     }
     on(vm, e, "UnityEngine.Graphics", &["CopyBufferImpl"], 2, true, copy_whole);
     for name in ["Internal_SetBuffer", "Internal_SetGraphicsBuffer"] {
@@ -152,8 +149,8 @@ fn original_buffer_counter_flags() -> anyhow::Result<()> {
             assert_eq!(vm.read_native(address, 12)?, wanted, "{method} {kind}");
         }
     }
-    assert!(!lookup(&e, &mut vm, &dst)?.counted);
-    assert!(!lookup(&e, &mut vm, &graphics)?.counted);
+    assert_eq!(lookup(&e, &mut vm, &dst)?.uav, BufferUav::Ordinary);
+    assert_eq!(lookup(&e, &mut vm, &graphics)?.uav, BufferUav::Ordinary);
 
     // Authored cs_5_0 probe: dst[dst.IncrementCounter()] = dispatchThreadID.x.
     // Run it through the installed overloads, then read both the hidden count

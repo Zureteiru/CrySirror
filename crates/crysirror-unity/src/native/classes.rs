@@ -315,13 +315,17 @@ pub(crate) const EARLY_COMPONENTS: &[(i32, &str)] = &[
     (150, LATTICE),
 ];
 
+pub(super) fn experimental_vfx(version: &str) -> bool {
+    ["2018.3.", "2018.4.", "2019.1.", "2019.2."].iter().any(|prefix| version.starts_with(prefix))
+}
+
 pub(crate) fn early_component(version: &str, id: i32) -> Option<&'static str> {
     // DirectorPlayer::RegisterClass 5.2 bb790, 5.3 142920, 5.4 158d30,
     // 5.5 d2c90. Later PlayableDirector reuses this class ID.
     if id == 320 && ["5.2.", "5.3.", "5.4.", "5.5."].iter().any(|v| version.starts_with(v)) {
         return Some("UnityEngine.Experimental.Director.DirectorPlayer");
     }
-    if version.starts_with("2019.1.") || version.starts_with("2019.2.") {
+    if experimental_vfx(version) {
         return match id {
             73398921 => Some("UnityEngine.Experimental.VFX.VFXRenderer"),
             2058629509 => Some("UnityEngine.Experimental.VFX.VisualEffectAsset"),

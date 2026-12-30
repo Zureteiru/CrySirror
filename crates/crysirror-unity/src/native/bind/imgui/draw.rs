@@ -34,7 +34,9 @@ pub(crate) struct Draw {
 
 const MOUSE_DOWN: i32 = 0;
 const MOUSE_UP: i32 = 1;
+const MOUSE_DRAG: i32 = 3;
 const KEY_DOWN: i32 = 4;
+const KEY_UP: i32 = 5;
 const SCROLL_WHEEL: i32 = 6;
 const REPAINT: i32 = 7;
 const LAYOUT: i32 = 8;
@@ -87,6 +89,7 @@ fn passes(e: &Engine, vm: &mut Runtime) -> R<Bracket> {
 
 /// Run the frame's OnGUI passes; the Repaint output replaces the presented list.
 pub(crate) fn on_gui(e: &Engine, vm: &mut Runtime) -> R<()> {
+    super::state::retire_scripts(e)?;
     let scripts = crate::native::lifecycle::receivers(e, vm, "OnGUI")?;
     let mut live = Vec::with_capacity(scripts.len());
     for id in scripts {
@@ -108,22 +111,46 @@ pub(crate) fn on_gui(e: &Engine, vm: &mut Runtime) -> R<()> {
     let h = screen_height(e);
     let input = e.input()?.clone();
     let mouse = Vec2::new(input.mouse.x, h - input.mouse.y);
+    for d in frame_events(&input) {
+        pass(e, vm, &live, &methods, event::Delivery { raw_type: LAYOUT, ..Default::default() }, mouse, &mut run_script)?;
+        pass(e, vm, &live, &methods, d, mouse, &mut run_script)?;
+    }
+    Ok(())
+}
+
+fn frame_events(input: &crate::native::bind::runtime::InputState) -> Vec<event::Delivery> {
     let mut events = Vec::new();
     for b in 0..3 {
         if input.pressed[b] {
             events.push(event::Delivery { raw_type: MOUSE_DOWN, button: b as i32, ..Default::default() });
         }
     }
+    // The host reports positions at frame boundaries. Only motion since
+    // an earlier press belongs to the drag, up to and including release.
+    let [dx, dy] = input.mouse_motion();
+    if (dx != 0. || dy != 0.)
+        && let Some(b) = (0..3).find(|&b| !input.pressed[b] && (input.buttons[b] || input.released[b]))
+    {
+        events.push(event::Delivery {
+            raw_type: MOUSE_DRAG, button: b as i32, delta: Vec2::new(dx, -dy), ..Default::default()
+        });
+    }
     if input.scroll != Vec2::ZERO {
         events.push(event::Delivery { raw_type: SCROLL_WHEEL, delta: Vec2::new(input.scroll.x, -input.scroll.y), ..Default::default() });
     }
-    let mut keys: Vec<i32> = input.keys_down.iter().copied().collect();
-    keys.sort_unstable();
-    for k in keys {
-        events.push(event::Delivery { raw_type: KEY_DOWN, key: k as u16, ..Default::default() });
-    }
-    for ch in input.text.encode_utf16() {
-        events.push(event::Delivery { raw_type: KEY_DOWN, character: ch, ..Default::default() });
+    // UnityEngine.Input includes mouse buttons in its key sets. IMGUI
+    // already delivered those transitions as pointer events.
+    for (raw_type, keys) in [(KEY_DOWN, &input.keys_down), (KEY_UP, &input.keys_up)] {
+        let mut keys: Vec<i32> = keys.iter().copied().filter(|k| !(323..=329).contains(k)).collect();
+        keys.sort_unstable();
+        for key in keys {
+            events.push(event::Delivery { raw_type, key: key as u16, ..Default::default() });
+        }
+        if raw_type == KEY_DOWN {
+            for character in input.text.encode_utf16() {
+                events.push(event::Delivery { raw_type, character, ..Default::default() });
+            }
+        }
     }
     for b in 0..3 {
         if input.released[b] {
@@ -131,11 +158,34 @@ pub(crate) fn on_gui(e: &Engine, vm: &mut Runtime) -> R<()> {
         }
     }
     events.push(event::Delivery { raw_type: REPAINT, ..Default::default() });
-    for d in events {
-        pass(e, vm, &live, &methods, event::Delivery { raw_type: LAYOUT, ..Default::default() }, mouse, &mut run_script)?;
-        pass(e, vm, &live, &methods, d, mouse, &mut run_script)?;
-    }
-    Ok(())
+    events
+}
+
+#[test]
+fn frame_events_separate_drag_keyboard_and_release() {
+    use crysirror_core::service::{InputFrame, buttons};
+    let mut input = crate::native::bind::runtime::InputState::default();
+    let kinds = |events: &[event::Delivery]| events.iter().map(|d| d.raw_type).collect::<Vec<_>>();
+    input.receive(InputFrame::default(), 100.);
+    let held = InputFrame {
+        pointer_x: 30,
+        pointer_y: 50,
+        buttons_down: buttons::MOUSE_RIGHT | buttons::ESCAPE,
+        buttons_pressed: buttons::MOUSE_RIGHT | buttons::ESCAPE,
+    };
+    input.receive(held, 100.);
+    let first = frame_events(&input);
+    assert_eq!(kinds(&first), [MOUSE_DOWN, KEY_DOWN, REPAINT]);
+    assert_eq!(first[1].key, 27);
+    input.receive(InputFrame { pointer_x: 36, pointer_y: 48, buttons_pressed: 0, ..held }, 100.);
+    let next = frame_events(&input);
+    assert_eq!(kinds(&next), [MOUSE_DRAG, REPAINT]);
+    assert_eq!(next[0].button, 1);
+    assert_eq!(next[0].delta, Vec2::new(6., -2.));
+    input.receive(InputFrame { pointer_x: 36, pointer_y: 48, ..Default::default() }, 100.);
+    let last = frame_events(&input);
+    assert_eq!(kinds(&last), [KEY_UP, MOUSE_UP, REPAINT]);
+    assert_eq!(last[0].key, 27);
 }
 
 fn master_arguments(vm: &Runtime, master: &MethodHandle) -> R<&'static [Value]> {
@@ -180,6 +230,8 @@ fn pass_event(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, d: eve
     }
     {
         let mut g = gui(e)?;
+        g.begin_pass();
+        g.absolute_pointer = mouse;
         g.in_gui = true;
         g.repaint = repaint;
         if repaint {
@@ -203,6 +255,7 @@ fn pass_event(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, d: eve
                 continue;
             }
             reset_draw_state(e, depth)?;
+            gui(e)?.begin_script(id);
             let m = match m {
                 Bracket::Current(m) => m,
                 Bracket::Legacy(p) => {
@@ -261,6 +314,7 @@ fn pass_event(e: &Engine, vm: &mut Runtime, scripts: &[i32], m: &Bracket, d: eve
     g.in_gui = false;
     g.repaint = false;
     if repaint {
+        g.order_windows();
         g.presented = std::mem::take(&mut g.draws);
     }
     result
@@ -663,6 +717,30 @@ pub(super) struct Selection {
     pub composition: bool,
 }
 
+// TextEditor scrolls the glyphs by contentOffset and compensates the mask
+// by Internal_clipOffset. Clip before GUI.matrix so even a rotated label
+// retains its rectangular viewport and interpolated atlas coordinates.
+fn text_mask(rect: [f32; 4], padding: [i32; 4], shift: Vec2, offset: Vec2) -> Clip {
+    let [x, y, width, height] = rect;
+    let [left, right, top, bottom] = padding.map(|v| v as f32);
+    let a = Vec2::new(x + left, y + top).round() + shift + offset;
+    let b = Vec2::new(x + width - right, y + height - bottom).round() + shift + offset;
+    [a.x, a.y, b.x, b.y]
+}
+
+fn glyph_polygon(g: &Gui, h: f32, mut points: Vec<Corner>, mask: Option<Clip>) -> Vec<Corner> {
+    if let Some(c) = mask {
+        if c[0] >= c[2] || c[1] >= c[3] {
+            return Vec::new();
+        }
+        points = clip_polygon(points, c);
+    }
+    for point in &mut points {
+        point.p = to_screen(g, h, point.p);
+    }
+    points
+}
+
 fn draw_style_selection(e: &Engine, vm: &mut Runtime, style: isize, content: &Value,
     s: StyleDraw, selection: Option<Selection>) -> R<()> {
     let image = match content {
@@ -714,10 +792,7 @@ pub(super) fn draw_parts(e: &Engine, vm: &mut Runtime, style: isize, content: &V
         return Ok(());
     }
     if let Some(sel) = selection.filter(|_| s.focus) {
-        if !sel.composition {
-            super::font::selection(e, vm, style, s.rect, content, sel.active, sel.anchor, sel.highlight)?;
-        }
-        super::font::draw_cursor(e, vm, style, s.rect, content, sel.active, sel.cursor_color)?;
+        super::font::draw_selection(e, vm, style, s.rect, content, image, sel)?;
     }
     let label = String::from_utf16_lossy(&super::font::content_text(vm, content)?);
     let p = offset(e, style, 2)?;
@@ -768,7 +843,11 @@ pub(super) fn draw_parts(e: &Engine, vm: &mut Runtime, style: isize, content: &V
     let rich = int_property(e, style, "richText")? != 0;
     let wrap = int_property(e, style, "wordWrap")? != 0;
     let anchor = int_property(e, style, "alignment")?;
-    let clipped = int_property(e, style, "clipping")? == 1;
+    let mask = if int_property(e, style, "clipping")? == 1 {
+        Some(text_mask(s.rect, p, shift, super::font::clip_offset(e, vm, style)?))
+    } else {
+        None
+    };
     let Some((atlas, quads)) = text::gui_text(e, vm, &font, &label, size, font_style, rich, wrap, anchor, Vec2::new(area[2].max(0.0), area[3].max(0.0)))? else {
         return Ok(());
     };
@@ -789,16 +868,10 @@ pub(super) fn draw_parts(e: &Engine, vm: &mut Runtime, style: isize, content: &V
                 } else {
                     Vec4::new(run[0] as f32, run[1] as f32, run[2] as f32, run[3] as f32 * text_color.w) / 255.0
                 };
-                Corner { p: to_screen(&g, h, Vec2::new(area[0] + pos.x, area[1] - pos.y)), uv, color }
+                Corner { p: Vec2::new(area[0] + pos.x, area[1] - pos.y), uv, color }
             })
             .collect();
-        polys.push(corners);
-    }
-    if clipped {
-        let a = to_screen(&g, h, Vec2::new(area[0], area[1]));
-        let b = to_screen(&g, h, Vec2::new(area[0] + area[2], area[1] + area[3]));
-        let c = [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)];
-        polys = polys.into_iter().map(|p| clip_polygon(p, c)).collect();
+        polys.push(glyph_polygon(&g, h, corners, mask));
     }
     record(&mut g, h, Some(atlas), polys);
     Ok(())
@@ -819,11 +892,23 @@ pub(super) fn window_frame(e: &Engine, vm: &mut Runtime, style: isize, title: &V
 
 /// Hover/active/focus of a control id, as GUIStyle.Draw(rect, content, id, on).
 pub(super) fn control_flags(e: &Engine, rect: [f32; 4], id: i32) -> R<(bool, bool, bool)> {
+    let inside = super::state::pointer_in(e, rect)?;
+    let g = gui(e)?;
+    Ok((inside && (g.hot == 0 || g.hot == id), g.hot == id, g.window_has_focus() && g.keyboard == id))
+}
+
+fn absolute_pointer(e: &Engine) -> R<Vec2> {
+    // The dispatched event can come from the queue, independently of
+    // the host cursor. GUIClip changes local Event coordinates in place.
+    {
+        let g = gui(e)?;
+        if g.in_gui {
+            return Ok(g.absolute_pointer);
+        }
+    }
     let h = screen_height(e);
     let mouse = e.input()?.mouse;
-    let g = gui(e)?;
-    let inside = hit(&g, h, mouse, rect);
-    Ok((inside && (g.hot == 0 || g.hot == id), g.hot == id, g.keyboard == id))
+    Ok(Vec2::new(mouse.x, h - mouse.y))
 }
 
 // ---- default skin ----
@@ -937,82 +1022,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, GS, &["INTERNAL_CALL_Internal_Draw2", "INTERNAL_CALL_Internal_DrawPrefixLabel"], 5, true, move |e, vm, a| draw2(e, vm, a[0].as_native_int()?, &a[1..]));
     const C: &str = "UnityEngine.GUIClip";
-    on(vm, e, C, &["GetMatrix_Injected", "INTERNAL_CALL_GetMatrix"], 1, true, |e, vm, a| {
-        let m = gui(e)?.matrix;
-        e.layouts.put_mat4(vm, &a[0], m)?;
-        Ok(None)
-    });
-    on(vm, e, C, &["SetMatrix_Injected", "INTERNAL_CALL_SetMatrix"], 1, true, |e, vm, a| {
-        let m = e.layouts.mat4(vm, &a[0])?;
-        gui(e)?.matrix = m;
-        Ok(None)
-    });
-    on(vm, e, C, &["GetParentMatrix_Injected"], 1, true, |e, vm, a| {
-        e.layouts.put_mat4(vm, &a[0], Mat4::IDENTITY)?;
-        Ok(None)
-    });
-    on(vm, e, C, &["get_enabled"], 0, true, |e, _, _| Ok(crate::native::math::boolean(!gui(e)?.clips.is_empty())));
-    on(vm, e, C, &["Internal_GetCount"], 0, true, |e, _, _| Ok(Some(Value::I32(gui(e)?.clips.len() as i32))));
-    on(vm, e, C, &["Reapply"], 0, true, |_, _, _| Ok(None));
-    let top = |e: &Engine| -> R<[f32; 4]> {
-        let s = crate::native::bind::core::screen_size(e);
-        Ok(gui(e)?.clips.last().copied().unwrap_or([0.0, 0.0, s.x, s.y]))
-    };
-    on(vm, e, C, &["GetTopRect_Injected", "INTERNAL_CALL_GetTopRect", "get_topmostRect_Injected"], 1, true, move |e, vm, a| {
-        let r = top(e)?;
-        e.layouts.put_rect(vm, &a[0], r)?;
-        Ok(None)
-    });
-    // Window space is the screen; unclipping adds the clip offset.
-    fn shift(e: &Engine, sign: f32) -> R<Vec2> {
-        Ok(gui(e)?.clips.last().map_or(Vec2::ZERO, |c| Vec2::new(c[0], c[1])) * sign)
-    }
-    for (names, sign) in [
-        (&["Unclip_Vector2_Injected", "UnclipToWindow_Vector2_Injected"][..], 1.0f32),
-        (&["Clip_Vector2_Injected", "ClipToWindow_Vector2_Injected"][..], -1.0),
-    ] {
-        on(vm, e, C, names, 2, true, move |e, vm, a| {
-            let p = e.layouts.vec2(vm, &a[0])? + shift(e, sign)?;
-            e.layouts.put_vec2(vm, &a[1], p)?;
-            Ok(None)
-        });
-    }
-    for (names, sign) in [
-        (&["Unclip_Rect_Injected", "UnclipToWindow_Rect_Injected"][..], 1.0f32),
-        (&["Internal_Clip_Rect_Injected", "ClipToWindow_Rect_Injected"][..], -1.0),
-    ] {
-        on(vm, e, C, names, 2, true, move |e, vm, a| {
-            let r = e.layouts.rect(vm, &a[0])?;
-            let d = shift(e, sign)?;
-            e.layouts.put_rect(vm, &a[1], [r[0] + d.x, r[1] + d.y, r[2], r[3]])?;
-            Ok(None)
-        });
-    }
-    for (names, sign) in [
-        (&["INTERNAL_CALL_Unclip_Vector2", "INTERNAL_CALL_UnclipToWindow_Vector2"][..], 1.0f32),
-        (&["INTERNAL_CALL_Clip_Vector2", "INTERNAL_CALL_ClipToWindow_Vector2"][..], -1.0),
-    ] {
-        on(vm, e, C, names, 1, true, move |e, vm, a| {
-            let p = e.layouts.vec2(vm, &a[0])? + shift(e, sign)?;
-            e.layouts.put_vec2(vm, &a[0], p)?;
-            Ok(None)
-        });
-    }
-    for (names, sign) in [
-        (&["INTERNAL_CALL_Unclip_Rect", "INTERNAL_CALL_UnclipToWindow_Rect"][..], 1.0f32),
-        (&["INTERNAL_CALL_ClipToWindow_Rect"][..], -1.0),
-    ] {
-        on(vm, e, C, names, 1, true, move |e, vm, a| {
-            let r = e.layouts.rect(vm, &a[0])?;
-            let d = shift(e, sign)?;
-            e.layouts.put_rect(vm, &a[0], [r[0] + d.x, r[1] + d.y, r[2], r[3]])?;
-            Ok(None)
-        });
-    }
     on(vm, e, C, &["Internal_GetAbsoluteMousePosition_Injected", "Internal_GetAbsoluteMousePosition"], 1, true, |e, vm, a| {
-        let h = screen_height(e);
-        let m = e.input()?.mouse;
-        e.layouts.put_vec2(vm, &a[0], Vec2::new(m.x, h - m.y))?;
+        e.layouts.put_vec2(vm, &a[0], absolute_pointer(e)?)?;
         Ok(None)
     });
     let _ = put;
@@ -1038,7 +1049,7 @@ pub(crate) fn parts(draws: &[Draw], screen: Vec2, label: &str) -> Vec<crate::nat
                 part.indices.extend([start, start + k, start + k + 1]);
             }
         }
-        out.push(crate::native::render::DrawPart { texture: d.texture, part, label: crate::native::render::draw_report().map(|_| label.to_owned()) });
+        out.push(crate::native::render::DrawPart { auxiliary: vec![], texture: d.texture, part, label: crate::native::render::draw_report().map(|_| label.to_owned()) });
     }
     out
 }
@@ -1046,6 +1057,45 @@ pub(crate) fn parts(draws: &[Draw], screen: Vec2, label: &str) -> Vec<crate::nat
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use super::*;
+
+    #[test]
+    fn queued_pointer_is_independent_of_host_motion_and_local_transforms() -> R<()> {
+        let e = crate::native::session::empty_engine("", [160, 90]);
+        e.input()?.mouse = Vec2::new(30., 40.);
+        let host = absolute_pointer(&e)?;
+        let queued = Vec2::new(44., 19.);
+        {
+            let mut g = gui(&e)?;
+            g.in_gui = true;
+            g.absolute_pointer = queued;
+            g.matrix = Mat4::from_scale(Vec3::splat(2.));
+            g.clips.push([10., 15., 30., 40.]);
+        }
+        e.input()?.mouse.x += 1.;
+        assert_eq!(absolute_pointer(&e)?, queued);
+        gui(&e)?.in_gui = false;
+        assert_eq!(absolute_pointer(&e)?, host + Vec2::X);
+        Ok(())
+    }
+
+    #[test]
+    fn scrolling_rotated_text_clips_glyphs_in_style_space() {
+        let mut g = Gui::default();
+        g.matrix = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let offset = Vec2::new(5., 2.);
+        let mask = text_mask([0., 0., 12., 12.], [1; 4], -offset, offset);
+        assert_eq!(mask, [1., 1., 11., 11.]);
+        let corners = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y].into_iter()
+            .map(|uv| Corner { p: uv * 10. + Vec2::ONE - offset, uv, color: Vec4::ONE })
+            .collect();
+        let result = glyph_polygon(&g, 100., corners, Some(mask));
+        assert_eq!(result.len(), 4);
+        for point in result {
+            assert!(point.uv.x >= 0.5 - 1e-5 && point.uv.y >= 0.2 - 1e-5);
+            let expected = to_screen(&g, 100., point.uv * 10. + Vec2::ONE - offset);
+            assert!(point.p.abs_diff_eq(expected, 1e-5));
+        }
+    }
 
     pub(crate) fn clipped_quad(e:&Engine,rect:[f32;4],point:Vec2)->R<(Vec<Vec2>,bool)> {
         let g=gui(e)?;

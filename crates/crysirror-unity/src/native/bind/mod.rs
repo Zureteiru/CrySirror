@@ -292,6 +292,35 @@ pub(crate) fn native_entries(
         .collect()
 }
 
+/// Check the guest's native layout before copying raw rows by offset.
+/// Size alone cannot distinguish different revisions of these structs.
+pub(crate) fn native_row_matches(
+    vm: &mut Runtime,
+    module: usize,
+    name: &str,
+    size: usize,
+    fields: &[(&str, usize)],
+) -> bool {
+    let Ok(ty) = vm.find_type(module, name) else { return false };
+    if vm.unmanaged_size(&ty).ok().flatten() != Some(size) { return false; }
+    let Ok(members) = vm.instance_fields(&ty) else { return false };
+    fields.iter().all(|&(key, offset)| {
+        members.iter().any(|f| {
+            vm.assembly(f.assembly).and_then(|a| a.field(f.token)).is_ok_and(|def| def.name == key)
+                && vm.field_native_offset(f).ok().flatten() == Some(offset)
+        })
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn x64_framework_target() -> anyhow::Result<i32> {
+    match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => Ok(19),
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => Ok(24),
+        other => anyhow::bail!("expected x64 desktop assemblies, got {other:?}"),
+    }
+}
+
 /// The single framework assembly of releases before module splitting.
 pub(crate) fn engine_module(vm: &Runtime) -> usize {
     vm.assemblies().find(|(_, a)| a.name == "UnityEngine").map_or(usize::MAX, |(id, _)| id)
@@ -422,9 +451,8 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     core::install(vm, engine, binding_spans.as_ref());
     string_marshalling::install(vm, engine, binding_spans.as_ref());
     animation::install(vm, engine);
-    if let Some(allocator) = &binding_spans {
-        animation::install_modern_queries(vm, engine, allocator.clone());
-    }
+    let matched_spans = binding_spans.clone().or_else(|| binding_spans::install_matching(vm, engine));
+    animation::install_modern_queries(vm, engine, matched_spans.clone());
     runtime::install(vm, engine);
     values::install(vm, engine);
     web::install(vm, engine);
@@ -466,9 +494,9 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     if let Some(allocator) = &binding_spans {
         text_edit::install(vm, engine, allocator, arrays.as_ref());
     }
-    hierarchy::install(vm, engine, binding_spans.as_ref(), arrays.as_ref());
-    accessibility_nodes::install(vm, engine, binding_spans.as_ref());
-    visual_manager::install(vm, engine, binding_spans.as_ref());
+    hierarchy::install(vm, engine, matched_spans.as_ref(), arrays.as_ref());
+    accessibility_nodes::install(vm, engine, matched_spans.as_ref());
+    visual_manager::install(vm, engine, matched_spans.as_ref());
     material::install(vm, engine);
     material::install_tracking(vm, engine, arrays.as_ref());
     if let Some(allocator) = &binding_spans {
@@ -516,7 +544,7 @@ pub(crate) fn install(vm: &mut Runtime, engine: &Shared) {
     core_rest::install(vm, engine);
     font_engine::install(vm, engine, arrays.as_ref());
     object_dispatcher::install(vm, engine);
-    runtime_services::install(vm, engine, binding_spans.as_ref(), arrays.as_ref());
+    runtime_services::install(vm, engine, matched_spans.as_ref(), arrays.as_ref());
     device_settings::install(vm, engine);
     ray_tracing::install(vm, engine);
     graphics_state_collection::install(vm, engine);

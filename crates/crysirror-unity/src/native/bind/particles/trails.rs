@@ -27,11 +27,20 @@ pub(crate) struct Data {
 }
 
 pub(crate) fn save(e: &Engine, id: i32, data: Data) -> R<()> {
+    data.checked_layout()?;
     let now = elapsed(e, id)?;
     e.particles()?
         .trails
         .insert(id, History::restored(data, now));
     Ok(())
+}
+
+/// The caller can edit positions or the particle count without advancing
+/// the simulation clock. Keep the history and resample on the next read.
+pub(super) fn changed(state: &mut Particles, id: i32) {
+    if let Some(h) = state.trails.get_mut(&id) {
+        h.last = None;
+    }
 }
 
 pub(crate) fn snapshot(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Arc<Data>>> {

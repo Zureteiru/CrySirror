@@ -334,6 +334,24 @@ struct Hull {
     chain: bool,
 }
 impl Hull {
+    fn classic(prim: &super::super::Prim) -> Option<Self> {
+        use super::super::Prim;
+        let mut v = [Vec2::ZERO; 8];
+        let (len, radius) = match prim {
+            Prim::Capsule(a, b, radius) => {
+                v[0] = *a;
+                v[1] = *b;
+                (if a == b { 1 } else { 2 }, *radius)
+            }
+            Prim::Poly(pts) if (3..=v.len()).contains(&pts.len()) => {
+                v[..pts.len()].copy_from_slice(pts);
+                (pts.len(), 0.)
+            }
+            _ => return None,
+        };
+        Some(Self { v, len, radius, chain: false })
+    }
+
     fn points(&self) -> &[Vec2] {
         &self.v[..self.len]
     }
@@ -499,6 +517,11 @@ impl Hull {
     }
 }
 impl Collider {
+    /// Normal points out of the supporting surface, toward the target.
+    pub fn classic_contact(a: &super::super::Prim, b: &super::super::Prim, margin: f32) -> Option<Patch> {
+        Hull::classic(a)?.overlap(&Hull::classic(b)?, margin)
+    }
+
     fn hull(&self, p: Vec2, r: Vec2) -> Hull {
         match self.0 {
             Core::Round(s) => {

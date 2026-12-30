@@ -2166,7 +2166,6 @@ fn unity_il2cpp_guest_jit_bridges_metadata_and_engine_calls_end_to_end() {
     let bundle = crate::native::bind::assets::LiveBundle {
         index: 17, file: 0, wrapper: vm.root(obj).unwrap(), entries: vec![],
         preload: vec![], main: Default::default(), scenes: vec![], name: "QA".into(),
-        manifest: None,
     };
     engine.bundles().unwrap().live.insert(obj, bundle);
     let n = state.lock().unwrap().handles.len();
