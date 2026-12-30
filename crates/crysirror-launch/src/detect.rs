@@ -63,6 +63,7 @@ mod cyberworks;
 mod cyberworks_legacy;
 mod cyberworks_loose;
 mod yuka;
+mod director;
 mod yuuki;
 mod yuris;
 use anyhow::{bail, ensure, Context, Result};
@@ -363,6 +364,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = bishop::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = pasture::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = livemaker::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = director::detect(dir, &names, &name, entry)? { return Ok(plan); }
     if let Some(plan) = yuuki::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = yuris::detect(dir, &name)? { return Ok(plan); }
     if let Some(plan) = luca::detect(dir, &names, explicit_exe, &name)? { return Ok(plan); }

@@ -65,6 +65,7 @@ compatibility ratings.
 | [LiveMaker](engines/livemaker.md) | `livemaker` |
 | [Lucifen](engines/lucifen.md) | `lucifen` |
 | [LUCA System](engines/luca.md) | `luca` |
+| [Macromedia Director](engines/director.md) | `director` |
 | [MAGES.](engines/mages.md) | `mages` |
 | [Majiro](engines/majiro.md) | `majiro` |
 | [Malie](engines/malie.md) | `malie` |

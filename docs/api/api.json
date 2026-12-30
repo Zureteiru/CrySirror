@@ -351,6 +351,16 @@
       ]
     },
     {
+      "adapter": "director",
+      "config": [
+        {
+          "doc": "Director movie relative to the asset root.",
+          "name": "movie",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
       "adapter": "yuuki",
       "config": [
         {

@@ -44,6 +44,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_rfvp_integrated::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "nscripter"))]
     crysirror_nscripter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "director"))]
+    crysirror_director::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
     crysirror_yuuki::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "yuris"))]
@@ -206,6 +208,10 @@ pub fn load_project(path: &Path) -> Result<Project> {
     #[cfg(any(console_engine = "all", console_engine = "reallive"))]
     for c in project.clients.iter().filter(|c| c.adapter == "reallive") {
         serde_json::from_value::<crysirror_reallive::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "director"))]
+    for c in project.clients.iter().filter(|c| c.adapter == "director") {
+        crysirror_director::validate(c)?;
     }
     #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
     for c in project.clients.iter().filter(|c| c.adapter == "yuuki") {
