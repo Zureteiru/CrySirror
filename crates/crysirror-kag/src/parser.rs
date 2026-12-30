@@ -70,6 +70,11 @@ pub trait KagHost {
     fn sync_parser_state(&mut self, _parser: &KagParser) -> Result<()> {
         Ok(())
     }
+    /// The host keeps one live dictionary for each macro level, also for the
+    /// KAG3 grammar. Scripts can write to `mp` while the macro runs.
+    fn live_macro_arguments(&self) -> bool {
+        false
+    }
     /// A native host may retain typed macro dictionaries and project their
     /// current values into the parser only when resolving textual attributes.
     fn macro_argument_values(&mut self) -> Result<Option<Vec<Attribute>>> {
@@ -1348,7 +1353,7 @@ impl KagParser {
                     error @ (KagError::ResourcePending { .. } | KagError::HostSuspended { .. }),
                 ) => {
                     self.restore(checkpoint)?;
-                    if self.is_ext_kag() {
+                    if self.is_ext_kag() || host.live_macro_arguments() {
                         host.restore_macro_argument_state(self)?;
                     }
                     return Err(error);
@@ -1363,7 +1368,8 @@ impl KagParser {
         H: KagHost,
     {
         let item = self.next_raw_item()?;
-        if self.is_ext_kag() {
+        let live_arguments = self.is_ext_kag() || host.live_macro_arguments();
+        if live_arguments {
             // next_raw_item may finish an expansion. Publish its pop before
             // another macro is pushed at the same depth, and refresh live mp
             // values without round-tripping native objects through strings.
@@ -1427,7 +1433,7 @@ impl KagParser {
 
         self.validate_ext_macro_arguments(&tag)?;
         self.expand_parameter_macros(&mut tag)?;
-        let native_value_origins = self.is_ext_kag().then(|| tag.clone());
+        let native_value_origins = live_arguments.then(|| tag.clone());
         self.apply_macro_arguments(&mut tag);
         self.resolve_local_arguments(&mut tag, host)?;
 
