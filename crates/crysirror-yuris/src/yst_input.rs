@@ -224,10 +224,32 @@ impl Controls {
     pub fn last_key(&self) -> i32 {
         self.last_key
     }
-    /// `_INP(code)`: the same press counter as `_KEY_*`, by key code.
+    /// `@_INP(code) = value`: a script marks a key as handled.
+    pub fn set_code(&mut self, code: usize, value: i32) -> Option<()> {
+        self.code(code as i64)?;
+        if let Some(counter) = self.codes.get_mut(code) {
+            counter.value = value;
+        }
+        Some(())
+    }
+    /// `_INP(code)`: the same press counter as `_KEY_*`, by key code. Codes
+    /// from 384 are the pads, 36 for each one: left, right, up, down and then
+    /// the buttons (names `PAD1_LEFT` to `PAD1_4` in the ERIS script library).
     pub fn code(&self, code: i64) -> Option<i32> {
-        let code = usize::try_from(code).ok().filter(|c| *c < 256)?;
-        Some(self.codes.get(code).map_or(0, |c| c.value))
+        let code = usize::try_from(code).ok().filter(|c| *c < 1024)?;
+        let Some(pad) = code.checked_sub(384) else {
+            return Some(self.codes.get(code).map_or(0, |c| c.value));
+        };
+        let slot = match pad % 36 {
+            0 => 19,
+            1 => 20,
+            up_or_down @ 2..4 => up_or_down + 15,
+            button => button - 4,
+        };
+        // A pad has 17 button slots here; the four directions follow them.
+        let known = pad % 36 < 4 || slot < 17;
+        let counter = self.pads.get(pad / 36).filter(|_| known).map(|p| p.1[slot]);
+        Some(counter.map_or(0, |c| c.value))
     }
     pub fn key(&self, name: &str) -> Option<i32> {
         let i = match name {
@@ -290,5 +312,22 @@ mod tests {
         assert_eq!(c.key("_KEY_Z"), Some(-1));
         c.advance();
         assert_eq!(c.key("_KEY_Z"), Some(-2));
+    }
+
+    #[test]
+    fn inp_codes_from_384_read_the_pads() {
+        let mut c = Controls::default();
+        let mut pad = [Counter::default(); 21];
+        for (slot, counter) in pad.iter_mut().enumerate() {
+            counter.value = slot as i32 + 1;
+        }
+        c.pads = vec![(7, pad), (9, pad)];
+        let read = |code| c.code(code);
+        assert_eq!([384, 385, 386, 387].map(read), [20, 21, 18, 19].map(Some));
+        assert_eq!([388, 404, 405, 420, 424].map(read), [1, 17, 0, 20, 1].map(Some));
+        assert_eq!([300, 460, 1023, 1024, -1].map(read), [Some(0), Some(0), Some(0), None, None]);
+        c.codes = vec![Counter::default(); 256];
+        assert!(c.set_code(13, 2).is_some() && c.set_code(1024, 2).is_none());
+        assert_eq!(c.code(13), Some(2));
     }
 }

@@ -1346,7 +1346,7 @@ impl Runtime {
             let digital = |value: Option<i32>| {
                 value
                     .map(|v| (f64::from(v), false))
-                    .with_context(|| format!("unsupported YST input variable @{name}"))
+                    .with_context(|| format!("unsupported YST input variable @{name}{index:?}"))
             };
             match (name, index) {
                 (name, []) if name.starts_with("_KEY_") => digital(self.controls.key(name)),
@@ -1734,6 +1734,12 @@ impl Runtime {
         declare: Option<bool>,
         global: bool,
     ) -> Result<()> {
+        if let ("_INP", None, [code]) = (name.as_str(), declare, index.as_slice()) {
+            return self
+                .controls
+                .set_code(*code, value.f64() as i32)
+                .with_context(|| format!("unsupported YST input variable @_INP[{code}]"));
+        }
         let dest = if global
             || (declare.is_none()
                 && !self.current.arrays.contains_key(&name)
