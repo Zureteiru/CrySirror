@@ -75,6 +75,7 @@ compatibility ratings.
 | [NeXAS](engines/nexas.md) | `nexas` |
 | [NScripter](engines/nscripter.md) | `nscripter` |
 | [N-System](engines/nsystem.md) | `nsystem` |
+| [Pajamas](engines/pajamas.md) | `pajamas` |
 | [Pasture / Prison](engines/pasture.md) | `pasture` |
 | [Propeller / Stuff Script Engine](engines/propeller.md) | `propeller` |
 | [QLIE](engines/qlie.md) | `qlie` |

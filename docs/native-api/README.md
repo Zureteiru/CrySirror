@@ -28,6 +28,7 @@ Each reference contains the native ABI, dispatch/return and wait contracts, shar
 | Artemis / pf8 | [artemis](artemis.md) | 218 | 6 |
 | Bishop / BSXX | [bishop](bishop.md) | 638 | — |
 | Pasture (Prison / cabi) | [pasture](pasture.md) | — | — |
+| Pajamas | [pajamas](pajamas.md) | — | — |
 | Interactive Comic Maker | [comicmaker](comicmaker.md) | 17 (1 and 2), 25 (3) | — |
 | rUGP | [rugp](rugp.md) | 86 (1 and 2), 306 (3) | — |
 | ShiinaRio | [shiinario](shiinario.md) | 543 (2.34), 704 (2.47), 1658 (2.49), 1587 (2.50) | — |

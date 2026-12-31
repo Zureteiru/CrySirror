@@ -471,6 +471,36 @@
       ]
     },
     {
+      "adapter": "pajamas",
+      "config": [
+        {
+          "doc": "Path to the PJADV scenario.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "PJADV text table.",
+          "name": "text",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "PJADV filename table.",
+          "name": "names",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Mounted game data roots, in lookup order.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Logical canvas size in pixels.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
       "adapter": "comicmaker",
       "config": [
         {
@@ -32831,7 +32861,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "9c60eb14ce2fa92f",
+  "fingerprint": "ab841b1e4799688d",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

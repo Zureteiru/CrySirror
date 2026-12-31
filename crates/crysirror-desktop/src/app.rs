@@ -2,6 +2,7 @@
 #[cfg(feature = "embedded-host")]
 pub mod embedded;
 mod frame_clock;
+mod foreground;
 mod panel_window;
 use crate::native_menu::HostCommand;
 use frame_clock::FrameClock;
@@ -1177,6 +1178,9 @@ impl App {
         }
         if let Some((_,visible))=self.core.rt().host.engine.ui.window_requests.visible.take(){w.window.set_visible(visible);}
         if let Some((_,minimized))=self.core.rt().host.engine.ui.window_requests.minimized.take(){w.window.set_minimized(minimized);}
+        if let Some((_, activate)) = self.core.rt().host.engine.ui.window_requests.foreground.take() {
+            foreground::request(&w.window, activate);
+        }
         if self.core.rt().host.engine.ui.window_requests.drag.take().is_some(){
             w.window.drag_window().context("native window drag request")?;
         }

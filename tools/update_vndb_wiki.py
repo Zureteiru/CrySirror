@@ -40,6 +40,7 @@ ENGINES = {
     "nexas": ["NeXAS"],
     "nscripter": ["NScripter", "ONScripter", "ONScripter-EN", "ONScripter-RU"],
     "nsystem": ["NSystem"],
+    "pajamas": ["Pajamas Adventure System"],
     "qlie": ["QLIE"],
     "reallive": ["RealLive"],
     "renpy": ["Ren'Py"],

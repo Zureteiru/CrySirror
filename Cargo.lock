@@ -2306,6 +2306,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-adv-machines"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "crysirror-win32",
+ "encoding_rs",
+ "pelite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-ai5win"
 version = "0.2.0"
 dependencies = [
@@ -3405,6 +3424,7 @@ dependencies = [
  "arboard",
  "bzip2",
  "core-foundation 0.10.1",
+ "crysirror-adv-machines",
  "crysirror-ai5win",
  "crysirror-amanatsu",
  "crysirror-aoi",
