@@ -14,7 +14,7 @@ CrySirror checks loose scripts and NEKOPACK4A entries for the NEKOSDK_ADVSCRIPT2
 | [Boku o Hottokenai Futari no Gyaru &#126;Inkya no Otaku ga Muchimuchi Dosukebe Gyaru to Ero Sanmai no Hibi o Okuru made&#126;](https://vndb.org/v52345) | ⚪ Unknown |
 | [Boku o Hottokenai Kouhai Gyaru](https://vndb.org/v58231) | ⚪ Unknown |
 | [Dokuzetsu Akuma to Muttsuri Tenshi to no Yojouhan Kurashi](https://vndb.org/v49226) | ⚪ Unknown |
-| [Eden's Ritter - Paladins of Ecstasy](https://vndb.org/v20357) (Japanese Windows package, prologue) | ⚪ Unknown |
+| [Eden's Ritter - Paladins of Ecstasy](https://vndb.org/v20357) (Japanese Windows package, prologue) | 🟡 In-game |
 | [Funbag Fantasy](https://vndb.org/v2762) | ⚪ Unknown |
 | [Funbag Fantasy 2](https://vndb.org/v10000) | ⚪ Unknown |
 | [Funbag Fantasy: Sideboob Story](https://vndb.org/v6355) | ⚪ Unknown |

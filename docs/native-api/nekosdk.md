@@ -130,6 +130,98 @@ The visible interval ends before the wait for the total duration plus
 per-layer effect has a separate path. Skip timing and physical display
 output were not compared to an original player.
 
+### 2017 scene rendering
+
+The 2017 player registers 114 scene handlers. All 114 IDs have dispatch branches.
+The shared secondary function at 0x4E32F7 does not establish the behavior
+of a primary handler. The tests exercise the following primary paths.
+
+* 98 and 99 at 4E10BF and 4E1128 start and end the image wave. The renderer
+  samples two-row strips with independent phase and checks the final crop.
+* 103 through 109 at 4E140D through 4E17B3 control horizontal and vertical
+  divided sliders. Tests cover mesh coordinates, easing, reset, wrong axes,
+  replacement and layer migration. The random sequence is deterministic.
+  The original player's clock seed and mid-transition mesh saves remain
+  unverified.
+* 160 through 163 at 4E42D1 through 4E4564 replace layer 9000, animate the
+  panel strips, wait and release the images. Timing mode 2 supports the
+  observed table of at most 22 strips. Fast-forward cleanup remains open.
+
+Scene layers use the configured FPS when converting entry durations.
+An active layer changes both composites, while a staged layer enters
+only the new composite. Image entries 1–37 in 2007 and 1–41 in 2017
+combine opacity, scale, rotation and movement. The later factory adds
+four horizontal modes starting at 22. Its 42 and 43 use a per-sprite
+displacement texture on the shader path. The original low-capability
+software path and the corresponding non-image effects are unverified.
+
+For 88 the player looks for the outline first. With that image present
+the optional text companion supplies #aura_pos bands. Each band warms up
+before drawing. The last two rows drive the four additive passes and
+are not displayed. Modes 0, 1 and 2 give yellow, blue and cyan heat.
+The generator uses a reproducible seed instead of the original clock.
+
+Flow command 2 with operand 0 can return to the 2017 title. The controller
+reads the artwork and the configured TitleBGM, FirstFlow and MainFlow1.
+Start and the exit prompt are interactive. Config opens a separate
+page and can change exit confirmation, load confirmation (entry 18,
+0x41DA5A and 0x41E024) and hints, restore the defaults and return. At entry, 0x421914 copies live settings into the page backup.
+The middle button at 0x422474 copies the backup into live settings through
+0x4225F9 and 0x46BDE8 even when the display mode has not changed. It
+keeps the page open. The adapter preserves the three entry values through
+a VM snapshot. Title and Config hints fade over 15 ticks and can reverse
+mid-fade. These preferences are session-local.
+
+Continue checks Global[1] and the presence of history slots 81–88 in
+the host save mount (0x4292ED and 0x46C95C). An unavailable button uses
+the disabled artwork and is excluded from pointer and keyboard selection.
+The load prompt uses confirmation mode 6, separate from exit mode 8.
+
+Load (0x42A0C9) enters CDataScene in mode 1. Global[0] selects the
+initial page. There are ten manual pages and one history page, each
+with two columns of four slots. The history page displays numbers 01–08
+(0x44FD86). Page switches slide the slot group in over 20 ticks
+(0x451590 and 0x44DF14). Empty slots are disabled (0x450A8E). The side
+menu supports returning to the title and switching to Config. The desktop
+harness checks empty slots and page changes using synthetic artwork.
+The original package test checks atlas dimensions only.
+
+An occupied page or confirmed Continue reports the unsupported native
+save record instead of substituting a host snapshot. Slot thumbnails,
+native record restoration, the rest of the sidebar, exact decorative
+animation, remaining settings, galleries, external links and the
+suspended state required by replay return (22) remain open.
+
+### Additional 2017 scene handlers
+
+| Scene ID (decimal) | Function in the 2017 player | Covered behavior and limits |
+| --- | --- | --- |
+| 93 | 4E0A32 | Text image styles 0–12 with style-specific extents, ordered passes, placement and clipping. Native font rasterization has no pixel comparison. |
+| 95 | 4E0CA8 | Six particle modes, warmup, texture pairs and state restoration. Uses independent random streams in place of the global Windows clock seed. |
+| 97 | 4E0F16 | Multi-atlas anime_text playback, fractional grid UV, translation, alpha, loop, Ctrl skip and release. Blends 1 and 2 have layer tests only. Read-only skip policy and low-memory mode are unverified. |
+| 100 | 4E1155 | Movie layer and timed playback. Preload and cache behavior remain unverified. |
+| 116 | 4E357A | With no peripheral, test operand 2 against zero or the configured selector. Preserve the two original request words in the VM snapshot. No hardware I/O or native settings import. |
+| 117, 118 | 4E338A, 4E33B7 | Two effect constructor modes. Sequence timing is tested separately from cue playback. |
+| 121, 139 | 4E33E4, 4E3E45 | Parallel layer and bust animation. Some sound triggers and bust configuration paths remain unverified. |
+
+The 2007 opening reads the first two PlayScript targets from the native
+controller. Tests reject a modified call sequence. The next chapter card loads three images, staggers
+their movement and accepts a skip or a timeout. The first chapter branches
+at three binary choices. Tests check button selection, flag changes after
+the exit animation and resumption of the compiled sequence. The mounted
+test reads the original dispatch and checks the first selection target.
+The 2007 episode controller follows the chapter cases through 322 and
+sparse branch keys. The six endings and staff roll use the compiled
+controller. Terminal flags change after the fades and waits. The return
+sequence goes through application scenes 16, 3 and 4. The nine-button
+title handles focus, confirmation and cancellation. Starting a new game
+uses scenes 14 and 13 and selects case 0 or 2. These paths have tests
+against the mounted executable and synthetic state transitions. A full
+retail playthrough to the endings remains unverified. The initial empty profile has load slots (5), locked
+galleries (7/9), music (11) and configuration (12). Populated slots,
+unlocked entries and linkage to the host display still need comparison. Profile state in a VM snapshot does
+not provide native cross-run settings or clear-record compatibility.
+
 ### Movie removal and transition selectors 0–2
 
 In the 2017 player, 4E13CA passes the target and the result of comparing

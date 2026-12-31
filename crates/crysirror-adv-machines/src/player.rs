@@ -77,6 +77,7 @@ pub(crate) enum Output {
     NekoSlash(String, String),
     PjEdit(edit::Dialog),
     PjSlot(pajamas::slots::Request),
+    NekoReturn(bool),
     NekoCredits,
     WarpPointer([i32; 2]),
     PjVoicePlaying(bool),
@@ -149,6 +150,8 @@ enum Loaded {
     NekoChapter([String; 3], [[i32; 2]; 3]),
     NekoPanel([String; 3], [[i32; 2]; 3]),
     NekoChoice(String, [i32; 2], Vec<String>),
+    NekoReturn(Vec<String>, Vec<[i32; 2]>, Option<String>, bool),
+    NekoTitlePage(Vec<String>, Vec<[i32; 2]>, [u8; 11]),
     NekoCredits(Vec<String>),
     WaitMark(usize, crate::pj_mark::Mark),
     SizedMark(usize, crate::pj_mark::Mark),
@@ -482,6 +485,17 @@ impl Player {
                         }
                         self.state.neko.bind_choice_frame(files, sizes)?;
                     }
+                }
+                Loaded::NekoTitlePage(files, sizes, occupied) => {
+                    self.state.neko.bind_title_page(files, sizes, occupied)?;
+                    self.state.scene.dirty = true;
+                }
+                Loaded::NekoReturn(files, sizes, music, history) => {
+                    self.state.neko.bind_return(files, sizes, history)?;
+                    if let Some(path) = music {
+                        self.start_sound(h, Output::Audio(0, path, true))?;
+                    }
+                    self.state.scene.dirty = true;
                 }
                 Loaded::NekoCredits(mut files) => {
                     ensure!(files.len() >= 4, "incomplete Neko credit assets");
@@ -830,6 +844,50 @@ impl Player {
             self.state.neko.finish_sand_frame(&self.state.scene);
         }
         self.shown = next;
+        Ok(())
+    }
+    fn neko_title_assets(
+        &mut self,
+        h: &mut dyn HostServices,
+        names: Vec<String>,
+        init: Option<String>,
+    ) -> Result<()> {
+        let files = names
+            .into_iter()
+            .map(|name| self.resource(h, &name, &[""]))
+            .collect::<Result<Vec<_>>>()?;
+        let fs = h.storage(self.id)?;
+        let probe = self.state.neko.has_last_index();
+        let load = self.state.neko.loading_data_page();
+        self.pending = Some(self.pool.as_ref().context("missing title worker")?.spawn(
+            move |_| {
+                let mut sizes = Vec::with_capacity(files.len());
+                let mut paths = Vec::with_capacity(files.len());
+                for file in files {
+                    sizes.push(neko::size(&*fs, &file)?);
+                    paths.push(neko::ContextState::flow_image(&*fs, file)?);
+                }
+                if let Some(init) = init {
+                    let (_, music) = neko::ContextState::title_config(&read(&*fs, &init)?, false)?;
+                    let history = probe
+                        && neko::ContextState::has_history_slot(|path| fs.open_read(path).is_ok())?;
+                    Ok(Loaded::NekoReturn(paths, sizes, music, history))
+                } else {
+                    let occupied = if load {
+                        neko::ContextState::data_slots(|name| {
+                            match fs.metadata(Mount::Save, name) {
+                                Ok(m) => Ok(m.is_some_and(|entry| !entry.is_directory)),
+                                Err(crysirror_core::Error::NotFound) => Ok(false),
+                                Err(e) => Err(e.into()),
+                            }
+                        })?
+                    } else {
+                        [0; 11]
+                    };
+                    Ok(Loaded::NekoTitlePage(paths, sizes, occupied))
+                }
+            },
+        )?);
         Ok(())
     }
     fn neko_image(&self, h: &mut dyn HostServices, name: &str) -> Result<String> {
@@ -1272,6 +1330,31 @@ impl Player {
         if self.kind == Engine::Neko {
             self.state.neko.canvas = self.config.canvas;
             self.state.neko.advance(&mut self.state.scene, dt);
+            if let Some(paths) = self.state.neko.title_page_assets() {
+                self.neko_title_assets(h, paths, None)?;
+                return Ok(VmYield::BudgetExhausted);
+            }
+            if let Some(slot) = self.state.neko.resume_slot() {
+                bail!(
+                    "Neko load requires native save slot {}",
+                    i64::from(slot) + 80
+                );
+            }
+            if self.state.neko.title_exited() {
+                self.state.halted = true;
+                return self.present(h, false);
+            }
+            if let Some(main) = self.state.neko.take_title_start() {
+                let init = self.resource(h, "init.ini", &["cfg"])?;
+                let (entry, _) =
+                    neko::ContextState::title_config(&read(&*h.storage(self.id)?, &init)?, main)?;
+                self.state.neko.script = Some(entry);
+                self.state.scene = Default::default();
+                self.state.pc = 0;
+                self.program = None;
+                self.fresh = true;
+                return Ok(VmYield::BudgetExhausted);
+            }
             if self.state.neko.fx.sequence_dirty() {
                 self.state
                     .neko
@@ -1469,6 +1552,15 @@ impl Player {
                                     ))
                                 })?,
                         );
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::NekoReturn(view) => {
+                        let init = self.resource(h, "init.ini", &["cfg"])?;
+                        self.neko_title_assets(
+                            h,
+                            neko::ContextState::return_assets(view)?,
+                            Some(init),
+                        )?;
                         return Ok(VmYield::BudgetExhausted);
                     }
                     Output::NekoCredits => {

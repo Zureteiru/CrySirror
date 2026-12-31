@@ -38,7 +38,8 @@ transition programs remain incomplete. A recognized archive does not establish t
 
 `nekosdk` follows ADVScript2 node IDs, starting with the first physical node.
 It recognizes binary .bin and .txt entries in loose directories and NEKOPACK4A
-volumes. The packed layout associates each volume with its stem.
+volumes. The packed layout associates each volume with its stem. In cfg/init.ini
+the adapter prefers a present EntryPointScriptFilename, then FirstFlow.
 For older packs with a message window and no FirstFlow it accepts a unique
 episode 00 scene ending in _000_000.txt. The 2007 player also has a compiled
 outer controller. The adapter checks its initial pair of script calls against

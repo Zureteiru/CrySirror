@@ -20,6 +20,30 @@ fn at(root: &SourcePath, file: &str, n: usize) -> Result<Vec<u8>> {
     prefix(&*SourceFile::open(path)?.into_reader(), n)
 }
 
+// Resolve only the declared script, without recursively scanning arbitrary
+// game folders. Keep the same root boundary as the mounted pack loader.
+fn loose_entry(root: &SourcePath, path: &str) -> Result<Option<String>> {
+    use crysirror_core::path::{Mount, VfsPath};
+    let Ok(path) = VfsPath::new(Mount::Asset, &path.replace('\\', "/")) else {
+        return Ok(None);
+    };
+    let mut dir = root.clone();
+    let mut components = Vec::new();
+    for part in path.relative().split('/') {
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let entries = listing(&dir)?;
+        let Some(name) = find(&entries, part) else {
+            return Ok(None);
+        };
+        dir = dir.join(name).canonicalize()?;
+        ensure!(dir.starts_with(root), "invalid loose ADV entry");
+        components.push(name.clone());
+    }
+    Ok(dir.is_file().then(|| components.join("/")))
+}
+
 fn plan(title: &str, engine: &'static str, id: &str, c: Config, mounts: Vec<ArchiveMount>) -> Plan {
     Plan {
         engine,
@@ -35,16 +59,19 @@ pub(super) fn detect(
     title: &str,
     entry: Option<&str>,
 ) -> Result<Option<Plan>> {
-    if !names.iter().any(|n| {
-        matches!(
-            n.rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "bin" | "dat" | "pak" | "script" | "txt"
-        )
-    }) {
+    let loose_flow = find(names, "cfg").is_some() && find(names, "flow").is_some();
+    if !loose_flow
+        && !names.iter().any(|n| {
+            matches!(
+                n.rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "bin" | "dat" | "pak" | "script" | "txt"
+            )
+        })
+    {
         return Ok(None);
     }
     let root = dir.canonicalize()?;
@@ -209,7 +236,18 @@ pub(super) fn detect(
         );
         Ok(scripts.remove(0))
     };
-    if !candidates.is_empty() {
+    if loose_flow
+        && init.is_none()
+        && candidates.is_empty()
+        && neko.is_empty()
+        && let Some(file) = loose_entry(&root, "cfg/init.ini")?
+    {
+        let reader = SourceFile::open(root.join(file).canonicalize()?)?.into_reader();
+        if reader.len()? <= 1 << 20 {
+            init = Some(crysirror_resource::io::read_all(&*reader, 1 << 20)?);
+        }
+    }
+    if !candidates.is_empty() || (loose_flow && init.is_some() && neko.is_empty()) {
         // A pack represents a directory. Script references use that directory,
         // including nested episode paths. Do not assume .txt means plain text.
         let ini = init
@@ -233,7 +271,30 @@ pub(super) fn detect(
                 }
             }
         }
-        let mut selected: Option<String> = None;
+        let mut selected = None;
+        for key in ["EntryPointScriptFilename", "FirstFlow"] {
+            if let Some(name) = setting(key) {
+                let path = format!("__neko/{}", name.replace('\\', "/"));
+                if candidates
+                    .iter()
+                    .any(|(p, _)| p.eq_ignore_ascii_case(&path))
+                {
+                    selected = Some(path);
+                    break;
+                }
+            }
+        }
+        if loose_flow && selected.is_none() && candidates.is_empty() && neko.is_empty() {
+            for key in ["EntryPointScriptFilename", "FirstFlow"] {
+                if let Some(name) = setting(key)
+                    && let Some(path) = loose_entry(&root, name)?
+                    && at(&root, &path, NEKO_HEADER.len())? == NEKO_HEADER
+                {
+                    neko.push(path);
+                    break;
+                }
+            }
+        }
         // Earlier scenario packs number episode directories from 00 and
         // individual scenes from 000_000. Require an unambiguous origin.
         if selected.is_none()
@@ -283,4 +344,46 @@ pub(super) fn detect(
         return Ok(Some(plan(title, "NekoSDK", "nekosdk", c, nm)));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires NEKO_OBJ_2017 pointing to the original obj.pak"]
+fn neko_2017_title_and_data_layout() -> Result<()> {
+    let cx = DecodeContext::new(ClientId(1));
+    let path = SourcePath::local(std::env::var_os("NEKO_OBJ_2017").context("NEKO_OBJ_2017")?);
+    let volume = crysirror_formats_arc::legacy_archive("nekopack/nekopack4")
+        .context("Neko decoder")?
+        .open(SourceFile::open(path)?.into_reader(), &cx)?;
+    let mut sizes = std::collections::BTreeMap::new();
+    for item in volume.entries() {
+        let name = item.path.to_lowercase();
+        if name.ends_with(".bmp")
+            && (name.starts_with("e0")
+                || matches!(
+                    name.as_str(),
+                    "d004_000.bmp" | "j005_006.bmp" | "k000_000.bmp" | "b001_000.bmp"
+                ))
+        {
+            let b = prefix(&*volume.open(item.id, &cx)?, 26)?;
+            ensure!(
+                b.starts_with(b"BM") && b.len() == 26,
+                "bad Neko button bitmap"
+            );
+            let w = u32::from_le_bytes(b[18..22].try_into()?);
+            let h = i32::from_le_bytes(b[22..26].try_into()?).unsigned_abs();
+            println!("{name} {w} x {h}");
+            sizes.insert(name, (w, h));
+        }
+    }
+    for (name, cols, rows) in [
+        ("d004_000.bmp", 9, 5),
+        ("j005_006.bmp", 8, 5),
+        ("k000_000.bmp", 1, 8),
+        ("e005_000.bmp", 8, 5),
+    ] {
+        let (w, h) = sizes.get(name).with_context(|| format!("missing {name}"))?;
+        ensure!(w % cols == 0 && h % rows == 0, "unexpected atlas {name}");
+    }
+    Ok(())
 }
