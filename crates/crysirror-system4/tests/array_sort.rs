@@ -81,8 +81,8 @@ fn fixture(kind: i32, member: bool, custom: bool) -> Machine {
             address,
             2,
             vec![
-                variable(if element == 13 { 20 } else { element }),
-                variable(if element == 13 { 20 } else { element }),
+                variable(if element == 13 { 21 } else { element }),
+                variable(if element == 13 { 21 } else { element }),
             ],
         ));
         p.libraries = vec![Library {

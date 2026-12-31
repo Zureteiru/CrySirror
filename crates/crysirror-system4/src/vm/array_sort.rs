@@ -120,7 +120,8 @@ impl Machine {
                 matches!(element, 10 | 11 | 12 | 13 | 27 | 47 | 55),
                 "System4 A_SORT custom element profile {element}"
             );
-            let expected = if element == 13 { 20 } else { element };
+            // Compiled games declare structure parameters as references (type 21).
+            let expected = if element == 13 { 21 } else { element };
             ensure!(
                 f.variables[..2]
                     .iter()
