@@ -548,6 +548,24 @@ fn array_members_and_elements_remain_gc_roots_after_writes() {
 }
 
 #[test]
+fn members_of_the_array_class_reach_only_new_arrays() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let result = run(
+        &mut rt,
+        r#"
+        var before = [1];
+        Array.adds = function(args*) { for (var i = 0; i < args.count; i++) add(args[i]); };
+        Array.mark = 5;
+        var literal = [1], made = new Array();
+        literal.adds(2, 3);
+        made.adds(4, 5, 6);
+        return [literal.join(","), made.join(","), literal.mark, typeof before.adds].join("|");
+        "#,
+    );
+    assert_eq!(result, Variant::String("1,2,3|4,5,6|5|undefined".into()));
+}
+
+#[test]
 fn replacing_an_array_extension_releases_old_roots() {
     let mut rt = Runtime::with_host(StorageHost::default());
     let a = rt.alloc_dictionary_object();

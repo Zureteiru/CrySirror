@@ -18,6 +18,7 @@ mod regexp;
 pub(crate) fn install<H: TjsHost + 'static>(runtime: &mut Runtime<H>) {
     let array = runtime.register_global_native("Array", native_array::<H>);
     install_array_methods(runtime, array);
+    runtime.array_class = Some(array);
     let dictionary = runtime.register_global_native("Dictionary", native_dictionary::<H>);
     install_dictionary_methods(runtime, dictionary);
     let regexp = runtime.register_global_native("RegExp", native_regexp::<H>);

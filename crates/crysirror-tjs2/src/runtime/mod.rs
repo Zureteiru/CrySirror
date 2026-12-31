@@ -333,6 +333,7 @@ pub struct Runtime<H: TjsHost = NoHost> {
     // None disables reuse when installing an extension can change the elements.
     array_templates: Option<Vec<Option<symbol_table::SymbolTable>>>,
     pub(crate) array_extensions: BTreeMap<String, Variant>,
+    pub(crate) array_class: Option<ObjectHandle>,
     /// Built-in instance methods (Array/Dictionary), allocated once and shared
     /// by every instance instead of one native object per instance.
     pub(crate) shared_natives: BTreeMap<&'static str, ObjectHandle>,
@@ -416,6 +417,7 @@ impl<H: TjsHost + 'static> Runtime<H> {
             heap: vec![Object::default()],
             array_templates: Some(Vec::new()),
             array_extensions: BTreeMap::new(),
+            array_class: None,
             shared_natives: BTreeMap::new(),
             this_proxies: BTreeMap::new(),
             free_slots: Vec::new(),
@@ -587,6 +589,18 @@ impl<H: TjsHost + 'static> Runtime<H> {
     /// Keeps VM allocation paths (literals, split, host results) equivalent to
     /// constructor-created instances when a plugin extends the native class.
     pub fn register_array_extension(&mut self, name: &str, value: Variant) {
+        self.extend_new_arrays(name, value.clone());
+        for object in &mut self.heap {
+            if object.array_elements().is_some() {
+                object.set(name, value.clone());
+            }
+        }
+    }
+
+    /// `Array.name = value` in a script. A native class copies its members
+    /// into each new instance (`tTJSNativeClass::FuncCall`), so arrays that
+    /// already exist stay as they are.
+    pub(crate) fn extend_new_arrays(&mut self, name: &str, value: Variant) {
         // An extension named like an index or length mutates the item list
         // during installation. Such arrays always need the full setter path.
         if matches!(name, "count" | "length") || object::parse_array_index_name(name).is_some() {
@@ -594,12 +608,7 @@ impl<H: TjsHost + 'static> Runtime<H> {
         } else if let Some(templates) = &mut self.array_templates {
             templates.clear();
         }
-        self.array_extensions.insert(name.to_owned(), value.clone());
-        for object in &mut self.heap {
-            if object.array_elements().is_some() {
-                object.set(name, value.clone());
-            }
-        }
+        self.array_extensions.insert(name.to_owned(), value);
     }
 
     pub fn alloc_array_object(&mut self, elements: Vec<Variant>) -> ObjectHandle {
