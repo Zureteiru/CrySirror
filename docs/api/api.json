@@ -181,6 +181,16 @@
       ]
     },
     {
+      "adapter": "rugp",
+      "config": [
+        {
+          "doc": "The archive that holds the game, below the asset root.",
+          "name": "file",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
       "adapter": "shiinario",
       "config": [
         {
@@ -32821,7 +32831,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "7cb2c3503c90d077",
+  "fingerprint": "9c60eb14ce2fa92f",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

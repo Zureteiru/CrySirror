@@ -67,7 +67,8 @@ to check detection rules and game compatibility in the [Engine Wiki](docs/wiki/R
 | [Cocos2d](docs/wiki/engines/cocos2d.md) | [MAGES.](docs/wiki/engines/mages.md) | [RPG Maker MV / MZ](docs/wiki/engines/rmmv.md) | [YU-RIS / ERIS](docs/wiki/engines/yuris.md) |
 | [Comic Maker](docs/wiki/engines/comicmaker.md) | [Majiro](docs/wiki/engines/majiro.md) | [RPG Maker XP / VX / VX Ace](docs/wiki/engines/rgss.md) | [Yuka System](docs/wiki/engines/yuka.md) |
 | [Custom Maid 3D 2](docs/wiki/engines/cm3d2.md) | [Malie](docs/wiki/engines/malie.md) | [RScript](docs/wiki/engines/rscript.md) | [Yuuki!Novel](docs/wiki/engines/yuuki.md) |
-| [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) | [minori](docs/wiki/engines/minori.md) | [ShiinaRio](docs/wiki/engines/shiinario.md) |  |
+| [Custom Order Maid 3D 2](docs/wiki/engines/com3d2.md) | [minori](docs/wiki/engines/minori.md) | [rUGP](docs/wiki/engines/rugp.md) |  |
+|  |  | [ShiinaRio](docs/wiki/engines/shiinario.md) |  |
 
 ## Try CrySirror
 

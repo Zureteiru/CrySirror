@@ -1572,6 +1572,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("entisgls", config("crates/crysirror-entisgls/src/adapter.rs")),
             ("kaguya", config("crates/crysirror-kaguya/src/lib.rs")),
             ("propeller", config("crates/crysirror-propeller/src/lib.rs")),
+            ("rugp", config("crates/crysirror-rugp/src/lib.rs")),
             ("shiinario", config("crates/crysirror-shiinario/src/adapter.rs")),
             ("whale", config("crates/crysirror-whale/src/lib.rs")),
             ("tmrhiro", config("crates/crysirror-tmrhiro/src/lib.rs")),
