@@ -211,9 +211,8 @@ impl MajiroVm {
         let base = name.rsplit(['/', '\\']).next().unwrap_or(&name);
         let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
         for ext in ["wav", "ogg"] {
-            if let Some(paths) = self.module_catalog.assets.get(&format!("{stem}.{ext}").to_ascii_lowercase()) {
+            if let Some(path) = self.module_catalog.sound(&format!("{stem}.{ext}")) {
                 let storage = host.storage(self.client).map_err(core_error)?;
-                let path = paths.last().unwrap();
                 let reader = storage.open_asset(&VfsPath::new(Mount::Asset, path)?)?;
                 let bytes = crysirror_resource::read_all(reader.as_ref(), 64 * 1024 * 1024)?;
                 return Ok(Some(bytes.into()));

@@ -837,8 +837,8 @@ impl MajiroVm {
     fn picture_path(&self, stem: &str) -> Option<String> {
         //4182C0 ignores the supplied extension and searches this exact order.
         for ext in ["png", "bmp", "rct", "rc8"] {
-            if let Some(paths) = self.module_catalog.assets.get(&format!("{stem}.{ext}").to_ascii_lowercase()) {
-                return paths.last().cloned();
+            if let Some(path) = self.module_catalog.asset(&format!("{stem}.{ext}")) {
+                return Some(path.clone());
             }
         }
         None
