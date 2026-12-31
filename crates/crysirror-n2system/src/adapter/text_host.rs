@@ -172,7 +172,9 @@ impl N2SystemVm {
                     self.threads.len() < 255,
                     "N2System dialogue thread capacity"
                 );
-                let thread_id = self.entities.root(format!("dialogue:{name}"))?;
+                let thread_id = self
+                    .entities
+                    .text_thread(format!("dialogue:{name}"), current)?;
                 self.submit(host, vec![self.entity_group(thread_id)?], vec![])?;
                 let mut execution =
                     Execution::new(self.machine.start(&module, Some(&block.entry), routine)?);
@@ -305,7 +307,9 @@ impl N2SystemVm {
             if stop {
                 continue;
             }
-            let source = resource::resolve(self.catalog.as_ref().unwrap(), &source)?;
+            let Some(source) = resource::optional(self.catalog.as_ref().unwrap(), &source)? else {
+                continue;
+            };
             let channel = if let Some(id) = self.voices.get(&character) {
                 *id
             } else {
@@ -400,9 +404,10 @@ impl N2SystemVm {
                 continue;
             };
             let measurement = self.measurement.as_ref().unwrap().clone();
+            let hanging = self.config.hanging.clone();
             match self.pool.as_ref().unwrap().spawn(move |cancel| {
                 cancel.check()?;
-                let layout = text::layout(&page, measurement.as_ref())?;
+                let layout = text::layout(&page, &hanging, measurement.as_ref())?;
                 cancel.check()?;
                 Ok((page.revision, layout))
             }) {

@@ -296,12 +296,9 @@ impl Variables {
                     .nodes
                     .get(&id)
                     .context("N2 variable NPF missing indexed node")?;
-                for (label, child) in &node.names {
-                    ensure!(
-                        node.items.contains(child),
-                        "N2 variable NPF associative-only member {label}"
-                    );
-                }
+                // Only AssocArray and SetAssoc label an indexed value. The game
+                // reads any other name as 0 and never stores it, so a member
+                // that a script made by its name alone is not saved.
                 for (index, child) in node.items.iter().enumerate() {
                     let labels = node
                         .names
@@ -336,5 +333,31 @@ impl Variables {
             global,
             records: ordered.into_iter().map(|(_, _, v)| v).collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_without_an_index_is_not_saved() -> Result<()> {
+        let mut arrays = Arrays::default();
+        let list = arrays.allocate(&Value::Number(0.))?;
+        let first = arrays.child(list, &Value::Number(0.))?;
+        arrays.nodes.get_mut(&first).unwrap().scalar = Value::Number(1.);
+        arrays.nodes.get_mut(&list).unwrap().names.insert("music".into(), first);
+        let extra = arrays.child(list, &Value::String("click".into()))?;
+        arrays.nodes.get_mut(&extra).unwrap().scalar = Value::Number(1.);
+        let values = BTreeMap::from([("LIST".to_string(), arrays.value(list)?)]);
+
+        let saved = Variables::from_values(true, &values, &arrays, None)?;
+        let members: Vec<_> = saved
+            .records
+            .iter()
+            .map(|v| (v.name.as_str(), v.label.as_str(), v.number))
+            .collect();
+        assert_eq!(members, [("#LIST", "", 0.), ("#LIST/0", "music", 1.)]);
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@
 use crate::{
     arguments::{Arguments, coordinate},
     catalog::Builtin,
-    entity::{Entities, Kind},
+    entity::{self, Entities, Kind},
     program::Module,
     resource::{self, Catalog},
     value::Value,
@@ -45,6 +45,10 @@ pub struct Config {
     pub platform: i32,
     #[serde(default)]
     pub archive_material: Option<crate::archive::ArchiveMaterial>,
+    /// Characters that may pass the right edge of a text box: `bad_start`
+    /// without `bad_end` of system.ini.
+    #[serde(default)]
+    pub hanging: String,
     /// Font assets are prepared after the game's archives have been mounted.
     #[serde(default)]
     pub font_sources: BTreeMap<String, String>,
@@ -302,6 +306,8 @@ pub struct N2SystemVm {
     frame_animations: BTreeMap<u32, frame_animation::Animation>,
     scrollbars: BTreeMap<u32, scrollbar::Scrollbar>,
     alpha_masks: BTreeMap<u32, String>,
+    /// Layers that have a stencil since the last frame.
+    stenciled: BTreeSet<u32>,
     backlogs: BTreeMap<u32, backlog::Backlog>,
     history_revision: u64,
     history_newline: bool,
@@ -419,6 +425,7 @@ impl N2SystemVm {
             frame_animations: BTreeMap::new(),
             scrollbars: BTreeMap::new(),
             alpha_masks: BTreeMap::new(),
+            stenciled: BTreeSet::new(),
             backlogs: BTreeMap::new(),
             history_revision: 0,
             history_newline: false,
@@ -1134,10 +1141,12 @@ impl N2SystemVm {
             Builtin::CreateProcess => {
                 ensure!(self.threads.len() < 255, "N2System thread capacity");
                 let target = args.string(4)?;
-                let mut thread =
-                    self.machine
-                        .start(&call.module, Some(&target), args.string(0)?)?;
-                thread.scopes = state.thread.inherited_scopes()?;
+                let thread = self.machine.start_process(
+                    &state.thread,
+                    &call.module,
+                    &target,
+                    args.string(0)?,
+                )?;
                 let id = self.create(host, current, &args.string(0)?, Kind::Thread, [0.; 2])?;
                 // CreateProcess declares a suspended thread. Request(Start)
                 // starts execution; coordinates are consumed by the NSS ABI.
@@ -1632,7 +1641,7 @@ impl N2SystemVm {
                 };
             }
             Builtin::Request => {
-                let action = args.constant(1)?;
+                let action = args.word(1)?;
                 if action == "Play" {
                     for id in self.query(current, &args.string(0)?)? {
                         if self.sound_resources.contains_key(&id) && !self.sound_ready(host, id)? {
@@ -1740,6 +1749,7 @@ impl N2SystemVm {
                                     "MulRender" => {
                                         json!({"op":"set_blend","id":id,"blend":"multiply"})
                                     }
+                                    _ if entity::has_no_effect(action) => continue,
                                     _ => bail!("N2System Request {action} on movie"),
                                 };
                                 self.submit(host, vec![operation], vec![])?;
@@ -1787,6 +1797,7 @@ impl N2SystemVm {
                             }
                             "Resume" | "Enter" => target.enabled = true,
                             "Pause" | "Stop" | "Erase" => target.enabled = false,
+                            _ if entity::has_no_effect(action) => {}
                             _ => bail!("N2System Request {action} on thread"),
                         }
                     } else if let Kind::Sound {
@@ -1827,6 +1838,7 @@ impl N2SystemVm {
                                     },
                                 )?;
                             }
+                            _ if entity::has_no_effect(action) => {}
                             _ => bail!("N2System Request {action} on audio"),
                         }
                     } else {
@@ -1840,6 +1852,7 @@ impl N2SystemVm {
                             "AddRender" => json!({"op":"set_blend","id":id,"blend":"add"}),
                             "SubRender" => json!({"op":"set_blend","id":id,"blend":"subtract"}),
                             "MulRender" => json!({"op":"set_blend","id":id,"blend":"multiply"}),
+                            _ if entity::has_no_effect(action) => continue,
                             _ => bail!("N2System Request {action} on visual entity"),
                         };
                         self.submit(host, vec![operation], vec![])?;
@@ -1920,12 +1933,11 @@ impl N2SystemVm {
                 until.is_some_and(|at| now >= at)
                     || ids.iter().all(|id| {
                         self.pages.get(id).is_none_or(|page| {
-                            page.line_read
-                                && page.thread.is_none_or(|thread| {
-                                    self.threads
-                                        .get(&thread)
-                                        .is_none_or(|state| state.thread.halted)
-                                })
+                            let dialogue = page.thread.and_then(|id| self.threads.get(&id));
+                            waits::text_finished(
+                                page.line_read,
+                                dialogue.map(|state| (state.enabled, state.thread.halted)),
+                            )
                         })
                     })
             }

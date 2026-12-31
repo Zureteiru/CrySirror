@@ -37,7 +37,11 @@ impl N2SystemVm {
             return Ok(true);
         }
         ensure!(self.modal_movie.is_none(), "N2System nested modal movie");
-        let source = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(0)?)?;
+        let catalog = self.catalog.as_ref().unwrap();
+        let Some(source) = resource::optional(catalog, &args.string(0)?)? else {
+            self.machine.complete(&mut state.thread, Value::Null)?;
+            return Ok(true);
+        };
         // Native string parser accepts TRUE case-insensitively, not arbitrary
         // nonempty strings. Do not treat a nonzero integer as this flag.
         let allow_skip = args.string(1)?.eq_ignore_ascii_case("TRUE");

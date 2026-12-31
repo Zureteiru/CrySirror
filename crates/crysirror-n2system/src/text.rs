@@ -185,6 +185,12 @@ impl Parser<'_> {
                 "br" => parts.push(Part::Text("\n".into(), style.clone())),
                 "k" => parts.push(Part::Halt),
                 "?" => parts.push(Part::NoBreak),
+                // A pause of `time` milliseconds inside the line. It is checked,
+                // but the text does not pause yet.
+                "wait" => {
+                    let time = attributes.get("time").context("N2System wait time missing")?;
+                    time.parse::<u32>().context("N2System wait time")?;
+                }
                 "voice" => parts.push(Part::Voice {
                     character: attributes
                         .get("name")
@@ -247,10 +253,31 @@ pub struct Layout {
     pub lines: u32,
     pub reveal_positions: Vec<f32>,
 }
+/// Totono 48DC70/48B070: a character that does not fit stays on its line when
+/// it is in `bad_start` and not in `bad_end` of system.ini. Only one per line
+/// may do so; whatever follows it starts the next line.
+fn hang(groups: &mut [CellGroup], width: i32, hanging: &str) {
+    let (mut x, mut hung) = (0i32, false);
+    for group in groups {
+        if group.automatic_wrap && x > 0 && x.saturating_add(group.advance) > width {
+            if !hung && matches!(group.glyphs.as_slice(), [g] if hanging.contains(g.character)) {
+                group.automatic_wrap = false;
+                hung = true;
+            } else {
+                (x, hung) = (0, false);
+            }
+        }
+        x = x.saturating_add(group.advance);
+        if group.break_after {
+            (x, hung) = (0, false);
+        }
+    }
+}
 /// Native runs describe formatting and ruby clusters; the shared cell-group
 /// service owns wrapping and bounds. Metrics/kerning are the host's immutable
 /// font view. This function produces logical glyphs, never a composed screen.
-pub fn layout(page: &Page, measurement: &dyn TextMeasurement) -> Result<Layout> {
+/// `hanging` lists the characters that may pass the right edge.
+pub fn layout(page: &Page, hanging: &str, measurement: &dyn TextMeasurement) -> Result<Layout> {
     let mut groups = Vec::new();
     let mut styles = Vec::new();
     let mut text = String::new();
@@ -358,8 +385,10 @@ pub fn layout(page: &Page, measurement: &dyn TextMeasurement) -> Result<Layout> 
         }
         ensure!(styles.len() <= 65536, "N2System positioned glyph capacity");
     }
+    let width = page.bounds[0].min(32767) as i32;
+    hang(&mut groups, width, hanging);
     let options = CellLayoutOptions {
-        bounds: [page.bounds[0].min(32767) as i32, 32767],
+        bounds: [width, 32767],
         size: max_size,
         // LoadText's positive line-spacing argument is an absolute baseline
         // pitch, rather than extra space added to the selected font size.
@@ -410,4 +439,73 @@ pub fn layout(page: &Page, measurement: &dyn TextMeasurement) -> Result<Layout> 
             (cursor.position[1] / (options.size + options.spacing[1])) as u32 + 1
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines of ten-pixel characters in a box of the given width.
+    fn lines(text: &str, width: i32, hanging: &str) -> Vec<String> {
+        let mut groups: Vec<_> = text
+            .chars()
+            .map(|c| CellGroup {
+                glyphs: if c == '\n' { vec![] } else { vec![CellGlyph { character: c, position: [0, 0] }] },
+                advance: if c == '\n' { 0 } else { 10 },
+                reset_before: None,
+                automatic_wrap: c != '\n',
+                break_before: false,
+                break_after: c == '\n',
+            })
+            .collect();
+        hang(&mut groups, width, hanging);
+        let options = CellLayoutOptions {
+            bounds: [width, 32767],
+            size: 10,
+            spacing: [0, 0],
+            half_width: false,
+            half_spacing: false,
+            hanging: 0,
+            forbidden_line_start: String::new(),
+            indent_pairs: Vec::new(),
+            cell_widths: Vec::new(),
+        };
+        let laid = layout_cell_groups(&groups, &options, &mut CellCursor::at_start(), false).unwrap();
+        let mut lines = vec![String::new()];
+        for glyph in laid.glyphs {
+            let line = (glyph.position[1] / 10) as usize;
+            lines.resize(lines.len().max(line + 1), String::new());
+            lines[line].push(glyph.character);
+        }
+        lines
+    }
+    #[test]
+    fn a_pause_inside_a_line_keeps_the_text() -> Result<()> {
+        let style = Style {
+            vertical_glyphs: false,
+            font: "default".into(),
+            size: 10,
+            color: [0; 4],
+            outline: None,
+            bold: false,
+            italic_font: None,
+        };
+        let parts = parse("one<WAIT time=\"300\">two", style.clone())?;
+        let text: String = parts
+            .iter()
+            .map(|part| if let Part::Text(text, _) = part { text.as_str() } else { "?" })
+            .collect();
+        assert_eq!(text, "onetwo");
+        assert!(parse("<WAIT time=\"soon\">", style).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn one_listed_character_may_hang_past_the_right_edge() {
+        assert_eq!(lines("上る。次", 25, "。、"), ["上る。", "次"]);
+        assert_eq!(lines("上る。", 25, ""), ["上る", "。"]);
+        assert_eq!(lines("上る。、次", 25, "。、"), ["上る。", "、次"]);
+        assert_eq!(lines("上る。\n次に。", 25, "。、"), ["上る。", "次に。"]);
+        assert_eq!(lines("上、る", 25, "。、"), ["上、", "る"]);
+    }
 }

@@ -134,9 +134,10 @@ impl N2SystemVm {
                     revision: self.history_revision,
                 };
                 let measurement = self.measurement.as_ref().unwrap().clone();
+                let hanging = self.config.hanging.clone();
                 match self.pool.as_ref().unwrap().spawn(move |cancel| {
                     cancel.check()?;
-                    let layout = text::layout(&page, measurement.as_ref())?;
+                    let layout = text::layout(&page, &hanging, measurement.as_ref())?;
                     cancel.check()?;
                     Ok((page.revision, layout))
                 }) {

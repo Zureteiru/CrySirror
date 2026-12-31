@@ -241,7 +241,11 @@ impl N2SystemVm {
             Builtin::CreateSound => {
                 // AudioEntity(77a93db4) retains the source identity and opens
                 // playback lazily. Do not snapshot every BGM at startup.
-                let source = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(2)?)?;
+                let catalog = self.catalog.as_ref().unwrap();
+                let Some(source) = resource::optional(catalog, &args.string(2)?)? else {
+                    self.machine.complete(&mut state.thread, Value::Null)?;
+                    return Ok(true);
+                };
                 let kind = args.constant(1)?;
                 ensure!(
                     matches!(kind, "BGM" | "SE" | "Voice"),
@@ -266,8 +270,11 @@ impl N2SystemVm {
                 let id = if let Some(id) = state.movie_init {
                     id
                 } else {
-                    let source =
-                        resource::resolve(self.catalog.as_ref().unwrap(), &args.string(6)?)?;
+                    let catalog = self.catalog.as_ref().unwrap();
+                    let Some(source) = resource::optional(catalog, &args.string(6)?)? else {
+                        self.machine.complete(&mut state.thread, Value::Null)?;
+                        return Ok(true);
+                    };
                     let alpha = args.truth(5)?;
                     let looping = args.truth(4)?;
                     let gain = if args.len() > 7 {

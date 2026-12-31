@@ -256,17 +256,19 @@ impl N2SystemVm {
             }
             Builtin::SetShortcut => {
                 let key = args.string(0)?.to_ascii_lowercase();
-                let mask = buttons::NAMES
-                    .iter()
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, mask)| *mask)
-                    .with_context(|| format!("N2System shortcut key unavailable: {key}"))?;
                 let path = args.string(1)?;
-                if path.is_empty() {
-                    self.shortcuts.remove(&mask);
-                } else {
+                if !path.is_empty() {
                     vm::module_name(path.split("->").next().unwrap())?;
-                    self.shortcuts.insert(mask, path);
+                }
+                match buttons::NAMES.iter().find(|(name, _)| *name == key) {
+                    Some((_, mask)) if path.is_empty() => {
+                        self.shortcuts.remove(mask);
+                    }
+                    Some((_, mask)) => {
+                        self.shortcuts.insert(*mask, path);
+                    }
+                    // The menus of the games reach the same scripts.
+                    None => log::warn!("N2System shortcut for a key without input: {key}"),
                 }
                 Value::Null
             }
