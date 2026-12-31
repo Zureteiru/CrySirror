@@ -3410,21 +3410,14 @@ fn layer_copy(
     ];
     if !replace {
         let mode = int(&a, 7, 128)?;
-        let opa = int(&a, 8, 255)?;
         if !matches!(mode, 2 | 128) && atop_mode.is_none() {
             return Err(unsupported(
                 &format!("{member} mode {mode}"),
                 "canvas blend operation modes",
             ));
         }
-        if !(0..=255).contains(&opa) {
-            return Err(unsupported(
-                &format!("{member} opacity {opa}"),
-                "canvas copy opacity 0..=255",
-            ));
-        }
     }
-    let opa = if replace { 255 } else { int(&a, 8, 255)? };
+    let opa = if replace { 255 } else { blend_opacity(&a, 8)?.into() };
     if opa == 0 {
         return Ok(Variant::Void);
     }
@@ -3553,6 +3546,13 @@ fn ps_blend(mode: i64) -> Option<crysirror_core::image_processing::PsBlend> {
     })
 }
 
+/// The opacity argument of an operation. KiriKiri does not check it, so a fade
+/// that goes past its end reaches this with a value outside 0..=255
+/// (忠臣蔵46+1 passes -106 to `operateAffine`).
+fn blend_opacity(a: &[Variant], index: usize) -> Result<u8> {
+    Ok(int(a, index, 255)?.clamp(0, 255) as u8)
+}
+
 /// Photoshop-mode bitmap policy over the shared immutable compositor.
 /// Small independent writes batch until an ordering boundary; self/large or
 /// unresolved inputs retain the single-operation preparation path.
@@ -3571,9 +3571,7 @@ fn layer_operate_ps_cpu(
         .map(|s| rt.bound_this(s).unwrap_or(s))
         .ok_or_else(|| TjsError::runtime(format!("{member}: source must be a Layer")))?;
     let rect = [need_int(a, 3, member)?, need_int(a, 4, member)?, need_int(a, 5, member)?, need_int(a, 6, member)?];
-    let opa = int(a, 8, 255)?;
-    let opacity = u8::try_from(opa)
-        .map_err(|_| unsupported(&format!("{member} opacity {opa}"), "canvas copy opacity 0..=255"))?;
+    let opacity = blend_opacity(a, 8)?;
     if opacity == 0 || rect[2] <= 0 || rect[3] <= 0 {
         return Ok(Variant::Void);
     }
@@ -3928,9 +3926,7 @@ fn layer_operate_stretch(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) 
     if !matches!(mode, 2 | 128) {
         return Err(unsupported(&format!("{M} mode {mode}"), "canvas blend operation modes"));
     }
-    let opa = int(&a, 10, 255)?;
-    let opacity = u8::try_from(opa)
-        .map_err(|_| unsupported(&format!("{M} opacity {opa}"), "canvas copy opacity 0..=255"))?;
+    let opacity = blend_opacity(&a, 10)?;
     let n = |i: usize| -> Result<f64> { Ok(need_int(&a, i, M)? as f64) };
     let (dl, dt, dw, dh) = (n(0)?, n(1)?, n(2)?, n(3)?);
     let src = a
@@ -4031,9 +4027,7 @@ fn layer_operate_affine(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -
     if !matches!(mode, 2 | 128) {
         return Err(unsupported(&format!("{M} mode {mode}"), "canvas blend operation modes"));
     }
-    let opa = int(&a, 13, 255)?;
-    let opacity = u8::try_from(opa)
-        .map_err(|_| unsupported(&format!("{M} opacity {opa}"), "canvas copy opacity 0..=255"))?;
+    let opacity = blend_opacity(&a, 13)?;
     let src = a
         .first()
         .and_then(object_arg)

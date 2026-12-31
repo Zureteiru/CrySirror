@@ -1637,6 +1637,39 @@ fn bookmark_thumbnail_round_trip_preserves_picture_and_slot_data() {
 }
 
 #[test]
+fn layer_operations_accept_an_opacity_outside_the_byte_range() {
+    let (_dir, mut runtime) = fixture(r#"
+        var w = new Window(), root = new Layer(w, null), source = new Layer(w, root);
+        source.setImageSize(1, 1); source.fillRect(0, 0, 1, 1, 0xffff0000);
+        var drawn = function(draw, opacity) {
+            var layer = new Layer(w, root);
+            layer.setImageSize(1, 1); layer.fillRect(0, 0, 1, 1, 0xff0000ff);
+            draw(layer, opacity);
+            return layer;
+        };
+        var operations = [
+            function(layer, opacity) { layer.operateRect(0, 0, source, 0, 0, 1, 1, omAlpha, opacity); },
+            function(layer, opacity) { layer.operateRect(0, 0, source, 0, 0, 1, 1, omPsNormal, opacity); },
+            function(layer, opacity) { layer.operateStretch(0, 0, 1, 1, source, 0, 0, 1, 1, omAlpha, opacity); },
+            function(layer, opacity) { layer.operateAffine(source, 0, 0, 1, 1, true, 1, 0, 0, 1, 0, 0, omAlpha, opacity); }
+        ];
+        for (var i = 0; i < operations.count; i++) {
+            if (drawn(operations[i], -106).getMainPixel(0, 0) != 255) throw new Exception("operation " + i + " drew something");
+            drawn(operations[i], 300);
+        }
+        Debug.message("opacity-complete");
+    "#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        runtime.tick(1, InputFrame::default()).unwrap();
+        let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+        if log.contains("opacity-complete") { break; }
+        assert!(std::time::Instant::now() < deadline, "{log}");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
 fn save_layer_image_writes_the_requested_bitmap_depths() {
     let (dir, mut runtime) = fixture(r#"
         var w=new Window();w.visible=true;var root=new Layer(w,null);
