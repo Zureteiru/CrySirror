@@ -1783,12 +1783,19 @@ impl KagParser {
             let storage = self.current_storage_name()?.to_owned();
             let (source, line_starts) = self.active_source_parts()?;
             let content_start = start + 1;
-            let mut quote = None;
+            // Like the reference parser, a quote is special only as the first
+            // character of a value. `rely=0"]` is the value `0"`.
+            enum Scan {
+                Name,
+                ValueStart,
+                Bare,
+                Quoted(char),
+            }
+            let mut scan = Scan::Name;
             let mut escaped = false;
             let mut close = None;
 
             for (relative, ch) in source[content_start..].char_indices() {
-                let offset = content_start + relative;
                 if ch == '\r' || ch == '\n' {
                     break;
                 }
@@ -1796,23 +1803,26 @@ impl KagParser {
                     escaped = false;
                     continue;
                 }
-                if ch == '`' {
-                    escaped = true;
-                    continue;
-                }
-                if let Some(active_quote) = quote {
-                    if ch == active_quote {
-                        quote = None;
-                    }
-                    continue;
-                }
-
-                if ch == '"' || ch == '\'' {
-                    quote = Some(ch);
-                } else if ch == ']' {
-                    close = Some(offset);
+                if ch == ']' && !matches!(scan, Scan::Quoted(_)) {
+                    close = Some(content_start + relative);
                     break;
                 }
+                scan = match scan {
+                    Scan::Name if ch == '=' => Scan::ValueStart,
+                    Scan::Name => Scan::Name,
+                    Scan::ValueStart if is_kag_ws(ch) || ch == '&' || ch == '%' => Scan::ValueStart,
+                    Scan::ValueStart if ch == '"' || ch == '\'' => Scan::Quoted(ch),
+                    Scan::Bare if is_kag_ws(ch) => Scan::Name,
+                    Scan::Quoted(quote) if ch == quote => Scan::Name,
+                    Scan::Quoted(quote) => {
+                        escaped = ch == '`';
+                        Scan::Quoted(quote)
+                    }
+                    Scan::ValueStart | Scan::Bare => {
+                        escaped = ch == '`';
+                        Scan::Bare
+                    }
+                };
             }
 
             let close = close.ok_or_else(|| {
@@ -3436,6 +3446,27 @@ mod tests {
         assert_eq!(allchar.tagname, "allchar");
         assert_eq!(lit(&allchar, "clip"), Some(""));
         assert_eq!(parser.next_tag().unwrap(), None);
+    }
+
+    #[test]
+    fn a_quote_inside_a_bare_value_does_not_open_a_string() {
+        let mut parser = KagParser::new();
+        parser
+            .load_scenario_text(
+                "first.ks",
+                "[pos relx=0 rely=0\"]\n[eval exp = \"a[0]=']'\"]",
+            )
+            .unwrap();
+        let pos = next(&mut parser);
+        assert_eq!(lit(&pos, "relx"), Some("0"));
+        assert_eq!(lit(&pos, "rely"), Some("0\""));
+        let eval = loop {
+            let tag = next(&mut parser);
+            if tag.tagname == "eval" {
+                break tag;
+            }
+        };
+        assert_eq!(lit(&eval, "exp"), Some("a[0]=']'"));
     }
 
     #[test]
