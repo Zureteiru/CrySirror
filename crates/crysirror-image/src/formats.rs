@@ -207,7 +207,12 @@ impl DecoderRegistry {
             crate::rgba_len(info.size[0], info.size[1])?;
         }
         context.check_cancelled()?;
-        Ok(result)
+        // A codec that decodes a plain PNG or JPEG may report nothing about the
+        // encoding; the file header then still answers the question.
+        match result {
+            Some(info) => Ok(Some(info)),
+            None => crate::standard_encoding::inspect(path, bytes),
+        }
     }
     fn select_format(
         &self,
@@ -470,6 +475,48 @@ mod memory_codec_tests {
         assert!(
             registry
                 .encoding_info_with("x", b"unrecognized", None, None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A codec for plain PNG and JPEG files that reports no encoding metadata.
+    struct SilentPlugin;
+    impl ImageFormat for SilentPlugin {
+        fn id(&self) -> &'static str {
+            "test/silent"
+        }
+        fn recognize(&self, _: &str, _: &[u8]) -> bool {
+            true
+        }
+        fn decode(&self, _: &[u8], _: &ImageDecodeContext<'_>) -> Result<ImageSurface> {
+            bail!("not used")
+        }
+    }
+    #[test]
+    fn a_codec_without_metadata_leaves_the_answer_to_the_file_header() {
+        let mut registry = DecoderRegistry::default();
+        registry.register_format(Arc::new(SilentPlugin)).unwrap();
+        let pixels = image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        // Start of image, then a baseline frame of 3 by 2 with three components.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 2, 0, 3, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ];
+        for (name, bytes, alpha) in [
+            ("a.png", png.get_ref().as_slice(), true),
+            ("a.jpg", jpeg.as_slice(), false),
+        ] {
+            let info = registry
+                .encoding_info_with(name, bytes, None, None, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!((info.size, info.has_alpha_plane), ([3, 2], Some(alpha)));
+        }
+        assert!(
+            registry
+                .encoding_info_with("a.bin", b"other", None, None, None)
                 .unwrap()
                 .is_none()
         );
