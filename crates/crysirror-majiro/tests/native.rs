@@ -132,5 +132,6 @@ fn original_env_tokens_preserve_paths_urls_and_inline_comments() {
     assert_eq!(e["CLIENT_WIDTH"], "800");
     assert_eq!(e["URL"], "http://example.test/");
     assert_eq!(e["TITLEBAR"], "A B");
-    assert!(crysirror_majiro::environment::parse(b"CLIENT_WIDTH 800\nCLIENT_WIDTH 1").is_err());
+    let e = crysirror_majiro::environment::parse(b"CLIENT_WIDTH 800\nCLIENT_WIDTH 1").unwrap();
+    assert_eq!(e["CLIENT_WIDTH"], "800");
 }
