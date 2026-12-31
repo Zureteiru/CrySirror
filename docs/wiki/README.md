@@ -72,6 +72,7 @@ compatibility ratings.
 | [Malie](engines/malie.md) | `malie` |
 | [minori](engines/minori.md) | `minori` |
 | [N2System](engines/n2system.md) | `n2system` |
+| [NekoSDK](engines/nekosdk.md) | `nekosdk` |
 | [NeXAS](engines/nexas.md) | `nexas` |
 | [NScripter](engines/nscripter.md) | `nscripter` |
 | [N-System](engines/nsystem.md) | `nsystem` |

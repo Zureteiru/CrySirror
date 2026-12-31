@@ -95,6 +95,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_rugp::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "pajamas"))]
     crysirror_adv_machines::register_pajamas(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "nekosdk"))]
+    crysirror_adv_machines::register_nekosdk(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "comicmaker"))]
     crysirror_comicmaker::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "lucifen"))]

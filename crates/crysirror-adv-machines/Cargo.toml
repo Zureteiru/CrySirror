@@ -1,6 +1,6 @@
 [package]
 name = "crysirror-adv-machines"
-description = "Native Pajamas Adventure System script adapter"
+description = "Native PJADV and NekoSDK ADVScript2 script adapters"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -19,5 +19,6 @@ crysirror-resource.workspace = true
 crysirror-runtime.workspace = true
 crysirror-tasks.workspace = true
 encoding_rs = "0.8"
+glam = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true

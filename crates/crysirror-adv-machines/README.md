@@ -1,6 +1,6 @@
 # Native ADV script adapters
 
-Mode `adopt`. The PJADV player uses
+Mode `adopt`. The two factories use separate instruction formats and share
 client storage, a bounded script worker, CrySirror layer commands, input edges,
 host audio preparation and VM snapshots. The launcher reads data files only.
 
@@ -10,7 +10,9 @@ target/dev-release/crysirror play "/path/to/game"
 ```
 
 Left click, Enter or Space advances the message. Use Up and Down followed by
-Enter for a PJADV choice, or click its row.
+Enter for a PJADV choice, or click its row. For several loose ADVScript2 files,
+pass the intended script file to `play`. There is no inferred scene order based
+on the title, game executable or alphabetical sorting.
 
 ## Pajamas
 
@@ -32,6 +34,22 @@ transition programs remain incomplete. A recognized archive does not establish t
 
 [Instruction details](../../docs/native-api/pajamas.md)
 
+## NekoSDK
+
+`nekosdk` follows ADVScript2 node IDs, starting with the first physical node.
+It recognizes binary .bin and .txt entries in loose directories and NEKOPACK4A
+volumes. The packed layout associates each volume with its stem.
+For older packs with a message window and no FirstFlow it accepts a unique
+episode 00 scene ending in _000_000.txt. The 2007 player also has a compiled
+outer controller. The adapter checks its initial pair of script calls against
+the player before chaining them. These entries may go straight to the story.
+The compiled 2007 title is reachable on the ending return path.
+The player handles nested script calls, flag arithmetic, conditional flow,
+dialogue, scene images, sprite motion,
+mask reveals, per-layer shake filtering, pivoted transforms, the 2007 sand
+emitter, rain, foreground glow, slash frames, feedback blur and queued voice cues. Other particle controllers and older text macro dialects remain incomplete.
+
+[Node details](../../docs/native-api/nekosdk.md)
 
 ## Verification
 
@@ -40,5 +58,5 @@ The harness uses Pillow and local ffmpeg for silent movie test patterns.
 
 ```sh
 cargo test --profile dev-release --locked -p crysirror-adv-machines --features crysirror-image/clip --lib
-python3 crates/crysirror-adv-machines/tests/replay.py target/dev-release/crysirror target/pj-replay --movie
+python3 crates/crysirror-adv-machines/tests/replay.py target/dev-release/crysirror target/adv-replay --movie
 ```

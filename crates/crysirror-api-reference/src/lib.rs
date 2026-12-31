@@ -1583,6 +1583,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("lucifen", config("crates/crysirror-lucifen/src/lib.rs")),
             ("azsystem", config("crates/crysirror-azsystem/src/lib.rs")),
             ("pajamas", config("crates/crysirror-adv-machines/src/lib.rs")),
+            ("nekosdk", config("crates/crysirror-adv-machines/src/lib.rs")),
             ("comicmaker", config("crates/crysirror-comicmaker/src/lib.rs")),
             ("nexas", config("crates/crysirror-nexas/src/adapter.rs")),
             ("flash", config("crates/crysirror-flash/src/lib.rs")),

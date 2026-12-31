@@ -6,6 +6,75 @@ use crysirror_core::service::{InputFrame, buttons as b};
 fn words(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|n| n.to_le_bytes()).collect()
 }
+pub(crate) fn node(id: u32, next: u32, op: u32, text: &[u8]) -> Vec<u8> {
+    let mut v = words(&[id, 0, 0, op]);
+    v.resize(144, 0);
+    v.extend(words(&[next]));
+    v.resize(212, 0);
+    for i in 0..33 {
+        let data: &[u8] = match i {
+            1 => b"N\0",
+            2 => text,
+            _ => b"",
+        };
+        v.extend(words(&[data.len() as u32]));
+        v.extend(data);
+    }
+    v
+}
+pub(crate) fn neko_bytes() -> Vec<u8> {
+    [
+        NEKO_HEADER.to_vec(),
+        words(&[3]),
+        node(10, 3, 5, b"\x82\xa0\r\nB\0"),
+        node(12, 1, u32::MAX, b""),
+        node(3, 99, 5, b"second"),
+    ]
+    .concat()
+}
+#[test]
+fn next_id_selects_nonadjacent_message_and_roundtrips() {
+    let code = neko::Script::new(neko_bytes()).unwrap();
+    let mut s = State {
+        pc: code.first,
+        ..Default::default()
+    };
+    code.step(&mut s).unwrap();
+    assert_eq!(s.pc, 3);
+    assert_eq!(s.scene.message, "あ\nB");
+    let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert!(
+        !s.scene
+            .resume(1000, &Default::default(), 0, [800, 600], &mut s.pc)
+            .unwrap()
+    );
+    assert!(
+        s.scene
+            .resume(0, &Default::default(), b::ENTER, [800, 600], &mut s.pc)
+            .unwrap()
+    );
+    code.step(&mut s).unwrap();
+    assert_eq!(s.scene.message, "second");
+    assert_eq!(s.scene.layers([800, 600])[&1501]["paint"]["text"], "N");
+    code.step(&mut s).unwrap();
+    assert!(s.halted);
+}
+#[test]
+fn reject_bad_node_lengths_duplicates_and_unknown_op() {
+    let mut bytes = neko_bytes();
+    let p = neko::Script::new(bytes.clone()).unwrap();
+    assert!(
+        p.step(&mut State {
+            pc: 12,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    bytes.pop();
+    assert!(neko::Script::new(bytes).is_err());
+    let n = node(1, 1, 5, b"");
+    assert!(neko::Script::new([NEKO_HEADER.to_vec(), words(&[2]), n.clone(), n].concat()).is_err());
+}
 fn pj(code: &[u32]) -> Result<pajamas::Script> {
     let mut raw = PJ_HEADER.to_vec();
     raw.resize(32, 0);
@@ -15,6 +84,12 @@ fn pj(code: &[u32]) -> Result<pajamas::Script> {
         b"PJADV_TF0001\0\0\0\0Lee\0left\0right\0".to_vec(),
         vec![],
     )
+}
+fn start() -> State {
+    State {
+        pc: 32,
+        ..Default::default()
+    }
 }
 #[test]
 fn pj_call_jump_and_signed_values() {
@@ -144,6 +219,53 @@ fn pj_compare_updates_lhs_only_and_branches_on_result() {
     }
 }
 #[test]
+fn neko_flow_returns_to_saved_edge_and_distinguishes_bgm_stop() {
+    let code = neko::Script::new(
+        [
+            NEKO_HEADER.to_vec(),
+            words(&[3]),
+            node(1, 7, 0, b""),
+            node(7, 9, 1, b""),
+            node(9, 0, 31, b""),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let mut s = State {
+        pc: 1,
+        ..Default::default()
+    };
+    s.neko.flow = true;
+    code.step(&mut s).unwrap();
+    assert_eq!(s.pc, 7);
+    assert!(matches!(code.step(&mut s).unwrap(), Output::EnterScript));
+    assert_eq!(s.neko.script.as_deref(), Some("N"));
+    s.neko.flow = false;
+    assert!(matches!(code.step(&mut s).unwrap(), Output::Switch));
+    assert_eq!((s.pc, s.neko.script.as_deref()), (9, None));
+    assert!(matches!(code.step(&mut s).unwrap(), Output::Stop(256, 0)));
+}
+#[test]
+fn neko_pan_uses_native_size_and_persists_midway() {
+    let mut s = State::default();
+    s.scene.set_sprite(100, 0, -300);
+    s.scene.pictures.insert(100, "cloud.bmp".into());
+    let sp = s.scene.sprites.get_mut(&100).unwrap();
+    sp.size = Some([1280, 1440]);
+    sp.centered = true;
+    sp.animate([0, 200, 1000, 1000, 256], 1200).unwrap();
+    s.scene.animate(600);
+    assert_eq!(
+        s.scene.layers([1280, 720])[&100102]["rect"],
+        serde_json::json!([0, -410, 1280, 1440])
+    );
+    let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    s.scene.animate(600);
+    assert_eq!(s.scene.layers([1280, 720])[&100102]["rect"][1], -160);
+    s.scene.remove(100);
+    assert!(s.scene.layers([1280, 720]).is_empty());
+}
+#[test]
 fn pj_symbol_uses_definition_source_and_atlas_coordinates() {
     let code = [
         PJ_HEADER.to_vec(),
@@ -213,6 +335,147 @@ fn pj_banks_and_button_focus_resume_after_restore() {
     pj_buttons::Groups::dispatch(&mut s, &input, b::ENTER).unwrap();
     assert_eq!(s.returns.len(), 1);
     assert!(pj_buttons::button_frames(b"ANM2").is_err());
+}
+fn neko_op(s: &mut State, op: u32, args: &[u32]) -> Result<Output> {
+    let mut v = node(1, 2, op, b"");
+    v[16..16 + 4 * args.len()].copy_from_slice(&words(args));
+    let script = neko::Script::new([NEKO_HEADER.to_vec(), words(&[1]), v].concat())?;
+    s.pc = 1;
+    script.step(s)
+}
+#[test]
+fn neko_shake_offsets_composed_image_but_not_window() {
+    let mut s = State::default();
+    s.scene.pictures.insert(-1, "back".into());
+    neko_op(&mut s, 3, &[]).unwrap();
+    neko_op(&mut s, 53, &[0, 0]).unwrap();
+    let layers = s.scene.layers([640, 480]);
+    assert_eq!(layers[&100001]["rect"][0], 2);
+    assert_eq!(layers[&1500]["rect"][0], 0);
+    s.neko.advance(&mut s.scene, 16);
+    assert_eq!(s.scene.image_offset, [-2, 0]);
+    neko_op(&mut s, 54, &[0]).unwrap();
+    assert_eq!(s.scene.image_offset, [0, 0]);
+    neko_op(&mut s, 4, &[]).unwrap();
+    assert!(!s.scene.layers([640, 480]).contains_key(&1500));
+}
+#[test]
+fn neko_voice_mix_and_scene_group_isolation() {
+    let mut s = State::default();
+    assert!(matches!(
+        neko_op(&mut s, 44, &[2, 55, 37]).unwrap(),
+        Output::Mix(514, true, 55, 37)
+    ));
+    assert!(matches!(
+        neko_op(&mut s, 39, &[1, (-80i32) as u32, 200]).unwrap(),
+        Output::Mix(769, false, -80, 200)
+    ));
+    assert!(matches!(
+        neko_op(&mut s, 32, &[0, 333]).unwrap(),
+        Output::StopGroup(256, 333)
+    ));
+    assert!(neko_op(&mut s, 45, &[0, 101, 1]).is_err());
+    for slot in [200, 300, 400, 500, 600, 123] {
+        s.scene.pictures.insert(slot, "p".into());
+    }
+    neko_op(&mut s, 14, &[0]).unwrap();
+    assert!(!s.scene.pictures.contains_key(&200));
+    neko_op(&mut s, 21, &[]).unwrap();
+    assert_eq!(s.scene.pictures.keys().copied().collect::<Vec<_>>(), [123]);
+    neko_op(&mut s, 22, &[]).unwrap();
+    assert!(s.scene.pictures.is_empty());
+}
+#[test]
+fn sand_preroll_draws_moving_sprites_and_restores_rng() {
+    let mut s = State::default();
+    let Output::Sand(args) = neko_op(&mut s, 82, &[0, 200, 50, 0]).unwrap() else {
+        panic!()
+    };
+    let paths = || std::array::from_fn(|i| format!("parts/0_000_{i:03}.bmp"));
+    let mut effect = neko::Sand::start(paths(), args).unwrap();
+    assert!(effect.valid());
+    let mut before = scene::Layers::new();
+    effect.draw(&mut before);
+    assert!(!before.is_empty());
+    let mut reserved = scene::Layers::new();
+    neko::Sand::start(paths(), [0, 200, 50, 1])
+        .unwrap()
+        .draw(&mut reserved);
+    assert_eq!(reserved, before);
+    let mut other: neko::Sand =
+        serde_json::from_slice(&serde_json::to_vec(&effect).unwrap()).unwrap();
+    for _ in 0..100 {
+        effect.step();
+        other.step();
+    }
+    let mut now = scene::Layers::new();
+    let mut restored = scene::Layers::new();
+    effect.draw(&mut now);
+    other.draw(&mut restored);
+    assert_ne!(before, now);
+    assert_eq!(now, restored);
+    s.neko.sand = Some(effect);
+    neko_op(&mut s, 83, &[]).unwrap();
+    assert!(s.neko.sand.is_none() && s.scene.dirty);
+    assert!(neko::Sand::start(paths(), [0, 1, -1, 0]).is_err());
+}
+#[test]
+fn sand_is_a_live_scene_layer_on_both_sides_of_a_wipe() -> Result<()> {
+    let mut s = State::default();
+    let paths = std::array::from_fn(|i| format!("parts/0_000_{i:03}.alp"));
+    s.neko
+        .set_sand(Some(neko::Sand::start(paths, [0, 200, 50, 0])?));
+    let mut layers = scene::Layers::new();
+    s.neko.draw_sand(&s.scene, &mut layers);
+    assert!(!layers.is_empty());
+    assert!(layers.values().all(|v| v["order"][0] == 9998));
+    s.neko.finish_sand_frame(&s.scene);
+    s.scene.neko_transition(2, 3000, &layers);
+    s.neko.advance(&mut s.scene, 16);
+    let mut paired = scene::Layers::new();
+    s.neko.draw_sand(&s.scene, &mut paired);
+    let current: Vec<_> = paired.range(neko::Sand::range(false)).collect();
+    assert!(!current.is_empty());
+    assert_eq!(paired.len(), current.len() * 2);
+    for (&id, layer) in current {
+        let other = &paired[&(id + 300000)];
+        assert_eq!(other["rect"], layer["rect"]);
+        assert_eq!(other["paint"], layer["paint"]);
+        assert_eq!(other["order"][0], -90002);
+    }
+    neko_op(&mut s, 83, &[])?;
+    let mut old = scene::Layers::new();
+    s.neko.draw_sand(&s.scene, &mut old);
+    assert!(!old.is_empty() && old.keys().all(|k| neko::Sand::range(true).contains(k)));
+    let mut saved: State = serde_json::from_slice(&serde_json::to_vec(&s)?)?;
+    saved.neko.advance(&mut saved.scene, 16);
+    let mut moving = scene::Layers::new();
+    saved.neko.draw_sand(&saved.scene, &mut moving);
+    assert_ne!(old, moving);
+    saved.scene.reveal(0);
+    saved.neko.finish_sand_frame(&saved.scene);
+    saved.scene.neko_transition(1, 1000, &moving);
+    moving.clear();
+    saved.neko.draw_sand(&saved.scene, &mut moving);
+    assert!(moving.is_empty());
+    Ok(())
+}
+#[test]
+fn neko_zoom_retains_previous_picture_until_last_frame() {
+    let mut scene = scene::Scene::default();
+    scene.pictures.insert(-1, "A.bmp".into());
+    let old = scene.layers([800, 600]);
+    scene.pictures.insert(-1, "B.bmp".into());
+    scene.transition(53, 100, &old);
+    scene.animate(50);
+    let mid = scene.layers([800, 600]);
+    assert_eq!(mid[&400001]["paint"]["asset"], "A.bmp");
+    assert!(mid[&400001]["rect"][2].as_f64().unwrap() > 1000.);
+    assert_eq!(mid[&100001]["opacity"], 128);
+    scene.animate(50);
+    let last = scene.layers([800, 600]);
+    assert!(!last.contains_key(&400001));
+    assert_eq!(last[&100001]["paint"]["asset"], "B.bmp");
 }
 #[test]
 fn pj_timer_posts_click_and_arrow_uses_logical_slot() {
@@ -399,6 +662,17 @@ fn pj_continuous_text_speed_clears_preset_and_click_finishes_line() {
     let mut layers = s.scene.layers([800, 600]);
     s.pj.decorate(&s.scene, &mut layers);
     assert_eq!(layers[&1502]["paint"]["text"], "left");
+}
+#[test]
+fn neko_set_stop_translator_advances_without_mutating_scene() {
+    let mut s = State::default();
+    s.scene.say("a".into(), "b".into(), false, false).unwrap();
+    let before = serde_json::to_value(&s.scene).unwrap();
+    assert!(matches!(neko_op(&mut s, 170, &[99]), Ok(Output::Continue)));
+    assert_eq!(s.pc, 2);
+    assert_eq!(serde_json::to_value(&s.scene).unwrap(), before);
+    s.neko.flow = true;
+    assert!(neko_op(&mut s, 170, &[]).is_err());
 }
 #[test]
 fn pj_indirect_operations_resolve_both_indices_before_store() {
@@ -589,6 +863,74 @@ fn pj_secondary_voice_and_effects_keep_independent_ids_and_levels() {
     assert!(matches!(p.step(&mut s), Ok(Output::Stop(6, 55))));
     s.pj.prune_effects(|ch| Ok(ch == 3)).unwrap();
     assert_eq!(s.pj.active_effects().collect::<Vec<_>>(), vec![3]);
+}
+#[test]
+fn neko_scene_aliases_and_shake_target_lists_are_independent_of_flow() {
+    let mut s = State::default();
+    for op in [7, 8, 46, 47, 80] {
+        assert!(matches!(neko_op(&mut s, op, &[]), Ok(Output::Continue)));
+        assert_eq!(s.pc, 2);
+        s.neko.flow = true;
+        assert!(neko_op(&mut s, op, &[]).is_err());
+        s.neko.flow = false;
+    }
+    let command = |s: &mut State, op, data: &[u8]| {
+        let mut v = node(1, 2, op, b"");
+        v.splice(
+            216..222,
+            [words(&[data.len() as u32]), data.to_vec()].concat(),
+        );
+        s.pc = 1;
+        neko::Script::new([NEKO_HEADER.to_vec(), words(&[1]), v].concat())
+            .unwrap()
+            .step(s)
+            .unwrap();
+    };
+    s.scene.pictures.insert(5, "p".into());
+    s.scene.pictures.insert(6, "q".into());
+    s.scene.image_offset = [3, 7];
+    command(&mut s, 140, b"5,0\r\n6\n//comment\n");
+    command(&mut s, 141, b"6");
+    let layers = s.scene.layers([320, 240]);
+    assert_eq!(layers[&100007]["rect"][0], 3);
+    assert_eq!(layers[&100008]["rect"][0], 0);
+    command(&mut s, 141, b"");
+    assert_eq!(s.scene.layers([320, 240])[&100008]["rect"][1], 7);
+}
+#[test]
+fn neko_scale_and_rotation_keep_independent_local_pivots() {
+    let mut s = State::default();
+    s.scene.set_sprite(2, 60, 20);
+    s.scene.sprites.get_mut(&2).unwrap().size = Some([80, 60]);
+    s.scene.pictures.insert(2, "p".into());
+    let mut a = [0; 32];
+    a[3] = 2;
+    a[4] = 2000;
+    a[5] = 1000;
+    a[8] = 1;
+    a[10] = 90;
+    a[11] = 3;
+    a[14] = 1;
+    a[17] = 1;
+    a[18] = 1;
+    a[25] = 100;
+    neko_op(&mut s, 25, &a).unwrap();
+    s.scene.animate(50);
+    let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    let layers = s.scene.layers([320, 240]);
+    let layer = &layers[&100004];
+    assert_eq!(layer["rect"], serde_json::json!([40, 20, 120, 60]));
+    assert_eq!(layer["transform"]["pivot_x"], 4.5);
+    assert_eq!(layer["transform"]["pivot_y"], 30.);
+    assert!(
+        (layer["transform"]["rotate"].as_f64().unwrap() - std::f64::consts::FRAC_PI_4).abs() < 1e-6
+    );
+    s.scene.animate(50);
+    assert_eq!(s.scene.sprites[&2].angle, 90);
+    a[10] = 30;
+    a[17] = 0;
+    neko_op(&mut s, 18, &a).unwrap();
+    assert_eq!(s.scene.sprites[&2].angle, 30);
 }
 #[test]
 fn pj_voice_rules_update_in_place_and_apply_the_first_prefix() {
@@ -932,6 +1274,34 @@ fn pj_bgm_ini_uses_sections_and_keeps_intro_separate_from_loop() {
     assert_eq!(p.music_files("original"), ("original", None));
     assert!(p.music_table(b"[bad]\nsrc=\x81").is_err());
     assert_eq!(p.music_files("bgm028"), ("BGM28.ogg", None));
+}
+#[test]
+fn neko_flow_talk_alias_and_untranslated_branches_never_dispatch_scene_audio_or_dialogue() {
+    let mut s = State::default();
+    s.neko.flow = true;
+    s.neko.script = Some("flow/start".into());
+    assert!(matches!(neko_op(&mut s, 42, &[]), Ok(Output::EnterScript)));
+    assert_eq!(s.neko.stack, vec![(Some("flow/start".into()), 2)]);
+    assert_eq!(s.neko.script.as_deref(), Some("N"));
+    assert!(matches!(neko_op(&mut s, 30, &[]), Ok(Output::Frame)));
+    assert_eq!(s.pc, 1);
+    assert!(matches!(neko_op(&mut s, 41, &[]), Ok(Output::Continue)));
+    assert_eq!(s.pc, 2);
+    for op in [3, 5] {
+        assert!(neko_op(&mut s, op, &[]).is_err());
+    }
+    // 40 enters the external scene transition, never scene audio.
+    let mut external = State::default();
+    external.neko.flow = true;
+    assert!(matches!(neko_op(&mut external, 40, &[]), Ok(Output::Frame)));
+    assert_eq!(external.pc, 2);
+    assert_eq!(external.lines, 0);
+    assert_eq!(s.lines, 0);
+    s.neko.flow = false;
+    assert!(matches!(
+        neko_op(&mut s, 42, &[7, 50]),
+        Ok(Output::Stop(519, 50))
+    ));
 }
 #[test]
 fn pj_track_pause_moves_only_its_own_cursor_and_resumes_at_saved_position() {
@@ -1988,11 +2358,4 @@ fn pj_click_wait_consumes_two_arguments_and_restores_remaining_time() -> Result<
     }
     assert!(pj(&[0x80000202, 1]).is_err());
     Ok(())
-}
-
-fn start() -> State {
-    State {
-        pc: 32,
-        ..Default::default()
-    }
 }

@@ -256,7 +256,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
             inputs.insert(scoped(&relative));
         }
     }
-    if plan.engine == "Pajamas" {
+    if matches!(plan.engine, "NekoSDK" | "Pajamas") {
         for key in ["entry", "text", "names"] {
             if let Some(path) = config[key].as_str().filter(|path| client_dir.join(path).is_file()) {
                 inputs.insert(scoped(path));

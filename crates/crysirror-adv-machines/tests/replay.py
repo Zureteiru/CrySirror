@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Build original test scenes directly in PJADV archives and play them."""
+"""Build original test scenes directly in the PJADV and ADVScript2 formats and play them."""
 import argparse
 import io
-import wave
 import json
 import os
 import shutil
@@ -10,6 +9,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import wave
 
 from PIL import Image
 
@@ -39,6 +39,52 @@ def pajamas(folder):
         payload += item
     (folder / "archive.dat").write_bytes(b"GAMEDAT PAC2" + words(len(entries)) +
         b"".join(name.encode().ljust(32, b"\0") for name, _ in entries) + index + payload)
+
+
+def nekosdk(folder, scroll=False, streak=None):
+    def node(key, nxt, speaker, text, opcode=5, args=()):
+        data = words(key, 0, 0, opcode) + words(*args).ljust(128, bytes(1)) + words(nxt) + bytes(64)
+        for value in ["", speaker, text] + [""]*30:
+            raw = value.encode("cp932") + b"\0"
+            data += words(len(raw)) + raw
+        return data
+    (folder / "script").mkdir(exist_ok=True)
+    if streak is not None:
+        # A pixel alternates on each axis. Horizontal smearing must leave
+        # the green channel intact, vertical smearing the red channel.
+        image = Image.new("RGB", (800, 600))
+        if 6 <= streak <= 11 or streak in (38,39,40,54,55):
+            image.putdata([(255*(x%2),255*(y%2),96) for y in range(600) for x in range(800)])
+        else:
+            image.paste((224, 64, 96), (0,0,800,600))
+        image.save(folder / "grid.bmp")
+        mask_name = ""
+        if streak == 2:
+            mask_name = "split.bmp"
+            mask = Image.new("RGB", (800,600))
+            mask.paste((255,255,255),(400,0,800,600))
+            mask.save(folder / mask_name)
+        nodes = [node(1,2,"grid.bmp","",10), node(2,3,"","",6),
+                 node(3,4,"","",12,(32,64,96)), node(4,5,mask_name,"",9,(streak,2400)),
+                 node(5,0,"","Stop.")]
+        (folder / "script/test.bin").write_bytes(b"NEKOSDK_ADVSCRIPT2\0" + words(len(nodes)) + b"".join(nodes))
+        return
+    if scroll:
+        Image.new("RGB", (1280, 720), (120,120,120)).save(folder / "base.bmp")
+        Image.new("RGB", (640, 90), (128,128,128)).save(folder / "light.bmp")
+        Image.new("RGB", (90, 360), (128,128,128)).save(folder / "shade.bmp")
+        # Move the background by its native slot. x=100 is now exposed.
+        move = (0,110,0,100) + (0,)*12 + (1,)
+        nodes = [node(1, 6, "base.bmp", "", 10),
+                 node(6, 2, "", "", 18, move),
+                 node(2, 3, "light.bmp", "", 90, (120,0,0,1000,1)),
+                 node(3, 4, "shade.bmp", "", 91, (121,120,0,1000,2)),
+                 node(4, 5, "", "", 9), node(5, 0, "", "Stop.")]
+        (folder / "script/test.bin").write_bytes(b"NEKOSDK_ADVSCRIPT2\0" + words(len(nodes)) + b"".join(nodes))
+        return
+    (folder / "script/test.bin").write_bytes(b"NEKOSDK_ADVSCRIPT2\0" + words(3) +
+        node(90, 14, "", "Rain at noon.") + node(91, 0, "", "unreachable", 999) +
+        node(14, 0, "Nao", "The sky is clear."))
 
 
 def test_pj_playlist(player, output):
@@ -283,6 +329,143 @@ def test_thumbnail(player, output):
     print("PJADV THUM save and separate-process readback passed.")
 
 
+def test_neko_transitions(player, output):
+    for selector in range(56):
+        root = output.resolve() / f"neko-transition-{selector}"
+        game = root / "game"
+        game.mkdir(parents=True, exist_ok=True)
+        nekosdk(game, streak=selector)
+        # Scattered incoming pieces start a full diagonal offscreen.
+        # Check their landing in the second half, alongside the outgoing
+        # versions at the corresponding phase of their flight.
+        late = selector in (36,37)
+        label = "second-half" if late else "first-half"
+        capture = root / f"{label}.png"
+        with tempfile.TemporaryDirectory(dir=root) as qa:
+            result = subprocess.run([player.resolve(), "play", game, "--headless", "--no-audio",
+                                     "--data-dir", qa, "--frames", "110" if late else "34", "--capture", capture],
+                capture_output=True, timeout=60,
+                env={**os.environ, "CRYSIRROR_OFFSCREEN_PACING_MS":"2"})
+        (root / f"{label}.log").write_bytes(result.stderr + result.stdout)
+        assert result.returncode == 0, result.stderr[-1000:]
+        with Image.open(capture) as im:
+            rgb = im.convert("RGB")
+            assert rgb.size == (800,600), rgb.size
+            if 41 <= selector <= 52:
+                vertical = selector in (43,44,47,48,51,52)
+                n = rgb.width if vertical else rgb.height
+                strip = [rgb.getpixel((v,300) if vertical else (400,v))[0] for v in range(n)]
+                assert max(strip) >= 222 and min(strip) < 219, (selector,min(strip),max(strip))
+                if selector % 2:
+                    assert abs(min(strip) - 32) <= 2
+                else:
+                    assert min(strip) > 34
+                assert (strip[0] < 219) == (selector < 49)
+                for v in range(0,n,17):
+                    assert strip[v] == rgb.getpixel((v,130) if vertical else (130,v))[0]
+                print("NekoSDK blind", selector, "red range", min(strip), max(strip))
+                continue
+            if selector in (0,2):
+                halves=sorted(rgb.getpixel((x,165))[0] for x in (200,600))
+                assert halves==([32,32] if selector==0 else [32,224]), (selector, halves)
+                print("NekoSDK immediate/mask",selector,halves)
+                continue
+            if selector in (1,53):
+                red=rgb.getchannel("R").getextrema()
+                assert 34 < red[0] <= red[1] < 222, (selector,red)
+                print("NekoSDK full-screen",selector,"red range",red)
+                continue
+            if selector in (3,4,5):
+                colors = set(rgb.crop((0,0,96,96)).getchannel("R").tobytes())
+                assert len(colors)==2 and min(colors)<=34 and max(colors)>=222, (selector,colors)
+                if selector != 5:
+                    assert rgb.crop((0,0,4,4)).tobytes()==rgb.crop((4,4,8,8)).tobytes()
+                else:
+                    assert len(set(rgb.crop((0,0,4,4)).getchannel("R").tobytes()))==1
+                print("NekoSDK dissolve", selector, "old and new visible")
+                continue
+            if selector < 12 or 38 <= selector <= 40:
+                for axis in (0,1):
+                    line = [rgb.getpixel((v,300) if axis == 0 else (400,v))[axis] for v in range(600)]
+                    changes = sum(a!=b for a,b in zip(line, line[1:]))
+                    reduced = selector in ((6,7,10,11,38,40) if axis == 0 else (8,9,10,11,39,40))
+                    if reduced and selector >= 38:
+                        assert max(line)-min(line)<230, (selector,axis,changes)
+                    else:
+                        assert (changes < 160 if reduced else changes == 599), (selector,axis,changes)
+                    if selector % 2:
+                        assert 0 < min(line) and max(line) < 255, (selector,min(line),max(line))
+                print("NekoSDK mosaic", selector, "axes and blend checked")
+                continue
+            if selector <= 17:
+                red = rgb.getpixel((400,300))[0]
+                assert 34 < red < 222, (selector,red)
+                axis = 0 if selector <= 14 else 1
+                def line(i):
+                    return rgb.getpixel((0,i) if axis == 0 else (i,0))[0]
+                assert len(set(line(i) for i in range(500)))>1
+                assert all(line(i)==line(i+3) for i in range(0,500,4))
+                print("NekoSDK wave",selector,"red at center",red)
+                continue
+            if 30 <= selector <= 37:
+                red = rgb.getchannel("R")
+                lo,hi = red.getextrema()
+                assert hi-lo > 8, (selector,lo,hi)
+                assert lo>=30 and hi<=226, (selector,lo,hi)
+                print("NekoSDK triangles",selector,"red range",lo,hi)
+                continue
+            if 22 <= selector <= 29:
+                edge, center = [rgb.getpixel(p)[0] for p in ((3,3),(400,300))]
+                incoming = selector in (22,23,26,27)
+                assert abs(edge-(224 if incoming else 32))<=2, (selector,edge,center)
+                if selector % 2:
+                    assert 34 < center < 222, (selector,center)
+                else:
+                    assert abs(center-(32 if incoming else 224))<=2, (selector,center)
+                print("NekoSDK rotation",selector,"red edge/center",edge,center)
+                continue
+            if selector < 22:
+                edge, center = [rgb.getpixel(p)[0] for p in ((3,3),(400,300))]
+                print("NekoSDK zoom", selector, "red edge/center", edge,center)
+                assert abs(edge - (224 if selector<20 else 32))<=2
+                if selector % 2:
+                    assert 34 < center < 222
+                else:
+                    assert abs(center - (32 if selector<20 else 224))<=2
+                continue
+            axis = selector - 54
+            same = [0,0]
+            for x in range(200,600,3):
+                for y in range(160,440,5):
+                    p = rgb.getpixel((x,y))
+                    assert abs(p[2]-96)<3, p
+                    for k in (0,1):
+                        same[k] += int(p[k] > 127) == ((x,y)[k] % 2)
+            print("NekoSDK transition", selector, "unchanged channels", same)
+            assert same[axis]<5000 and same[1-axis]>7400, same
+
+
+def test_neko_scroll(player, output):
+    root = output.resolve() / "neko-scroll"
+    game = root / "game"
+    game.mkdir(parents=True, exist_ok=True)
+    nekosdk(game, scroll=True)
+    capture = root / "scroll.png"
+    with tempfile.TemporaryDirectory(dir=root) as qa:
+        result = subprocess.run([player.resolve(), "play", game, "--headless", "--no-audio",
+                                 "--data-dir", qa, "--frames", "60", "--capture", capture],
+            capture_output=True, timeout=60,
+            env={**os.environ, "CRYSIRROR_OFFSCREEN_PACING_MS":"2"})
+    (root / "scroll.log").write_bytes(result.stderr + result.stdout)
+    assert result.returncode == 0, result.stderr[-1000:]
+    with Image.open(capture) as im:
+        rgb = im.convert("RGB")
+        assert rgb.getpixel((100,180))[0] < 10
+        base,add,sub,overlap = [rgb.getpixel(p)[0] for p in ((300,180),(300,30),(150,180),(150,30))]
+        print("NekoSDK normal, add, subtract, overlap", base, add, sub, overlap)
+        assert add > base + 10 and sub < base - 10 and abs(overlap - base) < 4
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("player", type=Path)
@@ -294,6 +477,8 @@ def main():
     test_mark_blits(args.player, args.output)
     test_thumbnail(args.player, args.output)
     test_capture(args.player, args.output)
+    test_neko_scroll(args.player, args.output)
+    test_neko_transitions(args.player, args.output)
     if args.movie:
         if not shutil.which("ffmpeg"):
             parser.error("--movie requires ffmpeg")
@@ -306,7 +491,7 @@ def main():
             capture_output=True, timeout=30)
         return result
 
-    for build in [pajamas]:
+    for build in [pajamas, nekosdk]:
         root = args.output.resolve() / build.__name__
         game = root / "game"
         game.mkdir(parents=True, exist_ok=True)
@@ -326,7 +511,7 @@ def main():
             assert not report["window_created"] and not report["audio_emitted"]
             state = report["runtime"]["sessions"][0]["native"]
             print(build.__name__, name, state, flush=True)
-            assert state["lines"] == int(bool(events))
+            assert state["lines"] == (0 if build == pajamas else 1) + int(bool(events))
             assert state["waiting"] or state["choosing"]
             with Image.open(capture) as image:
                 image = image.convert("RGB")
@@ -351,6 +536,16 @@ def main():
         for filename in ("script.bin", "scenario.dat", "sys4ini.bin"):
             (game / filename).write_bytes(b"unrelated file")
         assert b"no supported game engine" in probe(game).stderr
+        raw = bytearray((args.output / "nekosdk/game/script/test.bin").read_bytes())
+        (game / "a.bin").write_bytes(raw)
+        struct.pack_into("<I", raw, 19 + 4 + 12, 0xbeef)
+        (game / "b.bin").write_bytes(raw)
+        assert b"multiple ADV scripts" in probe(game).stderr
+        assert probe(game / "a.bin").returncode == 0
+        failure = probe(game / "b.bin")
+        assert failure.returncode != 0 and b"unsupported ADVScript2 node opcode 0xbeef" in failure.stderr
+        print("Unrelated files, ambiguous entry, explicit selection and unsupported opcode passed.")
+
 
 if __name__ == "__main__":
     main()

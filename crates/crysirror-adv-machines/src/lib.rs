@@ -3,6 +3,7 @@
 mod agf;
 #[path = "age_edit.rs"]
 mod edit;
+mod neko;
 mod pajamas;
 mod pj_buttons;
 mod pj_cursor;
@@ -27,12 +28,13 @@ use crysirror_runtime::{AdapterRegistry, model::ClientSpec, runtime::VmFactory};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub const NEKO_HEADER: &[u8] = b"NEKOSDK_ADVSCRIPT2\0";
 pub const PJ_HEADER: &[u8] = b"PJADV_SF0001";
 
 /// Paths are client-relative, including any package mount prefix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Path to the PJADV scenario.
+    /// Path to the ADV script.
     pub entry: String,
     /// PJADV text table.
     #[serde(default)]
@@ -49,11 +51,13 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Engine {
     Pajamas,
+    Neko,
 }
 impl Engine {
     fn id(self) -> &'static str {
         match self {
             Self::Pajamas => "pajamas",
+            Self::Neko => "nekosdk",
         }
     }
 }
@@ -74,6 +78,10 @@ impl VmFactory for Engine {
 }
 pub fn register_pajamas(r: &mut AdapterRegistry) -> Result<()> {
     r.register(Engine::Pajamas.id(), Arc::new(Engine::Pajamas))
+}
+
+pub fn register_nekosdk(r: &mut AdapterRegistry) -> Result<()> {
+    r.register(Engine::Neko.id(), Arc::new(Engine::Neko))
 }
 
 const MAX_FILE: u64 = 64 << 20;
@@ -103,43 +111,3 @@ fn sjis(b: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) fn picture_size(fs: &dyn ClientStorage, path: &str) -> Result<[i32; 2]> {
-    let source = fs.open_asset(&VfsPath::new(Mount::Asset, path)?)?;
-    let mut b = [0u8; 26];
-    let tga = path
-        .rsplit_once('.')
-        .is_some_and(|(_, e)| e.eq_ignore_ascii_case("tga"));
-    crysirror_resource::io::read_exact_at(&*source, 0, &mut b[..16])?;
-    let len = if tga {
-        18
-    } else if b.starts_with(b"EP") {
-        16
-    } else if b.starts_with(b"BM") {
-        26
-    } else {
-        24
-    };
-    if len > 16 {
-        crysirror_resource::io::read_exact_at(&*source, 16, &mut b[16..len])?;
-    }
-    let dims = if tga && matches!(b[2],1..=3|9..=11) {
-        [
-            u16::from_le_bytes([b[12], b[13]]) as u32,
-            u16::from_le_bytes([b[14], b[15]]) as u32,
-        ]
-    } else if b.starts_with(b"EP") {
-        [word(&b, 8)?, word(&b, 12)?]
-    } else if b.starts_with(b"BM") {
-        [word(&b, 18)?, (word(&b, 22)? as i32).unsigned_abs()]
-    } else if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        [word(&b, 16)?.swap_bytes(), word(&b, 20)?.swap_bytes()]
-    } else {
-        anyhow::bail!("unrecognized sprite header {path} {:02x?}", &b[..4]);
-    };
-    ensure!(
-        dims.iter().all(|v| (1..=16384).contains(v)),
-        "invalid sprite size"
-    );
-    Ok(dims.map(|n| n as i32))
-}

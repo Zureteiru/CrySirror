@@ -20,6 +20,8 @@ use std::collections::BTreeMap;
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
     #[serde(default)]
+    pub neko: neko::ContextState,
+    #[serde(default)]
     pub pj: pajamas::Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pj_checkpoint: Option<Box<pajamas::Checkpoint>>,
@@ -66,8 +68,16 @@ pub(crate) enum Output {
     GraphicText(pajamas::graphic::text::Run),
     Continue,
     Frame,
+    NekoText(i32),
+    NekoParticles(i32, Vec<String>),
+    NekoMovie(i32, String),
+    NekoChapter([String; 3]),
+    NekoPanel([String; 3]),
+    NekoChoice(String),
+    NekoSlash(String, String),
     PjEdit(edit::Dialog),
     PjSlot(pajamas::slots::Request),
+    NekoCredits,
     WarpPointer([i32; 2]),
     PjVoicePlaying(bool),
     PjVoicePause(bool),
@@ -75,7 +85,9 @@ pub(crate) enum Output {
     Audio(u32, String, bool),
     PjMusic(u32, String, bool, u32),
     PjMusicPause(bool),
+    NekoMusicPause(bool),
     Pan(u32, String, bool, i32),
+    Wipe(String, u32),
     MaskTransition(String, u32),
     Transition(i32, u32),
     Picture(i32, String),
@@ -94,22 +106,32 @@ pub(crate) enum Output {
     Foreground(bool),
     Fullscreen(Option<bool>),
     StopMovie,
+    Sand([i32; 4]),
+    Switch,
+    EnterScript,
+    Present,
+    Sound(u32, String, bool, i32, i32, i32),
     Stop(u32, u32),
+    StopGroup(u32, u32),
     PjGain(usize),
     StopEffects(u32),
+    Mix(u32, bool, i32, u32),
 }
 enum Program {
     Pajamas(pajamas::Script),
+    Neko(neko::Script),
 }
 impl Program {
     fn start(&self) -> u32 {
         match self {
             Self::Pajamas(_) => 32,
+            Self::Neko(p) => p.first,
         }
     }
     fn step(&self, s: &mut State) -> Result<Output> {
         match self {
             Self::Pajamas(p) => p.step(s),
+            Self::Neko(p) => p.step(s),
         }
     }
 }
@@ -124,6 +146,10 @@ enum GraphicTarget {
 }
 enum Loaded {
     PjSlot(pajamas::slots::Completed),
+    NekoChapter([String; 3], [[i32; 2]; 3]),
+    NekoPanel([String; 3], [[i32; 2]; 3]),
+    NekoChoice(String, [i32; 2], Vec<String>),
+    NekoCredits(Vec<String>),
     WaitMark(usize, crate::pj_mark::Mark),
     SizedMark(usize, crate::pj_mark::Mark),
     MarkDefinition(usize, Vec<u8>),
@@ -149,6 +175,7 @@ pub(crate) struct Player {
     mark_lease: Option<(String, Arc<[u8]>)>,
     mark_job: Option<crate::pj_mark::BlitJob>,
     sizing: Option<(i32, Task<([i32; 2], Option<crate::pj_buttons::Atlas>)>)>,
+    weather: Arc<std::sync::OnceLock<Option<i32>>>,
     pool: Option<TaskPool>,
     program: Option<Program>,
     state: State,
@@ -178,6 +205,7 @@ impl Player {
             mark_lease: None,
             mark_job: None,
             sizing: None,
+            weather: Arc::default(),
             pool: None,
             program: None,
             state: State::default(),
@@ -217,6 +245,14 @@ impl Player {
             self.mark_job = None;
             self.state.pj.marks[id] = Some(mark);
             self.state.scene.dirty = true;
+        }
+        if self.kind == Engine::Neko {
+            self.state
+                .neko
+                .poll_movies(h, self.id, &mut self.state.scene)?;
+        }
+        if self.kind == Engine::Neko && !self.state.neko.fx.poll(h, self.id, &mut self.retire)? {
+            return Ok(false);
         }
         for id in self.remove_media.drain(..) {
             h.media_request(
@@ -359,7 +395,7 @@ impl Player {
                             .context("missing indicator worker")?
                             .spawn(move |_| {
                                 for (path, size) in mark.images() {
-                                    *size = crate::picture_size(&*fs, path)?;
+                                    *size = neko::size(&*fs, path)?;
                                 }
                                 ensure!(mark.valid(), "invalid ANM1 wait frames");
                                 Ok(Loaded::SizedMark(id, mark))
@@ -420,6 +456,44 @@ impl Player {
                         }
                         self.state.scene.dirty = true;
                     }
+                }
+                Loaded::NekoChapter(paths, sizes) => {
+                    self.state.neko.chapter.bind(paths, sizes)?;
+                    self.state.scene.dirty = true;
+                }
+                Loaded::NekoPanel(paths, sizes) => {
+                    self.state.neko.panel.bind(paths, sizes)?;
+                    self.state.scene.dirty = true;
+                }
+                Loaded::NekoChoice(path, size, mut files) => {
+                    self.state
+                        .neko
+                        .bind_choice(path, size, self.config.canvas)?;
+                    if !files.is_empty() {
+                        ensure!(files.len() == 3, "invalid selection decoration list");
+                        for f in &mut files {
+                            *f = self.resource(h, f, &[""])?;
+                        }
+                        let fs = h.storage(self.id)?;
+                        let mut sizes = [[0; 2]; 3];
+                        for (source, size) in files.iter_mut().zip(&mut sizes) {
+                            *size = neko::size(&*fs, source)?;
+                            *source = neko::ContextState::flow_image(&*fs, std::mem::take(source))?;
+                        }
+                        self.state.neko.bind_choice_frame(files, sizes)?;
+                    }
+                }
+                Loaded::NekoCredits(mut files) => {
+                    ensure!(files.len() >= 4, "incomplete Neko credit assets");
+                    for f in &mut files {
+                        *f = self.resource(h, f, &[""])?;
+                    }
+                    let fs = h.storage(self.id)?;
+                    let sizes = [neko::size(&*fs, &files[2])?, neko::size(&*fs, &files[3])?];
+                    for file in &mut files {
+                        *file = neko::ContextState::flow_image(&*fs, std::mem::take(file))?;
+                    }
+                    self.state.neko.bind_credits(files, sizes)?;
                 }
                 Loaded::Thumbnail(slot, image) => {
                     let handle = if let Some(image) = image {
@@ -498,6 +572,9 @@ impl Player {
             }
             self.state.pj.validate_sheet(*slot, size)?;
             sp.size = Some(size);
+            if self.kind == Engine::Neko {
+                self.state.neko.sized(*slot, sp)?;
+            }
             if let Some([x, y]) =
                 self.state
                     .pj
@@ -545,7 +622,24 @@ impl Player {
             }
         } else {
             let fs = h.storage(self.id)?;
-            let c = self.config.clone();
+            let mut c = self.config.clone();
+            if self.kind == Engine::Neko {
+                if let Some(name) = &self.state.neko.script {
+                    c.entry = self.resource(h, name, &[""])?;
+                }
+                self.state.neko.flow = c.entry.to_ascii_lowercase().split('/').any(|v| v == "flow");
+            }
+            let macro_path = if self.kind == Engine::Neko && self.state.neko.flow {
+                self.find_resource(h, "macrolist.ini", &["cfg"])?
+            } else {
+                None
+            };
+            let init_path = if self.kind == Engine::Neko && !self.state.neko.flow {
+                self.find_resource(h, "init.ini", &["cfg"])?
+            } else {
+                None
+            };
+            let weather = self.weather.clone();
             let kind = self.kind;
             if self.pool.is_none() {
                 self.pool = Some(TaskPool::new(kind.id(), 1, 2)?);
@@ -630,6 +724,15 @@ impl Player {
                         script.load_extensions(&*fs, &c.roots)?;
                         Program::Pajamas(script)
                     }
+                    Engine::Neko => Program::Neko(neko::Script::load(
+                        bytes,
+                        &*fs,
+                        macro_path.as_deref(),
+                        init_path.as_deref(),
+                        &weather,
+                        &c.entry,
+                        &c.roots,
+                    )?),
                 })
             })?);
         }
@@ -722,8 +825,16 @@ impl Player {
         if !ops.is_empty() {
             h.submit_engine(self.id, 1, &serde_json::to_vec(&json!({"layers":ops}))?)?;
         }
+        if self.kind == Engine::Neko {
+            self.state.neko.release_active();
+            self.state.neko.finish_sand_frame(&self.state.scene);
+        }
         self.shown = next;
         Ok(())
+    }
+    fn neko_image(&self, h: &mut dyn HostServices, name: &str) -> Result<String> {
+        let path = self.resource(h, name, &[""])?;
+        neko::ContextState::flow_image(&*h.storage(self.id)?, path)
     }
     fn load_picture(&mut self, h: &mut dyn HostServices, slot: i32, name: String) -> Result<()> {
         let path = match self.resource(h, &name, &["graph", ""]) {
@@ -732,6 +843,23 @@ impl Player {
             }
             other => other?,
         };
+        if self.kind == Engine::Neko
+            && self.state.neko.fx.wants_outline(slot)
+            && let Some((stem, ext)) = name.rsplit_once('.')
+            && let Some(outline) =
+                self.find_resource(h, &format!("{stem}_ol.{ext}"), &["graph", ""])?
+        {
+            let fs = h.storage(self.id)?;
+            let size = neko::size(&*fs, &outline)?;
+            self.state.neko.fx.outline(
+                slot,
+                neko::ContextState::flow_image(&*fs, outline)?,
+                Some(size),
+            );
+            if let Some(sidecar) = self.find_resource(h, &format!("{stem}.txt"), &["graph", ""])? {
+                self.state.neko.fx.bind_aura(slot, &read(&*fs, &sidecar)?)?;
+            }
+        }
         if self.state.scene.sprites.contains_key(&slot) {
             let fs = h.storage(self.id)?;
             let source = path.clone();
@@ -749,10 +877,21 @@ impl Player {
                     let frames = animation
                         .map(|name| crate::pj_buttons::button_frames(&read(&*fs, &name)?))
                         .transpose()?;
-                    Ok((crate::picture_size(&*fs, &source)?, frames))
+                    Ok((neko::size(&*fs, &source)?, frames))
                 })?,
             ));
         }
+        let path = if self.kind == Engine::Neko && self.state.neko.fx.is_sequence(slot) {
+            self.state
+                .neko
+                .fx
+                .bind_sequence(slot, &*h.storage(self.id)?, &path)?
+        } else if self.kind == Engine::Neko {
+            // Size the BMP above. At draw time ALP supplies its per-pixel opacity.
+            neko::ContextState::flow_image(&*h.storage(self.id)?, path)?
+        } else {
+            path
+        };
         self.state.scene.pictures.insert(slot, path);
         self.state.scene.dirty = true;
         Ok(())
@@ -844,7 +983,12 @@ impl Player {
         match effect {
             Output::PjMusic(channel, ref name, looping, _)
             | Output::Audio(channel, ref name, looping)
-            | Output::Pan(channel, ref name, looping, ..) => {
+            | Output::Pan(channel, ref name, looping, ..)
+            | Output::Sound(channel, ref name, looping, ..) => {
+                if self.kind == Engine::Neko {
+                    self.state.neko.channels.insert(channel);
+                    self.state.neko.pans.remove(&channel);
+                }
                 if self.kind == Engine::Pajamas && channel == 1 {
                     if !self.state.pj.prepare_voice(name) {
                         return Ok(());
@@ -855,6 +999,9 @@ impl Player {
                 }
                 let (gain, pan, fade_ms) = match effect {
                     Output::PjMusic(_, _, _, ms) => (self.state.pj.gain(channel), 0.5, ms as f32),
+                    Output::Sound(_, _, _, v, p, f) => {
+                        (v as f32 / 100., (p + 100) as f32 / 200., f as f32)
+                    }
                     Output::Pan(_, _, _, pan) => (
                         self.state.pj.gain(channel),
                         (pan + 10000) as f32 / 20000.,
@@ -910,6 +1057,11 @@ impl Player {
                         },
                     },
                 )?;
+                if matches!(&self.program,Some(Program::Neko(script)) if script.records_music())
+                    && matches!(channel, 256..=511)
+                {
+                    self.state.neko.chapter.heard(name);
+                }
                 if self.kind == Engine::Pajamas {
                     if looping {
                         self.state.pj.loops.insert(channel, (name.clone(), pan));
@@ -923,11 +1075,33 @@ impl Player {
         Ok(())
     }
     fn tick(&mut self, h: &mut dyn HostServices, f: InputFrame, budget: u32) -> Result<VmYield> {
+        // A detached capture needs presenter frames, but the scenario and
+        // the transition clock must not advance while waiting for its pixels.
+        if self.state.neko.fx.screen_pending() {
+            if !self.state.neko.fx.poll_screen(h, self.id)? {
+                return Ok(VmYield::BudgetExhausted);
+            }
+            return self.present(h, false);
+        }
         if !self.ready(h)? || !self.load_pj_children(h)? {
             return Ok(VmYield::BudgetExhausted);
         }
         if let Some(err) = self.audio.poll(h)?.first() {
             bail!("audio {err:?}")
+        }
+        for (channel, (pan, fade)) in std::mem::take(&mut self.state.neko.pans) {
+            if self.audio.is_pending(channel) {
+                self.state.neko.pans.insert(channel, (pan, fade));
+            } else {
+                h.submit_audio(
+                    self.id,
+                    AudioRequest::SetPan {
+                        channel,
+                        pan: (pan + 100) as f32 / 200.,
+                        fade_ms: fade as f32,
+                    },
+                )?;
+            }
         }
         let now = h.now_ms();
         let dt = now
@@ -937,6 +1111,7 @@ impl Player {
         const MOVIE: u32 = 1;
         let previous = self.down;
         let mut keys = self.edges(f);
+        self.state.neko.anime_skip = f.buttons_down & crysirror_core::service::buttons::CTRL != 0;
         if let Some(dialog) = &mut self.edit {
             let (next, done) = dialog.tick(h, self.id, &mut self.state, f, keys)?;
             if done {
@@ -961,6 +1136,13 @@ impl Player {
                     keys = 0;
                 }
             }
+        }
+        if self.kind == Engine::Neko
+            && !self.audio.is_pending(1)
+            && !h.audio_playing(self.id, 1)?
+            && let Some(effect) = self.state.neko.next_voice()
+        {
+            self.start_sound(h, effect)?;
         }
         if self.kind == Engine::Pajamas {
             self.state.pj.prune_effects(|ch| {
@@ -1087,23 +1269,51 @@ impl Player {
         if !self.load_pj_children(h)? {
             return Ok(VmYield::BudgetExhausted);
         }
+        if self.kind == Engine::Neko {
+            self.state.neko.canvas = self.config.canvas;
+            self.state.neko.advance(&mut self.state.scene, dt);
+            if self.state.neko.fx.sequence_dirty() {
+                self.state
+                    .neko
+                    .fx
+                    .refresh_sequences(&mut self.state.scene, &*h.storage(self.id)?)?;
+            }
+            for cue in self.state.neko.fx.take_sounds() {
+                self.start_sound(h, cue)?;
+            }
+        }
         self.state.scene.animate(dt);
         let s = &mut self.state;
-        if s.pj.typing.is_none() && {
-            let choosing = s.scene.choosing;
-            let advance = s
-                .scene
-                .resume(dt, &f, keys, self.config.canvas, &mut s.pc)?;
-            if choosing && !s.scene.choosing && self.kind == Engine::Pajamas {
-                s.pj.commit_choice(s.scene.selected)?;
+        if self.kind == Engine::Neko
+            && s.neko.chapter.music_active()
+            && !self.audio.is_pending(0)
+            && !h.audio_playing(self.id, 0)?
+        {
+            s.neko.chapter.music_ended();
+        }
+        let mut explicit_present = false;
+        if s.pj.typing.is_none()
+            && (self.kind != Engine::Neko || s.neko.chapter.tick(&mut s.scene, &f, keys))
+            && (self.kind != Engine::Neko || s.neko.flow_input(&mut s.scene, &f, keys)?)
+            && {
+                let choosing = s.scene.choosing;
+                let advance = s
+                    .scene
+                    .resume(dt, &f, keys, self.config.canvas, &mut s.pc)?;
+                if choosing && !s.scene.choosing && self.kind == Engine::Pajamas {
+                    s.pj.commit_choice(s.scene.selected)?;
+                }
+                advance
             }
-            advance
-        } {
+        {
             if self.kind == Engine::Pajamas {
                 crate::pj_buttons::Groups::dispatch(&mut self.state, &f, keys)?;
             }
             for _ in 0..budget.min(4096) {
-                if self.state.halted || self.state.pj.typing.is_some() || self.state.scene.blocked()
+                if self.state.halted
+                    || self.state.pj.typing.is_some()
+                    || self.state.scene.blocked()
+                    || self.state.neko.fx.blocked()
                 {
                     break;
                 }
@@ -1156,7 +1366,177 @@ impl Player {
                         self.submit_layers(h, next)?;
                         return Ok(VmYield::BudgetExhausted);
                     }
+                    Output::NekoSlash(name, sound) => {
+                        let path = self.neko_image(h, &name)?;
+                        self.state.neko.fx.slash_path = Some(path);
+                        let mut paths = self
+                            .state
+                            .neko
+                            .fx
+                            .slash_assets()
+                            .into_iter()
+                            .map(|name| self.resource(h, &name, &[""]))
+                            .collect::<Result<Vec<_>>>()?;
+                        let fs = h.storage(self.id)?;
+                        if sound.is_empty() {
+                            let raw = self.resource(h, &name, &[""])?;
+                            self.state.neko.fx.slash_sizes(&*fs, &raw, &paths)?;
+                            let flares = paths.get(4..6).context("missing slash flare pair")?;
+                            self.state.neko.fx.slash_flare_size([
+                                neko::size(&*fs, &flares[0])?,
+                                neko::size(&*fs, &flares[1])?,
+                            ])?;
+                        }
+                        for path in &mut paths {
+                            *path = neko::ContextState::flow_image(&*fs, std::mem::take(path))?;
+                        }
+                        self.state.neko.fx.bind_slash_assets(paths)?;
+                        if !sound.is_empty() {
+                            let se = self.resource(h, &sound, &[""])?;
+                            self.audio.begin(
+                                h,
+                                AudioRequest::PlayAsset {
+                                    channel: 1024,
+                                    source: AudioAsset {
+                                        path: VfsPath::new(Mount::Asset, &se)?,
+                                        frame_limit: None,
+                                    },
+                                    intro: None,
+                                    parameters: AudioParameters {
+                                        gain: 1.,
+                                        pan: 0.5,
+                                        bus: PcmBus::Sfx,
+                                        ..Default::default()
+                                    },
+                                },
+                            )?;
+                        }
+                    }
+                    Output::NekoPanel(_) | Output::NekoChapter(_) => {
+                        let chapter = matches!(&effect, Output::NekoChapter(_));
+                        let mut paths = match effect {
+                            Output::NekoPanel(v) | Output::NekoChapter(v) => v,
+                            _ => unreachable!(),
+                        };
+                        for (i, p) in paths.iter_mut().enumerate() {
+                            if i == 2 && !chapter {
+                                if !p.is_empty() {
+                                    *p = self.find_resource(h, p, &[""])?.unwrap_or_default();
+                                }
+                            } else {
+                                *p = self.resource(h, p, &[""])?;
+                            }
+                        }
+                        let fs = h.storage(self.id)?;
+                        self.pending = Some(
+                            self.pool
+                                .as_ref()
+                                .context("missing slide panel worker")?
+                                .spawn(move |_| {
+                                    let mut sizes = [[0; 2]; 3];
+                                    for (path, size) in paths.iter_mut().zip(&mut sizes) {
+                                        if !path.is_empty() {
+                                            *size = neko::size(&*fs, path)?;
+                                            *path = neko::ContextState::flow_image(
+                                                &*fs,
+                                                std::mem::take(path),
+                                            )?;
+                                        }
+                                    }
+                                    Ok(if chapter {
+                                        Loaded::NekoChapter(paths, sizes)
+                                    } else {
+                                        Loaded::NekoPanel(paths, sizes)
+                                    })
+                                })?,
+                        );
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::NekoChoice(name) => {
+                        let path = self.resource(h, &name, &[""])?;
+                        let fs = h.storage(self.id)?;
+                        self.pending = Some(
+                            self.pool
+                                .as_ref()
+                                .context("missing selection worker")?
+                                .spawn(move |_| {
+                                    let size = neko::size(&*fs, &path)?;
+                                    let path = neko::ContextState::flow_image(&*fs, path)?;
+                                    Ok(Loaded::NekoChoice(
+                                        path,
+                                        size,
+                                        neko::ContextState::choice_names(&*fs)?,
+                                    ))
+                                })?,
+                        );
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::NekoCredits => {
+                        let fs = h.storage(self.id)?;
+                        self.pending =
+                            Some(self.pool.as_ref().context("missing staff worker")?.spawn(
+                                move |_| {
+                                    Ok(Loaded::NekoCredits(neko::ContextState::credit_names(&*fs)?))
+                                },
+                            )?);
+                        return Ok(VmYield::BudgetExhausted);
+                    }
                     Output::Frame => break,
+                    Output::Present => {
+                        explicit_present = true;
+                        break;
+                    }
+                    Output::NekoParticles(slot, names) => {
+                        let fs = h.storage(self.id)?;
+                        let mut paths = Vec::with_capacity(names.len());
+                        let mut sizes = Vec::with_capacity(names.len());
+                        for name in names {
+                            let path = self.resource(h, &name, &["graph", ""])?;
+                            sizes.push(neko::size(&*fs, &path)?.map(|v| v as u32));
+                            paths.push(neko::ContextState::flow_image(&*fs, path)?);
+                        }
+                        self.state.neko.fx.bind_particles(slot, paths, sizes)?;
+                        self.state.scene.dirty = true;
+                    }
+                    Output::NekoText(slot) => {
+                        self.state
+                            .neko
+                            .measure_text(h, slot, &mut self.state.scene)?
+                    }
+                    Output::NekoMovie(slot, name) => {
+                        let mut asset = self.find_resource(h, &name, &["movie", ""])?;
+                        if asset.is_none() && name.ends_with(".wmv") {
+                            asset = self.find_resource(
+                                h,
+                                name.trim_end_matches(".wmv"),
+                                &["movie", ""],
+                            )?;
+                        }
+                        let asset = asset.with_context(|| format!("missing Neko movie {name}"))?;
+                        self.state.neko.begin_movie(h, self.id, slot, asset)?;
+                        self.state.scene.dirty = true;
+                        break;
+                    }
+                    Output::Switch | Output::EnterScript => {
+                        // A zero return address can be the caller's end sentinel.
+                        self.fresh = matches!(effect, Output::EnterScript);
+                        self.program = None;
+                        break;
+                    }
+                    Output::Transition(kind, ms) if self.kind == Engine::Neko => {
+                        self.state.neko.prepare_entry_maps(
+                            h,
+                            self.id,
+                            &mut self.retire,
+                            &self.state.scene,
+                        )?;
+                        self.state.neko.media_transition(
+                            &mut self.state.scene,
+                            kind,
+                            ms,
+                            &self.shown,
+                        );
+                    }
                     Output::Transition(kind, ms) => self.state.pj.ui.text_transition(
                         &mut self.state.scene,
                         kind,
@@ -1176,8 +1556,23 @@ impl Player {
                             .text_transition(&mut self.state.scene, 1, ms, &self.shown);
                         self.state.scene.mask = Some(asset);
                     }
+                    Output::Wipe(name, ms) => {
+                        let mask = self.resource(h, &name, &[""])?;
+                        self.state.neko.prepare_entry_maps(
+                            h,
+                            self.id,
+                            &mut self.retire,
+                            &self.state.scene,
+                        )?;
+                        self.state
+                            .neko
+                            .media_transition(&mut self.state.scene, 2, ms, &self.shown);
+                        self.state.scene.mask = Some(mask);
+                    }
                     Output::Stop(channel, fade) => {
                         self.state.pj.loops.remove(&channel);
+                        self.state.neko.channels.remove(&channel);
+                        self.state.neko.pans.remove(&channel);
                         self.audio.stop(h, channel, fade as f32)?;
                     }
                     Output::PjGain(bus) => self.pj_gain(h, bus)?,
@@ -1187,9 +1582,52 @@ impl Player {
                             self.audio.stop(h, channel, ms as f32)?;
                         }
                     }
-                    Output::PjMusicPause(paused) => self.audio.pause(h, 0, paused, 0.)?,
-                    Output::PjMusic(..) | Output::Audio(..) | Output::Pan(..) => {
-                        self.start_sound(h, effect)?
+                    Output::StopGroup(base, fade) => {
+                        let g = &mut self.state.neko;
+                        for channel in g.channels.clone() {
+                            if base == 0
+                                || (channel & !255) == base
+                                || (base == 512 && channel == 1)
+                            {
+                                self.audio.stop(h, channel, fade as f32)?;
+                                g.channels.remove(&channel);
+                                g.pans.remove(&channel);
+                            }
+                        }
+                    }
+                    Output::Mix(channel, volume, level, fade) => {
+                        if volume {
+                            self.audio
+                                .gain(h, channel, level as f32 / 100., fade as f32)?;
+                        } else if self.audio.is_pending(channel) {
+                            self.state.neko.pans.insert(channel, (level, fade));
+                        } else {
+                            h.submit_audio(
+                                self.id,
+                                AudioRequest::SetPan {
+                                    channel,
+                                    pan: (level + 100) as f32 / 200.,
+                                    fade_ms: fade as f32,
+                                },
+                            )?;
+                        }
+                    }
+                    Output::NekoMusicPause(paused) | Output::PjMusicPause(paused) => {
+                        self.audio.pause(h, 0, paused, 0.)?
+                    }
+                    Output::PjMusic(..)
+                    | Output::Audio(..)
+                    | Output::Pan(..)
+                    | Output::Sound(..) => self.start_sound(h, effect)?,
+                    Output::Sand(args) => {
+                        let mut paths = [String::new(), String::new(), String::new()];
+                        for (i, path) in paths.iter_mut().enumerate() {
+                            *path = self.neko_image(h, &format!("parts/0_000_{i:03}.bmp"))?;
+                        }
+                        self.state
+                            .neko
+                            .set_sand(Some(neko::Sand::start(paths, args)?));
+                        self.state.scene.dirty = true;
                     }
                     Output::ThumbRead(slot, index, blank) => {
                         let dimensions = self.state.pj.thumbnail_size.unwrap_or([160, 90]);
@@ -1448,7 +1886,7 @@ impl Player {
         if self.kind == Engine::Pajamas {
             self.sync_pj_movies(h)?;
         }
-        self.present(h)
+        self.present(h, explicit_present)
     }
     fn picture_layers(&mut self, h: &mut dyn HostServices, size: [u32; 2]) -> Result<Layers> {
         // Generated paths are host leases, and never belong in a VM save.
@@ -1500,10 +1938,46 @@ impl Player {
         }
         Ok(next)
     }
-    fn present(&mut self, h: &mut dyn HostServices) -> Result<VmYield> {
+    fn present(&mut self, h: &mut dyn HostServices, explicit_present: bool) -> Result<VmYield> {
         if self.state.scene.dirty {
             let size = self.config.canvas;
             let mut next = self.picture_layers(h, size)?;
+            if self.kind == Engine::Neko {
+                self.state.neko.prepare_entry_maps(
+                    h,
+                    self.id,
+                    &mut self.retire,
+                    &self.state.scene,
+                )?;
+                self.state.neko.draw_sand(&self.state.scene, &mut next);
+                self.state
+                    .neko
+                    .draw_media(&self.state.scene, &mut next, size);
+                self.state.neko.decorate(&mut next, size);
+                self.state
+                    .neko
+                    .fx
+                    .draw_aura(h, self.id, &mut next, &mut self.retire)?;
+                self.state.neko.fx.draw(&mut next, size);
+                if !self.state.neko.fx.screen_frame(
+                    h,
+                    self.id,
+                    &mut next,
+                    size,
+                    self.state.scene.neko_screen_phase(),
+                    self.state.scene.mask.as_deref(),
+                    &mut self.retire,
+                )? {
+                    return Ok(VmYield::BudgetExhausted);
+                }
+                self.state
+                    .neko
+                    .fx
+                    .blur(h, self.id, &mut next, size, &mut self.retire)?;
+                self.state.neko.panel.draw(&mut next, size);
+                self.state.neko.chapter.draw(&mut next, size);
+                self.state.neko.draw_flow(&mut next, size);
+            }
             if self.kind == Engine::Pajamas {
                 self.state.pj.decorate(&self.state.scene, &mut next);
                 crate::pj_mark::publish_blit(
@@ -1525,7 +1999,12 @@ impl Player {
                     next.insert(800001,json!({"id":800001,"rect":[0,0,w,height],"order":[1000000,0],"paint":{"kind":"image","asset":asset}}));
                 }
             }
+            if explicit_present && next.is_empty() {
+                self.state.scene.dirty = false;
+                return Ok(VmYield::BudgetExhausted);
+            }
             self.submit_layers(h, next)?;
+            self.state.scene.neko_removed_before_capture.clear();
             self.state.scene.dirty = false;
         }
         if self.state.halted {
@@ -1549,7 +2028,10 @@ impl VmAdapter for Player {
     fn preparation_pending(&self) -> bool {
         // A detached render completes through the presenter. Treating it as
         // boot preparation would spin before the first presenter frame.
-        if matches!(&self.thumb_job, Some((GraphicTarget::Capture(req), _)) if !req.preparing()) {
+        if self.state.neko.fx.capture_pending()
+            || self.state.neko.fx.screen_pending()
+            || matches!(&self.thumb_job, Some((GraphicTarget::Capture(req), _)) if !req.preparing())
+        {
             return false;
         }
         self.program.is_none()
@@ -1565,19 +2047,36 @@ impl VmAdapter for Player {
         budget: u32,
     ) -> crysirror_core::Result<VmYield> {
         self.tick(h, f, budget).map_err(|e| {
-            let entry = &self.config.entry;
+            let entry = match self.kind {
+                Engine::Neko => self
+                    .state
+                    .neko
+                    .script
+                    .as_deref()
+                    .unwrap_or(&self.config.entry),
+                _ => &self.config.entry,
+            };
             Error::Io(format!("{} {}: {e:#}", self.kind.id(), entry))
         })
     }
     fn diagnostics(&self) -> Vec<u8> {
         let s = &self.state;
-        let value = json!({"module":s.module,"script":self.config.entry,"pc":s.pc,"lines":s.lines,"ops":s.ops,"waiting":s.scene.waiting,"choosing":s.scene.choosing,"halted":s.halted});
+        let mut value = json!({"module":s.module,"script":s.neko.script,"pc":s.pc,"lines":s.lines,"ops":s.ops,"waiting":s.scene.waiting,"choosing":s.scene.choosing,"halted":s.halted});
+        if self.kind == Engine::Neko
+            && let Some((kind, step)) = s.scene.neko_screen_phase()
+        {
+            value["neko_transition"] = json!({"selector":kind,"step_of_1024":step});
+        }
         serde_json::to_vec(&value).unwrap_or_default()
     }
     fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> {
         if self.program.is_none()
             || self.movie.is_some()
             || !self.pj_movies.is_empty()
+            || self.state.neko.fx.blurring()
+            || self.state.neko.fx.screen_pending()
+            || self.state.neko.movies_busy()
+            || self.state.neko.frozen_entry_maps()
             || self.edit.is_some()
             || self.thumb_job.is_some()
             || self.sizing.is_some()
@@ -1596,6 +2095,10 @@ impl VmAdapter for Player {
             || kind != self.kind
             || entry != self.config.entry
             || s.returns.len() > 256
+            || s.neko
+                .pans
+                .iter()
+                .any(|(channel, (pan, _))| *channel >= 1024 || !(-100..=100).contains(pan))
             || s.pj.banks.len() > 255
             || !s.pj.valid()
             || !s.pj.context_valid(s.returns.len())
@@ -1608,6 +2111,13 @@ impl VmAdapter for Player {
                 .values()
                 .any(|v| VfsPath::new(Mount::Asset, v).is_err())
             || s.pj.banks.iter().any(|v| !matches!(v.len(), 256 | 1000))
+            || s.neko.stack.len() > 64
+            || !s.neko.chapter.valid()
+            || !s.neko.panel.valid()
+            || !s.neko.fx.valid()
+            || !s.neko.scene_valid()
+            || !s.neko.valid_flow(&s.scene, self.config.canvas)
+            || !s.neko.sand_valid()
             || !(if self.kind == Engine::Pajamas {
                 s.pj.valid_choice_scene(&s.scene)
             } else {
@@ -1629,7 +2139,12 @@ impl VmAdapter for Player {
         self.retire
             .extend(self.mark_lease.take().map(|(path, _)| path));
         self.mark_job = None;
+        self.state.neko.discard_entry_maps(&mut self.retire);
+        self.state.neko.fx.discard_aura(&mut self.retire);
+        self.state.neko.retire_movies(&mut self.remove_media);
         self.pj_movies.retire(&mut self.remove_media);
+        self.state.neko.fx.discard_blur(&mut self.retire);
+        self.state.neko.fx.discard_screen(&mut self.retire);
         if let Some(Program::Pajamas(script)) = &mut self.program {
             script.fonts.retire(&mut self.retire);
         }
@@ -1641,5 +2156,51 @@ impl VmAdapter for Player {
         self.clock = None;
         self.down = held;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crysirror_core::service::buttons;
+    fn loaded() -> Player {
+        let config = Config {
+            entry: "sample.bin".into(),
+            canvas: [800, 600],
+            text: None,
+            names: None,
+            roots: vec![],
+        };
+        let mut p = Player::new(Engine::Neko, ClientId(1), config);
+        p.program = Some(Program::Neko(
+            neko::Script::new(crate::tests::neko_bytes()).unwrap(),
+        ));
+        p.fresh = false;
+        p.state.pc = 10;
+        p.program.as_ref().unwrap().step(&mut p.state).unwrap();
+        p
+    }
+    #[test]
+    fn restore_preserves_held_confirm_and_rejects_wrong_entry() {
+        let f = InputFrame {
+            buttons_down: buttons::ENTER,
+            ..Default::default()
+        };
+        let mut source = loaded();
+        assert_eq!(source.edges(f), buttons::ENTER);
+        let saved = source.snapshot().unwrap();
+        let mut dst = loaded();
+        dst.state.pc = 10;
+        dst.config.entry = "other.bin".into();
+        assert!(dst.restore(&saved).is_err());
+        assert!(!dst.preparation_pending());
+        dst.config.entry = "sample.bin".into();
+        dst.restore(&saved).unwrap();
+        assert!(dst.preparation_pending());
+        assert_eq!(dst.state.pc, 3);
+        assert!(dst.state.scene.waiting);
+        assert_eq!(dst.edges(f), 0);
+        dst.edges(InputFrame::default());
+        assert_eq!(dst.edges(f), buttons::ENTER);
     }
 }

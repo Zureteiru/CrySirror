@@ -37,6 +37,7 @@ ENGINES = {
     "malie": ["Malie"],
     "minori": ["Musica"],
     "n2system": ["N2System"],
+    "nekosdk": ["NekoSDK"],
     "nexas": ["NeXAS"],
     "nscripter": ["NScripter", "ONScripter", "ONScripter-EN", "ONScripter-RU"],
     "nsystem": ["NSystem"],

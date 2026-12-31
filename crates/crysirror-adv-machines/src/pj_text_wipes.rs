@@ -41,7 +41,7 @@ impl Stars {
                     continue;
                 };
                 let asset = path(asset);
-                let size = crate::picture_size(fs, &asset)?;
+                let size = crate::neko::size(fs, &asset)?;
                 *star = Some((
                     asset,
                     size,

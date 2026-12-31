@@ -13,7 +13,31 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 
-def arms(file, begin, indent, lengths=False):
+def slots(spec):
+    result = set()
+    for field in spec.split():
+        bounds = [int(n) for n in field.split("-")]
+        result.update(range(bounds[0], bounds[-1]+1))
+    return result
+
+
+# Scene table writes, excluding the independent flow translator.
+NEKO = {
+    "2007@4a98ba": slots("0-22 30-48 50-54 60 71-75 80-89"),
+    "2017@4dc4b6": slots("0-23 25-26 30-48 50-55 60-61 71-75 80-101 103-109 "
+                           "115-118 120-121 130-141 145-147 150 160-163 170"),
+}
+# 45CCC4 bounds the 1-based ID to 43 values. 45E720 uses this
+# remapping byte to index its constructor table. Index 16 rejects the ID.
+FLOW_2017 = slots("1-8 20-22 30-31 40-43")
+DISPATCH = {
+    "aneimo.exe": (0x404a9a, 0x40b669),
+    "tsadv.exe": (0x405a75, 0x411d4e),
+    "lyrsadv.exe": (0x406f21, 0x41829a),
+}
+
+
+def arms(file, begin, indent, lengths=False, flow=False):
     text = (SRC / (file+".rs")).read_text()
     body = text.split(begin, 1)[1].split("\n"+" "*indent+"_ =>", 1)[0]
     if lengths:
@@ -29,7 +53,7 @@ def arms(file, begin, indent, lengths=False):
         pending += lhs.strip()
         if not arrow:
             continue
-        if pending:
+        if (" if s.neko.flow" in pending) == flow:
             for field in pending.split(" if ")[0].split("|"):
                 limits = [int(s, 0) for s in field.split("..=")]
                 for opcode in range(limits[0], limits[-1]+1):
@@ -137,10 +161,113 @@ def comparisons(path):
     return candidates
 
 
+def transition_factory(path, old):
+    """Read the independent node-9 factory. Internal uses can bypass node 9."""
+    import pefile
+    with pefile.PE(str(path), fast_load=True) as pe:
+        base = pe.OPTIONAL_HEADER.ImageBase
+        site, jump = (0x42DDC2, 0x42DDD3) if old else (0x475E67, 0x475E71)
+        guard = pe.get_data(site-base, jump-site)
+        branch = pe.get_data(jump-base, 7)
+        if (guard[:3] != bytes.fromhex("4083f8") or guard[-6:-4] != bytes.fromhex("0f87")
+                or branch[:3] != bytes.fromhex("ff2485")):
+            raise ValueError(f"{path.name}: unknown transition factory")
+        fallback = jump + struct.unpack_from("<i", guard, len(guard)-4)[0]
+        table, = struct.unpack_from("<I", branch, 3)
+        count = guard[3]+1
+        functions = struct.unpack(f"<{count}I", pe.get_data(table-base, 4*count))
+        if functions[1] != fallback or any(not jump+7 <= f <= fallback for f in functions):
+            raise ValueError(f"{path.name}: unexpected transition target")
+        return {i-1: f for i, f in enumerate(functions)}
+
+
+def scene_registrations(path, old):
+    """Reproduce the observed constructor stores. Never load a game module."""
+    import capstone
+    import pefile
+
+    start = 0x4A98BA if old else 0x4DC4B6
+    with pefile.PE(str(path), fast_load=True) as pe:
+        base = pe.OPTIONAL_HEADER.ImageBase
+        if base != 0x400000 or pe.FILE_HEADER.Machine != 0x14c:
+            raise ValueError(f"{path.name}: unexpected image layout")
+
+        def read(va, size=4):
+            if va < base or va + size > base + pe.OPTIONAL_HEADER.SizeOfImage:
+                raise ValueError(f"{path.name}: out-of-image reference at {va:#x}")
+            data = pe.get_data(va-base, size)
+            if len(data) != size:
+                raise ValueError(f"{path.name}: short read at {va:#x}")
+            return data
+
+        def pointer(va):
+            return struct.unpack("<I", read(va))[0]
+
+        def code(va):
+            section = pe.get_section_by_rva(va-base)
+            if not section or not section.Characteristics & 0x20000000:
+                raise ValueError(f"{path.name}: invalid translator entry {va:#x}")
+            return va
+
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+        if not old:
+            selectors = read(0x45EAD8, 43)
+            flow_slots = {i for i, v in enumerate(selectors, 1) if v != 16}
+            if flow_slots != FLOW_2017 or selectors[0] != selectors[41]:
+                raise ValueError(f"{path.name}: unexpected flow factory")
+            for selector in set(selectors):
+                code(pointer(0x45EA94 + 4*selector))
+        registers = {}
+        result = {}
+        vtable = None
+        for pc, _, mnemonic, operands in md.disasm_lite(read(code(start), 8000), start):
+            if mnemonic == "ret":
+                break
+            if mnemonic != "mov":
+                continue
+            dest, src = operands.replace("dword ptr ", "").split(", ")
+            if dest in {"ebp", "ebx", "edi", "edx", "ecx"} and src.startswith("0x"):
+                registers[dest] = int(src, 16)
+            if dest == "[eax]":
+                vtable = int(src, 16) if src.startswith("0x") else registers.get(src)
+            if src != "eax":
+                continue
+            # In 2007 the first destination was precomputed in EBX.
+            # The 2017 table lives at a fixed address after the manager vptr.
+            if old and dest == "[ebx]":
+                offset = 0
+            elif old and dest.startswith("[esi + "):
+                offset = int(dest[7:-1], 0) - 4
+            elif not old and dest.startswith("[0x"):
+                offset = int(dest[1:-1], 16) - 0x1009ABC
+            else:
+                continue
+            if not 0 <= offset < 800:
+                continue
+            slot = offset // 4
+            if not vtable or offset % 4 or slot in result:
+                raise ValueError(f"{path.name}: unexpected table store at {pc:#x}")
+            name = "-"
+            if not old:
+                # MSVC complete object locator and type descriptor.
+                descriptor = pointer(pointer(vtable-4)+12)
+                raw = read(descriptor+8, 96).split(b"@", 1)[0]
+                if not raw.startswith(b".?AVCTrans"):
+                    raise ValueError(f"{path.name}: unexpected RTTI in slot {slot}")
+                name = raw[4:].decode("ascii")
+            result[slot] = (pc, name, code(pointer(vtable)), code(pointer(vtable+4)))
+            vtable = None
+        if set(result) != next(v for k, v in NEKO.items() if k.startswith("2007" if old else "2017")):
+            raise ValueError(f"{path.name}: scene registrations differ from the audited edition")
+        return result
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--pajamas", type=Path, nargs="+", default=[])
     args.add_argument("--player", type=Path, nargs="+", default=[])
+    args.add_argument("--neko-2007", type=Path)
+    args.add_argument("--neko-2017", type=Path)
     args.add_argument("--list-missing", action="store_true")
     args.add_argument("--require-dispatch", action="store_true",
                       help="fail on absent dispatch, independent of gameplay")
@@ -157,6 +284,27 @@ def main():
         if opt.list_missing:
             print(" ".join(map(hex, absent)))
 
+    neko = arms("neko", "match node.op {", 12)
+    for name, table in NEKO.items():
+        report("NekoSDK scene "+name, table, neko)
+        old = name.startswith("2007")
+        path = opt.neko_2007 if old else opt.neko_2017
+        if path:
+            found = scene_registrations(path, old)
+            print("Verified scene table", name, len(found), "stores")
+            factory = transition_factory(path, old)
+            print(f"NekoSDK transition factory {name} {len(factory)} entries, "
+                  f"{len(set(factory.values()))} unique targets including default")
+            for selector, handler in factory.items():
+                if not opt.list_missing or selector < 0 or selector > 55:
+                    usage = "internal / node 9 unverified" if selector < 0 or selector > 55 else "scene selector"
+                    print(f"  {selector:3} case {handler:#x} {usage}")
+            for slot, (pc, cls, entry, other) in sorted(found.items()):
+                if not opt.list_missing or slot not in neko:
+                    print(f"  {slot:3} store {pc:#x} {cls} vfuncs {entry:#x} {other:#x}")
+
+    report("NekoSDK flow 2017@45e720", FLOW_2017,
+           arms("neko", "match node.op {", 12, flow=True))
     pj = arms("pajamas", "s.pc += 4 * instruction_words(op);\n        match op {", 12)
     print("PJADV dispatch", len(pj))
     scenarios = set()

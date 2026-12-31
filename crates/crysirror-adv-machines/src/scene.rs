@@ -288,6 +288,8 @@ pub(crate) struct Scene {
     #[serde(default)]
     transition: Option<(i32, Layers)>,
     // Only meaningful relative to the player's last submitted layer set.
+    #[serde(skip)]
+    pub(crate) neko_removed_before_capture: std::collections::BTreeSet<u32>,
     #[serde(default)]
     pub backdrop: Option<[u8; 4]>,
     pub speaker: String,
@@ -353,6 +355,41 @@ impl Scene {
     }
     // PJADV also uses 20 and 21, for unrelated slides. Keep their save
     // representation intact and tag only the ADVScript2 screen modes.
+    const NEKO_SCREEN: i32 = 0x4e00_0000;
+    pub(crate) fn neko_paired(mode: i32) -> bool {
+        matches!(mode, 1..=5 | 7 | 9 | 11..=53)
+    }
+    pub(crate) fn neko_outgoing(mode: i32) -> bool {
+        matches!(mode, 1 | 3..=5 | 12 | 15 | 20 | 21 | 24 | 25 | 28..=31 | 34 | 35)
+    }
+    pub(crate) fn neko_transition(&mut self, kind: i32, ms: u32, shown: &Layers) {
+        self.transition(
+            if matches!(kind, 1..=53) {
+                Self::NEKO_SCREEN | kind
+            } else {
+                kind
+            },
+            ms,
+            shown,
+        );
+        if let Some((_, old)) = &mut self.transition {
+            for key in &self.neko_removed_before_capture {
+                old.remove(key);
+            }
+        }
+        self.neko_removed_before_capture.clear();
+    }
+    pub(crate) fn neko_screen_phase(&self) -> Option<(i32, u32)> {
+        let &(kind, _) = self.transition.as_ref()?;
+        let kind = match kind {
+            54 | 55 => kind,
+            _ if matches!(kind ^ Self::NEKO_SCREEN, 1..=53) => kind ^ Self::NEKO_SCREEN,
+            _ => return None,
+        };
+        let step = ((self.fade_duration - self.fade) as u64 * 1024
+            / self.fade_duration.max(1) as u64) as u32;
+        Some((kind, step))
+    }
     pub fn transition(&mut self, kind: i32, ms: u32, shown: &Layers) {
         self.reveal(ms);
         if ms != 0 {
@@ -698,7 +735,7 @@ impl Scene {
                         || matches!(run.style.mode, 1 | 3)
                         || self.extended_face.is_some() && part.chars().any(age_private)
                     {
-                        // Use per-character font bindings for extended fonts
+                        // Use per-character font bindings for AGE Extend
                         // with no character replacement. Keep positioned glyphs
                         // with the same cell advances as the SYS4 text cursor.
                         let mut x = 0i32;
@@ -838,6 +875,7 @@ impl Scene {
             }
         }
         if self.fade > 0
+            && !matches!(self.neko_screen_phase(), Some((2, _)))
             && let Some(asset) = &self.mask
         {
             let progress = 1.0 - self.fade as f32 / self.fade_duration.max(1) as f32;
@@ -853,6 +891,37 @@ impl Scene {
         if let Some((kind, old)) = &self.transition
             && self.fade > 0
         {
+            if let Some((mode, step)) = self.neko_screen_phase() {
+                // Keep the moving composite in the picture range for capture.
+                // The second source has an independent range and capture.
+                let paired = Self::neko_paired(mode);
+                let from_old = if paired {
+                    Self::neko_outgoing(mode)
+                } else {
+                    step < 512
+                };
+                let mut moving = if from_old { old.clone() } else { Layers::new() };
+                if paired {
+                    let back = if from_old { &out } else { old };
+                    let fixed: Layers = back
+                        .range(100001..=165537)
+                        .map(|(&id, v)| {
+                            let mut v = v.clone();
+                            let key = 300000 + id;
+                            v["id"] = json!(key);
+                            v["order"][0] =
+                                json!(v["order"][0].as_i64().unwrap_or_default() - 100000);
+                            (key, v)
+                        })
+                        .collect();
+                    out.extend(fixed);
+                }
+                if from_old {
+                    out.retain(|id, _| !(100001..=165537).contains(id));
+                    out.append(&mut moving);
+                }
+                return out;
+            }
             if crate::pj_transition::draw(
                 *kind,
                 old,
@@ -922,7 +991,9 @@ impl Scene {
     fn valid_choices(&self, limit: usize) -> bool {
         self.fade <= self.fade_duration
             && self.transition.as_ref().is_none_or(|(kind, old)| {
-                (matches!(kind, 1 | 53) || crate::pj_transition::supports(*kind))
+                (matches!(kind, 1 | 53)
+                    || self.neko_screen_phase().is_some()
+                    || crate::pj_transition::supports(*kind))
                     && old.iter().all(|(k, v)| {
                         (100001..=165537).contains(k)
                             && match v["paint"]["kind"].as_str() {
