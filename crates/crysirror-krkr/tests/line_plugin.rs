@@ -1443,6 +1443,33 @@ fn accepted_menu_hit_does_not_read_back_the_portrait_behind_it() {
 }
 
 #[test]
+fn a_box_blur_weights_colour_by_alpha_only_on_the_alpha_face() {
+    let (_dir, mut runtime) = fixture(r#"
+        var w = new Window(), root = new Layer(w, null);
+        var blurred = function(face) {
+            var layer = new Layer(w, root);
+            layer.setImageSize(3, 1); layer.setSize(3, 1);
+            layer.face = dfBoth; layer.fillRect(0, 0, 3, 1, 0xff000000);
+            layer.fillRect(0, 0, 1, 1, 0x00ff0000);
+            layer.face = face; layer.doBoxBlur(1, 0);
+            return layer.getMainPixel(1, 0) + ":" + layer.getMaskPixel(1, 0);
+        };
+        Debug.message("blur " + [blurred(dfAlpha), blurred(dfOpaque), blurred(dfAddAlpha)].join(" "));
+        Debug.message("blur-complete");
+    "#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let log = loop {
+        runtime.tick(1, InputFrame::default()).unwrap();
+        let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+        if log.contains("blur-complete") { break log; }
+        assert!(std::time::Instant::now() < deadline, "{log}");
+        std::thread::yield_now();
+    };
+    // 0x550000: a third of the red of the transparent pixel.
+    assert!(log.contains("blur 0:170 5570560:170 5570560:170"), "{log}");
+}
+
+#[test]
 fn composite_alpha_hits_wait_for_shared_workers_and_refresh_after_copy() {
     use crysirror_core::{service::buttons, state::ClientId};
     let (dir, mut runtime)=fixture(r#"
