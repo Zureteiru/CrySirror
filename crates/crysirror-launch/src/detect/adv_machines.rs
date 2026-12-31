@@ -2,7 +2,7 @@
 //! Archive extensions and publisher names alone are not script signatures.
 use super::*;
 use crate::source_path::SourceFile;
-use crysirror_adv_machines::{Config, NEKO_HEADER, PJ_HEADER};
+use crysirror_adv_machines::{AGE_HEADER, AGE_INDEX, Config, NEKO_HEADER, PJ_HEADER};
 use crysirror_core::{service::AssetReader, state::ClientId};
 use crysirror_resource::{DecodeContext, io::read_exact_at};
 
@@ -53,6 +53,13 @@ fn plan(title: &str, engine: &'static str, id: &str, c: Config, mounts: Vec<Arch
         profiles: Default::default(),
     }
 }
+fn sys4(b: &[u8], magic: &[u8]) -> bool {
+    b.starts_with(magic)
+        && b.get(4..7)
+            .is_some_and(|x| x.iter().all(u8::is_ascii_digit))
+        && matches!(b.get(7), Some(0 | 32))
+}
+
 pub(super) fn detect(
     dir: &SourcePath,
     names: &[String],
@@ -82,8 +89,31 @@ pub(super) fn detect(
         roots: vec![],
         canvas: [800, 600],
     };
+    for (file, magic) in [("sys4ini.bin", AGE_INDEX), ("sys3ini.bin", b"S3IC")] {
+        let Some(file) = find(names, file) else {
+            continue;
+        };
+        let b = at(&root, file, 0x120)?;
+        if sys4(&b, magic) {
+            ensure!(b.len() >= 0x110, "truncated S4IC profile");
+            let reader = SourceFile::open(root.join(file).canonicalize()?)?.into_reader();
+            c.canvas = crysirror_adv_machines::catalog_canvas(&crysirror_resource::io::read_all(
+                &*reader,
+                64 << 20,
+            )?)?;
+            c.entry = file.clone();
+            return Ok(Some(plan(
+                title,
+                "ArcGameEngine",
+                "arcgameengine",
+                c,
+                vec![],
+            )));
+        }
+    }
     let mut pj = vec![];
     let mut neko = vec![];
+    let mut age = vec![];
     let mut volumes = vec![];
     let mut loose = names.to_vec();
     if let Some(sub) = find(names, "script") {
@@ -112,6 +142,11 @@ pub(super) fn detect(
         }
         if header.starts_with(NEKO_HEADER) {
             neko.push(f.clone())
+        }
+        if (sys4(&header, AGE_HEADER) || sys4(&header, b"SYS3"))
+            && header.get(32..36) == Some(&28u32.to_le_bytes())
+        {
+            age.push(f.clone())
         }
         if header.starts_with(PJ_HEADER) {
             pj.push(f.clone())
@@ -342,6 +377,16 @@ pub(super) fn detect(
         c.entry = pick(neko)?;
         c.roots = vec!["__neko".into()];
         return Ok(Some(plan(title, "NekoSDK", "nekosdk", c, nm)));
+    }
+    if !age.is_empty() {
+        c.entry = pick(age)?;
+        return Ok(Some(plan(
+            title,
+            "ArcGameEngine",
+            "arcgameengine",
+            c,
+            vec![],
+        )));
     }
     Ok(None)
 }

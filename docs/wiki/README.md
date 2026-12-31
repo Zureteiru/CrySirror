@@ -46,6 +46,7 @@ compatibility ratings.
 | Engine | Adapter ID |
 | --- | --- |
 | [Aoi / AGS](engines/aoi.md) | `aoi` |
+| [ArcGameEngine](engines/arcgameengine.md) | `arcgameengine` |
 | [Artemis](engines/artemis.md) | `artemis` |
 | [AVG32](engines/avg32.md) | `avg32` |
 | [AZ System](engines/azsystem.md) | `azsystem` |

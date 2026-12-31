@@ -480,6 +480,19 @@ impl Script {
                 }
                 s.scene.set_sprite(target, 0, 0);
                 if let Some(name) = name {
+                    if modern && node.op == 11 {
+                        // 4DE6C8..4DE6F2: insert "2" at byte offset two in
+                        // the CP932 path only for a second CG lookup.
+                        let raw = &self.bytes[node.strings[1].clone()];
+                        let retry = if raw.len() >= 2 && !raw[..2].contains(&0) {
+                            let mut alt = raw.to_vec();
+                            alt.insert(2, b'2');
+                            sjis(&alt).ok()
+                        } else {
+                            None
+                        };
+                        return Ok(Output::NekoCg(name, retry));
+                    }
                     return Ok(Output::Picture(target, name));
                 }
                 let sprite = s.scene.sprites.get_mut(&target).unwrap();

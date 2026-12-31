@@ -81,14 +81,87 @@ struct BustUpdate {
 }
 
 // CLoadSpriteAnime splits a horizontal sheet before placement.
-// 50997B..509A54 discards the remainder and 50A2CD advances by stride.
+// 50997B..509A54 discards the remainder. The two renderers differ
+// in how much of the previous cell they keep during interpolation.
+#[derive(Default, Serialize, Deserialize, PartialEq)]
+enum SheetMix {
+    #[default]
+    None,
+    CrossFade,
+    Over,
+}
 #[derive(Serialize, Deserialize)]
 struct Sheet {
     count: i32,
     stride: i32,
     frame: i32,
+    #[serde(default)]
+    mix: SheetMix,
+    // Both constructors arm a one-tick counter before setting the stride.
+    #[serde(default)]
+    phase: Option<u32>,
 }
 impl Sheet {
+    // 5B02D8 / 50A280. Only positive fast strides skip cells.
+    fn advance(&mut self) -> bool {
+        if self.stride <= 1 {
+            if let Some(elapsed) = self.phase
+                && elapsed + 1 < self.stride.unsigned_abs()
+            {
+                self.phase = Some(elapsed + 1);
+                return self.mix != SheetMix::None;
+            }
+            self.phase = Some(0);
+        }
+        let last = self.frame;
+        self.frame = (last + self.stride.max(1) % self.count) % self.count;
+        last != self.frame || (self.mix != SheetMix::None && self.stride < -1)
+    }
+
+    fn draw(&self, sp: &Sprite, layer: &mut serde_json::Value) {
+        if self.mix == SheetMix::None || self.stride > 1 {
+            return;
+        }
+        let (Some([tw, _]), Some([_, _, w, h]), Some(alpha)) =
+            (sp.size, sp.crop, layer["paint"]["tint"][3].as_u64())
+        else {
+            return;
+        };
+        let prev = (self.frame + self.count - 1) % self.count;
+        let uv = json!([
+            (prev * w) as f32 / tw as f32,
+            0.,
+            ((prev + 1) * w) as f32 / tw as f32,
+            1.
+        ]);
+        let t = (self.phase.unwrap_or_default() as i32).wrapping_mul(255) / self.stride.abs();
+        let t = t as u8 as u64;
+        if t == 0 {
+            layer["uv"] = uv;
+            return;
+        }
+        // 2007 5B1FDE/5B2083 modulates both draws. 2017 50A8F8/50A913
+        // submits opaque white for the first pass and the counter for the second.
+        // A single snapshot keeps both draws in the same slot for screen wipes.
+        let Some(current) = layer.as_object_mut().and_then(|v| v.remove("uv")) else {
+            return;
+        };
+        let pass = |id: u32, uv: serde_json::Value, weight: u64| {
+            let mut paint = layer["paint"].clone();
+            paint["tint"][3] = json!(alpha * weight / 255);
+            json!({"id":id,"parent":0,"order":[id,0],"rect":[0,0,w,h],"uv":uv,"paint":paint})
+        };
+        let under = if self.mix == SheetMix::CrossFade {
+            255 - t
+        } else {
+            255
+        };
+        layer["paint"] = json!({"kind":"snapshot","size":[w,h],"layers":[
+            {"id":0,"rect":[0,0,w,h],"paint":{"kind":"group"}},
+            pass(1,uv,under),pass(2,current,t)
+        ]});
+    }
+
     fn crop(&self, sp: &mut Sprite) -> Result<i32> {
         let [width, height] = sp.size.context("unsized Neko sheet")?;
         ensure!(
@@ -164,6 +237,16 @@ impl Actions {
             elapsed: 0,
         });
     }
+    fn draw_sheets(&self, scene: &Scene, layers: &mut Layers, base: u32) {
+        for (&id, sheet) in &self.sheets {
+            if let Some(sp) = scene.sprites.get(&id)
+                && let Some(layer) = layers.get_mut(&(base + id as u32))
+                && layer.get("uv").is_some()
+            {
+                sheet.draw(sp, layer);
+            }
+        }
+    }
     pub(super) fn uses_custom_draw(&self, id: i32) -> bool {
         self.sheets.contains_key(&id)
             || self.scrolls.contains_key(&id)
@@ -226,11 +309,8 @@ impl Actions {
             if let Some(sp) = scene.sprites.get_mut(&id)
                 && let Some([x, _, w, _]) = sp.crop.as_mut()
             {
-                let last = sheet.frame;
-                sheet.frame =
-                    ((sheet.frame as i64 + sheet.stride as i64) % sheet.count as i64) as i32;
+                scene.dirty |= sheet.advance();
                 *x = sheet.frame * *w;
-                scene.dirty |= last != sheet.frame;
             }
         }
         self.motions.retain(|id, (motion, _)| {
@@ -291,7 +371,10 @@ impl ContextState {
                 (0..BUST).contains(id)
                     && (1..=16384).contains(&sheet.count)
                     && (0..sheet.count).contains(&sheet.frame)
-                    && sheet.stride > 0
+                    && !matches!(sheet.stride, 0 | i32::MIN)
+                    && sheet
+                        .phase
+                        .is_none_or(|p| sheet.stride <= 1 && p < sheet.stride.unsigned_abs())
             })
             && self.actions.flash.keys().all(|id| (0..BUST).contains(id))
             && self.actions.bust.as_ref().is_none_or(|b| {
@@ -601,8 +684,8 @@ pub(super) fn execute(script: &Script, node: &Node, s: &mut State) -> Result<Out
             // 4AAD8E / 4DF119 differ in the design canvas and anchor offset.
             let (canvas, shift) = if node.op == 16 {
                 ensure!(
-                    a[7] >= 0 && a[8] >= 0 && (a[9] == 0 || a[8] > 1),
-                    "unsupported Neko interpolated/negative sheet mode"
+                    (0..=16384).contains(&a[7]) && a[8] != i32::MIN,
+                    "invalid Neko sheet count or stride"
                 );
                 match script.weather_base {
                     Some(101) => {
@@ -645,8 +728,16 @@ pub(super) fn execute(script: &Script, node: &Node, s: &mut State) -> Result<Out
                     id,
                     Sheet {
                         count: a[7].max(1),
-                        stride: a[8].max(1),
+                        stride: if a[8] == 0 { 1 } else { a[8] },
                         frame: 0,
+                        phase: None,
+                        mix: if a[9] == 0 || a[8] > 1 {
+                            SheetMix::None
+                        } else if script.weather_base == Some(101) {
+                            SheetMix::CrossFade
+                        } else {
+                            SheetMix::Over
+                        },
                     },
                 );
             }

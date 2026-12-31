@@ -45,7 +45,9 @@ The 2017 loaders (4DE519, 4DE635) use 100 and 102 respectively.
 keeps node 18 able to move and transform a background after a clear.
 The 2007 position switch at 4AAF48 supports bottom alignment with
 horizontal shifts of 170 pixels. In 2017, 4DF36B reads the current
-position for relative moves. The 2017 CG filename retry is unverified.
+position for relative moves. The 2017 CG loader retries a missing path
+with digit 2 inserted at CP932 byte offset two (4DE6C8–4DE6F2). Decode
+failures after locating an asset do not currently trigger that retry.
 
 For scrolling images, 4E07C4 and 4E0893 forward the fifth argument to
 4EA661 and then 5A4BB5. It sets sprite field +10C. Both draw functions
@@ -104,6 +106,19 @@ frame clocks. The original time seed, per-layer zoom versus
 composed-image sampling, additional transition types, sprite animation,
 weather, bust-up effects and the independent flow table need more work.
 
+
+### Horizontal sprite sheets
+
+Command 16 splits the bitmap into equal whole cells and drops the right
+remainder. Both players (5B02D8 and 50A280) initially arm a one-tick
+counter. Zero stride becomes one. A negative stride holds each subsequent
+cell for its absolute number of ticks. Positive strides above one skip
+cells and ignore interpolation. With interpolation the first source wraps
+to the preceding cell, including the last cell at startup. The second
+source uses integer alpha 255 × elapsed / duration. The 2007 renderer
+(5B1FDE and 5B2083) attenuates the first by the complementary weight,
+while the 2017 renderer (50A8F8 and 50A913) retains it at full weight.
+The counter phase and compositing mode follow the slot across snapshots.
 
 ### Masked sprites and sand
 

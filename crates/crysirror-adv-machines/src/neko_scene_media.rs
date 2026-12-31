@@ -437,6 +437,8 @@ impl ContextState {
                 return;
             }
         }
+        self.actions
+            .draw_sheets(scene, layers, if behind { 400002 } else { 100002 });
         self.compose_media(scene, layers, canvas, false, behind);
     }
     fn compose_media(

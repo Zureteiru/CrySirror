@@ -70,6 +70,80 @@ fn diff_fade_preserves_pose_brightness_and_outgoing_image() -> Result<()> {
 }
 
 #[test]
+fn interpolated_sheet_seeds_one_tick_then_blends_with_versioned_weights() -> Result<()> {
+    for (profile, under) in [(101, 170), (111, 255)] {
+        let mut s = State::default();
+        run(
+            &mut s,
+            profile,
+            16,
+            &[0, 10, 20, 7, 1, 0, 0, 3, -3, 1],
+            "sheet.bmp",
+        )?;
+        let key = 100009;
+        let uv = |i: i32| json!([i as f32 * 42. / 128., 0., (i + 1) as f32 * 42. / 128., 1.]);
+        assert_eq!(draw(&s)[&key]["uv"], uv(2));
+        s.neko.advance(&mut s.scene, 17);
+        assert_eq!(draw(&s)[&key]["uv"], uv(0));
+        s.neko.advance(&mut s.scene, 17);
+        let layer = draw(&s).remove(&key).unwrap();
+        assert!(layer.get("uv").is_none());
+        assert_eq!(layer["paint"]["size"], json!([42, 101]));
+        let frames = &layer["paint"]["layers"];
+        assert_eq!(frames[0]["paint"]["kind"], "group");
+        assert_eq!(frames[1]["parent"], 0);
+        assert_eq!(frames[2]["parent"], 0);
+        assert_eq!(frames[1]["uv"], uv(0));
+        assert_eq!(frames[2]["uv"], uv(1));
+        assert_eq!(frames[1]["paint"]["tint"][3], under);
+        assert_eq!(frames[2]["paint"]["tint"][3], 85);
+        let mut outgoing = Layers::new();
+        s.neko
+            .actions
+            .apply_active(&s.scene, &mut outgoing, s.neko.canvas);
+        assert_eq!(outgoing[&key], layer);
+        s.neko = serde_json::from_slice(&serde_json::to_vec(&s.neko)?)?;
+        assert!(s.neko.scene_valid());
+        assert_eq!(draw(&s)[&key], layer);
+        s.neko.advance(&mut s.scene, 17);
+        assert_eq!(
+            draw(&s)[&key]["paint"]["layers"][2]["paint"]["tint"][3],
+            170
+        );
+        s.neko.advance(&mut s.scene, 17);
+        assert_eq!(draw(&s)[&key]["uv"], uv(1));
+        assert_eq!(outgoing[&key], layer);
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_sheet_hold_zero_and_fast_step() -> Result<()> {
+    for profile in [101, 111] {
+        for (stride, blend, expected) in [
+            (-3, 0, [0, 1, 1, 1, 2]),
+            (0, 1, [2, 0, 1, 2, 0]),
+            (1, 1, [2, 0, 1, 2, 0]),
+            (2, 1, [0, 2, 1, 0, 2]),
+        ] {
+            let mut s = State::default();
+            run(
+                &mut s,
+                profile,
+                16,
+                &[0, 0, 0, 5, 0, 0, 0, 3, stride, blend],
+                "sheet.bmp",
+            )?;
+            for i in expected {
+                assert_eq!(draw(&s)[&100007]["uv"][0], json!(i as f32 * 42. / 128.));
+                s.neko.advance(&mut s.scene, 16);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn active_sheet_uses_scene_ticks_for_both_profiles() -> Result<()> {
     for profile in [101, 111] {
         let mut s = State::default();

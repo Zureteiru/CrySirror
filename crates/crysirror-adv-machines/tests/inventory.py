@@ -8,6 +8,7 @@ may also use subtraction chains and indexed branches.
 import argparse
 import re
 import struct
+import tomllib
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -262,18 +263,46 @@ def scene_registrations(path, old):
         return result
 
 
+def age_native_rows(path):
+    # Explicit, uncalled dispatch rows in the 4.72 and 4.82J comparisons.
+    # Parse only the enumerations. Addresses, struct offsets and constants
+    # appearing elsewhere in the notes must not become opcode candidates.
+    text = path.read_text(encoding="utf-8")
+    for revision, count in [("4.72", 112), ("4.82J", 105)]:
+        marker = f"**The {count} rows no script of the game runs**:"
+        if text.count(marker) != 1:
+            raise ValueError(f"missing or ambiguous AGE {revision} comparison")
+        listing = text.split(marker)[1].split(". They were", 1)[0]
+        if not re.fullmatch(r"\s*`0x[0-9a-f]+`(?:,\s*`0x[0-9a-f]+`)*", listing):
+            raise ValueError(f"unexpected AGE {revision} enumeration")
+        ops = {int(v, 16) for v in re.findall(r"`(0x[0-9a-f]+)`", listing)}
+        if len(ops) != count:
+            raise ValueError(f"AGE {revision} row count changed")
+        yield revision, ops
+    # 4.85Q comparison, final 15 rows. Only 385 lies outside the
+    # enumerations above and the pinned TOML. Its arity is not inferred.
+    if "op `0x385` differ in moved fields" not in text:
+        raise ValueError("missing AGE 4.85Q drawing comparison")
+    yield "4.85Q drawing", {0x385}
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--age-reference", type=Path)
+    args.add_argument("--age-notes", type=Path,
+                      help="also check unused AGE registrations in the pinned engine-re.md")
     args.add_argument("--pajamas", type=Path, nargs="+", default=[])
     args.add_argument("--player", type=Path, nargs="+", default=[])
     args.add_argument("--neko-2007", type=Path)
     args.add_argument("--neko-2017", type=Path)
     args.add_argument("--list-missing", action="store_true")
     args.add_argument("--require-dispatch", action="store_true",
-                      help="fail on absent dispatch, independent of gameplay")
+                      help="fail on absent dispatch or AGE arity differences, independent of gameplay")
     opt = args.parse_args()
-    if opt.require_dispatch and not (opt.pajamas and opt.player):
-        args.error("--require-dispatch requires --pajamas and --player")
+    if opt.require_dispatch and not (opt.age_reference and opt.pajamas and opt.player):
+        args.error("--require-dispatch requires --age-reference, --pajamas and --player")
+    if opt.age_notes and not opt.age_reference:
+        args.error("--age-notes requires --age-reference")
     incomplete = False
 
     def report(label, reference, impl):
@@ -323,8 +352,46 @@ def main():
                 report("PJADV candidates absent from scenarios", union - scenarios, pj)
                 report("PJADV scenarios and candidates combined", union | scenarios, pj)
 
+    age = arms("age", "let argc = match op {", 12, True)
+    for file in ["age_ops", "age_objects", "age_message", "age_live"]:
+        for op, n in arms(file, "Some(match op {", 8, True).items():
+            if age.setdefault(op, n) != n:
+                raise ValueError(f"conflicting arity {op:#x}")
+    print("AGE dispatch", len(age))
+    if opt.age_reference:
+        catalog = tomllib.loads(opt.age_reference.read_text())
+        ref = {item["op"]: item["argc"] for item in catalog["opcode"]}
+        if len(ref) != len(catalog["opcode"]):
+            raise ValueError("duplicate opcode in AGE catalog")
+        report("AGE public catalog", set(ref), age)
+        print("outside catalog", sorted(map(hex, age.keys()-ref.keys())))
+        mismatched = {
+            hex(k): (age[k], ref[k]) for k in sorted(age.keys() & ref.keys()) if age[k] != ref[k]
+        }
+        print("arity differences (runtime, catalog)", mismatched)
+        incomplete |= bool(mismatched)
+        # A corpus is a lower bound on a specific edition. In particular two
+        # games can share a SYS revision but exercise different operations.
+        observed = set()
+        for row in catalog.get("observation", []):
+            ids = set(row["opcodes"])
+            observed.update(ids)
+            report(f"AGE corpus {row['script_revision']} {row['profile_id']}", ids, age)
+        if observed:
+            report("AGE corpus union", observed, age)
+            report("AGE catalog outside corpora", ref.keys() - observed, age)
+        if opt.age_notes:
+            extra = set()
+            for revision, ids in age_native_rows(opt.age_notes):
+                report(f"AGE {revision} additional native rows", ids - ref.keys(), age)
+                extra.update(ids - ref.keys())
+                if opt.list_missing:
+                    print("unmatched catalog rows in comparison", revision,
+                          " ".join(map(hex, sorted((ids & ref.keys()) - age.keys()))))
+            report("AGE additional native rows union", extra, age)
+            report("AGE catalog and additional native rows", set(ref) | extra, age)
     if opt.require_dispatch and incomplete:
-        raise SystemExit("Incomplete dispatch")
+        raise SystemExit("Incomplete dispatch or mismatched operand counts")
 
 
 if __name__ == "__main__":

@@ -69,7 +69,7 @@ impl Script {
             // Only OK edits the target handle; copying to the protagonist
             // is separate, via 03010302.
             0x03010202 => {
-                return Ok(Output::PjEdit(crate::edit::Dialog::pj_name(operand(
+                return Ok(Output::AgeEdit(crate::age::edit::Dialog::pj_name(operand(
                     1,
                 )?)));
             }
@@ -213,7 +213,7 @@ mod tests {
             0x03010401,
         ]);
         p.step(&mut s).unwrap();
-        assert!(matches!(p.step(&mut s).unwrap(), Output::PjEdit(_)));
+        assert!(matches!(p.step(&mut s).unwrap(), Output::AgeEdit(_)));
         Settings::finish_name_input(&mut s, 5, Some("春子")).unwrap();
         assert_eq!(s.ints[&RET], 1);
         assert_eq!(s.pj.current_name, "Ann");

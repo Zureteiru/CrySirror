@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Three independent ADV instruction formats sharing a host-facing player.
 #![forbid(unsafe_code)]
+mod age;
 mod agf;
-#[path = "age_edit.rs"]
-mod edit;
+pub use age::catalog_canvas;
+mod hotspot;
 mod neko;
 mod pajamas;
 mod pj_buttons;
@@ -28,13 +30,15 @@ use crysirror_runtime::{AdapterRegistry, model::ClientSpec, runtime::VmFactory};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const NEKO_HEADER: &[u8] = b"NEKOSDK_ADVSCRIPT2\0";
 pub const PJ_HEADER: &[u8] = b"PJADV_SF0001";
+pub const NEKO_HEADER: &[u8] = b"NEKOSDK_ADVSCRIPT2\0";
+pub const AGE_HEADER: &[u8] = b"SYS4";
+pub const AGE_INDEX: &[u8] = b"S4IC";
 
 /// Paths are client-relative, including any package mount prefix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Path to the ADV script.
+    /// Script or, for a catalog launch, SYS4INI.BIN.
     pub entry: String,
     /// PJADV text table.
     #[serde(default)]
@@ -52,12 +56,14 @@ pub struct Config {
 enum Engine {
     Pajamas,
     Neko,
+    Age,
 }
 impl Engine {
     fn id(self) -> &'static str {
         match self {
             Self::Pajamas => "pajamas",
             Self::Neko => "nekosdk",
+            Self::Age => "arcgameengine",
         }
     }
 }
@@ -79,9 +85,11 @@ impl VmFactory for Engine {
 pub fn register_pajamas(r: &mut AdapterRegistry) -> Result<()> {
     r.register(Engine::Pajamas.id(), Arc::new(Engine::Pajamas))
 }
-
 pub fn register_nekosdk(r: &mut AdapterRegistry) -> Result<()> {
     r.register(Engine::Neko.id(), Arc::new(Engine::Neko))
+}
+pub fn register_arcgameengine(r: &mut AdapterRegistry) -> Result<()> {
+    r.register(Engine::Age.id(), Arc::new(Engine::Age))
 }
 
 const MAX_FILE: u64 = 64 << 20;

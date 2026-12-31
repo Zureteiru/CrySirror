@@ -518,7 +518,7 @@ impl Completed {
                 s.spacing = c.spacing;
                 s.scene = c.visual.clone();
                 s.scene.dirty = true;
-
+                s.menu = Default::default();
                 s.halted = false;
                 s.pj_checkpoint = Some(c);
                 return Ok(true);

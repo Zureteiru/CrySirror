@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+//! AGE host callback 10 (0x144). The presenter owns IME composition. The
+//! suspended script owns both string lvalues until acceptance or cancellation.
 use super::*;
-use crate::player::State;
 use crate::scene::{Layers, cell_width};
 use crysirror_core::service::{
     HostServices, InputFrame, TextInputSessionHandle, TextInputSessionSpec, buttons as b,
@@ -8,39 +9,134 @@ use crysirror_core::service::{
 use serde_json::json;
 
 const LONG: &str = "字数オーバーです";
+const HALF: &str = "半角文字は使用できません";
 const UNENCODABLE: &str = "使用できない文字が含まれています";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Rule {
     PjName(i32),
+    Full,
+    Deck,
+    Split,
+    Comment {
+        wide: usize,
+        narrow: usize,
+        limit: usize,
+        unicode: bool,
+    },
 }
 
 impl Rule {
+    // AGERC resource 10 is per title. 4422: 0x10002140, 4438: 0x6ff21760,
+    // 4443: 0x6ff217c0, 3324 (たゆたう唄 SAVE): 0x100016d0.
+    fn for_script(script: &Script, maximum: usize) -> Result<Self> {
+        let comment = |wide, narrow, limit, unicode| Self::Comment {
+            wide,
+            narrow,
+            limit,
+            unicode,
+        };
+        Ok(match &script.bytes[..7] {
+            b"SYS4422" => Self::Full,
+            b"SYS4438" => Self::Deck,
+            b"SYS3324" | b"SYS3335" => Self::Split,
+            b"SYS4443" | b"SYS4445" => comment(15, 8, 564, false),
+            b"SYS4446" => comment(14, 7, 310, false),
+            b"SYS4448" => comment(18, 9, 324, false),
+            b"SYS4450" | b"SYS4472" | b"SYS4482" | b"SYS4485" => {
+                comment(18, 9, 18 * maximum, false)
+            }
+            b"SYS5502" => comment(18, 9, 18 * maximum, true),
+            _ => bail!(
+                "unverified AGERC dialog 10 for {}",
+                String::from_utf8_lossy(&script.bytes[..7])
+            ),
+        })
+    }
     fn prompt(self) -> String {
         match self {
             Self::PjName(_) => "名前を入力してください",
+            Self::Full => "文字入力（全角８文字以内）",
+            Self::Deck => "デッキ名を入力してください。(最大全角12文字)",
+            Self::Split => "コメントを入力してください。(最大全角30文字)",
+            Self::Comment {
+                wide: 18, limit, ..
+            } => return format!("コメントを入力してください。(最大全角{}文字)", limit / 18),
+            Self::Comment { .. } => "コメントを入力してください。",
         }
         .into()
     }
     fn validate(self, text: &str) -> std::result::Result<(&str, Option<&str>), &'static str> {
+        // The wide DLL counts Unicode scalars, including a surrogate pair as
+        // one. Earlier dialogs inspect actual CP932 bytes, not Unicode width.
         let mut used = 0;
+        let mut single = false;
+        let mut split = None;
         for (i, ch) in text.char_indices() {
-            let mut buf = [0; 4];
-            let (encoded, _, loss) = encoding_rs::SHIFT_JIS.encode(ch.encode_utf8(&mut buf));
-            if loss {
-                return Err(UNENCODABLE);
+            let bytes = if matches!(self, Self::Comment { unicode: true, .. }) {
+                if ch.is_ascii() { 1 } else { 2 }
+            } else {
+                let mut buf = [0; 4];
+                let (encoded, _, loss) = encoding_rs::SHIFT_JIS.encode(ch.encode_utf8(&mut buf));
+                if loss {
+                    return Err(if self == Self::Full {
+                        HALF
+                    } else {
+                        UNENCODABLE
+                    });
+                }
+                encoded.len()
+            };
+            match self {
+                Self::PjName(_) => {
+                    if used + bytes > 8 {
+                        return Ok((&text[..i], None));
+                    }
+                    used += bytes;
+                }
+                Self::Comment {
+                    wide,
+                    narrow,
+                    limit,
+                    ..
+                } => {
+                    used += if bytes == 1 { narrow } else { wide };
+                    if used > limit {
+                        return Ok((&text[..i], None));
+                    }
+                }
+                Self::Split => {
+                    if used + bytes > 30 {
+                        if split.is_some() {
+                            return Err(LONG);
+                        }
+                        split = Some(i);
+                        used = 0;
+                    }
+                    used += bytes;
+                }
+                Self::Full | Self::Deck => {
+                    single |= bytes != 2;
+                    used += bytes;
+                    if used > if self == Self::Full { 16 } else { 24 } {
+                        return Err(LONG);
+                    }
+                }
             }
-            let bytes = encoded.len();
-            if used + bytes > 8 {
-                return Ok((&text[..i], None));
-            }
-            used += bytes;
+        }
+        if self == Self::Full && single {
+            return Err(HALF);
+        }
+        if self == Self::Split {
+            let (a, b) = text.split_at(split.unwrap_or(text.len()));
+            return Ok((a, Some(b)));
         }
         Ok((text, None))
     }
 }
 
 pub(crate) struct Dialog {
+    keys: [u32; 2],
     rule: Rule,
     input: String,
     cursor: usize,
@@ -53,16 +149,41 @@ pub(crate) struct Dialog {
     hover: Option<usize>,
 }
 
+impl Script {
+    pub(super) fn edit_dialog(&self, s: &State, first: Arg, second: Arg) -> Result<Output> {
+        let keys = [self.key(first, true)?, self.key(second, true)?];
+        let rule = Rule::for_script(self, s.age.agerc.maximum.unwrap_or(18) as usize)?;
+        let mut input = self.text(s, second)?;
+        if rule == Rule::Split {
+            input.insert_str(0, &self.text(s, first)?);
+        }
+        ensure!(input.len() <= 65536, "AGE editor initial string budget");
+        Ok(Output::AgeEdit(Dialog {
+            keys,
+            rule,
+            cursor: input.len(),
+            selected: !input.is_empty(),
+            input,
+            preedit: String::new(),
+            warning: None,
+            session: None,
+            base: Layers::new(),
+            canvas: [0, 0],
+            hover: None,
+        }))
+    }
+}
 type Rect = [i32; 4];
 fn contains([x, y, w, h]: Rect, f: InputFrame) -> bool {
     (x..x + w).contains(&f.pointer_x) && (y..y + h).contains(&f.pointer_y)
 }
 impl Dialog {
     // PJADV 42aee0 invokes an empty single-line edit on an existing
-    // text handle. Reuse the presenter and IME, never script string banks.
+    // text handle. Reuse the presenter and IME, never AGE string banks.
     pub(crate) fn pj_name(id: i32) -> Self {
         Self {
             rule: Rule::PjName(id),
+            keys: [0; 2],
             input: String::new(),
             cursor: 0,
             selected: false,
@@ -237,7 +358,7 @@ impl Dialog {
         f: InputFrame,
         keys: u64,
     ) -> Result<(Option<Layers>, bool)> {
-        let session = self.session.context("missing PJADV text input session")?;
+        let session = self.session.context("missing AGE text input session")?;
         let info = host.text_input_session_info(id, session)?;
         if !info.focused {
             return Ok((None, false));
@@ -275,8 +396,9 @@ impl Dialog {
         self.preedit.clear();
         self.preedit.push_str(preedit);
         if (click && hover == Some(1)) || (!composing && keys & b::ESCAPE != 0) {
-            let Rule::PjName(id) = self.rule;
-            crate::pajamas::Settings::finish_name_input(s, id, None)?;
+            if let Rule::PjName(id) = self.rule {
+                crate::pajamas::Settings::finish_name_input(s, id, None)?;
+            }
             return Ok(Step::Done);
         }
         let typed = typed
@@ -306,15 +428,30 @@ impl Dialog {
                     .next()
                     .map_or(0, char::len_utf8);
             if keys & b::ENTER != 0 || (click && hover == Some(0)) {
-                let (a, _) = match self.rule.validate(&self.input) {
+                let (a, b) = match self.rule.validate(&self.input) {
                     Ok(values) => values,
                     Err(message) => {
                         self.warning = Some(message);
                         return Ok(Step::Redraw);
                     }
                 };
-                let Rule::PjName(id) = self.rule;
-                crate::pajamas::Settings::finish_name_input(s, id, Some(a))?;
+                if let Rule::PjName(id) = self.rule {
+                    crate::pajamas::Settings::finish_name_input(s, id, Some(a))?;
+                    return Ok(Step::Done);
+                }
+                let [first, second] = self.keys;
+                let needed = usize::from(!s.strings.contains_key(&first))
+                    + usize::from(
+                        b.is_some() && second != first && !s.strings.contains_key(&second),
+                    );
+                ensure!(
+                    s.strings.len() + needed <= 65536,
+                    "AGE edit string capacity"
+                );
+                s.strings.insert(first, a.to_owned());
+                if let Some(rest) = b {
+                    s.strings.insert(second, rest.to_owned());
+                }
                 return Ok(Step::Done);
             } else if f.buttons_down & b::CTRL != 0 && keys & b::KEY_A != 0 {
                 self.selected = true;
@@ -380,8 +517,103 @@ enum Step {
 }
 
 #[cfg(test)]
+#[path = "age_edit_tests.rs"]
+mod tests;
+
+#[path = "age_field.rs"]
+mod field;
+
+// These are native AGE service bindings only. No DLL bytes or host function
+// pointers enter the VM. The menu's static setting outlives module reloads.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Exports {
+    loaded: bool,
+    length_slots: std::collections::BTreeSet<u32>,
+    #[serde(default)]
+    field: Box<field::Field>,
+    maximum: Option<u16>,
+}
+impl Exports {
+    pub(super) fn scene_reset(&self) -> Self {
+        Self {
+            maximum: self.maximum,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn load(&mut self, name: &str) -> Result<()> {
+        self.loaded = false;
+        self.length_slots.clear();
+        self.field = Box::default();
+        ensure!(
+            name.eq_ignore_ascii_case("AGERC.DLL"),
+            "unsupported AGE module {name}"
+        );
+        self.loaded = true;
+        Ok(())
+    }
+}
+impl Script {
+    pub(super) fn agerc_op(&self, s: &mut State, op: u32, a: [Arg; 11]) -> Result<Output> {
+        let slot = self.num(s, a[0])? as u32;
+        if op == 0x14b {
+            return Ok(Output::AgeModule(slot));
+        }
+        ensure!(
+            slot < 100 && s.age.agerc.loaded,
+            "invalid or unloaded AGERC slot {slot}"
+        );
+        if op == 0x14c {
+            let name = self.text(s, a[1])?;
+            s.age.agerc.length_slots.remove(&slot);
+            if self.bytes.starts_with(b"SYS4415") {
+                s.age.agerc.field.bind(slot, &name)?;
+                return Ok(Output::Continue);
+            }
+            ensure!(
+                name == "_SetNameLenMax@20"
+                    && matches!(
+                        &self.bytes[..7],
+                        b"SYS4450" | b"SYS4472" | b"SYS4482" | b"SYS4485" | b"SYS5502"
+                    ),
+                "unsupported AGERC export {name} on {}",
+                String::from_utf8_lossy(&self.bytes[..7])
+            );
+            s.age.agerc.length_slots.insert(slot);
+            return Ok(Output::Continue);
+        }
+        if op == 0x14d && self.bytes.starts_with(b"SYS4415") {
+            return self.field_call(s, slot, a);
+        }
+        ensure!(
+            op == 0x14d && s.age.agerc.length_slots.contains(&slot),
+            "unbound AGERC export {slot}"
+        );
+        let result = self.key(a[1], false)?;
+        let first = self.key(a[2], false)?;
+        let n = self.num(s, a[3])?;
+        ensure!(n > 0, "missing AGERC name limit");
+        self.key(
+            Arg(
+                a[2].0,
+                a[2].1
+                    .checked_add(n as u32 - 1)
+                    .context("AGERC cell overflow")?,
+            ),
+            false,
+        )?;
+        self.key(a[4], false)?;
+        self.num(s, a[5])?;
+        // 4.60B AGERC+0x1b10 consumes only the first cell.
+        let limit = s.ints.get(&first).copied().unwrap_or(0);
+        s.age.agerc.maximum = Some(u16::try_from(limit).context("AGERC name length limit")?);
+        s.put(result, 0)?;
+        Ok(Output::Continue)
+    }
+}
+
+#[cfg(test)]
 #[test]
-fn pj_calculate_modal_name_editor_isolated_from_string_banks() {
+fn pj_calculate_modal_name_editor_isolated_from_age_banks() {
     let mut s = State::default();
     let mut d = Dialog::pj_name(7);
     d.canvas = [800, 600];

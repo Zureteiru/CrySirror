@@ -258,6 +258,7 @@ impl Actions {
         }
         let mut current = scene.layers(canvas);
         self.entries.draw(&mut current, &self.media, 100002);
+        self.draw_sheets(scene, &mut current, 100002);
         for &id in &self.entries.active {
             let handle = 100002 + id as u32;
             if !self.media.contains(id)

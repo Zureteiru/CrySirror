@@ -122,6 +122,44 @@ def profile_data(base):
     return data
 
 
+def test_cg_retry(player, root):
+    for primary in (True, False):
+        directory = root / f"cg-{primary}"
+        game = directory / "game"
+        (game / "cg2").mkdir(parents=True, exist_ok=True)
+        (game / "profile.exe").write_bytes(profile_data(111))
+        Image.new("RGB", (64,64), "lime").save(game / "cg2/test.bmp")
+        if primary:
+            (game / "cg").mkdir(exist_ok=True)
+            Image.new("RGB", (64,64), "red").save(game / "cg/test.bmp")
+        image = capture(player, directory, [(11, "cg/test.bmp")], [])
+        assert image.getpixel((32,32)) == ((255,0,0) if primary else (0,255,0))
+    print("NekoSDK 2017 CG primary and alternate paths passed")
+
+
+def test_sheets(player, root):
+    # A long negative stride keeps the second cell in flight. Blue is
+    # the background, so it shows through only in the older two-fade mode.
+    strip = Image.new("RGB", (193, 64), "red")
+    strip.paste((0, 255, 0), (64, 0, 128, 64))
+    strip.paste((255, 255, 255), (128, 0, 193, 64))
+    for profile in (101, 111):
+        directory = root / f"sheet-{profile}"
+        game = directory / "game"
+        game.mkdir(parents=True, exist_ok=True)
+        (game / "profile.exe").write_bytes(profile_data(profile))
+        commands = [(16, "parts/strip.bmp", (0, 40, y, 300 + i, 0, 0, 0, 3, (-92) & 0xffffffff, i))
+                    for i, y in enumerate((20, 100))]
+        image = capture(player, directory, commands, [("strip", strip, None)])
+        held = image.getpixel((72, 52))
+        mixed = image.getpixel((72, 132))
+        print("NekoSDK sheet", profile, held, mixed)
+        assert held == (0, 255, 0), held
+        r, g, b = mixed
+        assert r > 5 and g > 5 and (b > 5 if profile == 101 else b < 3), mixed
+        assert image.getpixel((105, 132)) == (0, 0, 255)
+
+
 def test_aura(player, root):
     black = Image.new("RGB", (128, 80))
     for profile, mode in [(101, 0), (111, 2)]:
@@ -198,6 +236,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     directory = args.output.resolve() / "neko-mask"
+    test_cg_retry(args.player, directory)
+    test_sheets(args.player, directory)
     test_sprites(args.player, directory)
     test_entries(args.player, directory)
     test_aura(args.player, directory)

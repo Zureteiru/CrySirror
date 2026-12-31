@@ -86,12 +86,33 @@ fn background_is_an_addressable_sprite_and_clear_preserves_the_numbered_slot() -
         assert_eq!(layers[&100102]["rect"], json!([15, -10, 800, 600]));
         s.scene.transition(1, 100, &layers);
         assert!(s.scene.valid());
-        let Output::Picture(id, _) = run_profile(&mut s, 11, &[], b"cg.bmp", profile)? else {
-            panic!()
+        let id = match run_profile(&mut s, 11, &[], b"cg.bmp", profile)? {
+            Output::Picture(100, name) if profile == 101 && name == "cg.bmp" => 100,
+            Output::NekoCg(name, Some(retry))
+                if profile == 111 && name == "cg.bmp" && retry == "cg2.bmp" =>
+            {
+                102
+            }
+            _ => panic!("wrong CG lookup"),
         };
-        assert_eq!(id, if profile == 101 { 100 } else { 102 });
         assert!(s.scene.sprites[&id].solid.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn cg_retry_counts_cp932_bytes_and_does_not_affect_regular_sprites() -> Result<()> {
+    let mut s = State::default();
+    let path = b"\x82\xa0/test.bmp";
+    assert!(
+        matches!(run(&mut s,11,&[],path)?, Output::NekoCg(name,Some(alt))
+        if name=="あ/test.bmp" && alt=="あ2/test.bmp")
+    );
+    assert!(matches!(run(&mut s, 11, &[], b"")?, Output::Continue));
+    assert!(!s.scene.sprites.contains_key(&102));
+    assert!(
+        matches!(run(&mut s,15,&[0,0,0,102],path)?, Output::Picture(102,name) if name=="あ/test.bmp")
+    );
     Ok(())
 }
 
@@ -468,7 +489,15 @@ fn sheet_uses_single_cell_for_anchor_and_wraps_stride_after_rekey() {
     assert_eq!(s.scene.sprites[&10].crop, Some([100, 0, 100, 120]));
     s.neko.advance(&mut s.scene, 16);
     assert_eq!(s.scene.sprites[&10].crop, Some([0, 0, 100, 120]));
-    assert!(run(&mut s, 16, &[0, 0, 0, 10, 0, 0, 0, 3, 1, 1], b"bad.bmp").is_err());
+    assert!(
+        run(
+            &mut s,
+            16,
+            &[0, 0, 0, 10, 0, 0, 0, 3, i32::MIN, 1],
+            b"bad.bmp"
+        )
+        .is_err()
+    );
     image(&mut s, 15, &[0, 0, 0, 10], [302, 120]);
     s.neko.advance(&mut s.scene, 16);
     assert_eq!(s.scene.sprites[&10].crop, None);

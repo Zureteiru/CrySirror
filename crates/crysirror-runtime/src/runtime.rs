@@ -174,6 +174,8 @@ pub struct SharedHost {
     pub window_minimized: Option<bool>,
     pub window_maximized: Option<bool>,
     pub window_fullscreen: Option<bool>,
+    pub window_dpi: Option<[u32; 2]>,
+    presentation_background: Option<(ClientId, [u32;2], Arc<[u8]>)>,
     pub window_geometry: Option<crysirror_core::service::WindowGeometry>,
     pub presentation_fps: Option<u32>,
     /// Active elapsed time published by the platform for the current simulation frame.
@@ -257,6 +259,10 @@ impl SharedHost {
         let catalog=crysirror_core::service::MountedMediaCatalog::new(client, volumes)?;
         self.mounted_media.insert(client,catalog);
         Ok(())
+    }
+
+    pub fn presentation_background(&self) -> Option<([u32;2], Arc<[u8]>)> {
+        self.presentation_background.as_ref().map(|(_, size, pixels)| (*size, pixels.clone()))
     }
 
     /// Supply a backend source snapshot for exactly the next owner admission.
@@ -1659,6 +1665,24 @@ impl HostServices for SharedHost {
         }
         Ok(self.window_maximized)
     }
+    fn window_dpi(&self, client: ClientId) -> crysirror_core::Result<Option<[u32;2]>> {
+        if !self.clients.contains(&client) {return Err(Error::NotFound);}
+        Ok(self.window_dpi)
+    }
+    fn set_presentation_background(&mut self, client: ClientId, image: Option<([u32;2], Arc<[u8]>)>) -> crysirror_core::Result<()> {
+        if !self.clients.contains(&client) {return Err(Error::NotFound);}
+        if self.presentation_background.as_ref().is_some_and(|(owner,_,_)| *owner!=client) {
+            return Err(Error::Invalid("presentation background belongs to another client"));
+        }
+        self.presentation_background = if let Some(([w,h], pixels))=image {
+            if !(1..=16384).contains(&w) || !(1..=16384).contains(&h)
+                || pixels.len()!=w as usize*h as usize*4 || pixels.len()>256*1024*1024 {
+                return Err(Error::Invalid("invalid RGBA presentation background"));
+            }
+            Some((client,[w,h],pixels))
+        } else {None};
+        Ok(())
+    }
     fn window_fullscreen(&self, client: ClientId) -> crysirror_core::Result<Option<bool>> {
         if !self.clients.contains(&client) { return Err(Error::NotFound); }
         Ok(self.window_fullscreen)
@@ -1715,6 +1739,7 @@ impl HostServices for SharedHost {
         if self.engine.input_routes.ui_owns_input(){
             observation.sources.keyboard_pointer.buttons_down=0;observation.sources.keyboard_pointer.buttons_pressed=0;
             observation.sources.extended_keys = 0;
+            observation.sources.touches.clear();
             for pad in &mut observation.sources.controllers{pad.buttons.fill(0.0);pad.axes.fill(0.0);}
         }
         Ok(observation)
@@ -2923,6 +2948,8 @@ impl Runtime {
                 window_minimized: None,
                 window_maximized: None,
                 window_fullscreen: None,
+                window_dpi: None,
+                presentation_background: None,
                 window_geometry: None,
                 presentation_fps: None,
                 presentation_clock_ms: None,
@@ -4443,12 +4470,14 @@ mod tests {
             .host
             .publish_input_sources(InputSourcesFrame {
                 extended_keys: extended_keys::KEY_X,
+                touches: vec![crysirror_core::service::TouchPoint {id:8,x:22,y:33,flags:18}],
                 ..Default::default()
             })
             .unwrap();
         runtime.tick(0, InputFrame::default()).unwrap();
         let observation = runtime.host.input_sources(ClientId(1)).unwrap();
         assert_eq!(observation.sources.extended_keys, extended_keys::KEY_X);
+        assert_eq!(observation.sources.touches[0].id,8);
         runtime
             .host
             .engine
@@ -4459,7 +4488,24 @@ mod tests {
             let masked = runtime.host.input_sources(id).unwrap();
             assert_eq!(masked.revision, observation.revision);
             assert_eq!(masked.sources.extended_keys, 0);
+            assert!(masked.sources.touches.is_empty());
         }
+    }
+
+    #[test]
+    fn presentation_observations_are_scoped_and_background_replacement_is_atomic() {
+        let (_tmp, mut r) = runtime();
+        let id = ClientId(1);
+        r.host.window_dpi = Some([144,144]);
+        assert_eq!(r.host.window_dpi(id).unwrap(),Some([144,144]));
+        assert!(r.host.window_dpi(ClientId(999)).is_err());
+        let pix: Arc<[u8]>=Arc::from([1,2,3,255]);
+        r.host.set_presentation_background(id, Some(([1,1],pix.clone()))).unwrap();
+        assert!(r.host.set_presentation_background(id,Some(([2,1],pix.clone()))).is_err());
+        assert!(r.host.set_presentation_background(ClientId(999),None).is_err());
+        assert!(Arc::ptr_eq(&pix, &r.host.presentation_background().unwrap().1));
+        r.host.set_presentation_background(id,None).unwrap();
+        assert!(r.host.presentation_background().is_none());
     }
 
     #[test]

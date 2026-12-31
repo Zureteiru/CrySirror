@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
 use crate::scene::{Layers, Scene};
+#[path = "age_save_player.rs"]
+mod age_save_player;
+#[path = "age_present.rs"]
+mod composite;
+#[path = "age_d2d_player.rs"]
+mod drawings;
+#[path = "age_live_player.rs"]
+mod live;
+#[path = "age_movie.rs"]
+mod movies;
 #[path = "pj_playback_host.rs"]
 mod pj_playback_host;
 use anyhow::bail;
 use crysirror_core::image_processing::{ImageInput, ImageJob, ImageProcessState};
+use crysirror_core::service::{
+    FontCatalogFace, FontHandle, FontJob, FontLibrary, FontLoadSource, FontLoadSpec, FontLoadState,
+    MemoryAssetReader, PcmAudio, ResidentAudioJob, ResidentAudioState,
+};
 use crysirror_core::{
     Error,
     service::{
@@ -14,6 +28,7 @@ use crysirror_core::{
     vm::{VmAdapter, VmYield},
 };
 use crysirror_tasks::{Task, TaskPool};
+pub(crate) use movies::{MovieProperty, MovieSpec};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -21,6 +36,8 @@ use std::collections::BTreeMap;
 pub(crate) struct State {
     #[serde(default)]
     pub neko: neko::ContextState,
+    #[serde(default)]
+    pub age: age::Display,
     #[serde(default)]
     pub pj: pajamas::Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,7 +49,9 @@ pub(crate) struct State {
     pub ints: BTreeMap<u32, i32>,
     pub floats: BTreeMap<u32, u32>,
     pub strings: BTreeMap<u32, String>,
+    pub frames: Vec<age::Frame>,
     pub scene: Scene,
+    pub menu: crate::hotspot::Menu,
     pub chapter: String,
     pub append: bool,
     pub size: i32,
@@ -68,18 +87,43 @@ pub(crate) enum Output {
     GraphicText(pajamas::graphic::text::Run),
     Continue,
     Frame,
+    Font(u32, age::FontQuery),
+    ReloadLegacySounds,
+    ResetSfx(u32),
+    ResetVoices,
+    StartSfx(u32, bool),
+    Playing(u32, u32),
+    VoicePan(u32, i32),
+    VoicePlaying(u32),
+    Restart,
     NekoText(i32),
+    NekoCg(String, Option<String>),
     NekoParticles(i32, Vec<String>),
     NekoMovie(i32, String),
     NekoChapter([String; 3]),
     NekoPanel([String; 3]),
+    AgeLock(u32, bool),
+    AgeScreen(bool),
+    AgeResize([i32; 2]),
+    AgeBackground,
+    RotateAge(age::old_ops::Rotation),
+    AgeKeepAlpha(u32, [i32; 5]),
+    ToggleMoviePause(u32),
     NekoChoice(String),
     NekoSlash(String, String),
-    PjEdit(edit::Dialog),
+    AgeEdit(age::edit::Dialog),
     PjSlot(pajamas::slots::Request),
+    AgeModule(u32),
     NekoReturn(bool),
     NekoCredits,
+    AgeDigits(Vec<agf::Copy>),
+    AgeResident(u32),
+    AgeMask(u32, agf::Copy),
     WarpPointer([i32; 2]),
+    AgeSampleTime,
+    AgeSave(age::save::Request),
+    AgeText(u32, age::objects::SurfaceText),
+    AgeTextureMemory([u32; 3]),
     PjVoicePlaying(bool),
     PjVoicePause(bool),
     PjStopSelected(Vec<u32>, u32),
@@ -102,6 +146,16 @@ pub(crate) enum Output {
     ThumbWrite(i32, i32),
     ObjectCopy(i32, i32),
     Movie(String, bool),
+    Music(bool),
+    MixerChanged(usize),
+    MusicFade(u32, u32, bool),
+    ChannelFade(u32, age::music::channels::Command),
+    SurfaceMovie(MovieSpec),
+    MovieQuery(u32, u32, MovieProperty),
+    MovieControl(u32, i32, bool),
+    Mirror(u32, bool, bool),
+    Mosaic([i32; 11]),
+    Filter(age::filter::Filter),
     FieldRegister(String, [i32; 13]),
     PjWindow(pajamas::PjWindow),
     Foreground(bool),
@@ -110,7 +164,25 @@ pub(crate) enum Output {
     Sand([i32; 4]),
     Switch,
     EnterScript,
+    Surface(u32, u32),
+    Fill(u32, [i32; 5]),
+    Autorun,
+    Windowed(u32),
+    Preload(u32, u32),
+    LoadMesh,
+    AgeLive(age::live::Load),
     Present,
+    PresentRange(i32, i32),
+    ClearTarget,
+    Unload(u32),
+    Size(u32, [u32; 3]),
+    TextureSize(u32, [u32; 2]),
+    FreeSurfaces(u32, u32),
+    Flip(u32, bool),
+    Fade(age::screen::Fade, bool),
+    Reveal(age::screen::Pattern),
+    Blit(agf::Copy),
+    Profile(u32, bool, bool),
     Sound(u32, String, bool, i32, i32, i32),
     Stop(u32, u32),
     StopGroup(u32, u32),
@@ -121,20 +193,103 @@ pub(crate) enum Output {
 enum Program {
     Pajamas(pajamas::Script),
     Neko(neko::Script),
+    Age(Arc<age::Script>),
 }
 impl Program {
     fn start(&self) -> u32 {
         match self {
             Self::Pajamas(_) => 32,
             Self::Neko(p) => p.first,
+            Self::Age(_) => 0,
         }
     }
     fn step(&self, s: &mut State) -> Result<Output> {
         match self {
             Self::Pajamas(p) => p.step(s),
             Self::Neko(p) => p.step(s),
+            Self::Age(p) => p.step(s),
         }
     }
+}
+#[derive(Serialize, Deserialize, Default)]
+struct Profile {
+    #[serde(default)]
+    screen_mode: Option<bool>,
+    #[serde(default)]
+    window_size: Option<[u32; 2]>,
+    #[serde(default)]
+    pub(crate) opened: std::collections::BTreeSet<u32>,
+    #[serde(default)]
+    play_seconds: u32,
+    #[serde(skip)]
+    extend: Option<Arc<[u8]>>,
+    #[serde(default)]
+    read: age::ReadDb,
+    #[serde(skip)]
+    last_settings: (Option<u8>, Option<u32>),
+    ints: BTreeMap<u32, i32>,
+    strings: BTreeMap<u32, String>,
+}
+struct ExtendedFace {
+    library: Arc<dyn FontLibrary>,
+    job: Option<FontJob>,
+    published: Option<(FontHandle, String)>,
+}
+impl ExtendedFace {
+    fn begin(library: Arc<dyn FontLibrary>, bytes: Arc<[u8]>) -> Result<Self> {
+        let job = library.begin(FontLoadSpec {
+            name: "AGE Extend".into(),
+            source: FontLoadSource::Bytes(bytes),
+            face_index: 0,
+        })?;
+        Ok(Self {
+            library,
+            job: Some(job),
+            published: None,
+        })
+    }
+    fn ready(&mut self, scene: &mut Scene) -> Result<bool> {
+        if let Some(job) = self.job {
+            match self.library.status(job)? {
+                FontLoadState::Pending => return Ok(false),
+                FontLoadState::Ready(info) => self.published = Some((info.handle, info.alias)),
+                FontLoadState::Failed(e) => bail!("AGE Extend: {e}"),
+            }
+            self.library.release_job(job)?;
+            self.job = None;
+        }
+        if scene.extended_face.is_none() {
+            scene.extended_face = self.published.as_ref().map(|(_, alias)| alias.clone());
+        }
+        Ok(true)
+    }
+}
+impl Drop for ExtendedFace {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = self.library.release_job(job);
+        }
+        if let Some((handle, _)) = self.published.take() {
+            let _ = self.library.release_font(handle);
+        }
+    }
+}
+fn profile_path() -> crysirror_core::Result<VfsPath> {
+    VfsPath::new(Mount::Save, "age-profile.json")
+}
+fn retain_age_range(layers: &mut Layers, first: i32, count: i32) {
+    let end = i64::from(first) + i64::from(count);
+    layers.retain(|_, layer| {
+        let order = &layer["order"];
+        let handle = order[0].as_i64().unwrap_or_default();
+        // Weather is emitted before crossing its threshold, including
+        // the terminal visit at first + count.
+        if matches!(order[1].as_i64(), Some(-5..=-2)) && !drawings::is_layer(layer) {
+            handle <= end
+        } else {
+            handle >= i64::from(first) && handle < end
+        }
+    });
 }
 enum GraphicTarget {
     Capture(Box<pajamas::capture::Pending>),
@@ -147,17 +302,32 @@ enum GraphicTarget {
 }
 enum Loaded {
     PjSlot(pajamas::slots::Completed),
+    TextCells(Vec<age::filter::Write>),
     NekoChapter([String; 3], [[i32; 2]; 3]),
     NekoPanel([String; 3], [[i32; 2]; 3]),
     NekoChoice(String, [i32; 2], Vec<String>),
     NekoReturn(Vec<String>, Vec<[i32; 2]>, Option<String>, bool),
     NekoTitlePage(Vec<String>, Vec<[i32; 2]>, [u8; 11]),
     NekoCredits(Vec<String>),
+    AgeSave(age::save::Completed),
+    AgeCursor(u32, Vec<u8>),
+    AgeBackground(u32, agf::Bitmap),
     WaitMark(usize, crate::pj_mark::Mark),
     SizedMark(usize, crate::pj_mark::Mark),
     MarkDefinition(usize, Vec<u8>),
     ButtonImages(i32, crate::pj_buttons::Images),
     Cursor(serde_json::Value),
+    NoDiscTrack,
+    Music(age::music::range::Track),
+    Movie(movies::Opened),
+    Slot(u32, u32, Arc<age::Script>),
+    Mesh(u32, age::weather::Mesh),
+    Live(age::live::Load, Result<live::Asset>),
+    Sound(u32, String, Arc<[u8]>),
+    Surface(u32, agf::Bitmap, Option<agf::Plane>),
+    Raster(u32, agf::Bitmap),
+    Filtered(Option<age::filter::Write>),
+    Profile(Profile),
     Thumbnail(i32, Option<agf::Bitmap>),
     ThumbCopy(i32, agf::Bitmap),
     ThumbWritten(bool),
@@ -166,18 +336,41 @@ enum Loaded {
 pub(crate) struct Player {
     cursor: bool,
     cursor_defined: bool,
-    edit: Option<edit::Dialog>,
+    age_custom: Option<u32>,
+    age_background: age::border::Background,
+    screenshots: age::input::Screenshots,
+    edit: Option<age::edit::Dialog>,
+    age_visible: Option<bool>,
     kind: Engine,
     id: ClientId,
     config: Config,
     loading: Option<Task<Program>>,
     pending: Option<Task<Loaded>>,
     thumb_job: Option<(GraphicTarget, ImageJob)>,
+    target_job: Option<(u32, ImageJob)>,
+    pass: Option<composite::Pass>,
+    captures: composite::Cache,
+    mask_movie: Option<composite::MaskMovie>,
     thumb_leases: BTreeMap<i32, (String, Arc<[u8]>)>,
+    profile: Option<Profile>,
+    fonts: Option<Vec<FontCatalogFace>>,
+    extend: Option<ExtendedFace>,
+    samples: BTreeMap<u32, PcmAudio>,
+    muted_samples: u64,
+    source_master: [u32; age::music::channels::COUNT],
+    fades: [age::music::channels::Channel; age::music::channels::COUNT],
+    preparing: Option<(u32, ResidentAudioJob)>,
+    stop_samples: Vec<u32>,
+    flush: bool,
+    surfaces: BTreeMap<u32, (String, [u32; 2])>,
+    bitmaps: BTreeMap<u32, agf::Bitmap>,
+    slots: BTreeMap<u32, (u32, Arc<age::Script>)>,
     retire: Vec<String>,
     mark_lease: Option<(String, Arc<[u8]>)>,
     mark_job: Option<crate::pj_mark::BlitJob>,
     sizing: Option<(i32, Task<([i32; 2], Option<crate::pj_buttons::Atlas>)>)>,
+    catalog: Arc<std::sync::OnceLock<age::Catalog>>,
+    age_masks: Arc<agf::Masks>,
     weather: Arc<std::sync::OnceLock<Option<i32>>>,
     pool: Option<TaskPool>,
     program: Option<Program>,
@@ -187,27 +380,105 @@ pub(crate) struct Player {
     down: u64,
     audio: PreparedAudioChannels,
     shown: Layers,
+    transition: Option<age::screen::Transition>,
+    reveal: Option<(age::screen::Reveal, Option<ImageJob>)>,
+    reveal_path: Option<String>,
     movie: Option<String>,
+    bgm: Option<((u32, bool), bool, f32)>,
+    // Only SYS4422/4433 expose retained music and voice buffers to dsPlay.
+    ds: DirectSoundBuffers,
     pj_movies: pj_playback_host::Movies,
+    drawings: drawings::Renderer,
+    live: live::Runtime,
+    movies: BTreeMap<u32, movies::Playback>,
     remove_media: Vec<u32>,
+}
+
+#[derive(Default)]
+struct DirectSoundBuffers {
+    music: Option<(crysirror_core::service::EncodedAudio, f32)>,
+    voice_gain: Option<f32>,
+}
+impl DirectSoundBuffers {
+    // Play from frame zero. Keep the live BGM selector and its loop policy
+    // separate from the playback mode supplied by the script's b5/ba.
+    fn restart(
+        &self,
+        channel: u32,
+        looping: bool,
+        voice: Option<&PcmAudio>,
+        initial_gain: f32,
+    ) -> Option<AudioRequest> {
+        match channel {
+            11 => {
+                let (source, gain) = self.music.as_ref()?;
+                Some(AudioRequest::Play {
+                    channel,
+                    source: source.clone(),
+                    intro: None,
+                    parameters: AudioParameters {
+                        bus: PcmBus::Music,
+                        gain: *gain,
+                        start_frame: Some(0),
+                        looping,
+                        ..Default::default()
+                    },
+                })
+            }
+            12 => Some(AudioRequest::PlayPcm {
+                channel,
+                source: voice?.clone(),
+                parameters: AudioParameters {
+                    bus: PcmBus::Voice,
+                    gain: self.voice_gain.unwrap_or(initial_gain),
+                    looping,
+                    ..Default::default()
+                },
+            }),
+            _ => None,
+        }
+    }
 }
 impl Player {
     pub fn new(kind: Engine, id: ClientId, config: Config) -> Self {
         Self {
             cursor: false,
             cursor_defined: false,
+            age_custom: None,
+            age_background: Default::default(),
+            screenshots: Default::default(),
             edit: None,
+            age_visible: None,
             kind,
             id,
             config,
             loading: None,
             pending: None,
             thumb_job: None,
+            target_job: None,
+            pass: None,
+            captures: Default::default(),
+            mask_movie: None,
             thumb_leases: BTreeMap::new(),
+            profile: None,
+            fonts: None,
+            extend: None,
+            samples: BTreeMap::new(),
+            muted_samples: 0,
+            source_master: [10000; age::music::channels::COUNT],
+            fades: [Default::default(); age::music::channels::COUNT],
+            preparing: None,
+            stop_samples: Vec::new(),
+            flush: false,
+            surfaces: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            bitmaps: BTreeMap::new(),
             retire: Vec::new(),
             mark_lease: None,
             mark_job: None,
             sizing: None,
+            catalog: Arc::default(),
+            age_masks: Arc::default(),
             weather: Arc::default(),
             pool: None,
             program: None,
@@ -217,8 +488,16 @@ impl Player {
             down: 0,
             audio: PreparedAudioChannels::new(id),
             shown: Layers::new(),
+            transition: None,
+            reveal: None,
+            reveal_path: None,
             movie: None,
+            bgm: None,
+            ds: DirectSoundBuffers::default(),
             pj_movies: Default::default(),
+            drawings: Default::default(),
+            live: Default::default(),
+            movies: Default::default(),
             remove_media: Vec::new(),
         }
     }
@@ -238,6 +517,17 @@ impl Player {
             .image_metadata(self.id)?
             .begin_process(input, Arc::from(&b"[]"[..]))?;
         self.thumb_job = Some((target, job));
+        Ok(())
+    }
+    fn prepare_live(&mut self, h: &mut dyn HostServices, load: age::live::Load) -> Result<()> {
+        let catalog = self.catalog.clone();
+        let fs = h.storage(self.id)?;
+        self.pending = Some(self.pool.as_ref().context("missing model worker")?.spawn(
+            move |_| {
+                let cat = catalog.get().context("missing model catalog")?;
+                Ok(Loaded::Live(load, live::load(cat, &*fs, load)))
+            },
+        )?);
         Ok(())
     }
     fn ready(&mut self, h: &mut dyn HostServices) -> Result<bool> {
@@ -263,8 +553,32 @@ impl Player {
                 crysirror_core::service::MediaRequest::Remove { id },
             )?;
         }
+        for channel in self.stop_samples.drain(..) {
+            self.audio.stop(h, channel, 0.)?;
+        }
         for path in self.retire.drain(..) {
-            h.release_image_resource(self.id, &path)?;
+            h.release_image_resource(self.id, &path)
+                .with_context(|| format!("retiring image {path}"))?;
+        }
+        if let Some((slot, job)) = &mut self.target_job {
+            match job.poll()? {
+                ImageProcessState::Pending => return Ok(false),
+                ImageProcessState::Failed(reason) => {
+                    bail!("render to AGE surface {slot}: {reason}")
+                }
+                ImageProcessState::Ready(img) => {
+                    let slot = *slot;
+                    self.target_job = None;
+                    self.replace_pixels(
+                        h,
+                        slot,
+                        agf::Bitmap {
+                            size: img.size(),
+                            rgba: img.rgba(),
+                        },
+                    )?;
+                }
+            }
         }
         if let Some((target, job)) = &mut self.thumb_job {
             match job.poll()? {
@@ -440,6 +754,69 @@ impl Player {
                     )?;
                     self.cursor_defined = true;
                 }
+                Loaded::Movie(opened) => self.start_surface_movie(h, opened)?,
+                Loaded::NoDiscTrack => self.state.age.music.active = None,
+                Loaded::Music(track) => {
+                    self.fades[11] = Default::default();
+                    self.source_master[11] = self.state.age.read.mixer.master();
+                    let music = &self.state.age.music;
+                    let gain = self.state.age.read.mixer.bgm_gain(music);
+                    let stream = music.active.context("music cleared during preparation")?;
+                    if self.fixed_sound_buffers() && self.state.age.read.mixer.direct_sound_music()
+                    {
+                        self.ds.music = Some((track.source.clone(), gain));
+                    }
+                    self.audio.begin(
+                        h,
+                        AudioRequest::Play {
+                            channel: 11,
+                            source: track.source,
+                            intro: track.intro,
+                            parameters: AudioParameters {
+                                gain,
+                                paused: music.fx.will_apply(11),
+                                start_frame: Some(track.start_frame),
+                                loop_start: track.loop_start,
+                                loop_end: track.loop_end,
+                                looping: stream.1,
+                                bus: PcmBus::Music,
+                                ..Default::default()
+                            },
+                        },
+                    )?;
+                    self.state.age.music.fx.loaded(11);
+                    self.bgm = Some((stream, false, gain));
+                }
+                Loaded::Live(load, asset) => {
+                    self.state.age.live.texture_result(load, asset.is_ok());
+                    match (load, asset) {
+                        (_, Ok(asset)) => self.live.apply(
+                            h,
+                            self.id,
+                            &self.state.age.live,
+                            asset,
+                            &mut self.retire,
+                        )?,
+                        (age::live::Load::Model { slot, .. }, Err(e)) => {
+                            self.state.age.live.slots.remove(&slot);
+                            self.live.sync(&self.state.age.live, &mut self.retire);
+                            return Err(e);
+                        }
+                        (
+                            age::live::Load::Texture {
+                                file,
+                                cubism3: true,
+                                ..
+                            },
+                            Err(e),
+                        ) => {
+                            // SYS4485 op_345 reports a failed PNG and continues.
+                            eprintln!("AGE: Live2D texture {file} failed: {e:#}");
+                        }
+                        (_, Err(e)) => return Err(e),
+                    }
+                }
+                Loaded::Mesh(file, mesh) => self.state.age.weather.cache(file, mesh)?,
                 Loaded::PjSlot(done) => {
                     let Some(Program::Pajamas(script)) = &self.program else {
                         bail!("save result without PJADV program")
@@ -460,6 +837,42 @@ impl Player {
                         self.state.scene.dirty = true;
                     }
                 }
+                Loaded::TextCells(writes) => {
+                    for w in writes {
+                        self.replace_pixels(h, w.slot, w.image)?;
+                    }
+                }
+                Loaded::Filtered(result) => {
+                    if let Some(write) = result {
+                        if write.release_scratch {
+                            self.free_surfaces(h, 32, 32)?;
+                        }
+                        self.replace_pixels(h, write.slot, write.image)?;
+                    } else {
+                        eprintln!("AGE: surface filter refused invalid operands");
+                    }
+                }
+                Loaded::Raster(slot, image) => {
+                    self.state.age.rasters.insert(slot, image);
+                }
+                Loaded::Slot(slot, module, script) => {
+                    self.state.age.register_script(slot, module);
+                    self.slots.insert(slot, (module, script));
+                }
+                Loaded::Surface(slot, image, plane) => {
+                    if let Some(plane) = plane {
+                        self.state.age.install_plane(slot, plane);
+                    }
+                    self.publish_surface(h, slot, image)?;
+                }
+                Loaded::AgeBackground(file, image) => {
+                    self.publish_age_background(h, file, image)?
+                }
+                Loaded::AgeCursor(id, commands) => {
+                    h.submit_engine(self.id, 1, &commands)?;
+                    self.age_custom = Some(id);
+                }
+                Loaded::AgeSave(done) => self.age_save_complete(h, done)?,
                 Loaded::NekoChapter(paths, sizes) => {
                     self.state.neko.chapter.bind(paths, sizes)?;
                     self.state.scene.dirty = true;
@@ -509,6 +922,30 @@ impl Player {
                     }
                     self.state.neko.bind_credits(files, sizes)?;
                 }
+                Loaded::Profile(mut profile) => {
+                    if let Some(bytes) = profile.extend.take() {
+                        self.extend = Some(ExtendedFace::begin(h.font_library(self.id)?, bytes)?);
+                        self.fonts = None;
+                    }
+                    if self.state.ops == 0 {
+                        self.restore_age_screen(h, profile.screen_mode)?;
+                        if let Some(size) = profile.window_size
+                            && !profile
+                                .screen_mode
+                                .or(h.window_fullscreen(self.id)?)
+                                .unwrap_or(false)
+                            && let (Some(geometry), Some(display)) =
+                                (h.window_geometry(self.id)?, h.display_info())
+                            && let Some(plan) = age::resize::restore(size, geometry, display)?
+                        {
+                            h.submit_engine(self.id, 1, &plan.commands()?)?;
+                        }
+                        self.state.scene.glyph_ms = profile.read.message_speed();
+                    }
+                    profile.last_settings = profile.read.settings();
+                    self.state.age.read = std::mem::take(&mut profile.read);
+                    self.profile = Some(profile);
+                }
                 Loaded::Thumbnail(slot, image) => {
                     let handle = if let Some(image) = image {
                         let size = image.size;
@@ -530,9 +967,63 @@ impl Player {
                 }
                 Loaded::GraphicWritten => {}
                 Loaded::ThumbWritten(ok) => self.state.put(0x40000000, i32::from(ok))?,
+                Loaded::Sound(channel, name, bytes) => {
+                    let job = h.begin_resident_audio(
+                        self.id,
+                        Arc::new(MemoryAssetReader(bytes)),
+                        &name,
+                        Some(8 * 1024 * 1024),
+                    )?;
+                    self.preparing = Some((channel, job));
+                }
             }
             self.pending = None;
             self.clock = None;
+        }
+        if self.kind == Engine::Age {
+            if !self.sync_age_background(h)? {
+                return Ok(false);
+            }
+            let cursor = self.state.age.cursor;
+            if self.age_custom != cursor.custom {
+                if let Some(id) = cursor.custom {
+                    if self.catalog.get().is_some() {
+                        let fs = h.storage(self.id)?;
+                        let cat = self.catalog.clone();
+                        self.pending = Some(
+                            self.pool
+                                .as_ref()
+                                .context("missing AGE cursor worker")?
+                                .spawn(move |_| {
+                                    let bytes = cat
+                                        .get()
+                                        .context("missing AGE cursor catalog")?
+                                        .read_member(&*fs, id)?;
+                                    Ok(Loaded::AgeCursor(id, age::cursor::selection(Some(&bytes))?))
+                                })?,
+                        );
+                        return Ok(false);
+                    }
+                    ensure!(self.program.is_none(), "AGE cursor requires catalog");
+                } else {
+                    h.submit_engine(self.id, 1, &age::cursor::selection(None)?)?;
+                    self.age_custom = None;
+                }
+            }
+            let visible = cursor.visible(
+                h.window_fullscreen(self.id)?.unwrap_or(false),
+                self.state.age.saves.waiting(),
+            );
+            if self.age_visible != Some(visible) {
+                h.submit_engine(
+                    self.id,
+                    1,
+                    &serde_json::to_vec(
+                        &json!({"ui":[{"op":"set_cursor_visible","visible":visible}]}),
+                    )?,
+                )?;
+                self.age_visible = Some(visible);
+            }
         }
         if self.kind == Engine::Pajamas && self.cursor != self.state.pj.cursor {
             if self.state.pj.cursor && !self.cursor_defined {
@@ -556,6 +1047,122 @@ impl Player {
                 &serde_json::to_vec(&json!({"ui":[{"op":"set_cursor","cursor":selection}]}))?,
             )?;
             self.cursor = self.state.pj.cursor;
+        }
+        if let Some((slot, job)) = &mut self.preparing {
+            ensure!(job.client() == self.id, "foreign audio preparation");
+            match job.poll()? {
+                ResidentAudioState::Pending => return Ok(false),
+                ResidentAudioState::Failed(e) => bail!("AGE sound channel {slot}: {e}"),
+                ResidentAudioState::Ready(pcm) => {
+                    self.state.age.music.fx.loaded(*slot);
+                    if *slot == 12 {
+                        self.ds.voice_gain = None;
+                        self.muted_samples &= !(1 << 12);
+                    }
+                    self.samples.insert(*slot, pcm);
+                }
+            }
+            self.preparing = None;
+            self.clock = None;
+        }
+        if self.program.is_some()
+            && let Some(file) = self.state.age.weather.missing()
+        {
+            let catalog = self.catalog.clone();
+            let fs = h.storage(self.id)?;
+            self.pending = Some(self.pool.as_ref().context("missing mesh worker")?.spawn(
+                move |_| {
+                    let cat = catalog.get().context("missing mesh catalog")?;
+                    Ok(Loaded::Mesh(
+                        file,
+                        age::weather::Mesh::load(cat, &*fs, file)
+                            .with_context(|| format!("AGE mesh {file}"))?,
+                    ))
+                },
+            )?);
+            return Ok(false);
+        }
+        if self.kind == Engine::Age && self.program.is_some() {
+            self.state
+                .age
+                .weather
+                .sync_textures(h, self.id, &mut self.retire)?;
+            self.live.sync(&self.state.age.live, &mut self.retire);
+            if let Some(load) = self.live.missing(&self.state.age.live) {
+                self.prepare_live(h, load)?;
+                return Ok(false);
+            }
+        }
+        if self.program.is_some() && self.samples.len() < self.state.age.sounds.len() {
+            let (&slot, &file) = self
+                .state
+                .age
+                .sounds
+                .iter()
+                .find(|(k, _)| !self.samples.contains_key(k))
+                .context("missing sound descriptor")?;
+            let fs = h.storage(self.id)?;
+            let catalog = self.catalog.clone();
+            self.pending = Some(self.pool.as_ref().context("missing audio worker")?.spawn(
+                move |_| {
+                    let catalog = catalog.get().context("AGE resource catalog required")?;
+                    Ok(Loaded::Sound(
+                        slot,
+                        catalog.member_name(file)?,
+                        catalog.read_member(&*fs, file)?.into(),
+                    ))
+                },
+            )?);
+            return Ok(false);
+        }
+        if self.program.is_some() && self.surfaces.len() < self.state.age.sources.len() {
+            let (&slot, &file) = self
+                .state
+                .age
+                .sources
+                .iter()
+                .find(|(k, _)| !self.surfaces.contains_key(k))
+                .context("missing surface descriptor")?;
+            let fs = h.storage(self.id)?;
+            let catalog = self.catalog.clone();
+            let blank = self.state.age.blank.get(&slot).copied();
+            let raster = self.state.age.rasters.get(&slot).cloned();
+            let tile = self.state.age.tiles.get(&slot).copied();
+            let rgb = self.state.age.load_color_key(slot);
+            let fills = self.state.age.fills.get(&slot).cloned().unwrap_or_default();
+            self.pending = Some(
+                self.pool
+                    .as_ref()
+                    .context("missing resource worker")?
+                    .spawn(move |_| {
+                        let mut plane = None;
+                        let mut image = if let Some(saved) = raster {
+                            saved
+                        } else if let Some([w, height]) = blank {
+                            ensure!(
+                                w > 0 && height > 0 && (w as u64) * (height as u64) <= 16 << 20,
+                                "AGE surface limit"
+                            );
+                            agf::Bitmap {
+                                size: [w, height],
+                                rgba: vec![0; (w * height * 4) as usize].into(),
+                            }
+                        } else {
+                            let cat = catalog.get().context("AGE resource catalog required")?;
+                            let data = cat.read_member(&*fs, file)?;
+                            let mut image = agf::decode(&data)?;
+                            if cat.separate_picture_alpha() {
+                                plane = agf::Plane::extract(&data, &mut image);
+                            }
+                            image.with_load_color_key(rgb)
+                        };
+                        for fill in fills {
+                            image.fill(fill, tile);
+                        }
+                        Ok(Loaded::Surface(slot, image, plane))
+                    })?,
+            );
+            return Ok(false);
         }
         if let Some((slot, job)) = &mut self.sizing {
             let Some((size, frames)) = job.poll_owner()? else {
@@ -608,6 +1215,13 @@ impl Player {
         if self.program.is_some() {
             return Ok(true);
         }
+        if let Some(slot) = self.state.age.active_slot()
+            && let Some((module, script)) = self.slots.get(&slot)
+            && *module == self.state.module
+        {
+            self.program = Some(Program::Age(script.clone()));
+            return Ok(self.surfaces.len() == self.state.age.sources.len());
+        }
         if let Some(t) = &mut self.loading {
             if let Some(p) = t.poll_owner()? {
                 let pj_boot = self.fresh && self.kind == Engine::Pajamas;
@@ -632,7 +1246,8 @@ impl Player {
                     );
                     return Ok(false);
                 }
-                return Ok(true);
+                return Ok(self.samples.len() == self.state.age.sounds.len()
+                    && self.surfaces.len() == self.state.age.sources.len());
             }
         } else {
             let fs = h.storage(self.id)?;
@@ -655,10 +1270,17 @@ impl Player {
             };
             let weather = self.weather.clone();
             let kind = self.kind;
+            let module = self.state.module;
             if self.pool.is_none() {
                 self.pool = Some(TaskPool::new(kind.id(), 1, 2)?);
             }
+            let catalog = self.catalog.clone();
             self.loading = Some(self.pool.as_ref().unwrap().spawn(move |_| {
+                if let Some(dir) = catalog.get() {
+                    return Ok(Program::Age(Arc::new(age::Script::load(
+                        &*fs, dir, module,
+                    )?)));
+                }
                 let bytes = read(&*fs, &c.entry)?;
                 Ok(match kind {
                     Engine::Pajamas => {
@@ -747,6 +1369,18 @@ impl Player {
                         &c.entry,
                         &c.roots,
                     )?),
+                    Engine::Age if bytes.starts_with(AGE_INDEX) || bytes.starts_with(b"S3IC") => {
+                        let dir = age::Catalog::mount(&*fs, &bytes)?;
+                        Program::Age(Arc::new(age::Script::load(
+                            &*fs,
+                            catalog.get_or_init(|| dir),
+                            module,
+                        )?))
+                    }
+                    Engine::Age => {
+                        ensure!(module == 0, "SYS4INI.BIN required for script {module}");
+                        Program::Age(Arc::new(age::Script::new(bytes)?))
+                    }
                 })
             })?);
         }
@@ -824,6 +1458,273 @@ impl Player {
         self.down = f.buttons_down;
         keys
     }
+    fn fixed_sound_buffers(&self) -> bool {
+        matches!(&self.program, Some(Program::Age(script)) if script.fixed_sys4_tables())
+    }
+    fn sample_category(channel: u32) -> usize {
+        match channel {
+            11 => 1,
+            12..=14 => 3,
+            _ => 2,
+        }
+    }
+    fn sample_level(&self, channel: u32) -> f32 {
+        let cat = Self::sample_category(channel);
+        let mixer = &self.state.age.read.mixer;
+        let scale = self.state.age.messages.voice_scale(channel);
+        if matches!(&self.program, Some(Program::Age(script)) if script.xaudio_tracks()) {
+            mixer.xaudio_gain(
+                cat,
+                self.source_master[channel as usize],
+                self.state.age.messages.voice_override(channel),
+            ) * self.fades[channel as usize].gain()
+        } else {
+            mixer.sample_gain(cat, scale)
+        }
+    }
+    fn publish_fade(&mut self, h: &mut dyn HostServices, ch: u32) -> Result<()> {
+        self.source_master[ch as usize] = self.state.age.read.mixer.master();
+        if ch == 11 {
+            if let Some((_, _, level)) = &mut self.bgm {
+                let gain = self.state.age.read.mixer.bgm_gain(&self.state.age.music)
+                    * self.fades[11].gain();
+                self.audio.gain(h, 11, gain, 0.)?;
+                if let Some((_, last)) = &mut self.ds.music {
+                    *last = gain;
+                }
+                *level = gain;
+            }
+        } else if self.muted_samples & (1 << ch) == 0 {
+            self.audio.gain(h, ch, self.sample_level(ch), 0.)?;
+        }
+        Ok(())
+    }
+    fn tick_fades(&mut self, h: &mut dyn HostServices, ms: u32) -> Result<()> {
+        for i in 0..self.fades.len() {
+            let ch = i as u32;
+            if self.fades[i].running()
+                && !self.audio.is_pending(ch)
+                && self.fades[i].tick(ms, h.audio_playing(self.id, ch)?)
+            {
+                self.publish_fade(h, ch)?;
+            }
+        }
+        Ok(())
+    }
+    fn apply_mixer(&mut self, h: &mut dyn HostServices, category: usize) -> Result<bool> {
+        let mixer = &self.state.age.read.mixer;
+        if category == 1 {
+            self.source_master[11] = mixer.master();
+        }
+        for &channel in self.samples.keys() {
+            let cat = Self::sample_category(channel);
+            if category != 0 && category != cat {
+                continue;
+            }
+            if category != 0 {
+                self.source_master[channel as usize] = mixer.master();
+            }
+            if !mixer.enabled(cat) {
+                self.audio.stop(h, channel, 0.)?;
+            } else if self.muted_samples & (1 << channel) == 0
+                && h.audio_playing(self.id, channel)?
+            {
+                let gain = self.sample_level(channel);
+                self.audio.gain(h, channel, gain, 0.)?;
+                if channel == 12 {
+                    self.ds.voice_gain = Some(gain);
+                }
+            }
+        }
+        self.update_movie_gains(h, category)?;
+        self.sync_music(h, false)
+    }
+    fn play_sample(
+        &mut self,
+        h: &mut dyn HostServices,
+        channel: u32,
+        looping: bool,
+        muted: bool,
+    ) -> Result<()> {
+        if let Some(source) = self.samples.get(&channel) {
+            let route = Self::sample_category(channel);
+            let mixer = &self.state.age.read.mixer;
+            if !mixer.enabled(route) {
+                return Ok(());
+            }
+            self.fades[channel as usize] = Default::default();
+            self.source_master[channel as usize] = mixer.master();
+            self.muted_samples =
+                (self.muted_samples & !(1 << channel)) | (u64::from(muted) << channel);
+            let bus = match channel {
+                11 => PcmBus::Music,
+                12..=14 => PcmBus::Voice,
+                _ => PcmBus::Sfx,
+            };
+            let gain = if muted {
+                0.
+            } else {
+                self.sample_level(channel)
+            };
+            if channel == 12 {
+                self.ds.voice_gain = Some(gain);
+            }
+            h.submit_audio(
+                self.id,
+                AudioRequest::PlayPcm {
+                    channel,
+                    source: source.clone(),
+                    parameters: AudioParameters {
+                        looping,
+                        bus,
+                        paused: self.state.age.music.fx.has_loaded(channel),
+                        pan: self.state.age.music.fx.pan(channel),
+                        gain,
+                        ..Default::default()
+                    },
+                },
+            )?;
+            if self.state.age.music.fx.publish(h, self.id, channel)? {
+                self.audio.pause(h, channel, false, 0.)?;
+            }
+        }
+        Ok(())
+    }
+    fn sync_music(&mut self, h: &mut dyn HostServices, restart: bool) -> Result<bool> {
+        let m = &self.state.age.music;
+        let mixer = &self.state.age.read.mixer;
+        if !mixer.enabled(1) {
+            if self.bgm.take().is_some() {
+                self.audio.stop(h, 11, 0.)?;
+            }
+            return Ok(true);
+        }
+        if self
+            .bgm
+            .is_some_and(|(old, _, _)| restart || Some(old) != m.active)
+        {
+            self.audio.stop(h, 11, 0.)?;
+            self.bgm = None;
+        }
+        if let Some((_, paused, level)) = &mut self.bgm {
+            if *paused != m.paused {
+                self.audio.pause(h, 11, m.paused, 0.)?;
+                *paused = m.paused;
+            }
+            let gain = mixer.playing_bgm_gain(m, self.source_master[11]) * self.fades[11].gain();
+            if gain != *level {
+                self.audio.gain(h, 11, gain, 0.)?;
+                if let Some((_, last)) = &mut self.ds.music {
+                    *last = gain;
+                }
+                *level = gain;
+            }
+        } else if let Some((track, looping)) = m.active {
+            let use_table = m.use_table;
+            let packed = m.packed_resource(&self.state.age.lists, track)?;
+            let regions = m.current;
+            let disc = self.state.age.read.legacy.disc();
+            ensure!(
+                !self.state.age.read.legacy.midi(),
+                "AGE SYS3087 missing MIDI catalog track {track}"
+            );
+            let fs = h.storage(self.id)?;
+            let catalog = self.catalog.clone();
+            self.pending = Some(
+                self.pool
+                    .as_ref()
+                    .context("missing AGE music worker")?
+                    .spawn(move |_| {
+                        if disc {
+                            return Ok(match age::legacy::disc_track(&*fs, track)? {
+                                Some(data) => Loaded::Music(age::music::range::Track::whole(data)),
+                                None => Loaded::NoDiscTrack,
+                            });
+                        }
+                        let catalog = catalog.get().context("missing AGE catalog")?;
+                        let data = if use_table {
+                            let id = match packed {
+                                Some(id) => id,
+                                None => catalog.track_resource(track)?,
+                            };
+                            catalog.read_member(&*fs, id)?.into()
+                        } else {
+                            catalog.music(&*fs, track)?
+                        };
+                        Ok(Loaded::Music(regions.prepare(data, looping)?))
+                    })?,
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    fn publish_surface(
+        &mut self,
+        h: &mut dyn HostServices,
+        slot: u32,
+        image: agf::Bitmap,
+    ) -> Result<()> {
+        self.bitmaps.insert(slot, image.clone());
+        let [w, height] = image.size;
+        let path = h.upload_rgba_lease(self.id, 0x51000000 + slot, w, height, image.rgba)?;
+        let path = path.relative().to_string();
+        if let Some((old, _)) = self.surfaces.insert(slot, (path.clone(), image.size))
+            && old != path
+        {
+            self.retire.push(old);
+        }
+        self.state.scene.dirty = true;
+
+        Ok(())
+    }
+    fn free_surfaces(&mut self, h: &mut dyn HostServices, first: u32, last: u32) -> Result<()> {
+        self.detach_range(h, first, last)?;
+        if self
+            .state
+            .age
+            .target
+            .is_some_and(|slot| (first..=last).contains(&slot))
+        {
+            self.state.age.target = None;
+        }
+        self.state.scene.dirty = true;
+        for slot in first..=last {
+            self.state.age.staging.release(slot);
+            self.state.age.sources.remove(&slot);
+            self.state.age.blank.remove(&slot);
+            self.state.age.render_targets.remove(&slot);
+            self.state.age.drop_load_color_key(slot);
+            self.state.age.fills.remove(&slot);
+            self.state.age.tiles.remove(&slot);
+            self.state.age.clips.remove(&slot);
+            self.state.age.drop_plane(slot);
+            self.state.age.rasters.remove(&slot);
+            self.bitmaps.remove(&slot);
+            if let Some((name, _)) = self.surfaces.remove(&slot) {
+                self.retire.push(name);
+            }
+            if slot == 0 {
+                self.state.age.front = false;
+                self.state.scene.dirty = true;
+            }
+        }
+
+        Ok(())
+    }
+    fn replace_pixels(
+        &mut self,
+        h: &mut dyn HostServices,
+        slot: u32,
+        image: agf::Bitmap,
+    ) -> Result<()> {
+        self.publish_surface(h, slot, image.clone())?;
+        let display = &mut self.state.age;
+        display.front |= slot == 0;
+        display.sources.entry(slot).or_insert(u32::MAX);
+        display.fills.remove(&slot);
+        display.rasters.insert(slot, image);
+        Ok(())
+    }
     fn submit_layers(&mut self, h: &mut dyn HostServices, next: Layers) -> Result<()> {
         let mut ops = vec![];
         for (id, layer) in &next {
@@ -844,6 +1745,89 @@ impl Player {
             self.state.neko.finish_sand_frame(&self.state.scene);
         }
         self.shown = next;
+        Ok(())
+    }
+    fn tick_reveal(&mut self, h: &mut dyn HostServices, dt: u32, skip: bool) -> Result<VmYield> {
+        let (mut reveal, mut job) = self.reveal.take().context("missing strip transition")?;
+        if let Some(capture) = &mut job {
+            match capture.poll()? {
+                ImageProcessState::Pending if !skip || reveal.needs_source_on_skip() => {
+                    self.reveal = Some((reveal, job));
+                    return Ok(VmYield::BudgetExhausted);
+                }
+                ImageProcessState::Pending => {}
+                ImageProcessState::Failed(reason) => bail!("AGE preceding frame: {reason}"),
+                ImageProcessState::Ready(img) => {
+                    reveal.old = Some(agf::Bitmap {
+                        size: img.size(),
+                        rgba: img.rgba(),
+                    });
+                }
+            }
+        }
+        let legacy = reveal.legacy;
+        let frame = reveal.tick_with_age(dt, skip, &mut self.state.age)?;
+        if !reveal.done() {
+            self.reveal = Some((reveal, None));
+        }
+        if let Some(frame) = frame {
+            if legacy {
+                self.replace_pixels(h, 0, frame)?;
+                return self.present(h, true, None, false);
+            }
+            self.show_screen_frame(h, frame)?;
+        }
+        Ok(VmYield::BudgetExhausted)
+    }
+    fn show_screen_frame(&mut self, h: &mut dyn HostServices, frame: agf::Bitmap) -> Result<()> {
+        // SYS4 presents to the backbuffer, without overwriting slot 0
+        // or rendering retained objects again on top of the reveal.
+        let [w, ht] = frame.size;
+        let asset = h
+            .upload_rgba_lease(self.id, 0x53000000, w, ht, frame.rgba)?
+            .relative()
+            .to_owned();
+        let layer = json!({"id":89998,"rect":[0,0,w,ht],"order":[-1,0],"paint":{"kind":"image","asset":asset}});
+        self.submit_layers(h, Layers::from([(89998, layer)]))?;
+        if let Some(old) = self.reveal_path.replace(asset.clone())
+            && old != asset
+        {
+            self.retire.push(old);
+        }
+        self.state.scene.dirty = false;
+        Ok(())
+    }
+    fn tick_fade(&mut self, h: &mut dyn HostServices, dt: u32, skip: bool) -> Result<()> {
+        if let Some(fade) = &mut self.transition {
+            let legacy = fade.legacy;
+            let mosaic = fade.mosaic && !legacy;
+            let image = fade.tick(dt, skip);
+            let release = fade.release_scratch();
+            if fade.done() {
+                self.transition = None;
+            }
+            if release {
+                self.free_surfaces(h, 32, 32)?;
+            }
+            if let Some(image) = image {
+                if mosaic {
+                    self.replace_pixels(h, 32, image.clone())?;
+                    if self.transition.is_none() {
+                        let blank = agf::Bitmap {
+                            size: image.size,
+                            rgba: vec![0; image.rgba.len()].into(),
+                        };
+                        self.replace_pixels(h, 36, blank.clone())?;
+                        self.replace_pixels(h, 37, blank)?;
+                    }
+                }
+                if legacy {
+                    self.replace_pixels(h, 0, image)?;
+                } else {
+                    self.show_screen_frame(h, image)?;
+                }
+            }
+        }
         Ok(())
     }
     fn neko_title_assets(
@@ -901,6 +1885,9 @@ impl Player {
             }
             other => other?,
         };
+        self.load_picture_at(h, slot, name, path)
+    }
+    fn load_picture_at(&mut self, h: &mut dyn HostServices, slot: i32, name: String, path: String) -> Result<()> {
         if self.kind == Engine::Neko
             && self.state.neko.fx.wants_outline(slot)
             && let Some((stem, ext)) = name.rsplit_once('.')
@@ -1132,20 +2119,67 @@ impl Player {
         }
         Ok(())
     }
-    fn tick(&mut self, h: &mut dyn HostServices, f: InputFrame, budget: u32) -> Result<VmYield> {
+    fn tick(
+        &mut self,
+        h: &mut dyn HostServices,
+        mut f: InputFrame,
+        budget: u32,
+    ) -> Result<VmYield> {
+        if self.drawings.pending() {
+            return self.poll_drawings(h);
+        }
+        if self.pass.is_some() {
+            return self.poll_composite(h);
+        }
         // A detached capture needs presenter frames, but the scenario and
         // the transition clock must not advance while waiting for its pixels.
         if self.state.neko.fx.screen_pending() {
             if !self.state.neko.fx.poll_screen(h, self.id)? {
                 return Ok(VmYield::BudgetExhausted);
             }
-            return self.present(h, false);
+            return self.present(h, false, None, false);
         }
         if !self.ready(h)? || !self.load_pj_children(h)? {
             return Ok(VmYield::BudgetExhausted);
         }
+        if self.kind == Engine::Age && self.profile.is_none() {
+            let fs = h.storage(self.id)?;
+            let catalog = (self.extend.is_none()).then(|| self.catalog.clone());
+            self.pending = Some(self.pool.as_ref().unwrap().spawn(move |_| {
+                let mut profile = match fs.read(&profile_path()?) {
+                    Ok(b) => {
+                        ensure!(b.len() <= 8 << 20, "AGE profile size");
+                        serde_json::from_slice(&b)?
+                    }
+                    Err(Error::NotFound) => Profile::default(),
+                    Err(e) => return Err(e.into()),
+                };
+                if let Some(dir) = catalog.as_ref().and_then(|c| c.get()) {
+                    profile.read.mixer.init(dir)?;
+                    profile.extend = dir.extended_face(&*fs)?;
+                }
+                Ok(Loaded::Profile(profile))
+            })?);
+
+            return Ok(VmYield::BudgetExhausted);
+        }
+        if self.kind == Engine::Age && !self.age_save_ready(h)? {
+            return Ok(VmYield::BudgetExhausted);
+        }
+        if let Some(face) = &mut self.extend
+            && !face.ready(&mut self.state.scene)?
+        {
+            return Ok(VmYield::BudgetExhausted);
+        }
+        let loading_track = self.kind == Engine::Age && self.audio.is_pending(11);
         if let Some(err) = self.audio.poll(h)?.first() {
             bail!("audio {err:?}")
+        }
+        if loading_track
+            && !self.audio.is_pending(11)
+            && self.state.age.music.fx.publish(h, self.id, 11)?
+        {
+            self.audio.pause(h, 11, self.state.age.music.paused, 0.)?;
         }
         for (channel, (pan, fade)) in std::mem::take(&mut self.state.neko.pans) {
             if self.audio.is_pending(channel) {
@@ -1167,6 +2201,27 @@ impl Player {
             .min(u32::MAX as u64) as u32;
         use crysirror_core::service::{MediaPhase, MediaRequest};
         const MOVIE: u32 = 1;
+        if self.kind == Engine::Age {
+            self.state.age.music.tick(dt);
+            self.tick_fades(h, dt)?;
+            if !self.sync_music(h, false)? {
+                return Ok(VmYield::BudgetExhausted);
+            }
+        }
+        if self.kind == Engine::Age {
+            f = self.state.age.admit_input(
+                h,
+                self.id,
+                f,
+                self.state.scene.waiting,
+                self.state.scene.revealing.is_some(),
+            )?;
+            self.state.scene.dirty |=
+                self.state
+                    .age
+                    .cursor
+                    .moved(f.pointer_x, f.pointer_y, self.config.canvas);
+        }
         let previous = self.down;
         let mut keys = self.edges(f);
         self.state.neko.anime_skip = f.buttons_down & crysirror_core::service::buttons::CTRL != 0;
@@ -1180,8 +2235,37 @@ impl Player {
             }
             return Ok(VmYield::BudgetExhausted);
         }
+        if self.kind == Engine::Age {
+            self.screenshots.tick(
+                h,
+                self.id,
+                self.pool.as_ref(),
+                self.state.age.allow_screenshot(keys),
+            )?;
+        }
+        // Keep the endpoint visible for this frame before the next command.
+        if self.reveal.is_some() {
+            let force = self
+                .state
+                .age
+                .read
+                .force_effect(self.state.age.actions(keys), keys);
+            return self.tick_reveal(h, dt, force);
+        }
+        let mut modal = self.transition.is_some();
+        if modal {
+            let force = self
+                .state
+                .age
+                .read
+                .force_effect(self.state.age.actions(keys), keys);
+            self.tick_fade(h, dt, force)?;
+        }
         if self.kind == Engine::Pajamas {
             self.sync_pj_movies(h)?;
+        }
+        if !self.movies.is_empty() {
+            modal |= self.tick_movies(h, now, &mut keys)?;
         }
         if self.movie.is_some() {
             match h.media_info(self.id, MOVIE)?.phase {
@@ -1327,6 +2411,71 @@ impl Player {
         if !self.load_pj_children(h)? {
             return Ok(VmYield::BudgetExhausted);
         }
+        let finishing_range =
+            self.state.age.waiting_effects() && !self.state.age.commands.is_empty();
+        if self.kind == Engine::Age && !modal {
+            let mut playing = [false; 3];
+            for (n, active) in playing.iter_mut().enumerate() {
+                let ch = 12 + n as u32;
+                *active = self.samples.contains_key(&ch) && h.audio_playing(self.id, ch)?;
+            }
+            let foreground = self.state.age.messages.foreground(playing);
+            if self.state.age.actions(keys) & (1 << 4) != 0 {
+                keys |= crysirror_core::service::buttons::ENTER;
+            }
+            let held = self.state.age.held_actions(f.buttons_down);
+            let s = &mut self.state;
+            if age::Display::poll_text_view(s, self.catalog.get(), &mut keys)? {
+                self.fresh = true;
+                self.program = None;
+                return Ok(VmYield::BudgetExhausted);
+            }
+            if age::Display::service_window(s, &mut keys)?
+                && s.age.messages.input(
+                    keys,
+                    held,
+                    s.scene.waiting,
+                    s.scene.revealing.is_some(),
+                    foreground,
+                    dt,
+                )
+            {
+                keys |= crysirror_core::service::buttons::ENTER;
+            }
+            let mut started = false;
+            for (ch, looping, muted) in self.state.age.messages.starts(dt) {
+                self.play_sample(h, ch, looping, muted)?;
+                if self.samples.contains_key(&ch)
+                    && self.state.age.read.mixer.enabled(Self::sample_category(ch))
+                    && let Some(delayed) = self.state.age.messages.duck_start(ch)
+                {
+                    self.state.age.music.voice_start(delayed);
+                    playing[(ch - 12) as usize] = true;
+                    started = true;
+                }
+            }
+            for ch in self.state.age.messages.pause_background(playing) {
+                self.audio.pause(h, ch, true, 0.)?;
+            }
+            self.state.age.music.poll_voice(started || foreground);
+            if started && !self.sync_music(h, false)? {
+                return Ok(VmYield::BudgetExhausted);
+            }
+            let due = self.state.age.messages.due(dt, playing);
+            if !due.is_empty() {
+                for (channel, file) in due {
+                    self.state.age.sounds.insert(channel, file);
+                    if self.samples.remove(&channel).is_some() {
+                        self.audio.stop(h, channel, 0.)?;
+                    }
+                }
+                return Ok(VmYield::BudgetExhausted);
+            }
+            self.state.age.advance_clock(dt, keys);
+            self.state.scene.dirty |= self.state.age.advance_weather(dt);
+            self.state.scene.dirty |= self.state.age.sample_presentation(now, dt);
+            self.live.update(&mut self.state.age.live)?;
+        }
         if self.kind == Engine::Neko {
             self.state.neko.canvas = self.config.canvas;
             self.state.neko.advance(&mut self.state.scene, dt);
@@ -1342,7 +2491,7 @@ impl Player {
             }
             if self.state.neko.title_exited() {
                 self.state.halted = true;
-                return self.present(h, false);
+                return self.present(h, false, None, false);
             }
             if let Some(main) = self.state.neko.take_title_start() {
                 let init = self.resource(h, "init.ini", &["cfg"])?;
@@ -1365,9 +2514,17 @@ impl Player {
                 self.start_sound(h, cue)?;
             }
         }
-        self.state.scene.animate(dt);
+        if !modal {
+            self.state.scene.animate(dt);
+        }
         let s = &mut self.state;
-        if self.kind == Engine::Neko
+        if self.kind == Engine::Age && !modal && age::Display::poll_interrupt(s, &mut keys)? {
+            self.fresh = false;
+            self.program = None;
+            return Ok(VmYield::BudgetExhausted);
+        }
+        if !modal
+            && self.kind == Engine::Neko
             && s.neko.chapter.music_active()
             && !self.audio.is_pending(0)
             && !h.audio_playing(self.id, 0)?
@@ -1375,16 +2532,43 @@ impl Player {
             s.neko.chapter.music_ended();
         }
         let mut explicit_present = false;
-        if s.pj.typing.is_none()
+        let mut handle_range = None;
+        let mut clear_screen = false;
+        if !modal
+            && !finishing_range
+            && !s.age.window_hidden()
+            && !s.age.waiting_effects()
+            && s.pj.typing.is_none()
             && (self.kind != Engine::Neko || s.neko.chapter.tick(&mut s.scene, &f, keys))
             && (self.kind != Engine::Neko || s.neko.flow_input(&mut s.scene, &f, keys)?)
+            && crate::hotspot::Menu::service(s, &f, keys)?
             && {
                 let choosing = s.scene.choosing;
+                let was_waiting = s.scene.waiting;
                 let advance = s
                     .scene
                     .resume(dt, &f, keys, self.config.canvas, &mut s.pc)?;
                 if choosing && !s.scene.choosing && self.kind == Engine::Pajamas {
                     s.pj.commit_choice(s.scene.selected)?;
+                }
+                if self.kind == Engine::Age {
+                    age::Display::publish_lines(s, false)?;
+                    if let Some(job) = age::Display::take_text_cells(s, &self.bitmaps)? {
+                        let fonts = h.font_library(self.id)?;
+                        self.pending = Some(
+                            self.pool
+                                .as_ref()
+                                .unwrap()
+                                .spawn(move |_| Ok(Loaded::TextCells(job.render(&*fonts)?)))?,
+                        );
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                }
+                if was_waiting && advance && self.kind == Engine::Age {
+                    s.age.completed_page(s.module);
+                    s.age.explicit_marker = false;
+                    s.age.marker = None;
+                    s.scene.dirty = true;
                 }
                 advance
             }
@@ -1397,6 +2581,7 @@ impl Player {
                     || self.state.pj.typing.is_some()
                     || self.state.scene.blocked()
                     || self.state.neko.fx.blocked()
+                    || self.state.menu.blocking()
                 {
                     break;
                 }
@@ -1439,11 +2624,47 @@ impl Player {
                         );
                         return Ok(VmYield::BudgetExhausted);
                     }
+                    Output::AgeSave(req) => {
+                        if !self.age_save_request(h, req)? {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
                     Output::WarpPointer([x, y]) => match h.warp_pointer(self.id, x, y) {
                         Ok(()) | Err(Error::Unsupported(_)) => {}
                         Err(e) => return Err(e.into()),
                     },
-                    Output::PjEdit(mut dialog) => {
+                    Output::AgeSampleTime => {
+                        self.state.scene.dirty |= self.state.age.resample_presentation(h.now_ms())
+                    }
+                    Output::AgeText(slot, text) => {
+                        if let Some(dst) = self.bitmaps.get(&slot).cloned() {
+                            let fonts = h.font_library(self.id)?;
+                            self.pending = Some(
+                                self.pool
+                                    .as_ref()
+                                    .context("missing AGE glyph worker")?
+                                    .spawn(move |_| {
+                                        Ok(Loaded::Filtered(Some(text.render(&*fonts, slot, dst)?)))
+                                    })?,
+                            );
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::AgeTextureMemory(dest) => {
+                        let bytes = self.state.age.texture_memory(&self.bitmaps);
+                        for (k, v) in dest.into_iter().zip(bytes) {
+                            self.state.put(k, v)?;
+                        }
+                    }
+                    Output::AgeModule(file) => {
+                        let name = self
+                            .catalog
+                            .get()
+                            .context("missing AGE module catalog")?
+                            .member_name(file)?;
+                        self.state.age.agerc.load(&name)?;
+                    }
+                    Output::AgeEdit(mut dialog) => {
                         let next = dialog.open(h, self.id, self.config.canvas, &self.shown)?;
                         self.edit = Some(dialog);
                         self.submit_layers(h, next)?;
@@ -1574,9 +2795,273 @@ impl Player {
                         return Ok(VmYield::BudgetExhausted);
                     }
                     Output::Frame => break,
+                    Output::ClearTarget => {
+                        if let Some(slot) = self.state.age.target {
+                            let size = self
+                                .bitmaps
+                                .get(&slot)
+                                .context("unallocated AGE target")?
+                                .size;
+                            let image = agf::Bitmap {
+                                size,
+                                rgba: vec![0; size[0] as usize * size[1] as usize * 4].into(),
+                            };
+                            self.replace_pixels(h, slot, image)?;
+                            continue;
+                        }
+                        clear_screen = true;
+                        explicit_present = true;
+                        self.state.scene.dirty = true;
+                        break;
+                    }
+                    Output::PresentRange(first, count) => {
+                        explicit_present = true;
+                        handle_range = Some((first, count));
+                        break;
+                    }
                     Output::Present => {
                         explicit_present = true;
                         break;
+                    }
+                    Output::AgeLive(load) => {
+                        self.prepare_live(h, load)?;
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::LoadMesh => return Ok(VmYield::BudgetExhausted),
+                    Output::MixerChanged(category) => {
+                        if !self.apply_mixer(h, category)? {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::Music(restart) => {
+                        if !self.sync_music(h, restart)? {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::ChannelFade(ch, command) => {
+                        let playing = self.audio.is_pending(ch) || h.audio_playing(self.id, ch)?;
+                        if self.fades[ch as usize].command(command, playing) {
+                            self.publish_fade(h, ch)?;
+                        }
+                    }
+                    Output::MusicFade(target, ms, early) => {
+                        let playing = self.audio.is_pending(11) || h.audio_playing(self.id, 11)?;
+                        let restart = self.state.age.music.arm(target, ms, playing, early);
+                        if !self.sync_music(h, restart)? {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::Restart => {
+                        self.detach_range(h, 0, u32::MAX)?;
+                        self.bgm = None;
+                        if self.ds.music.take().is_some() {
+                            self.stop_samples.push(11);
+                        }
+                        self.ds.voice_gain = None;
+                        self.fades.fill(Default::default());
+                        self.slots.clear();
+                        self.bitmaps.clear();
+                        self.stop_samples
+                            .extend(std::mem::take(&mut self.samples).into_keys());
+                        self.retire.extend(
+                            std::mem::take(&mut self.surfaces)
+                                .into_values()
+                                .map(|(p, _)| p),
+                        );
+                        self.audio.shutdown(h)?;
+                        self.program = None;
+                        self.fresh = true;
+                        break;
+                    }
+                    Output::Font(key, query) => {
+                        if self.fonts.is_none() {
+                            self.fonts = Some(h.font_library(self.id)?.catalog()?);
+                        }
+                        query.execute(self.fonts.as_deref().unwrap(), &mut self.state, key)?;
+                    }
+                    Output::ReloadLegacySounds => {
+                        for slot in 0..10 {
+                            if self.samples.remove(&slot).is_some() {
+                                self.audio.stop(h, slot, 0.)?;
+                            }
+                        }
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::ResetVoices => {
+                        for slot in 12..=14 {
+                            self.fades[slot as usize] = Default::default();
+                            if self.samples.contains_key(&slot) {
+                                self.audio.stop(h, slot, 0.)?;
+                            }
+                        }
+                    }
+                    Output::ResetSfx(slot) => {
+                        self.fades[slot as usize] = Default::default();
+                        if self.samples.remove(&slot).is_some() {
+                            self.audio.stop(h, slot, 0.)?;
+                        }
+                        if self.state.age.sounds.contains_key(&slot) {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::StartSfx(channel, looping) if self.fixed_sound_buffers() => {
+                        // The caller checks the SE switch, even for BGM and voice.
+                        if self.state.age.read.mixer.enabled(2) {
+                            if channel < 10 && self.samples.contains_key(&channel) {
+                                self.play_sample(h, channel, looping, false)?;
+                            } else if let Some(request) = self.ds.restart(
+                                channel,
+                                looping,
+                                self.samples.get(&12),
+                                self.sample_level(12),
+                            ) {
+                                if channel == 11 {
+                                    self.audio.begin(h, request)?;
+                                    if let Some((_, paused, _)) = &mut self.bgm {
+                                        *paused = false;
+                                    }
+                                } else {
+                                    h.submit_audio(self.id, request)?;
+                                }
+                            } else {
+                                eprintln!("AGE dsPlay: no sound loaded on channel {channel}");
+                            }
+                        }
+                    }
+                    Output::StartSfx(channel, looping) => {
+                        if self.state.age.read.legacy.wave_out() {
+                            for slot in 0..10 {
+                                if self.samples.contains_key(&slot) {
+                                    self.audio.stop(h, slot, 0.)?;
+                                }
+                            }
+                        }
+                        self.play_sample(h, channel, looping, false)?
+                    }
+                    Output::VoicePlaying(key) => {
+                        let mut active = [false; 3];
+                        for (n, v) in active.iter_mut().enumerate() {
+                            let ch = n as u32 + 12;
+                            *v = self.samples.contains_key(&ch) && h.audio_playing(self.id, ch)?;
+                        }
+                        self.state
+                            .put(key, i32::from(self.state.age.messages.foreground(active)))?;
+                    }
+                    Output::Playing(key, channel) => {
+                        let loaded = self.samples.contains_key(&channel)
+                            || (channel == 11 && self.ds.music.is_some());
+                        let playing = loaded && h.audio_playing(self.id, channel)?;
+                        self.state.put(key, playing as i32)?;
+                    }
+                    Output::VoicePan(channel, pan) => {
+                        if self.samples.contains_key(&channel)
+                            && h.audio_playing(self.id, channel)?
+                        {
+                            let balance = if pan == 0 {
+                                0.5
+                            } else {
+                                let quiet = 0.5 * 10f32.powf(-pan.abs() as f32 / 2000.);
+                                if pan > 0 { 1. - quiet } else { quiet }
+                            };
+                            h.submit_audio(
+                                self.id,
+                                AudioRequest::SetPan {
+                                    channel,
+                                    pan: balance,
+                                    fade_ms: 0.,
+                                },
+                            )?;
+                        }
+                    }
+                    Output::Autorun => {
+                        if let Some(catalog) = self.catalog.get()
+                            && age::run_appends(&mut self.state, catalog.autorun())?
+                        {
+                            self.program = None;
+                            break;
+                        }
+                    }
+                    Output::Preload(slot, module) => {
+                        let catalog = self.catalog.clone();
+                        let fs = h.storage(self.id)?;
+                        self.pending = Some(self.pool.as_ref().context("missing loader")?.spawn(
+                            move |_| {
+                                let script = age::Script::load(
+                                    &*fs,
+                                    catalog.get().context("missing script directory")?,
+                                    module,
+                                )?;
+                                Ok(Loaded::Slot(slot, module, Arc::new(script)))
+                            },
+                        )?);
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::Unload(slot) => {
+                        self.slots.remove(&slot);
+                    }
+                    Output::TextureSize(slot, dest) => {
+                        let size = self.bitmaps.get(&slot).map_or([0, 0], |b| b.size);
+                        for (k, v) in dest.into_iter().zip(size) {
+                            self.state.put(k, v as i32)?;
+                        }
+                    }
+                    Output::Size(slot, dest) => {
+                        let [w, h] = self
+                            .bitmaps
+                            .get(&slot)
+                            .map(|image| image.size)
+                            .unwrap_or(if slot < 3 { self.config.canvas } else { [0, 0] });
+                        for (key, value) in dest.into_iter().zip([w, h, 0]) {
+                            self.state.put(key, value as i32)?;
+                        }
+                    }
+                    Output::FreeSurfaces(first, last) => self.free_surfaces(h, first, last)?,
+                    Output::Filter(f) => {
+                        let a = f.args[0] as u32;
+                        let b = f.args[1] as u32;
+                        if let (Some(src), Some(dst)) =
+                            (self.bitmaps.get(&a).cloned(), self.bitmaps.get(&b).cloned())
+                        {
+                            let opaque = self.state.age.render_targets.contains(&a);
+                            let target = self.state.age.render_targets.contains(&b);
+                            self.pending = Some(
+                                self.pool
+                                    .as_ref()
+                                    .context("missing AGE filter worker")?
+                                    .spawn(move |_| {
+                                        Ok(Loaded::Filtered(f.apply(&src, dst, opaque, target)?))
+                                    })?,
+                            );
+                            return Ok(VmYield::BudgetExhausted);
+                        } else {
+                            eprintln!("AGE: surface filter {:#x} missing image {a} or {b}", f.op);
+                        }
+                    }
+                    Output::Mosaic(args) => {
+                        let opaque = self.state.age.render_targets.contains(&(args[0] as u32));
+                        if let Some(image) = agf::Bitmap::mosaic_copy(&self.bitmaps, args, opaque)?
+                        {
+                            self.replace_pixels(h, args[1] as u32, image)?;
+                        } else {
+                            eprintln!("AGE: MosaicTexture refused {args:?}");
+                        }
+                    }
+                    Output::Mirror(slot, horizontal, vertical) => {
+                        if let Some(mut image) = self.bitmaps.get(&slot).cloned() {
+                            if horizontal {
+                                image.flip(true);
+                            }
+                            if vertical {
+                                image.flip(false);
+                            }
+                            self.replace_pixels(h, slot, image)?;
+                        }
+                    }
+                    Output::Flip(slot, horizontal) => {
+                        if let Some(mut image) = self.bitmaps.get(&slot).cloned() {
+                            image.flip(horizontal);
+                            self.replace_pixels(h, slot, image)?;
+                        }
                     }
                     Output::NekoParticles(slot, names) => {
                         let fs = h.storage(self.id)?;
@@ -1608,6 +3093,281 @@ impl Player {
                         self.state.neko.begin_movie(h, self.id, slot, asset)?;
                         self.state.scene.dirty = true;
                         break;
+                    }
+                    Output::ToggleMoviePause(id) => self.toggle_movie_pause(h, id)?,
+                    Output::AgeKeepAlpha(slot, rect) => self.age_keep_alpha(h, slot, rect)?,
+                    Output::AgeScreen(full) => {
+                        if self.age_screen(h, full)? {
+                            self.program = None;
+                            break;
+                        }
+                        if !self.sync_age_background(h)? {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::AgeBackground => {
+                        if !self.sync_age_background(h)? {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::AgeResize(size) => {
+                        let dpi = h
+                            .window_dpi(self.id)?
+                            .context("AGE resize needs window DPI")?;
+                        let geometry = h
+                            .window_geometry(self.id)?
+                            .context("AGE resize needs client geometry")?;
+                        let display = h
+                            .display_info()
+                            .context("AGE resize needs monitor dimensions")?;
+                        let full = self
+                            .state
+                            .age
+                            .effective_fullscreen(h.window_fullscreen(self.id)?);
+                        if let Some(plan) = age::resize::plan(size, dpi, geometry, display, full)? {
+                            let entered = plan.leave_fullscreen && self.age_screen(h, false)?;
+                            h.submit_engine(self.id, 1, &plan.commands()?)?;
+                            self.profile
+                                .as_mut()
+                                .context("AGE resize without profile")?
+                                .window_size = Some(plan.size);
+                            self.flush = true;
+                            if entered {
+                                self.program = None;
+                                break;
+                            }
+                            if !self.sync_age_background(h)? {
+                                return Ok(VmYield::BudgetExhausted);
+                            }
+                        }
+                    }
+                    Output::AgeLock(slot, lock) => self.age_lock(h, slot, lock)?,
+                    Output::RotateAge(r) => {
+                        if let Some((slot, image)) = r.apply(&self.bitmaps)? {
+                            self.replace_pixels(h, slot, image)?;
+                        }
+                    }
+                    Output::Reveal(pattern) => {
+                        let pattern = pattern.with_area(self.state.age.transition_area);
+                        if let Some(reveal) = pattern.begin(&self.bitmaps, self.config.canvas)? {
+                            let job = if reveal.legacy {
+                                self.replace_pixels(h, 1, reveal.scratch_image())?;
+                                None
+                            } else if reveal.done() {
+                                None
+                            } else {
+                                Some(h.begin_frame_capture(self.id)?)
+                            };
+                            self.reveal = Some((reveal, job));
+                            return self.tick_reveal(h, 0, false);
+                        }
+                    }
+                    Output::Fade(fade, skip) => {
+                        let fade = fade.with_area(self.state.age.transition_area);
+                        let t = fade.capture(&self.bitmaps, self.config.canvas)?;
+                        if t.mosaic && !t.legacy {
+                            let [from, to] = t.copies();
+                            let blank = agf::Bitmap {
+                                size: from.size,
+                                rgba: vec![0; from.rgba.len()].into(),
+                            };
+                            self.replace_pixels(h, 36, from)?;
+                            self.replace_pixels(h, 37, to)?;
+                            self.replace_pixels(h, 32, blank)?;
+                        } else if let Some(scratch) = t.scratch(skip) {
+                            self.replace_pixels(h, 32, scratch)?;
+                        }
+                        let legacy = t.legacy;
+                        self.transition = Some(t);
+                        self.tick_fade(h, 0, skip)?;
+                        if !legacy {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                        break;
+                    }
+                    Output::AgeResident(slot) => {
+                        let image = self
+                            .bitmaps
+                            .get(&slot)
+                            .context("missing AGE resident surface")?
+                            .clone();
+                        self.publish_surface(h, slot, image)?;
+                    }
+                    Output::AgeMask(file, b) => {
+                        let Some(agf::Blend::Pair(other, _, _)) = b.blend else {
+                            bail!("missing mask base")
+                        };
+                        let image = |slot| {
+                            self.bitmaps
+                                .get(&slot)
+                                .cloned()
+                                .context("missing AGE mask image")
+                        };
+                        let (src, other, dst) =
+                            (image(b.source)?, image(other)?, image(b.destination)?);
+                        let clips = self.state.age.clips.clone();
+                        let catalog = self.catalog.clone();
+                        let masks = self.age_masks.clone();
+                        let fs = h.storage(self.id)?;
+                        self.pending = Some(
+                            self.pool
+                                .as_ref()
+                                .context("missing AGE mask worker")?
+                                .spawn(move |_| {
+                                    let cat =
+                                        catalog.get().context("missing AGE mask directory")?;
+                                    let alpha = masks.get(file, || cat.read_member(&*fs, file))?;
+                                    Ok(Loaded::Filtered(alpha.blend(&src, &other, dst, b, clips)?))
+                                })?,
+                        );
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::Blit(_) | Output::AgeDigits(_) => {
+                        let (mut b, rest) = match effect {
+                            Output::Blit(b) => (b, Vec::new()),
+                            Output::AgeDigits(mut digits) => {
+                                if digits.is_empty() {
+                                    continue;
+                                }
+                                (digits.remove(0), digits)
+                            }
+                            _ => unreachable!(),
+                        };
+                        let canvas = self.config.canvas;
+                        let resolve = |slot| -> Result<agf::Bitmap> {
+                            if let Some(img) = self.bitmaps.get(&slot) {
+                                return Ok(img.clone());
+                            }
+                            ensure!(
+                                slot < 3 && canvas[0] as u64 * canvas[1] as u64 <= 16 << 20,
+                                "missing surface {slot}"
+                            );
+                            Ok(agf::Bitmap {
+                                size: canvas,
+                                rgba: vec![0; (canvas[0] * canvas[1] * 4) as usize].into(),
+                            })
+                        };
+                        let other = match b.blend {
+                            Some(agf::Blend::Pair(k, _, _)) => Some(resolve(k)?),
+                            _ => None,
+                        };
+                        let src = resolve(b.source)?;
+                        let mut dst = resolve(b.destination)?;
+                        if b.present {
+                            b.src = src.bounds();
+                            b.dst = dst.bounds();
+                        }
+                        let age = &mut self.state.age;
+                        let slot = b.destination;
+                        age.front |= slot == 0;
+                        age.sources.entry(slot).or_insert(u32::MAX);
+                        age.fills.remove(&slot);
+                        if let Some((name, _)) = self.surfaces.remove(&slot) {
+                            self.retire.push(name);
+                        }
+                        let mut params = age::Display::default();
+                        params.clips = age.clips.clone();
+                        params.keys = age.keys.clone();
+                        params.copy_plane(age, b.source);
+                        self.pending =
+                            Some(self.pool.as_ref().context("missing blit worker")?.spawn(
+                                move |_| {
+                                    dst.blit(&src, other.as_ref(), b, &params);
+                                    for digit in rest {
+                                        ensure!(
+                                            digit.destination == slot && digit.source == b.source,
+                                            "inconsistent digit slots"
+                                        );
+                                        if digit.source == slot {
+                                            let current = dst.clone();
+                                            dst.blit(&current, None, digit, &params);
+                                        } else {
+                                            dst.blit(&src, None, digit, &params);
+                                        }
+                                    }
+                                    Ok(Loaded::Raster(slot, dst))
+                                },
+                            )?);
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::Fill(slot, rect) => {
+                        let display = &mut self.state.age;
+                        if display
+                            .staging
+                            .fill(slot, rect, display.tiles.get(&slot).copied())
+                        {
+                            continue;
+                        }
+                        if slot <= 2 && !display.sources.contains_key(&slot) {
+                            display.sources.insert(slot, u32::MAX);
+                            display.blank.insert(slot, self.config.canvas);
+                        }
+                        ensure!(
+                            display.sources.contains_key(&slot),
+                            "missing surface {slot}"
+                        );
+                        display.front |= slot == 0;
+                        let fills = display.fills.entry(slot).or_default();
+                        let size = display
+                            .blank
+                            .get(&slot)
+                            .copied()
+                            .or_else(|| self.surfaces.get(&slot).map(|s| s.1))
+                            .context("missing picture dimensions")?;
+                        if rect[0] == 0
+                            && rect[1] == 0
+                            && rect[2] >= size[0] as i32
+                            && rect[3] >= size[1] as i32
+                        {
+                            fills.clear();
+                        }
+                        ensure!(fills.len() < 256, "picture fill history limit");
+                        fills.push(rect);
+                        if let Some((old, _)) = self.surfaces.remove(&slot) {
+                            self.retire.push(old);
+                        }
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::Surface(slot, file) => {
+                        self.state.age.staging.release(slot);
+                        self.state.age.forget_resident(slot);
+                        self.detach_movie(h, slot)?;
+                        self.state.age.clips.remove(&slot);
+                        let was_filled = self.state.age.fills.remove(&slot).is_some()
+                            | self.state.age.rasters.remove(&slot).is_some();
+                        if self.state.age.load_key_changed(slot)
+                            | (self.state.age.sources.insert(slot, file) != Some(file))
+                            || was_filled
+                            || file == u32::MAX
+                        {
+                            self.state.age.drop_plane(slot);
+                            if let Some((old, _)) = self.surfaces.remove(&slot) {
+                                self.retire.push(old);
+                            }
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::Profile(key, save, string) => {
+                        let prof = self.profile.as_mut().context("missing AGE profile")?;
+                        if save {
+                            if string {
+                                prof.strings.insert(
+                                    key,
+                                    self.state.strings.get(&key).cloned().unwrap_or_default(),
+                                );
+                            } else {
+                                prof.ints
+                                    .insert(key, self.state.ints.get(&key).copied().unwrap_or(0));
+                            }
+                            self.flush = true;
+                        } else if string {
+                            self.state
+                                .strings
+                                .insert(key, prof.strings.get(&key).cloned().unwrap_or_default());
+                        } else {
+                            self.state
+                                .put(key, prof.ints.get(&key).copied().unwrap_or(0))?;
+                        }
                     }
                     Output::Switch | Output::EnterScript => {
                         // A zero return address can be the caller's end sentinel.
@@ -1856,6 +3616,13 @@ impl Player {
                         self.decode_graphic(h, path.clone(), GraphicTarget::Object(handle, path))?;
                         return Ok(VmYield::BudgetExhausted);
                     }
+                    Output::Windowed(out) => {
+                        let full = self
+                            .state
+                            .age
+                            .effective_fullscreen(h.window_fullscreen(self.id)?);
+                        self.state.put(out, i32::from(!full))?;
+                    }
                     Output::FieldRegister(file, args) => {
                         if let Some(path) =
                             self.with_extensions(h, &file, &["graph", ""], &["epa", "tga", "bmp"])?
@@ -1891,6 +3658,34 @@ impl Player {
                             self.state
                                 .put(0x40000000, if current { i32::MIN } else { 0 })?;
                         }
+                    }
+                    Output::SurfaceMovie(spec) => {
+                        ensure!(
+                            spec.legacy_by_name.is_some() || self.surfaces.contains_key(&spec.slot),
+                            "AGE movie surface {} not ready",
+                            spec.slot
+                        );
+                        let fs = h.storage(self.id)?;
+                        let catalog = self.catalog.clone();
+                        self.pending =
+                            Some(self.pool.as_ref().context("missing media worker")?.spawn(
+                                move |cancel| {
+                                    Ok(Loaded::Movie(movies::Opened::prepare(
+                                        catalog.get().context("missing AGE catalog")?,
+                                        &*fs,
+                                        spec,
+                                        &cancel,
+                                    )?))
+                                },
+                            )?);
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    Output::MovieQuery(key, id, property) => {
+                        let value = self.movie_query(h, id, property)?;
+                        self.state.put(key, value)?
+                    }
+                    Output::MovieControl(id, value, rate) => {
+                        self.control_movie(h, id, value, rate)?
                     }
                     Output::Movie(name, stop_music) => {
                         if stop_music {
@@ -1936,11 +3731,39 @@ impl Player {
                         })?);
                         return Ok(VmYield::BudgetExhausted);
                     }
+                    Output::NekoCg(name, retry) => {
+                        let folders = &["graph", ""];
+                        let path = match self.find_resource(h, &name, folders)? {
+                            Some(path) => path,
+                            None => {
+                                let retry = retry.with_context(|| format!("missing CG {name}"))?;
+                                self.resource(h, &retry, folders).with_context(|| format!("missing CG {name} and {retry}"))?
+                            }
+                        };
+                        self.load_picture_at(h, 102, name, path)?;
+                        if self.sizing.is_some() {
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
                     Output::Picture(slot, name) => {
                         self.load_picture(h, slot, name)?;
                         if self.sizing.is_some() {
                             return Ok(VmYield::BudgetExhausted);
                         }
+                    }
+                }
+                if self.kind == Engine::Age {
+                    if let Some(job) =
+                        age::Display::take_text_cells(&mut self.state, &self.bitmaps)?
+                    {
+                        let fonts = h.font_library(self.id)?;
+                        self.pending = Some(
+                            self.pool
+                                .as_ref()
+                                .unwrap()
+                                .spawn(move |_| Ok(Loaded::TextCells(job.render(&*fonts)?)))?,
+                        );
+                        return Ok(VmYield::BudgetExhausted);
                     }
                 }
             }
@@ -1975,10 +3798,73 @@ impl Player {
         {
             self.load_mark(h, id, name, origin, atlas)?;
         }
+        // Scripts can set the reveal speed temporarily for a group of
+        // labels and restore it before yielding. Coalesce those writes.
+        if (self.flush
+            || self.state.age.read.dirty
+            || self
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.last_settings != self.state.age.read.settings()))
+            && let Some(mut profile) = self.profile.take()
+        {
+            self.state.age.read.dirty = false;
+            profile.play_seconds = self.state.age.saves.play_seconds();
+            profile.read = std::mem::take(&mut self.state.age.read);
+            let fs = h.storage(self.id)?;
+            self.pending = Some(self.pool.as_ref().unwrap().spawn(move |_| {
+                let b = serde_json::to_vec(&profile)?;
+                ensure!(b.len() <= 8 << 20, "AGE profile size");
+                fs.write_atomic(&profile_path()?, &b).context("writing AGE profile")?;
+                Ok(Loaded::Profile(profile))
+            })?);
+            self.flush = false;
+            // A profile update and a display command can land on the same
+            // tick. Preserve the display walk for the next capture or wipe.
+            if !explicit_present && !finishing_range {
+                return Ok(VmYield::BudgetExhausted);
+            }
+        }
+        if self.state.age.marker.is_some() {
+            if self.state.scene.waiting || self.state.age.explicit_marker {
+                self.state.age.elapsed = self.state.age.elapsed.wrapping_add(dt);
+            } else {
+                self.state.age.marker = None;
+            }
+            self.state.scene.dirty = true;
+        }
+        if let Some(m) = &self.mask_movie
+            && !self
+                .state
+                .age
+                .commands
+                .values()
+                .any(|cmd| cmd.pending() && cmd.mask().is_some_and(|mask| mask.file == m.file))
+        {
+            self.mask_movie = None;
+        }
+        if self.state.age.commands.is_empty() {
+            self.captures = Default::default();
+        }
+        if self.kind == Engine::Age
+            && self.state.scene.dirty
+            && !clear_screen
+            && (explicit_present || !self.state.age.batching() || finishing_range)
+            && (!self.state.age.d2d.empty() || !self.drawings.layers.is_empty())
+        {
+            return self.begin_drawings(h, explicit_present || finishing_range, handle_range);
+        }
+        if self.state.scene.dirty
+            && !clear_screen
+            && !self.state.age.commands.is_empty()
+            && (explicit_present || !self.state.age.batching() || finishing_range)
+        {
+            return self.begin_composite(h, explicit_present || finishing_range, handle_range);
+        }
         if self.kind == Engine::Pajamas {
             self.sync_pj_movies(h)?;
         }
-        self.present(h, explicit_present)
+        self.present(h, explicit_present, handle_range, clear_screen)
     }
     fn picture_layers(&mut self, h: &mut dyn HostServices, size: [u32; 2]) -> Result<Layers> {
         // Generated paths are host leases, and never belong in a VM save.
@@ -2030,9 +3916,23 @@ impl Player {
         }
         Ok(next)
     }
-    fn present(&mut self, h: &mut dyn HostServices, explicit_present: bool) -> Result<VmYield> {
-        if self.state.scene.dirty {
-            let size = self.config.canvas;
+    fn present(
+        &mut self,
+        h: &mut dyn HostServices,
+        explicit_present: bool,
+        handle_range: Option<(i32, i32)>,
+        clear_screen: bool,
+    ) -> Result<VmYield> {
+        if self.state.scene.dirty && (explicit_present || !self.state.age.batching()) {
+            let target = self.state.age.target;
+            let size = if let Some(slot) = target {
+                self.bitmaps
+                    .get(&slot)
+                    .with_context(|| format!("unallocated AGE target {slot}"))?
+                    .size
+            } else {
+                self.config.canvas
+            };
             let mut next = self.picture_layers(h, size)?;
             if self.kind == Engine::Neko {
                 self.state.neko.prepare_entry_maps(
@@ -2091,15 +3991,135 @@ impl Player {
                     next.insert(800001,json!({"id":800001,"rect":[0,0,w,height],"order":[1000000,0],"paint":{"kind":"image","asset":asset}}));
                 }
             }
-            if explicit_present && next.is_empty() {
+            self.state
+                .age
+                .decorate(&self.state.scene, &mut next, &self.surfaces);
+            if self.state.age.front
+                && let Some((path, _)) = self.surfaces.get(&0)
+            {
+                let [w, h] = self.config.canvas;
+                next.insert(89998,json!({"id":89998,"order":[-1,0],"rect":[0,0,w,h],"paint":{"kind":"image","asset":path}}));
+            }
+            next.extend(self.drawings.layers.clone());
+            self.state
+                .age
+                .draw_polygons(&mut next, &self.surfaces, size);
+            if self.kind == Engine::Age {
+                self.live.draw(
+                    &mut self.state.age.live,
+                    &mut next,
+                    size,
+                    self.config.canvas,
+                    handle_range,
+                )?;
+                if handle_range.is_none() {
+                    self.state.age.draw_models(&mut next, size)?;
+                }
+            }
+            if !self.state.age.commands.is_empty() {
+                next.retain(|_, l| {
+                    let o = &l["order"];
+                    !(matches!(o[1].as_i64(), Some(-6 | -1 | 0)) || drawings::is_layer(l))
+                        || !o[0].as_i64().is_some_and(|id| {
+                            self.state
+                                .age
+                                .commands
+                                .values()
+                                .any(|c| c.captures(id as i32))
+                        })
+                });
+            }
+            self.state
+                .age
+                .weather
+                .draw(&mut next, &self.surfaces, size)?;
+            let clear_before =
+                self.state.age.clear & if handle_range.is_some() { 2 } else { 1 } != 0;
+            if let Some((first, count)) = handle_range {
+                retain_age_range(&mut next, first, count);
+                if target.is_none() && !clear_before {
+                    for (&id, layer) in &self.shown {
+                        next.entry(id).or_insert_with(|| layer.clone());
+                    }
+                }
+            }
+            if let Some(slot) = target {
+                // Snapshot the old generation before assigning the result. No
+                // temporary layer is visible to the on-screen camera.
+                if !next.is_empty() || clear_before {
+                    let (asset, _) = self
+                        .surfaces
+                        .get(&slot)
+                        .context("missing AGE target generation")?;
+                    let mut base = u32::MAX;
+                    while next.contains_key(&base) {
+                        base -= 1;
+                    }
+                    if !clear_before {
+                        next.insert(base,json!({"id":base,"order":[i32::MIN,0],"rect":[0,0,size[0],size[1]],"paint":{"kind":"image","asset":asset}}));
+                    } else if next.is_empty() {
+                        self.replace_pixels(
+                            h,
+                            slot,
+                            agf::Bitmap {
+                                size,
+                                rgba: vec![0; size[0] as usize * size[1] as usize * 4].into(),
+                            },
+                        )?;
+                        self.state.scene.dirty = false;
+                        return Ok(VmYield::BudgetExhausted);
+                    }
+                    let commands = next
+                        .into_values()
+                        .map(|layer| {
+                            let mut cmd = json!({"op":"put"});
+                            cmd["layer"] = layer;
+                            cmd
+                        })
+                        .collect::<Vec<_>>();
+                    let job = h.begin_detached_layers_image(
+                        self.id,
+                        size,
+                        [i32::MAX; 2],
+                        &serde_json::to_vec(&commands)?,
+                    )?;
+                    self.target_job = Some((slot, job));
+                }
                 self.state.scene.dirty = false;
                 return Ok(VmYield::BudgetExhausted);
             }
+            if clear_screen {
+                next.clear();
+            }
+            // An empty explicit walk presents the existing backbuffer.
+            // Surface clearing has its own instruction.
+            if explicit_present
+                && !clear_screen
+                && !clear_before
+                && next.is_empty()
+                && self.state.age.commands.is_empty()
+            {
+                self.state.scene.dirty = false;
+                return Ok(VmYield::BudgetExhausted);
+            }
+            if self.kind == Engine::Age {
+                self.state
+                    .age
+                    .cursor
+                    .overlay(&mut next, self.surfaces.get(&34));
+            }
             self.submit_layers(h, next)?;
             self.state.scene.neko_removed_before_capture.clear();
+            self.drawings.collect(&self.shown, &mut self.retire);
+            self.live.collect(&self.shown, &mut self.retire);
+            self.retire.extend(self.reveal_path.take());
             self.state.scene.dirty = false;
         }
         if self.state.halted {
+            self.detach_range(h, 0, u32::MAX)?;
+            for channel in std::mem::take(&mut self.samples).into_keys() {
+                self.audio.stop(h, channel, 0.)?;
+            }
             self.audio.shutdown(h)?;
             if self.kind == Engine::Pajamas {
                 self.clear_pj_movies(h)?;
@@ -2120,17 +4140,26 @@ impl VmAdapter for Player {
     fn preparation_pending(&self) -> bool {
         // A detached render completes through the presenter. Treating it as
         // boot preparation would spin before the first presenter frame.
-        if self.state.neko.fx.capture_pending()
+        // In particular, an asset opened just before a SYS4 present can
+        // also enqueue a profile write. ready() must see the image first.
+        if self.target_job.is_some()
+            || self.pass.is_some()
+            || self.drawings.pending()
+            || self.state.neko.fx.capture_pending()
             || self.state.neko.fx.screen_pending()
             || matches!(&self.thumb_job, Some((GraphicTarget::Capture(req), _)) if !req.preparing())
         {
             return false;
         }
         self.program.is_none()
+            || self.extend.as_ref().is_some_and(|v| v.job.is_some())
             || self.thumb_job.is_some()
             || self.sizing.is_some()
             || self.pending.is_some()
             || self.mark_job.is_some()
+            || self.preparing.is_some()
+            || self.samples.len() != self.state.age.sounds.len()
+            || self.surfaces.len() != self.state.age.sources.len()
     }
     fn step(
         &mut self,
@@ -2159,21 +4188,36 @@ impl VmAdapter for Player {
         {
             value["neko_transition"] = json!({"selector":kind,"step_of_1024":step});
         }
+        if self.kind == Engine::Age {
+            value["age_system_menu_disabled"] = json!(s.age.saves.disabled_commands());
+        }
         serde_json::to_vec(&value).unwrap_or_default()
     }
     fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> {
         if self.program.is_none()
             || self.movie.is_some()
+            || !self.movies.is_empty()
             || !self.pj_movies.is_empty()
+            || self.transition.is_some()
+            || self.state.age.saves.waiting()
             || self.state.neko.fx.blurring()
             || self.state.neko.fx.screen_pending()
             || self.state.neko.movies_busy()
             || self.state.neko.frozen_entry_maps()
+            || !self.state.age.staging.is_empty()
             || self.edit.is_some()
+            || self.reveal.is_some()
+            || self.extend.as_ref().is_some_and(|v| v.job.is_some())
             || self.thumb_job.is_some()
+            || self.target_job.is_some()
+            || self.pass.is_some()
+            || self.drawings.pending()
             || self.sizing.is_some()
             || self.pending.is_some()
             || self.mark_job.is_some()
+            || self.preparing.is_some()
+            || self.samples.len() != self.state.age.sounds.len()
+            || self.surfaces.len() != self.state.age.sources.len()
         {
             return Err(Error::Unsupported("script still loading"));
         }
@@ -2187,10 +4231,30 @@ impl VmAdapter for Player {
             || kind != self.kind
             || entry != self.config.entry
             || s.returns.len() > 256
+            || s.frames.len() > 64
+            || !s.age.music.valid()
+            || !s.age.lists.valid()
+            || (kind != Engine::Age && s.age.music.active.is_some())
+            || !s.age.valid_graphics()
+            || (kind == Engine::Age && !age::Display::valid_vectors(&s))
+            || s.age
+                .sounds
+                .keys()
+                .any(|k| *k as usize >= age::music::channels::COUNT)
+            || s.age
+                .fills
+                .iter()
+                .any(|(k, v)| v.len() > 256 || !s.age.sources.contains_key(k))
+            || s.age
+                .rasters
+                .iter()
+                .any(|(slot, img)| !img.valid() || !s.age.sources.contains_key(slot))
             || s.neko
                 .pans
                 .iter()
                 .any(|(channel, (pan, _))| *channel >= 1024 || !(-100..=100).contains(pan))
+            || s.age.sources.keys().any(|k| *k >= 4096)
+            || (!s.age.sources.is_empty() && kind != Engine::Age)
             || s.pj.banks.len() > 255
             || !s.pj.valid()
             || !s.pj.context_valid(s.returns.len())
@@ -2215,6 +4279,7 @@ impl VmAdapter for Player {
             } else {
                 s.scene.valid()
             })
+            || !s.menu.valid()
             || !(0..=512).contains(&s.size)
             || !(-512..=512).contains(&s.spacing)
         {
@@ -2222,12 +4287,39 @@ impl VmAdapter for Player {
         }
         s.scene.dirty = true;
         self.pending = None;
+        self.preparing = None;
+        self.stop_samples
+            .extend(std::mem::take(&mut self.samples).into_keys());
+        let retained = std::mem::take(&mut self.ds);
+        if self.bgm.take().is_some() || retained.music.is_some() {
+            self.stop_samples.push(11);
+        }
+        self.profile = None;
         self.thumb_job = None;
+        self.target_job = None;
+        self.drawings.reset(&mut self.retire);
+        self.live.clear(&mut self.retire);
+        self.pass = None;
+        self.mask_movie = None;
+        self.captures = Default::default();
         self.retire.extend(
             std::mem::take(&mut self.thumb_leases)
                 .into_values()
                 .map(|(path, _)| path),
         );
+        self.flush = false;
+        self.retire.extend(
+            std::mem::take(&mut self.surfaces)
+                .into_values()
+                .map(|(p, _)| p),
+        );
+        self.bitmaps.clear();
+        self.slots.clear();
+        self.remove_media
+            .extend(std::mem::take(&mut self.movies).into_keys());
+        self.transition = None;
+        self.reveal = None;
+        self.retire.extend(self.reveal_path.take());
         self.retire
             .extend(self.mark_lease.take().map(|(path, _)| path));
         self.mark_job = None;
@@ -2240,6 +4332,9 @@ impl VmAdapter for Player {
         if let Some(Program::Pajamas(script)) = &mut self.program {
             script.fonts.retire(&mut self.retire);
         }
+        s.age.weather.inherit_device(&self.state.age.weather);
+        s.age.screen_mode = self.state.age.screen_mode;
+        self.fades.fill(Default::default());
         self.state = s;
         self.fresh = false;
         self.loading = None;
@@ -2294,5 +4389,49 @@ mod tests {
         assert_eq!(dst.edges(f), 0);
         dst.edges(InputFrame::default());
         assert_eq!(dst.edges(f), buttons::ENTER);
+    }
+}
+
+#[cfg(test)]
+mod retained_sound_tests {
+    use super::*;
+
+    #[test]
+    fn dsplay_restarts_at_zero_with_its_own_mode_and_previous_levels() {
+        let mut ds = DirectSoundBuffers::default();
+        let pcm = PcmAudio::new(8000, vec![[0.25, 0.25]; 8]).unwrap();
+        assert!(ds.restart(10, true, Some(&pcm), 1.).is_none());
+        assert!(ds.restart(11, true, Some(&pcm), 1.).is_none());
+        assert!(ds.restart(12, true, None, 1.).is_none());
+        let bytes: Arc<[u8]> = Arc::from([1u8, 2, 3, 4]);
+        ds.music = Some((age::music::range::Track::whole(bytes.clone()).source, 0.125));
+        ds.voice_gain = Some(0.);
+        for looping in [true, false] {
+            let Some(AudioRequest::Play {
+                channel: 11,
+                parameters,
+                source,
+                ..
+            }) = ds.restart(11, looping, None, 1.)
+            else {
+                panic!("missing buffered music")
+            };
+            assert!(Arc::ptr_eq(&bytes, &source.bytes));
+            assert_eq!(parameters.gain, 0.125);
+            assert_eq!(parameters.start_frame, Some(0));
+            assert_eq!(parameters.looping, looping);
+            assert!(matches!(parameters.bus, PcmBus::Music));
+            let Some(AudioRequest::PlayPcm {
+                channel: 12,
+                parameters,
+                ..
+            }) = ds.restart(12, looping, Some(&pcm), 1.)
+            else {
+                panic!("missing buffered voice")
+            };
+            assert_eq!(parameters.gain, 0.);
+            assert_eq!(parameters.looping, looping);
+            assert!(matches!(parameters.bus, PcmBus::Voice));
+        }
     }
 }
