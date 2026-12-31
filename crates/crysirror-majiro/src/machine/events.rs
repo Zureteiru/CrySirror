@@ -123,6 +123,14 @@ impl Machine {
                 let id = self.spawn_thread(target, arguments)?;
                 self.acknowledge(output(id))?;
             }
+            // 439680 (2015): forget every caller of this thread and go on in
+            // the function `a[0]` with the other arguments.
+            0x1e24e1b6 => {
+                ensure!(!a.is_empty(), "Majiro function jump ABI");
+                let target = self.resolve_function(a[0].integer()? as u32)?;
+                self.reserve_argument_copies(&a[1..], 1)?;
+                self.restart_thread(target, a[1..].to_vec())?;
+            }
             0x9fb53fbe => {
                 ensure!(a.len() == 1, "Majiro thread existence ABI");
                 self.acknowledge(output(i32::from(self.thread_alive(a[0].integer()?))))?;
@@ -284,6 +292,16 @@ impl Machine {
                 self.modules.len() - 1
             }
         };
+        self.restart_thread((index, self.modules[index].program.entry), native_args)
+    }
+    /// Reset the current thread and enter `target`. Nothing returns to the
+    /// callers that were active before.
+    fn restart_thread(&mut self, target: (usize, u32), native_args: Vec<Value>) -> Result<()> {
+        ensure!(
+            native_args.len() <= MAX_LOCALS,
+            "Majiro thread argument budget"
+        );
+        self.modules[target.0].program.instruction(target.1)?;
         let id = self.scheduler.current;
         if !self.initializing() {
             self.hooks
@@ -297,16 +315,16 @@ impl Machine {
             interrupted: None,
             global_initializer: false,
             return_pc: 0,
-            return_module: index,
+            return_module: target.0,
             stack_base: 0,
             arguments: native_args.into_iter().rev().collect(),
             locals: vec![],
             discard_return: true,
             bsel: Bsel::default(),
         }];
-        self.active_module = index;
-        self.program = self.modules[index].program.clone();
-        self.pc = self.program.entry;
+        self.active_module = target.0;
+        self.program = self.modules[target.0].program.clone();
+        self.pc = target.1;
         self.reset_thread_waits(id);
         self.executed += 1;
         Ok(())
@@ -438,5 +456,41 @@ impl Machine {
         self.hooks
             .iter()
             .any(|hook| hook.event == event && self.thread_alive(hook.owner))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn program(code: &[u8]) -> Program {
+        let mut bytes = b"MajiroObjV1.000\0".to_vec();
+        for n in [0, 0, 1, 0x1234_5678, 0, code.len() as u32] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes.extend(code);
+        Program::parse(&bytes).unwrap()
+    }
+    #[test]
+    fn a_function_jump_forgets_the_callers_and_keeps_the_arguments() {
+        let mut code = vec![];
+        for n in [7u32, 5, 6, 0x1234_5678] {
+            code.extend(0x800u16.to_le_bytes());
+            code.extend(n.to_le_bytes());
+        }
+        code.extend(0x835u16.to_le_bytes());
+        code.extend(0x1e24_e1b6u32.to_le_bytes());
+        code.extend(3u16.to_le_bytes());
+        code.extend(0x82bu16.to_le_bytes());
+        let mut m = Machine::new(Arc::new(program(&code)));
+        for _ in 0..4 {
+            assert_eq!(m.step().unwrap(), None);
+        }
+        let event = m.step().unwrap().unwrap();
+        assert!(m.native_thread_control(&event).unwrap());
+        assert_eq!((m.pc, m.depth(), m.pending()), (0, 1, None));
+        assert!(m.stack.is_empty());
+        assert_eq!(
+            m.frames[0].arguments,
+            vec![Value::Integer(5), Value::Integer(6)]
+        );
     }
 }
