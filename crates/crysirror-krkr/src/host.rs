@@ -1119,7 +1119,7 @@ impl KrkrHost {
                 // Clip a single line before the buttons. A narrow layout box
                 // would wrap the caption into the top of the client area.
                 let label=json!({"id":id+0x10000,"rect":[x+inset,y-23,width.max(2048),22],
-                    "clip":[0,0,(edge-x-inset).max(0),22],"visible":shown && edge>x+inset,
+                    "clip":[0,0,(edge-x-inset).max(1),22],"visible":shown && edge>x+inset,
                     "paint":{"kind":"text","text":w.caption,"font":self.font,"size":15,"color":[255,255,255,255],"layout":crysirror_core::service::SIMPLE_TEXT_LAYOUT},"order":[major,-4]});
                 let value=json!([title,label,close,max,min,icon]);
                 if w.chrome.as_ref()!=Some(&value) && (shown || w.chrome.is_some()) {
@@ -1179,6 +1179,11 @@ impl KrkrHost {
                     spec["rect"][1]=json!(modal.offset[1]+(l.top as f32)*modal.scale);
                     spec["transform"]=json!({"scale_x":modal.scale,"scale_y":modal.scale});
                 }
+            }
+            // A window with no client area shows nothing of its layers.
+            if spec["clip"].as_array().is_some_and(|c| c[2..].iter().any(|v| v.as_f64().unwrap_or(0.) <= 0.)) {
+                spec["clip"] = Value::Null;
+                spec["visible"] = json!(false);
             }
             let l = self.layers.get_mut(&h).unwrap();
             let placement = (major + 1, [l.image_left, l.image_top]);

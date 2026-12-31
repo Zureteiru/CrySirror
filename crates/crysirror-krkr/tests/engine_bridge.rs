@@ -639,7 +639,7 @@ fn unsupported_natives_fail_visibly() {
     assert!(e.contains("native DLLs are never loaded"), "{e}");
 
     // The inner size is script state; only an impossible size fails.
-    let (_t, mut r) = fixture(r#"var w = new Window(); w.setInnerSize(0, 500);"#, &[]);
+    let (_t, mut r) = fixture(r#"var w = new Window(); w.setInnerSize(-1, 500);"#, &[]);
     let e = failure(&mut r);
     assert!(e.contains("Window inner size"), "{e}");
     let (_t, mut r) = fixture(
@@ -648,6 +648,20 @@ fn unsupported_natives_fail_visibly() {
         &[],
     );
     r.tick(0, InputFrame::default()).unwrap();
+}
+
+#[test]
+fn a_helper_window_can_have_no_size() {
+    let (_t, mut r) = fixture(
+        r#"var w = new Window(), helper = new Window(); w.setInnerSize(64, 48); w.visible = true;
+           helper.setInnerSize(0, 0);
+           if (helper.innerWidth != 0 || helper.innerHeight != 0) throw new Exception("inner size");
+           var layer = new Layer(helper, null); layer.setImageSize(32, 32); layer.setSize(32, 32); layer.visible = true;
+           helper.visible = true;"#,
+        &[],
+    );
+    r.tick(0, InputFrame::default()).unwrap();
+    r.tick(16, InputFrame::default()).unwrap();
 }
 
 #[test]

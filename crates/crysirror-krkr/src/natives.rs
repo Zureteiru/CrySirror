@@ -1736,8 +1736,9 @@ fn set_window_visible(rt: &mut Rt, h: ObjectHandle, visible: bool) -> Result<()>
 /// the OS window and presents the project canvas scaled and letterboxed into it,
 /// so a script changing width and height one at a time passes through any ratio.
 fn check_window_size(_rt: &Rt, w: i64, h: i64) -> Result<()> {
-    if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
-        return Err(unsupported(&format!("Window inner size {w}x{h}"), "1..=16384 pixels"));
+    // A helper window that nobody sees can have no size at all.
+    if w < 0 || h < 0 || w > 16384 || h > 16384 {
+        return Err(unsupported(&format!("Window inner size {w}x{h}"), "0..=16384 pixels"));
     }
     Ok(())
 }
@@ -1970,6 +1971,8 @@ fn install_layer(rt: &mut Rt) {
             crate::classic_device::attach(rt, window, h);
             let wstate = &rt.host().windows[&window.0];
             let [w,height]=wstate.viewport.as_ref().map_or(wstate.inner, |v| v.size);
+            // A window with no client area leaves the layer at its native first size.
+            let [w,height]=if w>0 && height>0 {[w,height]} else {[crate::host::DEFAULT_LAYER_SIZE as i64;2]};
             if additional {
                 crate::d2d_view::attach(rt, window, h);
             } else {
