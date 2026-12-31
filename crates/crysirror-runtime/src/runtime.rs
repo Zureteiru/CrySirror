@@ -4337,6 +4337,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_rgba_upload_reclaims_ownership_before_the_old_layer_disappears() {
+        let (_tmp, mut runtime) = runtime();
+        let client = ClientId(1);
+        let host = &mut runtime.host;
+        let pixels = [23, 46, 71, 255];
+        let path = host.upload_rgba(client, 13, 1, 1, &pixels).unwrap();
+        let key = (client, path.relative().to_owned());
+        host.vfx_image_dependencies.insert(key.clone());
+        host.release_image_resource(client, path.relative()).unwrap();
+        assert!(host.published_images.has_retired());
+        assert_eq!(host.upload_rgba(client, 13, 1, 1, &pixels).unwrap(), path);
+        host.vfx_image_dependencies.remove(&key);
+        host.collect_retired_images().unwrap();
+        assert!(host.published_images.take_dropped().is_empty());
+        let live = host.published_image_resource(client, path.relative()).unwrap().unwrap();
+        assert_eq!(live.rgba().as_ref(), &pixels);
+        host.release_image_resource(client, path.relative()).unwrap();
+        assert_eq!(host.published_images.take_dropped(), vec![key]);
+        assert!(host.release_image_resource(client, path.relative()).is_err());
+    }
+
+    #[test]
     fn shared_rgba_upload_preserves_legacy_png_and_releases_frozen_lease() {
         let (_tmp, mut runtime) = runtime();
         let client = ClientId(1);

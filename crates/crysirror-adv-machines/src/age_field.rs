@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! SYS4415 AGERC field geometry. The DLL's exports are represented by
+//! SYS4415, SYS4422 and SYS4424 AGERC field geometry. The DLL's exports are represented by
 //! typed operations. No guest address or host library crosses this boundary.
 use super::*;
 #[path = "age_field_clash.rs"]
@@ -55,7 +55,7 @@ impl Function {
             "_FindClash@20" => Self::Clash,
             "_GetLand@20" => Self::Land,
             "_GetEv@20" => Self::Event,
-            _ => anyhow::bail!("unsupported SYS4415 AGERC export {name}"),
+            _ => anyhow::bail!("unsupported AGERC field export {name}"),
         })
     }
     // AGERC+1100..12FF copy fixed array extents even when the script
@@ -180,6 +180,10 @@ pub(super) struct Field {
     character: clash::Character,
 }
 impl Field {
+    pub(super) fn clear_bindings(&mut self) {
+        self.slots.clear();
+    }
+
     pub(super) fn bind(&mut self, slot: u32, name: &str) -> Result<()> {
         self.slots.remove(&slot);
         self.slots.insert(slot, Function::resolve(name)?);

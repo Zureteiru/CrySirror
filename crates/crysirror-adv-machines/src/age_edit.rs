@@ -39,7 +39,10 @@ impl Rule {
         Ok(match &script.bytes[..7] {
             b"SYS4422" => Self::Full,
             b"SYS4438" => Self::Deck,
-            b"SYS3324" | b"SYS3335" => Self::Split,
+            // 4.15D AGERC +2954 selects +2140. +2365 joins both fields,
+            // +21C9 checks 60 bytes and +2229..+22D6 splits at a CP932
+            // boundary with at most 30 bytes on either side.
+            b"SYS3324" | b"SYS3335" | b"SYS4415" => Self::Split,
             b"SYS4443" | b"SYS4445" => comment(15, 8, 564, false),
             b"SYS4446" => comment(14, 7, 310, false),
             b"SYS4448" => comment(18, 9, 324, false),
@@ -534,8 +537,13 @@ pub(crate) struct Exports {
     maximum: Option<u16>,
 }
 impl Exports {
-    pub(super) fn scene_reset(&self) -> Self {
+    pub(super) fn scene_reset(&mut self) -> Self {
+        // The menu owns an independent reference to AGERC. Resetting
+        // the script module (4.24N 40BEB6) drops the call table while
+        // the module's map and character state survive in this session.
+        self.field.clear_bindings();
         Self {
+            field: std::mem::take(&mut self.field),
             maximum: self.maximum,
             ..Default::default()
         }
@@ -543,7 +551,7 @@ impl Exports {
     pub(crate) fn load(&mut self, name: &str) -> Result<()> {
         self.loaded = false;
         self.length_slots.clear();
-        self.field = Box::default();
+        self.field.clear_bindings();
         ensure!(
             name.eq_ignore_ascii_case("AGERC.DLL"),
             "unsupported AGE module {name}"
@@ -562,10 +570,13 @@ impl Script {
             slot < 100 && s.age.agerc.loaded,
             "invalid or unloaded AGERC slot {slot}"
         );
+        // The 4.24J and 4.24N field libraries have identical map
+        // handlers. The 4.38D library exports only the three shell APIs.
+        let field_api = matches!(&self.bytes[..7], b"SYS4415" | b"SYS4422" | b"SYS4424");
         if op == 0x14c {
             let name = self.text(s, a[1])?;
             s.age.agerc.length_slots.remove(&slot);
-            if self.bytes.starts_with(b"SYS4415") {
+            if field_api {
                 s.age.agerc.field.bind(slot, &name)?;
                 return Ok(Output::Continue);
             }
@@ -581,7 +592,7 @@ impl Script {
             s.age.agerc.length_slots.insert(slot);
             return Ok(Output::Continue);
         }
-        if op == 0x14d && self.bytes.starts_with(b"SYS4415") {
+        if op == 0x14d && field_api {
             return self.field_call(s, slot, a);
         }
         ensure!(

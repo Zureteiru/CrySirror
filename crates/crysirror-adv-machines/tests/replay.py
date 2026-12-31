@@ -982,6 +982,31 @@ def age_script_frame(player, output, version, name, program, assets=()):
     return Image.open(capture).convert("RGB")
 
 
+def test_age_republished_surface(player, output):
+    # A retained layer still displays the old image while a draw block
+    # publishes an identical replacement. Erasing that layer must not
+    # invalidate the replacement when the next block recreates its slot.
+    def cmd(op, *args):
+        return words(op, *(word for arg in args for word in (0, arg)))
+
+    def block(rgb):
+        return (cmd(0x1f4) + cmd(0x1f8, 13, 100, 40, 0)
+                + cmd(0x20b, 13, 0, 0, 100, 40, 255, rgb)
+                + cmd(0x1fb, 17000, 13, 0, 0, 100, 40, 200, 100)
+                + cmd(0x1f5) + cmd(0x20c))
+
+    # Keep a second object visible so the erase presents a nonempty frame.
+    program = (cmd(0x1f8, 15, 100, 40, 0)
+               + cmd(0x20b, 15, 0, 0, 100, 40, 255, 0xffff00)
+               + cmd(0x1fb, 17100, 15, 0, 0, 100, 40, 0, 0)
+               + block(0xff0000) * 2 + cmd(0x1f7, 17000, 1) + cmd(0x20c)
+               + block(0x00ff00) + cmd(0x72, 0) + words(2))
+    image = age_script_frame(player, output, b"4415", "republished", program)
+    assert image.getpixel((40, 20)) == (255, 255, 0)
+    assert image.getpixel((240, 120)) == (0, 255, 0)
+    print("AGE republished surface survives old layer retirement.")
+
+
 def test_age_range_rotation(player, output):
     # Rotate around the first object's top left corner. The second
     # rectangle sits at the exclusive upper bound of the range.
@@ -1213,6 +1238,7 @@ def main():
     test_neko_transitions(args.player, args.output)
     test_age_gesture(args.player, args.output)
     test_age_echo(args.player, args.output)
+    test_age_republished_surface(args.player, args.output)
     test_age_range_rotation(args.player, args.output)
     test_age_transition_scratch(args.player, args.output)
     test_age_vertical(args.player, args.output)

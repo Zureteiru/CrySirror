@@ -156,12 +156,19 @@ fn age_edit_cursor_preserves_multibyte_boundaries_and_escape_is_not_accept() {
 
 #[test]
 fn field_bindings_copy_fixed_strides_and_rebuild_geometry_at_init_rect() -> Result<()> {
+    for version in [b"SYS4415 ", b"SYS4422 ", b"SYS4424 "] {
+        exercise_geometry(version)?;
+    }
+    Ok(())
+}
+
+fn exercise_geometry(version: &[u8; 8]) -> Result<()> {
     let mut s = State::default();
     s.age.agerc.load("AGERC.DLL")?;
     let call = |s: &mut State, slot: u32, name: &str, start: u32, n: u32| -> Result<i32> {
         s.strings.insert(4, name.to_owned());
         let p = script(
-            b"SYS4415 ",
+            version,
             &[
                 0x14c, 0, slot, 5, 4, 0x14d, 0, slot, 3, 1, 3, start, 0, n, 3, 3, 0, 0,
             ],
@@ -191,6 +198,23 @@ fn field_bindings_copy_fixed_strides_and_rebuild_geometry_at_init_rect() -> Resu
     call(&mut s, 2, "_InitRect@20", 300, 0)?;
     assert_eq!(call(&mut s, 1, "_GetLand@20", 300, 2)?, 91);
     let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s)?)?;
+    let query = script(version, &[0x14d, 0, 1, 3, 1, 3, 300, 0, 2, 3, 3, 0, 0]);
+    s.age.agerc.load("AGERC.DLL")?;
+    s.pc = 0;
+    assert!(query.step(&mut s).is_err());
+    assert_eq!(call(&mut s, 1, "_GetLand@20", 300, 2)?, 91);
+    s.pc = 0;
+    assert!(matches!(
+        script(version, &[9]).step(&mut s)?,
+        Output::Restart
+    ));
+    assert!(!s.age.agerc.loaded);
+    s.age.agerc.load("AGERC.DLL")?;
+    s.put(300, 13)?;
+    s.put(301, 14)?;
+    s.pc = 0;
+    assert!(query.step(&mut s).is_err());
+    assert_eq!(call(&mut s, 1, "_GetLand@20", 300, 2)?, 91);
     for i in 1100..1104 {
         s.put(i, 5)?;
     }
@@ -202,4 +226,36 @@ fn field_bindings_copy_fixed_strides_and_rebuild_geometry_at_init_rect() -> Resu
     assert!(call(&mut s, 5, "_SetMapWallPX@20", LOCAL - 5, 10000).is_err());
     assert!(call(&mut s, 5, "_Unknown@20", 300, 0).is_err());
     Ok(())
+}
+
+#[test]
+fn field_map_is_unavailable_on_the_shell_only_module() -> Result<()> {
+    let mut s = State::default();
+    s.age.agerc.load("AGERC.DLL")?;
+    s.strings.insert(4, "_GetLand@20".into());
+    assert!(
+        script(b"SYS4438 ", &[0x14c, 0, 1, 5, 4])
+            .step(&mut s)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn sys4415_dialog_ten_checks_both_halves_before_publishing() {
+    let mut s = State::default();
+    s.strings.insert(LOCAL, "前".into());
+    s.strings.insert(LOCAL | 1, "後".into());
+    let mut d = dialog(b"SYS4415 ", &mut s);
+    assert_eq!(d.input, "前後");
+    let overflow = format!("{}字{}", "a".repeat(29), "b".repeat(29));
+    press(&mut d, &mut s, 0, &overflow, "");
+    assert_eq!(press(&mut d, &mut s, b::ENTER, "", ""), Step::Redraw);
+    assert!(has(&d, LONG));
+    assert_eq!(s.strings[&LOCAL], "前");
+    assert_eq!(s.strings[&(LOCAL | 1)], "後");
+    press(&mut d, &mut s, b::BACKSPACE, "", "");
+    assert_eq!(press(&mut d, &mut s, b::ENTER, "", ""), Step::Done);
+    assert_eq!(s.strings[&LOCAL], "a".repeat(29));
+    assert_eq!(s.strings[&(LOCAL | 1)], format!("字{}", "b".repeat(28)));
 }
