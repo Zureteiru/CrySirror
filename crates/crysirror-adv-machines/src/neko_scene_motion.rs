@@ -14,6 +14,9 @@ enum Property {
     ScaleY(Option<i32>),
     Scale([Option<i32>; 2]),
     Rotate([Option<i32>; 2]),
+    ChangeSprite,
+    RandomX,
+    RandomY,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Segment {
@@ -24,6 +27,25 @@ struct Segment {
     from: i32,
     to: i32,
 }
+// 2017 Frame uses the CRT stream (61E6A5), not the MT generator
+// used by particle systems. Keep a single stream for scene and bust rows.
+#[derive(Serialize, Deserialize)]
+pub(super) struct FrameRandom(u32);
+
+impl Default for FrameRandom {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl FrameRandom {
+    fn sample(&mut self, low: i32, high: i32) -> i32 {
+        self.0 = self.0.wrapping_mul(214013).wrapping_add(2531011);
+        let span = high.wrapping_sub(low) as u32;
+        low.wrapping_add((((self.0 >> 16) & 0x7fff) % span) as i32)
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Motion {
     tracks: Vec<Segment>,
@@ -72,6 +94,7 @@ impl Segment {
         let position = if whole_pixels { v } else { v / 100 };
         let scale = ((v as f64 * 1000. / 65535.).round() as i32).clamp(1, 16000);
         match self.property {
+            Property::ChangeSprite | Property::RandomX | Property::RandomY => unreachable!(),
             Property::X => sp.pose[0] = position.clamp(-65536, 65536),
             Property::Y => sp.pose[1] = position.clamp(-65536, 65536),
             Property::Bright => sp.pose[4] = v.clamp(0, 255),
@@ -96,16 +119,69 @@ impl Segment {
 }
 
 impl Motion {
+    pub(super) fn valid(&self, id: i32) -> bool {
+        (slot(id).is_ok() || is_bust_slot(id))
+            && (1..=4096).contains(&self.tracks.len())
+            && self.tick >= 0
+            && self.tracks.iter().all(|t| {
+                let d = t.duration.saturating_abs().max(1);
+                t.start >= 0
+                    && t.duration != i32::MIN
+                    && t.start.checked_add(d).is_some()
+                    && (!t.quadratic || d.wrapping_mul(d) != 0)
+                    && match t.property {
+                        Property::ChangeSprite => {
+                            !self.whole_pixels
+                                && t.from == t.to
+                                && t.duration == 1
+                                && if is_bust_slot(id) {
+                                    is_bust_slot(t.to)
+                                } else {
+                                    slot(t.to).is_ok()
+                                }
+                        }
+                        Property::RandomX | Property::RandomY => {
+                            !self.whole_pixels
+                                && t.from != t.to
+                                && t.duration == 1
+                                && t.from.unsigned_abs() <= 65536
+                                && t.to.unsigned_abs() <= 65536
+                        }
+                        _ => true,
+                    }
+            })
+    }
+
     // 4EB910 clears only +30. 4EB955 instead stops the active program
     // immediately and discards the saved command list.
-    pub(super) fn step(&mut self, sp: &mut Sprite) -> bool {
+    pub(super) fn step(
+        &mut self,
+        sp: &mut Sprite,
+        random: &mut FrameRandom,
+        id: i32,
+        moves: &mut Vec<(i32, i32)>,
+    ) -> bool {
         if !self.running {
             return false;
         }
         let mut pending = false;
+        let mut current = id;
         for track in &self.tracks {
             if let Some(value) = track.sample(self.tick) {
-                track.apply(sp, value, self.whole_pixels);
+                match track.property {
+                    Property::ChangeSprite => {
+                        // 50664D checks the *current* layer on both active ticks.
+                        if value != current {
+                            moves.push((current, value));
+                            current = value;
+                        }
+                    }
+                    Property::RandomX | Property::RandomY => {
+                        let axis = usize::from(matches!(track.property, Property::RandomY));
+                        sp.pose[axis] = random.sample(track.from, track.to);
+                    }
+                    _ => track.apply(sp, value, self.whole_pixels),
+                }
             }
             pending |= self.tick
                 < track
@@ -121,7 +197,7 @@ impl Motion {
         true
     }
 
-    pub(super) fn parse(sp: &Sprite, source: &str, whole_pixels: bool) -> Result<Self> {
+    pub(super) fn parse(id: i32, sp: &Sprite, source: &str, whole_pixels: bool) -> Result<Self> {
         let mut motion = Self {
             whole_pixels,
             ..Self::default()
@@ -135,6 +211,71 @@ impl Motion {
             let relative = kind.starts_with("relative_");
             let op = kind.strip_prefix("relative_").unwrap_or(kind);
             let value = fields.next().context("missing Neko animation value")?;
+            ensure!(motion.tracks.len() < 4096, "Neko animation track budget");
+            // 505EDE..506151. These three kinds have their own grammar.
+            // The interpolator receives duration 0, normalized to 1 by
+            // 472053. 50633E..506367 includes both ends of the interval.
+            if !whole_pixels
+                && matches!(
+                    kind,
+                    "change_sprite"
+                        | "random_x"
+                        | "random_y"
+                        | "relative_random_x"
+                        | "relative_random_y"
+                )
+            {
+                let mut number = || -> Result<i32> {
+                    Ok(fields
+                        .next()
+                        .context("missing Neko discrete track argument")?
+                        .parse()?)
+                };
+                let (property, start, from, to) = if kind == "change_sprite" {
+                    let target = if is_bust_slot(id) {
+                        bust_slot(value.parse()?)?
+                    } else {
+                        slot(value.parse()?)?
+                    };
+                    (Property::ChangeSprite, number()?, target, target)
+                } else {
+                    let start = value.parse()?;
+                    let (low, high) = if relative {
+                        let radius = number()?;
+                        // Both 506091 and 506117 read [esp+28] (the running
+                        // X position), even on the relative_random_y path.
+                        (
+                            end[0].checked_sub(radius).context("Frame low overflow")?,
+                            end[0].checked_add(radius).context("Frame high overflow")?,
+                        )
+                    } else {
+                        (number()?, number()?)
+                    };
+                    ensure!(
+                        low != high && low.unsigned_abs() <= 65536 && high.unsigned_abs() <= 65536,
+                        "invalid Neko random range"
+                    );
+                    let axis = if op == "random_x" {
+                        Property::RandomX
+                    } else {
+                        Property::RandomY
+                    };
+                    (axis, start, low, high)
+                };
+                ensure!(
+                    (0..i32::MAX).contains(&start),
+                    "invalid Neko discrete start"
+                );
+                motion.tracks.push(Segment {
+                    property,
+                    start,
+                    duration: 1,
+                    quadratic: false,
+                    from,
+                    to,
+                });
+                continue;
+            }
             let mut pivot = || -> Result<Option<i32>> {
                 match fields.next().context("missing Neko animation anchor")? {
                     "center" => Ok(None),
@@ -183,6 +324,7 @@ impl Motion {
                 "invalid Neko animation timing"
             );
             let (from, to) = match property {
+                Property::ChangeSprite | Property::RandomX | Property::RandomY => unreachable!(),
                 Property::X | Property::Y | Property::Bright => {
                     let i = match property {
                         Property::X => 0,
@@ -232,7 +374,6 @@ impl Motion {
                     ((prev * 65535.) as i32, (target * 65535.) as i32)
                 }
             };
-            ensure!(motion.tracks.len() < 4096, "Neko animation command budget");
             motion.tracks.push(Segment {
                 property,
                 start,
@@ -258,7 +399,6 @@ impl Motion {
             2 => "bezier",
             _ => anyhow::bail!("unsupported Neko bust-up interpolation"),
         };
-        ensure!(a[20] == 0, "unsupported bust-up change_sprite track");
         let mut result = prior.to_owned();
         let timing = format!("{},{},{curve}", a[24], a[25]);
         if a[15] != 0 {
@@ -296,6 +436,10 @@ impl Motion {
         }
         if a[18] != 0 {
             writeln!(result, "bright,{},{timing}", a[14])?;
+        }
+        if a[20] != 0 {
+            // 4653AF: sprite ID at +54 and start at +60, no curve.
+            writeln!(result, "change_sprite,{},{},none,none", a[21], a[24])?;
         }
         ensure!(result.len() <= 65536, "Neko animation text budget");
         Ok(result)
@@ -375,7 +519,7 @@ mod tests {
         assert_eq!(text, format!("{prior}relative_pos_x,7,0,4,bezier\n"));
         let mut s = Scene::default();
         s.set_sprite(1, 0, 0);
-        assert!(Motion::parse(&s.sprites[&1], &text, false).is_err());
+        assert!(Motion::parse(1, &s.sprites[&1], &text, false).is_err());
         Ok(())
     }
 
@@ -384,12 +528,12 @@ mod tests {
         let mut scene = Scene::default();
         scene.set_sprite(1, 0, 0);
         let sprite = &scene.sprites[&1];
-        let motion = Motion::parse(sprite, "pos_x,100,0,50000,quadratic", true)?;
+        let motion = Motion::parse(1, sprite, "pos_x,100,0,50000,quadratic", true)?;
         let track = &motion.tracks[0];
         // 50000 squared as a signed dword is -1794967296.
         assert_eq!(track.sample(25000), Some(-34));
         assert_eq!(track.sample(50000), Some(100));
-        assert!(Motion::parse(sprite, "pos_x,100,0,65536,quadratic", true).is_err());
+        assert!(Motion::parse(1, sprite, "pos_x,100,0,65536,quadratic", true).is_err());
         Ok(())
     }
 }

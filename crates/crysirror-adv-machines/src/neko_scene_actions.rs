@@ -54,6 +54,8 @@ pub(super) struct Actions {
     #[serde(default)]
     motions: BTreeMap<i32, (Motion, String)>,
     #[serde(default)]
+    frame_random: motion::FrameRandom,
+    #[serde(default)]
     flash: BTreeMap<i32, [u8; 3]>,
     #[serde(default)]
     screen_flash: Option<([u8; 3], u32)>,
@@ -284,7 +286,63 @@ impl Actions {
         self.scrolls.retain(|&id, _| is_bust_slot(id) != bust);
         self.motions.retain(|&id, _| is_bust_slot(id) != bust);
     }
+    // 4E7874 is shared by ChangeSprite and animation channel 9.
+    fn move_sprite(
+        &mut self,
+        scene: &mut Scene,
+        fx: &mut fx::Effects,
+        from: i32,
+        to: i32,
+        entry: Option<entry::Entry>,
+    ) {
+        let live = from != to && (scene.sprites.contains_key(&from) || self.media.contains(from));
+        scene.remove(to);
+        self.forget(to);
+        fx.forget(to);
+        if is_bust_slot(from) {
+            self.entries.forget(from);
+            if let Some(blur) = self.blur.remove(&from) {
+                self.blur.insert(to, blur);
+            }
+        } else {
+            self.entries.moved(from, to, live);
+        }
+        self.entries.set(to, entry);
+        if let Some(sp) = scene.sprites.get(&from) {
+            self.entries.sized(to, sp);
+        }
+        fx.rekey(from, to);
+        self.sliders.rekey(from, to);
+        self.media.rekey(from, to);
+        if let Some(t) = self.anime2.remove(&from) {
+            self.anime2.insert(to, t);
+        }
+        if let Some(image) = scene.pictures.remove(&from) {
+            scene.pictures.insert(to, image);
+        }
+        if let Some(sprite) = scene.sprites.remove(&from) {
+            scene.sprites.insert(to, sprite);
+        }
+        if let Some(sheet) = self.sheets.remove(&from) {
+            self.sheets.insert(to, sheet);
+        }
+        if let Some(rgb) = self.flash.remove(&from) {
+            self.flash.insert(to, rgb);
+        }
+        if let Some(program) = self.motions.remove(&from) {
+            self.motions.insert(to, program);
+        }
+        if let Some(scroll) = self.scrolls.remove(&from) {
+            self.scrolls.insert(to, scroll);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn advance(&mut self, scene: &mut Scene) {
+        self.advance_with_fx(scene, &mut fx::Effects::default());
+    }
+
+    pub(super) fn advance_with_fx(&mut self, scene: &mut Scene, fx: &mut fx::Effects) {
         scene.dirty |= self.entries.advance();
         self.sliders.advance(scene);
         self.anime2.retain(|&id, t| t.advance(id, scene));
@@ -313,13 +371,27 @@ impl Actions {
                 *x = sheet.frame * *w;
             }
         }
+        // Gather only the moves fired on this tick. Rekeying in the
+        // traversal would step a program again at its new layer.
+        let mut moves = Vec::new();
+        let mut displaced = std::collections::BTreeSet::new();
         self.motions.retain(|id, (motion, _)| {
+            if displaced.contains(id) {
+                return false;
+            }
             let Some(sp) = scene.sprites.get_mut(id) else {
                 return false;
             };
-            scene.dirty |= motion.step(sp);
+            let first = moves.len();
+            scene.dirty |= motion.step(sp, &mut self.frame_random, *id, &mut moves);
+            // A later program at an overwritten layer no longer exists.
+            // In particular it cannot move its replacement a second time.
+            displaced.extend(moves[first..].iter().map(|&(_, to)| to));
             true
         });
+        for (from, to) in moves {
+            self.move_sprite(scene, fx, from, to, None);
+        }
         // CScrollX::Update 5A3940 / CScrollY::Update 5A4BC2: one
         // floating-point increment per scene tick, not per millisecond.
         for (&id, scroll) in &mut self.scrolls {
@@ -356,6 +428,11 @@ impl ContextState {
         self.actions.sliders.valid()
             && self.actions.media.valid()
             && self.actions.entries.valid()
+            && self
+                .actions
+                .motions
+                .iter()
+                .all(|(&id, (motion, source))| source.len() <= 65536 && motion.valid(id))
             && portrait::valid(&self.actions.blur)
             && self
                 .actions
@@ -535,7 +612,7 @@ pub(super) fn execute(script: &Script, node: &Node, s: &mut State) -> Result<Out
             } else {
                 (name()?, true, a[1] != 0)
             };
-            let mut motion = Motion::parse(sp, &source, script.weather_base == Some(101))?;
+            let mut motion = Motion::parse(id, sp, &source, script.weather_base == Some(101))?;
             motion.repeat = repeat;
             motion.running = running;
             sp.duration = 0;
@@ -615,7 +692,7 @@ pub(super) fn execute(script: &Script, node: &Node, s: &mut State) -> Result<Out
             scene.set_sprite(id, 0, 0);
             let sp = scene.sprites.get_mut(&id).unwrap();
             sp.animate([0, 0, 1000, 1000, 0], 0)?;
-            let mut motion = Motion::parse(sp, &source, script.weather_base == Some(101))?;
+            let mut motion = Motion::parse(id, sp, &source, script.weather_base == Some(101))?;
             motion.running = true;
             actions.forget(id);
             s.neko.fx.forget(id);
@@ -763,38 +840,7 @@ pub(super) fn execute(script: &Script, node: &Node, s: &mut State) -> Result<Out
             } else {
                 None
             };
-            scene.remove(to);
-            actions.forget(to);
-            s.neko.fx.forget(to);
-            actions.entries.moved(from, to, live);
-            actions.entries.set(to, entry);
-            if let Some(sp) = scene.sprites.get(&from) {
-                actions.entries.sized(to, sp);
-            }
-            s.neko.fx.rekey(from, to);
-            actions.sliders.rekey(from, to);
-            actions.media.rekey(from, to);
-            if let Some(t) = actions.anime2.remove(&from) {
-                actions.anime2.insert(to, t);
-            }
-            if let Some(image) = scene.pictures.remove(&from) {
-                scene.pictures.insert(to, image);
-            }
-            if let Some(sprite) = scene.sprites.remove(&from) {
-                scene.sprites.insert(to, sprite);
-            }
-            if let Some(sheet) = actions.sheets.remove(&from) {
-                actions.sheets.insert(to, sheet);
-            }
-            if let Some(rgb) = actions.flash.remove(&from) {
-                actions.flash.insert(to, rgb);
-            }
-            if let Some(program) = actions.motions.remove(&from) {
-                actions.motions.insert(to, program);
-            }
-            if let Some(scroll) = actions.scrolls.remove(&from) {
-                actions.scrolls.insert(to, scroll);
-            }
+            actions.move_sprite(scene, &mut s.neko.fx, from, to, entry);
         }
         130 => {
             // CTransLoadBustUp 4E36C9..4E37C6. Default message-window

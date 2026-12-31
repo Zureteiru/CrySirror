@@ -192,6 +192,83 @@ fn load_sprite2_uses_bottom_alignment_and_change_sprite_moves_live_state() {
 }
 
 #[test]
+fn frame_rekeys_a_running_sprite_once_and_preserves_the_animation_clock() -> Result<()> {
+    let mut s = State::default();
+    image(&mut s, 92, &[0, 10, 12, 4], [80, 150]);
+    image(&mut s, 92, &[0, 100, 8, 7], [21, 17]);
+    s.scene.pictures.insert(7, "overwritten.bmp".into());
+    run(&mut s, 19, &[7], b"change_sprite,9,1,none,none")?;
+    run(
+        &mut s,
+        19,
+        &[4],
+        b"relative_pos_x,12,0,3,linear\nchange_sprite,7,1,none,none",
+    )?;
+    s.neko.advance(&mut s.scene, 16);
+    assert_eq!(s.scene.sprites[&4].pose[0], 10);
+    assert_eq!(s.scene.pictures[&7], "overwritten.bmp");
+    s.neko.advance(&mut s.scene, 16);
+    assert!(!s.scene.sprites.contains_key(&4));
+    assert!(!s.scene.sprites.contains_key(&9));
+    assert_eq!(s.scene.sprites[&7].pose[0], 14);
+    assert_eq!(s.scene.pictures[&7], "sample.bmp");
+    s.neko = serde_json::from_slice(&serde_json::to_vec(&s.neko)?)?;
+    for x in [18, 22] {
+        s.neko.advance(&mut s.scene, 16);
+        let layers = s.scene.layers([1280, 720]);
+        assert_eq!(layers[&100009]["rect"], json!([x, 12, 80, 150]));
+    }
+    assert!(run_profile(&mut s, 19, &[7], b"change_sprite,8,0,none,none", 101).is_err());
+    Ok(())
+}
+
+#[test]
+fn bust_generated_change_sprite_obeys_its_start_and_stays_in_its_bank() -> Result<()> {
+    let mut s = State::default();
+    s.neko.canvas = [1280, 720];
+    let id = image(&mut s, 130, &[50, -200, 4], [64, 100]);
+    image(&mut s, 92, &[0, 2, 3, 5], [82, 92]);
+    let mut a = [0; 32];
+    a[2] = 4;
+    a[20] = 1;
+    a[21] = 5;
+    a[24] = 1;
+    a[28] = 1;
+    run(&mut s, 136, &a, b"")?;
+    s.neko.advance(&mut s.scene, 16);
+    assert!(s.scene.sprites.contains_key(&id));
+    s.neko.advance(&mut s.scene, 16);
+    assert!(!s.scene.sprites.contains_key(&id));
+    assert_eq!(s.scene.sprites[&(id + 1)].size, Some([64, 100]));
+    assert_eq!(s.scene.sprites[&5].size, Some([82, 92]));
+    Ok(())
+}
+
+#[test]
+fn frame_random_rows_use_two_inclusive_ticks_and_resume_the_crt_sequence() -> Result<()> {
+    let mut s = State::default();
+    image(&mut s, 92, &[0, 10, 81, 4], [80, 150]);
+    run(&mut s, 19, &[4], b"random_x,1,40,50\nrelative_random_y,1,5")?;
+    s.neko.advance(&mut s.scene, 16);
+    assert_eq!(&s.scene.sprites[&4].pose[..2], &[10, 81]);
+    // CRT outputs 41, 18467, 6334 and 26500. Both relative handlers
+    // use the parser's X endpoint, even when applying to Y.
+    s.neko.advance(&mut s.scene, 16);
+    assert_eq!(&s.scene.sprites[&4].pose[..2], &[41, 12]);
+    s.neko = serde_json::from_slice(&serde_json::to_vec(&s.neko)?)?;
+    for _ in 0..2 {
+        s.neko.advance(&mut s.scene, 16);
+        assert_eq!(&s.scene.sprites[&4].pose[..2], &[44, 5]);
+    }
+    assert!(run(&mut s, 19, &[4], b"random_y,0,2,2").is_err());
+    assert!(run_profile(&mut s, 19, &[4], b"random_x,0,2,3", 101).is_err());
+    run(&mut s, 19, &[4], b"relative_random_x,0,1\nrandom_y,0,61,62")?;
+    s.neko.advance(&mut s.scene, 16);
+    assert_eq!(&s.scene.sprites[&4].pose[..2], &[44, 61]);
+    Ok(())
+}
+
+#[test]
 fn scroll_color_blend_follows_every_tile_after_save_and_rekey() {
     for (op, selector, blend) in [(90, 1, "add"), (91, 2, "subtract")] {
         let mut s = State::default();

@@ -137,6 +137,23 @@ def test_cg_retry(player, root):
     print("NekoSDK 2017 CG primary and alternate paths passed")
 
 
+def test_frame_rekey(player, root):
+    directory = root / "frame-rekey"
+    game = directory / "game"
+    game.mkdir(parents=True, exist_ok=True)
+    (game / "profile.exe").write_bytes(profile_data(111))
+    image = capture(player, directory, [
+        (15, "parts/red.bmp", (0, 20, 50, 300)),
+        (15, "parts/green.bmp", (0, 140, 50, 301)),
+        (19, "change_sprite,301,1,none,none\nrandom_x,4,70,71", (300,)),
+    ], [("red", Image.new("RGB", (32, 32), "red"), None),
+        ("green", Image.new("RGB", (32, 32), "lime"), None)])
+    assert image.getpixel((25, 55)) == (0, 0, 255)
+    assert image.getpixel((75, 55)) == (255, 0, 0)
+    assert image.getpixel((145, 55)) == (0, 0, 255)
+    print("NekoSDK 2017 frame rekey and subsequent random_x passed")
+
+
 def test_sheets(player, root):
     # A long negative stride keeps the second cell in flight. Blue is
     # the background, so it shows through only in the older two-fade mode.
@@ -237,6 +254,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     directory = args.output.resolve() / "neko-mask"
     test_cg_retry(args.player, directory)
+    test_frame_rekey(args.player, directory)
     test_sheets(args.player, directory)
     test_sprites(args.player, directory)
     test_entries(args.player, directory)

@@ -761,7 +761,7 @@ impl ContextState {
             old.step();
             scene.dirty = true;
         }
-        self.actions.advance(scene);
+        self.actions.advance_with_fx(scene, &mut self.fx);
         self.fx.advance(scene, dt, &mut self.shake);
         self.advance_flow(scene, dt);
     }
