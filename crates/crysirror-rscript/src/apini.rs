@@ -94,7 +94,49 @@ pub const WIDE_1_11: Layout = Layout {
     test_bank_voices: 536,
 };
 
-pub const LAYOUTS: &[Layout] = &[WIDE_1_11];
+/// RScript 1.11.0.3 with a 0x230-byte block (Kindred Spirits on the Roof demo,
+/// 2015): the same fields, those from the screen width on 16 bytes earlier.
+/// Its values there are 800x600, tick 36, 10 save pages and the ten colours.
+pub const NARROW_1_11: Layout = Layout {
+    id: "rscript-1.11.0.3-narrow",
+    version: "1.11.0.3",
+    size: WIDE_1_11.size - 16,
+    title_len: WIDE_1_11.title_len,
+    save_prefix: WIDE_1_11.save_prefix,
+    save_dir: WIDE_1_11.save_dir,
+    dirs: WIDE_1_11.dirs,
+    font: WIDE_1_11.font,
+    width: WIDE_1_11.width - 16,
+    height: WIDE_1_11.height - 16,
+    tick: WIDE_1_11.tick - 16,
+    skip_top_menu: WIDE_1_11.skip_top_menu - 16,
+    start_script: WIDE_1_11.start_script - 16,
+    default_layer_kind: WIDE_1_11.default_layer_kind - 16,
+    keep_backdrop: WIDE_1_11.keep_backdrop - 16,
+    save_pages: WIDE_1_11.save_pages - 16,
+    palette: WIDE_1_11.palette - 16,
+    question_color: WIDE_1_11.question_color - 16,
+    answer_color: WIDE_1_11.answer_color - 16,
+    save_text_color: WIDE_1_11.save_text_color - 16,
+    question_size: WIDE_1_11.question_size - 16,
+    answer_size: WIDE_1_11.answer_size - 16,
+    date_size: WIDE_1_11.date_size - 16,
+    save_text_size: WIDE_1_11.save_text_size - 16,
+    text_shadow: WIDE_1_11.text_shadow - 16,
+    backlog_color: WIDE_1_11.backlog_color - 16,
+    thumb_by_image: WIDE_1_11.thumb_by_image - 16,
+    thumb_image_limit: WIDE_1_11.thumb_image_limit - 16,
+    test_music: WIDE_1_11.test_music - 16,
+    test_sound: WIDE_1_11.test_sound - 16,
+    test_voice: WIDE_1_11.test_voice - 16,
+    test_bank_voices: WIDE_1_11.test_bank_voices - 16,
+};
+
+/// RScript 1.9.1.1 (Sona-Nyl of the Violet Shadows trial, 2010): the same
+/// 0x230-byte block; 800x600, tick 50, 10 save pages, ten colours.
+pub const NARROW_1_9: Layout = Layout { id: "rscript-1.9.1.1", version: "1.9.1.1", ..NARROW_1_11 };
+
+pub const LAYOUTS: &[Layout] = &[WIDE_1_11, NARROW_1_11, NARROW_1_9];
 
 /// Parsed APINI values the scene uses. Paths keep their native spelling.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -283,5 +325,9 @@ mod tests {
         let a = Apini::parse(&wide, &WIDE_1_11).unwrap();
         assert_eq!((a.width, a.height, a.tick_ms), (1920, 1080, 42));
         assert!(Apini::parse(&block(&WIDE_1_11, 0, 1080), &WIDE_1_11).is_err());
+        let narrow = block(&NARROW_1_11, 800, 600);
+        assert!(Apini::parse(&narrow, &WIDE_1_11).is_err());
+        let a = Apini::parse(&narrow, &NARROW_1_11).unwrap();
+        assert_eq!((a.width, a.height, a.tick_ms), (800, 600, 42));
     }
 }

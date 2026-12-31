@@ -788,7 +788,7 @@ pub const PANEL_COMMANDS: [&str; 14] =
 impl MessageWindow {
     pub fn new() -> Self {
         Self {
-            boxes: std::array::from_fn(|i| TextBox { record: S::MESSAGE + M::BOXES + i * M::BOX_STRIDE, back_alpha: 128, ..Default::default() }),
+            boxes: std::array::from_fn(|i| TextBox { record: S::MESSAGE + M::BOXES + i * M::BOX_STRIDE, back_alpha: 128, text: Block::new(1024), name: Block::new(64), ..Default::default() }),
             panel: Vec::new(),
             panel_bg: Sprite::default(),
             panel_pos: Point::default(),
