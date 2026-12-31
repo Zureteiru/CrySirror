@@ -260,7 +260,11 @@ impl Assets {
                 let digits = name.trim_start().split(|c: char| !c.is_ascii_digit()).next()?;
                 digits.parse().ok().filter(|n| *n > 0)
             }
-            Group::Single { names, .. } => names.get(&stem(name)).copied(),
+            // ランス・クエスト names a file by its number: "10022" is
+            // `06_システム\CG10022.QNT`, which has that number in the table.
+            Group::Single { names, numbers, .. } => names.get(&stem(name)).copied().or_else(|| {
+                name.trim().parse().ok().filter(|number| numbers.contains_key(number))
+            }),
         }
     }
 }
@@ -342,6 +346,7 @@ pub(crate) mod tests {
         let numbered = archive(Some([40, 7]));
         assert_eq!(numbered.path(Class::Cg, 40).unwrap().as_deref(), Some("__cg/E/a.qnt"));
         assert_eq!(numbered.number(Class::Cg, "e/A"), Some(40));
+        assert_eq!((numbered.number(Class::Cg, "40"), numbered.number(Class::Cg, "41")), (Some(40), None));
         assert!(numbered.path(Class::Cg, 1).unwrap().is_none());
         let counted = archive(None);
         assert_eq!(counted.path(Class::Cg, 2).unwrap().as_deref(), Some("__cg/b.qnt"));
