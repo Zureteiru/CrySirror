@@ -147,6 +147,7 @@ pub(in crate::age) enum Coverage {
     Gray4Div17,
     // SYS3288 0x43ec10 blends into the pre-existing opaque picture.
     Opaque,
+    Matte([u8; 3]),
 }
 
 impl Script {
@@ -204,7 +205,7 @@ impl Script {
             ensure!(slot < 1000 && file != u32::MAX, "invalid raw AGE texture");
             s.age.set_load_color_key(slot, key);
             s.age.blank.remove(&slot);
-            s.age.render_targets.remove(&slot);
+            s.age.set_target_kind(slot, 0);
             s.age.tiles.insert(slot, s.age.tile_edge.unwrap_or(16384));
             return Ok(Output::Surface(slot, file));
         }
@@ -242,7 +243,7 @@ impl Script {
         let [r, g, b, _] = s.color.unwrap_or([255; 4]);
         let [_, er, eg, eb] = s.age.effect.to_be_bytes();
         let coverage = if self.bytes.starts_with(b"SYS3") {
-            Coverage::Opaque
+            Coverage::sys3(s.age.old_values.matte)
         } else if self.bytes.starts_with(b"SYS4433") {
             Coverage::Gray4Div17
         } else {
@@ -345,12 +346,34 @@ fn effect_offsets(mode: i32, [x, y]: [i32; 2], opaque: bool) -> Vec<[i32; 2]> {
 }
 
 impl Coverage {
+    pub(in crate::age) fn sys3(matte: Option<[u8; 3]>) -> Self {
+        matte.map_or(Self::Opaque, Self::Matte)
+    }
+
+    fn opaque(self) -> bool {
+        matches!(self, Self::Opaque | Self::Matte(_))
+    }
+
+    // 2.90 @436c20. Reconstruct an entry of the 17-step palette rather
+    // than mixing with the colour already in the destination bitmap.
+    fn shade(bg: [u8; 3], fg: [u8; 3], level: u8) -> [u8; 3] {
+        let c = u32::from(level);
+        std::array::from_fn(|i| ((u32::from(bg[i]) * (16 - c) + u32::from(fg[i]) * c) >> 4) as u8)
+    }
+
     fn apply(self, dst: &mut [u8], color: [u8; 3], level: u8, anti: bool) {
         if level == 0 {
             return;
         }
         let c = u32::from(level);
-        if self == Self::Opaque {
+        if let Self::Matte(bg) = self
+            && anti
+        {
+            dst[..3].copy_from_slice(&Self::shade(bg, color, level));
+            dst[3] = 255;
+            return;
+        }
+        if self.opaque() {
             for (d, src) in dst[..3].iter_mut().zip(color) {
                 *d = if c == 16 {
                     src
@@ -407,7 +430,7 @@ impl SurfaceText {
             self.offset.iter().all(|v| v.unsigned_abs() <= 1024),
             "AGE glyph effect offset"
         );
-        let opaque = self.coverage == Coverage::Opaque;
+        let opaque = self.coverage.opaque();
         let offsets = effect_offsets(self.mode, self.offset, opaque);
         let mut pen = self.at;
         let size = self.size as f32;
@@ -514,15 +537,24 @@ impl SurfaceText {
             };
             glyph.coverage[i as usize]
         };
-        let mut stamp = |[dx, dy]: [i32; 2], rgb: [u8; 3], light: bool| {
+        let sample = |x: i64, y: i64| {
+            let mut v = at(x, y);
+            if self.bold {
+                v = v.max(if turned { at(x, y - 1) } else { at(x - 1, y) });
+            }
+            if self.anti_font {
+                (v.clamp(0., 1.) * 16.).round() as u8
+            } else {
+                u8::from(v >= 0.5) * 16
+            }
+        };
+        let mut stamp = |[dx, dy]: [i32; 2], rgb: [u8; 3], light: bool, foreground: bool| {
             let (x0, y0) = (left + i64::from(dx), top + i64::from(dy));
             let (gw, gh) = (
                 w + if turned { 0 } else { weight },
                 h + if turned { weight } else { 0 },
             );
-            if self.coverage == Coverage::Opaque
-                && (x0 < 0 || y0 < 0 || x0 + gw > width || y0 + gh > height)
-            {
+            if self.coverage.opaque() && (x0 < 0 || y0 < 0 || x0 + gw > width || y0 + gh > height) {
                 return;
             }
             for y in (-y0).max(0)..gh.min(height - y0) {
@@ -535,34 +567,46 @@ impl SurfaceText {
                     } else {
                         x
                     };
-                    let mut v = at(sample_x, y);
-                    if self.bold {
-                        v = v.max(if turned {
-                            at(sample_x, y - 1)
-                        } else {
-                            at(sample_x - 1, y)
-                        });
-                    }
-                    let mut c = if self.anti_font {
-                        (v.clamp(0., 1.) * 16.).round() as u8
-                    } else {
-                        u8::from(v >= 0.5) * 16
-                    };
+                    let mut c = sample(sample_x, y);
                     if light && self.anti_font {
                         c >>= 2;
                     }
                     let i = (((y0 + y) * width + x0 + x) * 4) as usize;
-                    self.coverage
-                        .apply(&mut pixels[i..i + 4], rgb, c, self.anti_font);
+                    let mut coverage = self.coverage;
+                    if foreground
+                        && c != 0
+                        && self.anti_font
+                        && let Coverage::Matte(bg) = coverage
+                    {
+                        // 43714e builds the joint table from a shadow entry
+                        // and the foreground mask. Only this glyph's shadow
+                        // participates, never a pixel from an earlier glyph.
+                        for &[sx, sy] in offsets.iter().rev() {
+                            let (sx, sy) = (i64::from(sx), i64::from(sy));
+                            if left + sx < 0
+                                || top + sy < 0
+                                || left + sx + gw > width
+                                || top + sy + gh > height
+                            {
+                                continue;
+                            }
+                            let shade = sample(x - sx, y - sy);
+                            if shade != 0 {
+                                coverage = Coverage::Matte(Coverage::shade(bg, self.shadow, shade));
+                                break;
+                            }
+                        }
+                    }
+                    coverage.apply(&mut pixels[i..i + 4], rgb, c, self.anti_font);
                 }
             }
         };
         for &delta in offsets {
-            stamp(delta, self.shadow, false);
+            stamp(delta, self.shadow, false, false);
         }
-        stamp([0; 2], self.rgb, false);
-        if self.mode == 2 && (self.anti_font || self.coverage != Coverage::Opaque) {
-            stamp([0; 2], self.rgb, true);
+        stamp([0; 2], self.rgb, false, true);
+        if self.mode == 2 && (self.anti_font || !self.coverage.opaque()) {
+            stamp([0; 2], self.rgb, true, false);
         }
     }
 }
@@ -611,6 +655,39 @@ mod tests {
             panic!("expected a surface draw")
         };
         request
+    }
+
+    #[test]
+    fn age_290_matte_snapshots_the_palette_and_combines_shadow_levels() {
+        let mut p = script(
+            b"SYS3290 ",
+            &[
+                0x81, 3, 0, 0x89, 0, 13, 0, 0, 0, 0, 5, 1, 0x81, 0, 0, 0x89, 0, 13, 0, 0, 0, 0, 5,
+                1,
+            ],
+        );
+        p.anti_font = true;
+        let mut s = State::default();
+        s.ints.insert(0, 0x7f112233);
+        s.strings.insert(1, "A".into());
+        s.color = Some([200, 40, 8, 255]);
+        s.age.mode = 0;
+        p.step(&mut s).unwrap();
+        let first = next(&p, &mut s);
+        p.step(&mut s).unwrap();
+        s.age.mode = 1;
+        s.age.offset = [1, 0];
+        s.age.effect = 0x204060;
+        let second = next(&p, &mut s);
+        let mut dst = blank(4, 1);
+        dst.fill([0, 0, 4, 1, 0x77ddaaee], None);
+        let a = first.render_with(13, dst.clone(), glyph).unwrap().image;
+        assert_eq!(rgba(&a, 0, 0), [200, 40, 8, 255]);
+        assert_eq!(rgba(&a, 1, 0), [108, 37, 29, 255]);
+        assert_eq!(rgba(&a, 2, 0), rgba(&dst, 2, 0));
+        let b = second.render_with(13, dst, glyph).unwrap().image;
+        assert_eq!(rgba(&b, 1, 0), [116, 52, 52, 255]);
+        assert_eq!(rgba(&b, 2, 0), [16, 32, 48, 255]);
     }
 
     #[test]

@@ -230,14 +230,23 @@ impl Display {
             let Some((path, [w, h])) = obj.surface.and_then(|k| paths.get(&k)) else {
                 continue;
             };
-            let [x, y, width, height] = obj.sample_rect();
-            if width <= 0 || height <= 0 {
-                continue;
-            }
-            let Some(matrix) = obj.draw_matrix(id, &self.graphics.range) else {
+            // AGE 4.15D 469FA0 crops each sampled cell, including the
+            // negative origins used by DRAWMAP. Apply the lost left/top
+            // displacement before either matrix, without moving the object.
+            let source = obj.sample_rect();
+            let Some([x, y, width, height]) =
+                crysirror_image::transparency_planes::clip(*w, *h, source)
+            else {
                 continue;
             };
-            let [dx, dy] = obj.position.map(|v| v as i32);
+            let origin = [
+                obj.position[0] + (x - source[0]) as f32,
+                obj.position[1] + (y - source[1]) as f32,
+            ];
+            let Some(matrix) = obj.draw_matrix(id, &self.graphics.range, origin) else {
+                continue;
+            };
+            let [dx, dy] = origin.map(|v| v as i32);
             let (w, h) = (*w as f32, *h as f32);
             let blend = match obj.mode {
                 1 => "add",
@@ -652,7 +661,15 @@ impl Script {
             }
             0x1fa => {
                 ensure!((id as u32) < self.texture_limit(), "invalid texture");
-                return Ok(Output::FreeSurfaces(id as u32, id as u32));
+                // Engine-owned scratch slots resist release, not replacement.
+                let guarded = match &self.bytes[..7] {
+                    b"SYS4422" => matches!(id, 36 | 37),
+                    b"SYS4424" | b"SYS4433" | b"SYS4438" => (36..=38).contains(&id),
+                    _ => false,
+                };
+                if !guarded {
+                    return Ok(Output::FreeSurfaces(id as u32, id as u32));
+                }
             }
             0x207 => {
                 let b = crate::agf::Copy {

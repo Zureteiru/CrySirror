@@ -843,6 +843,97 @@ fn age_cp932_character_and_byte_limits() {
     assert_eq!(s.strings[&0], "-42");
 }
 #[test]
+fn age_samples_publish_only_fifteenth_call_across_wrap_and_restore() {
+    let mut s = State::default();
+    s.age.advance_clock(u32::MAX - 7, 0);
+    age_op(&mut s, 0xc9, &[]).unwrap();
+    for _ in 0..14 {
+        s.age.advance_clock(3, 0);
+        age_op(&mut s, 0xca, &[]).unwrap();
+    }
+    age_op(&mut s, 0xcb, &[(3, 1)]).unwrap();
+    assert_eq!(s.ints[&1], 0);
+    let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    s.age.advance_clock(2, 0);
+    age_op(&mut s, 0xca, &[]).unwrap();
+    age_op(&mut s, 0xca, &[]).unwrap();
+    age_op(&mut s, 0xc9, &[]).unwrap();
+    for _ in 0..14 {
+        s.age.advance_clock(1, 0);
+        age_op(&mut s, 0xca, &[]).unwrap();
+    }
+    age_op(&mut s, 0xcb, &[(3, 1)]).unwrap();
+    assert_eq!(s.ints[&1], 44);
+    age_op(&mut s, 0xca, &[]).unwrap();
+    age_op(&mut s, 0xcb, &[(3, 1)]).unwrap();
+    assert_eq!(s.ints[&1], 14);
+}
+
+#[test]
+fn age_time_shift_requests_whole_positive_music_blocks_only() {
+    let mut s = State::default();
+    s.age.music.active = Some((1, true));
+    for shift in [-1000i32, 0, 499] {
+        assert!(matches!(
+            age_op(&mut s, 0xd7, &[(0, shift as u32)]).unwrap(),
+            Output::Continue
+        ));
+    }
+    assert!(matches!(
+        age_op(&mut s, 0xd7, &[(0, 1499)]).unwrap(),
+        Output::AdvanceMusic(2)
+    ));
+}
+
+#[test]
+fn age_time_shift_keeps_signed_deadlines_and_callback_order() {
+    // Service at 13. The first two deadlines become -150, -50.
+    // Only the first callback should take the late path.
+    for (shift, delay, first) in [(250i32, 0, 18), (-60, 160, 17)] {
+        let m = sys(&[
+            0xd3,
+            0xd4,
+            0,
+            100,
+            0,
+            3,
+            0,
+            17,
+            0,
+            18,
+            0xd7,
+            0,
+            shift as u32,
+            0xd5,
+            0,
+            u32::MAX,
+            2,
+            5,
+            5,
+        ]);
+        let mut s = State::default();
+        for _ in 0..3 {
+            m.step(&mut s).unwrap();
+        }
+        if delay > 0 {
+            assert!(matches!(m.step(&mut s).unwrap(), Output::Frame));
+            s.age.advance_clock(delay - 1, 0);
+            assert!(matches!(m.step(&mut s).unwrap(), Output::Frame));
+            s.age.advance_clock(1, 0);
+        }
+        m.step(&mut s).unwrap();
+        assert_eq!(s.pc, first);
+        m.step(&mut s).unwrap();
+        assert_eq!(s.pc, 13);
+        if delay > 0 {
+            s.age.advance_clock(100, 0);
+        }
+        m.step(&mut s).unwrap();
+        assert_eq!(s.pc, 17);
+    }
+}
+
+#[test]
 fn age_clock_runs_early_late_and_cancel_callbacks_after_reload() {
     // Three entries, two calls. Word offsets 10 service, 13 fallthrough,
     // 14 normal ret, 15 late ret, 16 abort.

@@ -28,6 +28,8 @@ struct Model {
     #[serde(default)]
     targets: [Option<Target>; 3],
     #[serde(default)]
+    fade: Option<Target>,
+    #[serde(default)]
     elapsed: Option<u64>,
     control: i32,
 }
@@ -43,6 +45,7 @@ impl Default for Model {
             axes: Mat4::IDENTITY,
             rotation: Vec4::ZERO,
             targets: [None; 3],
+            fade: None,
             elapsed: None,
             control: 0,
         }
@@ -50,7 +53,14 @@ impl Default for Model {
 }
 impl Model {
     fn pending(&self) -> bool {
-        self.targets.iter().any(Option::is_some)
+        self.fade.is_some() || self.targets.iter().any(Option::is_some)
+    }
+    fn shown_color(&self) -> [u8; 4] {
+        let (Some(track), Some(elapsed)) = (self.fade, self.elapsed) else {
+            return self.color;
+        };
+        let base = Vec4::from_array(self.color.map(f32::from));
+        track.at(base, elapsed, false).0.to_array().map(|x| x as u8)
     }
     fn base(&self) -> [Vec4; 3] {
         [
@@ -71,9 +81,17 @@ impl Model {
         if !self.pending() {
             return;
         }
-        // One clock at +18 for all three independent destination channels.
+        // The color fade and transform channels share the start at +18.
         let elapsed = self.elapsed.map_or(0, |n| n.saturating_add(u64::from(dt)));
         self.elapsed = Some(elapsed);
+        if let Some(track) = self.fade {
+            let base = Vec4::from_array(self.color.map(f32::from));
+            let (sample, done) = track.at(base, elapsed, force);
+            if done {
+                self.color = sample.to_array().map(|x| x as u8);
+                self.fade = None;
+            }
+        }
         for (i, base) in self.base().into_iter().enumerate() {
             if let Some(t) = self.targets[i] {
                 let (value, done) = t.at(base, elapsed, force);
@@ -121,7 +139,11 @@ impl Models {
     pub(crate) fn valid(&self) -> bool {
         self.records.len() <= 65536
             && self.records.values().all(|m| {
-                m.world().is_finite() && m.targets.iter().flatten().all(|t| t.value.is_finite())
+                m.world().is_finite()
+                    && m.targets.iter().flatten().all(|t| t.value.is_finite())
+                    && m.fade.is_none_or(|t| {
+                        t.value.to_array().iter().all(|v| (0.0..=255.0).contains(v))
+                    })
             })
     }
     pub(crate) fn is_empty(&self) -> bool {
@@ -199,6 +221,23 @@ impl Script {
                 let m = s.age.models.record(id)?;
                 m.mode = mode;
                 m.color = color;
+            }
+            0x333 => {
+                // 4.43B gfx_model_fade_color arms only a bound model.
+                // Use the retained 202/323 fade operand convention. No
+                // retail 333 call site has yet confirmed this ordering.
+                let delay = n(1)? as u32;
+                let duration = n(2)? as u32;
+                let color = s.age.effect_color(id, n(3)?, n(4)?);
+                let m = s.age.models.record(id)?;
+                if m.slot.is_some() {
+                    m.elapsed = None;
+                    m.fade = Some(Target {
+                        value: Vec4::from_array(color.map(f32::from)),
+                        delay,
+                        duration,
+                    });
+                }
             }
             0x334 => {
                 let m = s.age.models.record(id)?;
@@ -296,7 +335,7 @@ impl Weather {
         size: [u32; 2],
     ) -> Result<MeshFrame> {
         let [w, h] = size.map(|x| x as f32);
-        let tint = Vec4::from_array(model.color.map(f32::from)) / 255.;
+        let tint = Vec4::from_array(model.shown_color().map(f32::from)) / 255.;
         let bones = mesh.animation.pose(clock, model.world())?;
         let mut frame = MeshFrame {
             size: [w, h],
@@ -494,7 +533,7 @@ impl Display {
             }
             let blend = Effect {
                 mode: model.mode,
-                leaf: model.color,
+                leaf: model.shown_color(),
             }
             .blend();
             layers.insert(key,json!({"id":key,"order":[id,-3],"rect":[0,0,size[0],size[1]],"blend":blend,"paint":{"kind":"projected_mesh","frame":frame}}));

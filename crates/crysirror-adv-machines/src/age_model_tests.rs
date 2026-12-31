@@ -409,3 +409,35 @@ fn cmo_leaves_light_vertex_color_keep_unsaturated_varyings_and_test_depth() -> R
     assert_eq!(projected.parts[0].vertices[0].varyings[1][1], 0.);
     Ok(())
 }
+
+#[test]
+fn model_fade_updates_mesh_material_and_restarts_on_shared_clock() -> Result<()> {
+    let mut s = State::default();
+    mount(&mut s, X)?;
+    cmd(&mut s, 0x333, &[7, 50, 100, 255, 0])?;
+    assert!(!s.age.models.records[&7].pending());
+    cmd(&mut s, 0x330, &[7, 2])?;
+    cmd(&mut s, 0x332, &[7, 2, 255, 0x204060])?;
+    cmd(&mut s, 0x333, &[7, 50, 100, 255, 0x604020])?;
+    let pixel = |s: &mut State| -> Result<Vec<u8>> {
+        let output = image(&draw(s)?[&0x72000000])?;
+        let at = (16 * 32 + 16) * 4;
+        Ok(output[at..at + 4].to_vec())
+    };
+    assert_eq!(pixel(&mut s)?, [32, 64, 96, 255]);
+    s.age.advance_weather(50);
+    assert_eq!(pixel(&mut s)?, [32, 64, 96, 255]);
+    s.age.advance_weather(50);
+    assert_eq!(pixel(&mut s)?, [64, 64, 64, 255]);
+    s.age.models = serde_json::from_slice(&serde_json::to_vec(&s.age.models)?)?;
+    assert_eq!(pixel(&mut s)?, [64, 64, 64, 255]);
+    cmd(&mut s, 0x244, &[])?;
+    assert_eq!(pixel(&mut s)?, [32, 64, 96, 255]);
+    s.age.advance_weather(150);
+    assert_eq!(pixel(&mut s)?, [96, 64, 32, 255]);
+    assert!(!s.age.models.running(&s.age.weather));
+    cmd(&mut s, 0x333, &[7, 0, 0, 50, 0x123456])?;
+    pixel(&mut s)?;
+    assert_eq!(s.age.models.records[&7].color, [18, 52, 86, 50]);
+    Ok(())
+}

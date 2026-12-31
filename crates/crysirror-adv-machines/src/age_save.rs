@@ -21,6 +21,8 @@ pub(crate) struct Session {
     callback: bool,
     #[serde(default)]
     system_menu: Option<i32>,
+    #[serde(default)]
+    pub(super) slot_menu: Option<[i32; 2]>,
 }
 
 pub(crate) enum Dialog {
@@ -39,12 +41,13 @@ struct Clock {
 impl Session {
     // SYS4422 421fe0 / AGERC 10002e10. This flag belongs to the
     // application menu, not the game's own input or its options profile.
-    pub(crate) fn disabled_commands(&self) -> &'static [u32] {
+    pub(crate) fn disabled_commands(&self, scene: &crate::scene::Scene) -> Vec<u32> {
+        let mut disabled = Vec::new();
+        self.disabled_slots(scene, &mut disabled);
         if self.system_menu == Some(0) {
-            &[0x9c63, 0x9c64, 0x9c65, 0x9c68, 0x9c6c, 0x9c6e, 0x9c6f]
-        } else {
-            &[]
+            disabled.extend([0x9c63, 0x9c64, 0x9c65, 0x9c68, 0x9c6c, 0x9c6e, 0x9c6f]);
         }
+        disabled
     }
 
     pub(crate) fn tick(&mut self, ms: u64, boot: Option<u32>) {

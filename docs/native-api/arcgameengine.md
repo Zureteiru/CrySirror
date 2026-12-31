@@ -97,9 +97,9 @@ remain unverified.
 
 The [inventory](../../crates/crysirror-adv-machines/tests/inventory.py) compares
 operand counts against the [multi-revision catalog](https://github.com/OpenMaid/OpenMaidEngine/blob/2a4beb8fcab6d0c879a76ba82b5b619f21cfb6e0/vm-map/opcodes.toml).
-531 of its 558 entries have matching dispatch and arity. All 502 distinct
+542 of its 558 entries have matching dispatch and arity. All 502 distinct
 IDs in the catalog's 24 script observations have a dispatch arm. The 56 IDs
-outside those observations include all 27 missing handlers. These totals span
+outside those observations include all 16 missing handlers. These totals span
 21 script revisions. They measure decoder coverage only.
 Native DAT compatibility, voice history,
 text-view navigation, message settings, weather, 3D scene services
@@ -108,20 +108,51 @@ consume only their declared operands. The 12F stable permutation writes
 an initial zero even when the input count is empty.
 
 
-The 27 remaining catalog IDs are 10, 2C, 65, 81, B0, B1, C9–CB, D7,
-145, 146, 14A, 190, 1C6, 1D6, 200, 201, 206, 209, 210, 240,
+The 16 remaining catalog IDs are
+145, 146, 14A, 1C6, 1D6, 200, 201, 206, 209, 210, 240,
 2BE, 2C1, 2C3, 2C4 and 2D9 (hex). Separate revision notes also mention
 handlers outside this catalog. Supplying the pinned [revision notes](https://github.com/OpenMaid/OpenMaidEngine/blob/2a4beb8fcab6d0c879a76ba82b5b619f21cfb6e0/docs/engine-re.md#L2829-L2838)
 to the inventory adds the 4.72 and 4.82J unused comparison rows and
 4.85Q's drawing opcode 385. These yield 16 more distinct IDs. Of these,
-255, 2ED, 336 and 338–33A have dispatch. The other ten are 24B, 24C,
-2CA, 2CB, 309, 331, 333, 33C, 359 and 385. Combined coverage is
-537 of 574 known candidates, with 37 missing dispatches.
+255, 2ED, 333, 336 and 338–33A have dispatch. The other nine are 24B, 24C,
+2CA, 2CB, 309, 331, 33C, 359 and 385. Combined coverage is
+549 of 574 known candidates, with 25 missing dispatches.
+
+The [official 1.03 manual update](https://www.eukleia.co.jp/eushully/support/spdl_e04.html)
+contains AGE 2.90. Addresses below refer only to that executable.
+The 2.88I update on the same page registers all eleven at the same
+instruction lengths. The dispatch table starts at context offset 97EAC
+for 2.88I and 97EB0 for 2.90. The tests exercise the Rust handlers.
+
+| ID | Native handler | Behavior exercised by the harness |
+| --- | --- | --- |
+| 10 | 40E110 | Advance nine words without resolving the four operand pairs. |
+| 2C | 40F260 | Mode 0 closes in strips and opens on the next picture. Skip resolves only the destination. Other modes fail explicitly to avoid hanging. |
+| 65 | 4115F0 | Capture the address of a reference slot even before binding. Rebinding the slot preserves its identity. |
+| 81 | 413630 | Set the matte for the SYS3 glyph and shadow coverage tables. Original GDI rasterization remains unverified. |
+| B0, B1 | 415FB0, 415FF0 | Independent Save and Load menu availability, including the wait requirement for Save. |
+| 190 | 4160C0 | Named resume, missing file status and load callback in the host save mount. Native DAT interchange remains unverified. |
+| C9, CA, CB | 418210, 418250, 4182C0 | Publish elapsed milliseconds every 15 samples, preserve the previous value on restart and handle clock wrap. |
+| D7 | 419620 | Shift signed callback deadlines by milliseconds and advance channel 11 in whole positive half-second blocks. Tests check the cursor math and callbacks. Hardware timing remains unverified. |
+
+The [pointer lifetime notes](https://github.com/OpenMaid/OpenMaidEngine/blob/2a4beb8fcab6d0c879a76ba82b5b619f21cfb6e0/docs/engine-re.md#L4674-L4679)
+describe global pointers to local storage. Comparisons 66–6B keep the
+owning invocation distinct through nested calls, parked script slots and
+CrySirror snapshots. Returning or unloading the owner invalidates its
+addresses even if a new call reuses the same module and stack depth.
+Reading or writing another frame’s local data is still unsupported.
+
+The [4.43B model notes](https://github.com/OpenMaid/OpenMaidEngine/blob/2a4beb8fcab6d0c879a76ba82b5b619f21cfb6e0/docs/engine-re.md#L1317-L1327)
+identify 333 as a color fade. The five-operand convention from 202 and
+323 is provisional. No script call confirms the argument order. The movie
+family of 1C6, the gesture fields of 309 and the sixteen reverb values of
+359 are documented, but the extra movie argument, gesture output layout
+and reverb operand encoding still lack an independent check.
 
 The 4.15D retail S4IC415 catalog of Ikusa Megami Zero spans seven ALF
 archives. All 1,251 SYS4415 modules matched the three instruction indexes
 and used 245 distinct IDs across 1,665,495 instructions. The public bg0
-observation also uses 143. Neither corpus exercises the 27 gaps above.
+observation also uses 143. Neither corpus exercises the 16 remaining catalog IDs.
 An address label alone does not establish registration in this revision.
 At CHANGECHAPTER word 0x576, 6C clears 313 integer cells per iteration.
 Range clears remove stored keys after checking both bank boundaries,
@@ -131,6 +162,23 @@ For SYS4415, object scale commands 1FD and 21E can collapse a quad
 to zero area. The renderer omits that draw while advancing its tracks.
 A collapsed depth axis alone keeps the drawable plane. SC0000 contracts
 an object at word 7169 before the fast-forward submission at 64815–64816.
+
+SC0000 releases a dynamic target at word 66223, queues 223 at 66272
+and binds the result at 66314. Both 223 and 24F now prepare the target
+at queue time. An empty target takes the size and kind of scratch 36.
+Recreating a different kind keeps the previous dimensions. Matching
+kinds retain their pixels. The default scratch uses the canvas dimensions
+and shader level 2. The [surface lifetime notes](https://github.com/OpenMaid/OpenMaidEngine/blob/2a4beb8fcab6d0c879a76ba82b5b619f21cfb6e0/docs/engine-re.md#L9865-L9904)
+also describe the release guards on 36–37 in SYS4422 and 36–38 in
+SYS4424, SYS4433 and SYS4438. They prevent explicit release via 1FA.
+Explicit replacement remains possible.
+
+In FIELD the camera can put the left edge of a source to the left of
+the texture. The [4.15D source clip](https://github.com/OpenMaid/OpenMaidEngine/blob/2a4beb8fcab6d0c879a76ba82b5b619f21cfb6e0/docs/engine-re.md#L7758-L7780)
+at 469FA0 intersects the sampled cell with the actual texture, then
+offsets the origin by the removed left and top margins before applying
+the object and range transforms. A fully clipped cell produces no draw
+and keeps its script-visible position and animation state.
 
 FIELD binds 17 AGERC services using 14C at words 3–83. The
 [field adapter](../../crates/crysirror-adv-machines/src/age_field.rs)
@@ -298,7 +346,7 @@ marker restoration still need original frame comparisons.
 | D8–DA | Interrupt registration, return and local clock. One local time sample supplies all six fields |
 | 106–107, 10A–10F, 2E5 | Key and mouse mapping, pointer warp, wheel consumption, system-key mask and asynchronous F1 capture. Desktop horizontal input coalesces by direction per tick. F10 has no AGERC focus menu |
 | 140, 142 | Catalog picker, suffix filtering, paging and disabled menu command state. LABEL mode needs original label records. The disabled commands are observable through diagnostics |
-| 144, 14B–14D | Text entry with preedit, accept and cancel under revision-specific limits. The module path binds the name length export on later builds and 17 field services on SYS4415. No external DLL execution |
+| 144, 14B–14D | Text entry with preedit, accept and cancel under revision-specific limits. The module path binds the name length export on later builds and 17 field services on SYS4415, SYS4422 and SYS4424. No external DLL execution |
 | 1C2–1C3, 204–205 | Background and output surfaces for layout cells, plus text rasterization into pictures |
 | 2F9–2FB, 30C | Controller mapping and queries for normalized host devices. Physical WinMM numbering unverified |
 

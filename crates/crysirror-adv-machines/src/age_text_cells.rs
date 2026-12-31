@@ -179,7 +179,7 @@ impl Display {
                             aspect: false,
                             vertical: false,
                             anti_font: t.anti,
-                            coverage: Coverage::Opaque,
+                            coverage: Coverage::sys3(s.age.old_values.matte),
                         };
                         cells.push(Cell {
                             glyph,

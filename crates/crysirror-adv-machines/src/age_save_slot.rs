@@ -20,6 +20,7 @@ pub(crate) struct Job {
     pub(crate) replace: bool,
 }
 pub(crate) enum Completed {
+    RejectedResume(String),
     Status(u32, i32),
     Saved(u32),
     Confirm(Job),
@@ -70,7 +71,7 @@ fn sound_channels(count: u32) -> impl Iterator<Item = u32> {
 }
 
 pub(crate) struct Load {
-    status: u32,
+    status: Option<u32>,
     seconds: u32,
     frames: VecDeque<Coordinate>,
     data: Saved,
@@ -92,9 +93,20 @@ fn number(slot: i32, ext: &str) -> Result<VfsPath> {
 }
 
 fn path(op: u32, file: i32, dir: &Catalog) -> Result<VfsPath> {
-    if (0xaa..=0xac).contains(&op) {
+    if matches!(op, 0xaa..=0xac | 0x190) {
         // The old operations take a catalog id, never an arbitrary pathname.
-        let name = dir.member_name(file as u32)?;
+        let member = file as u32;
+        let append = member >> 24;
+        // 435c76 returns the literal "ERROR" (46c0e4) for an invalid
+        // base ordinal or missing append. Keep even that name isolated.
+        let name = if op == 0x190
+            && ((append == 0 && member >= dir.count)
+                || (append != 0 && !dir.appends.contains_key(&append)))
+        {
+            "ERROR".to_owned()
+        } else {
+            dir.member_name(member)?
+        };
         ensure!(
             !name.is_empty() && !name.contains(['/', '\\', ':']),
             "invalid AGE save name"
@@ -442,7 +454,9 @@ impl Load {
         data.graphics = display.graphics;
         data.history = display.history;
         let v = version(dir)?;
-        let full = job.op == 0x1a1 || (job.op == 0xab && v >= 200);
+        // 2.90 407f58 / 4080be / 4086c8 test the restore flag.
+        // The bank-only 1.00 layout carries no stack to resume.
+        let full = job.op == 0x1a1 || (matches!(job.op, 0xab | 0x190) && v >= 200);
         if full {
             ensure!(
                 !frames.is_empty()
@@ -466,7 +480,7 @@ impl Load {
         let release = clear_records && dir.setting_number("AUTOFREETEX")? & 2 != 0;
         let release_models = release || (clear_records && dir.save_header.starts_with(b"S4IC450"));
         Ok(Self {
-            status: job.status,
+            status: (job.op != 0x190).then_some(job.status),
             seconds,
             frames,
             data,
@@ -556,7 +570,7 @@ impl Load {
             } else {
                 start_frame(s)?;
             }
-        } else {
+        } else if let Some(status) = status {
             s.put(status, 0)?;
         }
         Ok(())
@@ -564,6 +578,9 @@ impl Load {
 }
 
 impl Job {
+    pub(crate) fn named_resume(status: u32, file: i32) -> Self {
+        Self::new(0x190, status, file)
+    }
     pub(super) fn new(op: u32, status: u32, file: i32) -> Self {
         Self {
             op,
@@ -617,12 +634,15 @@ impl Job {
                     fail(1)
                 }
             }
-            0xab | 0x19f | 0x1a1 => {
+            0xab | 0x190 | 0x19f | 0x1a1 => {
                 let Ok(data) = bytes(fs, &path) else {
                     return Ok(fail(1));
                 };
                 match Load::decode(dir, &data, &self) {
                     Ok(load) => Completed::Load(Box::new(load)),
+                    // 416135..416143 closes the open handle without
+                    // forwarding a decoder failure to the script.
+                    Err(e) if op == 0x190 => Completed::RejectedResume(format!("{e:#}")),
                     Err(e) if op == 0xab => {
                         eprintln!("AGE incompatible named save: {e:#}");
                         fail(6)

@@ -406,7 +406,61 @@ impl Script {
             }
         }
         s.scene.dirty = true;
+        if matches!(op, 0x223 | 0x24f) {
+            return Ok(Output::PrepareTransition(values[1] as u32));
+        }
         Ok(Output::Continue)
+    }
+}
+
+impl Display {
+    pub(crate) fn set_target_kind(&mut self, slot: u32, kind: i32) {
+        if matches!(kind, 1 | 2) {
+            self.render_targets.insert(slot);
+        } else {
+            self.render_targets.remove(&slot);
+        }
+        if kind == 2 {
+            self.opaque_targets.insert(slot);
+        } else {
+            self.opaque_targets.remove(&slot);
+        }
+    }
+
+    fn target_kind(&self, slot: u32) -> i32 {
+        if self.opaque_targets.contains(&slot) {
+            2
+        } else {
+            i32::from(self.render_targets.contains(&slot))
+        }
+    }
+
+    // 4.24J 0x47f440. The engine creates scratch 36 at screen size
+    // (kind 1 at shader level 2). Keep it implicit until actually used.
+    pub(crate) fn prepare_transition(
+        &mut self,
+        slot: u32,
+        images: &BTreeMap<u32, Bitmap>,
+        canvas: [u32; 2],
+    ) -> Result<bool> {
+        let (size, kind) = match images.get(&36) {
+            Some(scratch) => (scratch.size, self.target_kind(36)),
+            None => (canvas, 1),
+        };
+        let [w, h] = match images.get(&slot) {
+            Some(_) if self.target_kind(slot) == kind => return Ok(false),
+            Some(old) => old.size,
+            None => size,
+        };
+        ensure!(
+            (1..=8192).contains(&w) && (1..=8192).contains(&h) && w * h <= 16 << 20,
+            "invalid transition target size"
+        );
+        self.set_target_kind(slot, kind);
+        self.tiles.remove(&slot);
+        self.drop_load_color_key(slot);
+        self.blank.insert(slot, [w, h]);
+        Ok(true)
     }
 }
 

@@ -75,7 +75,7 @@ impl Script {
                 cur.drawn = Some([self.num(s, a[1])?, self.num(s, a[2])?]);
                 s.age.blank.remove(&34);
                 s.age.tiles.remove(&34);
-                s.age.render_targets.remove(&34);
+                s.age.set_target_kind(34, 0);
                 s.age.drop_load_color_key(34);
                 output = Output::Surface(34, file);
             }

@@ -13,7 +13,7 @@ struct Queue {
 }
 #[derive(Serialize, Deserialize)]
 struct Entry {
-    deadline: u64,
+    deadline: i32,
     priority: i32,
     normal: i32,
     catch: i32,
@@ -44,6 +44,12 @@ pub(super) struct Extra {
     schedule: Schedule,
     pub(super) clock: u64,
     mark: u64,
+    #[serde(default)]
+    sample_start: u32,
+    #[serde(default)]
+    sample_count: u32,
+    #[serde(default)]
+    sample_elapsed: u32,
     #[serde(skip)]
     trigger: bool,
     seed: Option<u32>,
@@ -69,6 +75,8 @@ impl Display {
 
 pub(super) fn argc(op: u32) -> Option<u32> {
     Some(match op {
+        0xc9 | 0xca => 0,
+        0xcb | 0xd7 => 1,
         0xcd | 0xcf | 0xd1 | 0xd3 => 0,
         0xcc => 2,
         0xce => 3,
@@ -162,11 +170,12 @@ impl Script {
         );
         Ok((a.0 - 12) * LIMIT as u32 + a.1)
     }
-    fn cell(&self, a: Arg) -> Result<(u32, u32)> {
+    pub(super) fn cell(&self, a: Arg) -> Result<(u32, u32)> {
         let k = match a.0 {
             3 | 9 => self.key(a, false)?,
             4 | 10 => self.float_key(a)?,
             5 | 11 => self.key(a, true)?,
+            6 | 12 => super::old_values::ref_key(self, a)?,
             _ => bail!("not an addressable SYS cell {}", a.0),
         };
         Ok((a.0, k))
@@ -197,7 +206,7 @@ impl Script {
             return Ok(Output::Continue);
         }
         let e = &seq.entries[seq.next];
-        let elapsed = ex.clock.saturating_sub(seq.start);
+        let elapsed = ex.clock.wrapping_sub(seq.start) as i32;
         seq.pending_abort |= seq.abort.is_some() && std::mem::take(&mut ex.trigger);
         if seq.pending_abort && e.deadline.saturating_sub(elapsed) >= 50 {
             s.pc = seq.abort.context("missing abort target")?;
@@ -235,7 +244,6 @@ impl Script {
                 ensure!(bound != 0, "zero rand bound");
             }
             0x61..=0x63 | 0x12c => {
-                let key = self.pointer(a[0])?;
                 let delta = match op {
                     0x61 => n(2)? as i64,
                     0x62 => -(n(2)? as i64),
@@ -245,12 +253,19 @@ impl Script {
                 let cell = Arg(a[1].0, u32::try_from(a[1].1 as i64 + delta)?);
                 super::vector::check_offset(s, a[1], cell)?;
                 self.cell(cell)?;
-                ensure!((cell.0 % 6) + 9 == a[0].0, "pointer type mismatch");
-                s.age.refs.insert(key, (cell.0, cell.1));
+                let compatible = match cell.0 {
+                    3 | 9 => matches!(a[0].0, 6 | 12),
+                    4 | 10 => a[0].0 == 13,
+                    5 | 11 => matches!(a[0].0, 8 | 14),
+                    6 | 12 => matches!(a[0].0, 6 | 8 | 12 | 14),
+                    _ => false,
+                };
+                ensure!(compatible, "pointer type mismatch");
+                super::old_values::bind_ref(self, s, a[0], cell)?;
             }
             0x66..=0x6b => {
-                let x = self.cell(a[1])?;
-                let y = self.cell(a[2])?;
+                let x = super::old_values::address(self, s, a[1])?;
+                let y = super::old_values::address(self, s, a[2])?;
                 ensure!(op < 0x68 || x.0 == y.0, "ordering unrelated storage banks");
                 let v = match op {
                     0x66 => x == y,
@@ -341,6 +356,24 @@ impl Script {
                     return Ok(Output::Frame);
                 }
             }
+            // AGE 2.90 418210 / 418250 / 4182C0. The published sample
+            // survives a restart. Count calls, not rendered frames.
+            0xc9 => {
+                let ex = &mut s.age.extra;
+                ex.sample_count = 0;
+                ex.sample_start = ex.clock as u32;
+            }
+            0xca => {
+                let ex = &mut s.age.extra;
+                ex.sample_count = ex.sample_count.wrapping_add(1);
+                if ex.sample_count >= 15 {
+                    let now = ex.clock as u32;
+                    ex.sample_elapsed = now.wrapping_sub(ex.sample_start);
+                    ex.sample_start = now;
+                    ex.sample_count = 0;
+                }
+            }
+            0xcb => s.put(dst(0)?, s.age.extra.sample_elapsed as i32)?,
             0xd0 => s.put(dst(0)?, s.age.extra.clock as i32)?,
             0xd1 => s.age.extra.mark = s.age.extra.clock,
             0xd3 => s.age.extra.schedule = Schedule::default(),
@@ -357,14 +390,13 @@ impl Script {
                         && count.max(0) as usize <= LIMIT.saturating_sub(seq.entries.len()),
                     "invalid timed callback sequence"
                 );
-                let interval = interval as u64;
                 let mut deadline = if start < 0 {
                     seq.entries
                         .last()
                         .map_or(0, |e| e.deadline)
-                        .saturating_add(interval)
+                        .wrapping_add(interval)
                 } else {
-                    start as u64
+                    start
                 };
                 for _ in 0..count {
                     seq.entries.push(Entry {
@@ -373,10 +405,24 @@ impl Script {
                         normal,
                         catch,
                     });
-                    deadline = deadline.saturating_add(interval);
+                    deadline = deadline.wrapping_add(interval);
                 }
             }
             0xd5 => return self.tick_sequence(s, at, n(0)?),
+            0xd7 => {
+                // 41969B: subtract signed milliseconds from every entry,
+                // including the sentinel used to distinguish late callbacks.
+                let shift = n(0)?;
+                for entry in &mut s.age.extra.schedule.entries {
+                    entry.deadline = entry.deadline.wrapping_sub(shift);
+                }
+                // 41964B..41969B addresses DirectSound buffer 11
+                // (533F4 + 53C + 11 * 4). Only complete positive
+                // half-second blocks are refilled, unlike the deadlines.
+                if shift >= 500 && s.age.music.active.is_some() {
+                    return Ok(Output::AdvanceMusic((shift / 500) as u32));
+                }
+            }
             0x12d | 0x12e => {
                 let read = |i: usize, j: u32| -> Result<i32> {
                     Ok(*s.ints.get(&self.offset(s, a[i], j)?).unwrap_or(&0))

@@ -184,6 +184,9 @@ impl Player {
         result: Completed,
     ) -> Result<()> {
         match result {
+            Completed::RejectedResume(reason) => {
+                eprintln!("AGE 0x190 rejected named save: {reason}")
+            }
             Completed::Status(key, status) => self.state.put(key, status)?,
             Completed::Saved(key) => {
                 self.state.put(key, 0)?;

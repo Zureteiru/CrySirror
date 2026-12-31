@@ -131,9 +131,9 @@ are leads for further analysis and can include unrelated operands.
 | NekoSDK 2007 scene registrations | 63 | 63 | 0 |
 | NekoSDK 2017 scene registrations | 114 | 114 | 0 |
 | NekoSDK 2017 flow factory | 17 | 17 | 0 |
-| AGE multi-revision catalog | 558 | 531 | 27 |
-| AGE additional rows in 4.72, 4.82J and 4.85Q comparisons | 16 | 6 | 10 |
-| AGE combined unique IDs | 574 | 537 | 37 |
+| AGE multi-revision catalog | 558 | 542 | 16 |
+| AGE additional rows in 4.72, 4.82J and 4.85Q comparisons | 16 | 7 | 9 |
+| AGE combined unique IDs | 574 | 549 | 25 |
 
 With the two NekoSDK players supplied, the inventory decodes the scene
 constructor stores and checks the slot IDs against both observed tables.
@@ -149,7 +149,7 @@ executable scan follows immediate comparisons and simple subtract chains.
 It can miss jump tables. The union has 550 candidate values. Two additional
 Rust dispatch values lie outside that union. The two NekoSDK scene lists
 overlap. Their counts include separate registrations of a shared translator.
-The AGE comparison checks operand counts for all 531 matches. There were no
+The AGE comparison checks operand counts for all 542 matches. There were no
 arity differences against this revision. Unknown and conditional semantics,
 version differences and unsupported variants require separate checks.
 
@@ -157,8 +157,10 @@ The pinned AGE catalog supplies 24 script observations across 21 script
 revisions. The inventory prints each profile separately. SYS3288 bg2 has
 195 of 195 IDs matched and SYS4438 arterial has 303 of 303. Across all
 observations 502 of 502 IDs match. The other 56 catalog entries still count
-towards the objective, with 29 dispatch matches and 27 gaps. These are
-published script observations, not 24 local runs or complete native tables.
+towards the objective, with 40 dispatch matches and 16 gaps. These are
+published script observations. They do not establish native parity. The
+additional model fade (333) has provisional operand order. See the
+[AGE evidence and remaining IDs](../../docs/native-api/arcgameengine.md).
 
 The 550 PJADV candidates include 547 dispatch matches. The three player
 comparison sets match 216 of 219 (2004), 386 of 387 (2011) and 530 of 531

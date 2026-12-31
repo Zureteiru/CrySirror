@@ -32,6 +32,22 @@ pub(crate) use movies::{MovieProperty, MovieSpec};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+enum MusicSeek {
+    Blocks(u32),
+    Ticket(u64),
+}
+
+// AGE 2.90 447159 and 447227 divide a two-second DirectSound
+// ring into four blocks. Compute the equivalent decoded-source cursor.
+fn music_cursor(position: u64, rate: u32, blocks: u32, frames: Option<u64>, looping: bool) -> u64 {
+    let next = position.saturating_add(u64::from(blocks) * u64::from(rate) / 2);
+    match frames {
+        Some(n) if n > 0 && looping => next % n,
+        Some(n) => next.min(n),
+        None => next,
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
     #[serde(default)]
@@ -147,6 +163,7 @@ pub(crate) enum Output {
     ObjectCopy(i32, i32),
     Movie(String, bool),
     Music(bool),
+    AdvanceMusic(u32),
     MixerChanged(usize),
     MusicFade(u32, u32, bool),
     ChannelFade(u32, age::music::channels::Command),
@@ -178,6 +195,7 @@ pub(crate) enum Output {
     Size(u32, [u32; 3]),
     TextureSize(u32, [u32; 2]),
     FreeSurfaces(u32, u32),
+    PrepareTransition(u32),
     Flip(u32, bool),
     Fade(age::screen::Fade, bool),
     Reveal(age::screen::Pattern),
@@ -385,6 +403,7 @@ pub(crate) struct Player {
     reveal_path: Option<String>,
     movie: Option<String>,
     bgm: Option<((u32, bool), bool, f32)>,
+    music_seek: Option<MusicSeek>,
     // Only SYS4422/4433 expose retained music and voice buffers to dsPlay.
     ds: DirectSoundBuffers,
     pj_movies: pj_playback_host::Movies,
@@ -493,6 +512,7 @@ impl Player {
             reveal_path: None,
             movie: None,
             bgm: None,
+            music_seek: None,
             ds: DirectSoundBuffers::default(),
             pj_movies: Default::default(),
             drawings: Default::default(),
@@ -1590,6 +1610,50 @@ impl Player {
         }
         Ok(())
     }
+    fn poll_music_seek(&mut self, h: &mut dyn HostServices) -> Result<bool> {
+        use crysirror_core::service::AudioPreparePhase;
+        let ticket = match self.music_seek {
+            None => return Ok(true),
+            Some(MusicSeek::Blocks(_)) if self.audio.is_pending(11) => return Ok(false),
+            Some(MusicSeek::Blocks(blocks)) => {
+                self.music_seek = None;
+                let Some(info) = h.audio_info(self.id, 11)? else {
+                    return Ok(true);
+                };
+                let frame = music_cursor(
+                    info.position_frames,
+                    info.source_rate,
+                    blocks,
+                    info.source_frames,
+                    info.looping,
+                );
+                if !info.looping && info.source_frames == Some(frame) {
+                    self.audio.stop(h, 11, 0.)?;
+                    self.bgm = None;
+                    self.state.age.music.active = None;
+                    return Ok(true);
+                }
+                let ticket = h.begin_audio_seek(self.id, 11, frame)?;
+                self.music_seek = Some(MusicSeek::Ticket(ticket));
+                ticket
+            }
+            Some(MusicSeek::Ticket(ticket)) => ticket,
+        };
+        let status = h.audio_seek_preparation(self.id, ticket);
+        if matches!(&status, Ok(s) if s.phase == AudioPreparePhase::Pending) {
+            return Ok(false);
+        }
+        self.music_seek = None;
+        h.release_audio_seek(self.id, ticket)?;
+        let status = status?;
+        ensure!(
+            status.phase == AudioPreparePhase::Ready,
+            "AGE music seek: {:?}",
+            status.error
+        );
+        Ok(true)
+    }
+
     fn sync_music(&mut self, h: &mut dyn HostServices, restart: bool) -> Result<bool> {
         let m = &self.state.age.music;
         let mixer = &self.state.age.read.mixer;
@@ -1677,6 +1741,26 @@ impl Player {
 
         Ok(())
     }
+    fn queue_surface(&mut self, h: &mut dyn HostServices, slot: u32, file: u32) -> Result<bool> {
+        self.state.age.staging.release(slot);
+        self.state.age.forget_resident(slot);
+        self.detach_movie(h, slot)?;
+        self.state.age.clips.remove(&slot);
+        let was_filled = self.state.age.fills.remove(&slot).is_some()
+            | self.state.age.rasters.remove(&slot).is_some();
+        if self.state.age.load_key_changed(slot)
+            | (self.state.age.sources.insert(slot, file) != Some(file))
+            || was_filled
+            || file == u32::MAX
+        {
+            self.state.age.drop_plane(slot);
+            if let Some((old, _)) = self.surfaces.remove(&slot) {
+                self.retire.push(old);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
     fn free_surfaces(&mut self, h: &mut dyn HostServices, first: u32, last: u32) -> Result<()> {
         self.detach_range(h, first, last)?;
         if self
@@ -1692,7 +1776,7 @@ impl Player {
             self.state.age.staging.release(slot);
             self.state.age.sources.remove(&slot);
             self.state.age.blank.remove(&slot);
-            self.state.age.render_targets.remove(&slot);
+            self.state.age.set_target_kind(slot, 0);
             self.state.age.drop_load_color_key(slot);
             self.state.age.fills.remove(&slot);
             self.state.age.tiles.remove(&slot);
@@ -1802,6 +1886,7 @@ impl Player {
             let legacy = fade.legacy;
             let mosaic = fade.mosaic && !legacy;
             let image = fade.tick(dt, skip);
+            let split = image.as_ref().and_then(|_| fade.split_copies());
             let release = fade.release_scratch();
             if fade.done() {
                 self.transition = None;
@@ -1822,6 +1907,10 @@ impl Player {
                     }
                 }
                 if legacy {
+                    if let Some([back, scratch]) = split {
+                        self.replace_pixels(h, 1, back)?;
+                        self.replace_pixels(h, 2, scratch)?;
+                    }
                     self.replace_pixels(h, 0, image)?;
                 } else {
                     self.show_screen_frame(h, image)?;
@@ -2180,6 +2269,9 @@ impl Player {
             && self.state.age.music.fx.publish(h, self.id, 11)?
         {
             self.audio.pause(h, 11, self.state.age.music.paused, 0.)?;
+        }
+        if self.music_seek.is_some() && !self.poll_music_seek(h)? {
+            return Ok(VmYield::BudgetExhausted);
         }
         for (channel, (pan, fade)) in std::mem::take(&mut self.state.neko.pans) {
             if self.audio.is_pending(channel) {
@@ -2833,6 +2925,14 @@ impl Player {
                             return Ok(VmYield::BudgetExhausted);
                         }
                     }
+                    Output::AdvanceMusic(blocks) => {
+                        if self.bgm.is_some() {
+                            self.music_seek = Some(MusicSeek::Blocks(blocks));
+                            if !self.poll_music_seek(h)? {
+                                return Ok(VmYield::BudgetExhausted);
+                            }
+                        }
+                    }
                     Output::Music(restart) => {
                         if !self.sync_music(h, restart)? {
                             return Ok(VmYield::BudgetExhausted);
@@ -3328,22 +3428,19 @@ impl Player {
                         }
                         return Ok(VmYield::BudgetExhausted);
                     }
-                    Output::Surface(slot, file) => {
-                        self.state.age.staging.release(slot);
-                        self.state.age.forget_resident(slot);
-                        self.detach_movie(h, slot)?;
-                        self.state.age.clips.remove(&slot);
-                        let was_filled = self.state.age.fills.remove(&slot).is_some()
-                            | self.state.age.rasters.remove(&slot).is_some();
-                        if self.state.age.load_key_changed(slot)
-                            | (self.state.age.sources.insert(slot, file) != Some(file))
-                            || was_filled
-                            || file == u32::MAX
+                    Output::PrepareTransition(slot) => {
+                        // A following object binding can see the target before presentation.
+                        if self.state.age.prepare_transition(
+                            slot,
+                            &self.bitmaps,
+                            self.config.canvas,
+                        )? && self.queue_surface(h, slot, u32::MAX)?
                         {
-                            self.state.age.drop_plane(slot);
-                            if let Some((old, _)) = self.surfaces.remove(&slot) {
-                                self.retire.push(old);
-                            }
+                            return Ok(VmYield::BudgetExhausted);
+                        }
+                    }
+                    Output::Surface(slot, file) => {
+                        if self.queue_surface(h, slot, file)? {
                             return Ok(VmYield::BudgetExhausted);
                         }
                     }
@@ -4189,7 +4286,7 @@ impl VmAdapter for Player {
             value["neko_transition"] = json!({"selector":kind,"step_of_1024":step});
         }
         if self.kind == Engine::Age {
-            value["age_system_menu_disabled"] = json!(s.age.saves.disabled_commands());
+            value["age_system_menu_disabled"] = json!(s.age.saves.disabled_commands(&s.scene));
         }
         serde_json::to_vec(&value).unwrap_or_default()
     }
@@ -4200,6 +4297,7 @@ impl VmAdapter for Player {
             || !self.pj_movies.is_empty()
             || self.transition.is_some()
             || self.state.age.saves.waiting()
+            || self.music_seek.is_some()
             || self.state.neko.fx.blurring()
             || self.state.neko.fx.screen_pending()
             || self.state.neko.movies_busy()
@@ -4227,6 +4325,9 @@ impl VmAdapter for Player {
     fn restore(&mut self, bytes: &[u8]) -> crysirror_core::Result<()> {
         let (kind, entry, held, mut s): (Engine, String, u64, State) =
             serde_json::from_slice(bytes).map_err(|e| Error::Io(e.to_string()))?;
+        if self.music_seek.is_some() {
+            return Err(Error::Unsupported("music seek pending"));
+        }
         if self.edit.is_some()
             || kind != self.kind
             || entry != self.config.entry
@@ -4395,6 +4496,14 @@ mod tests {
 #[cfg(test)]
 mod retained_sound_tests {
     use super::*;
+
+    #[test]
+    fn age_music_block_cursor_wraps_loops_and_bounds_one_shots() {
+        assert_eq!(music_cursor(12, 44100, 3, None, false), 66162);
+        assert_eq!(music_cursor(120, 48000, 7, Some(48000), true), 24120);
+        assert_eq!(music_cursor(120, 48000, 7, Some(48000), false), 48000);
+        assert_eq!(music_cursor(120, 48000, 7, Some(0), true), 0);
+    }
 
     #[test]
     fn dsplay_restarts_at_zero_with_its_own_mode_and_previous_levels() {

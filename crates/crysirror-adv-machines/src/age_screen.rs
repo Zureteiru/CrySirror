@@ -12,6 +12,7 @@ enum Endpoint {
 }
 
 pub(crate) struct Fade {
+    split_step: Option<u32>,
     region: Option<[i32; 4]>,
     pub legacy: bool,
     pub mosaic: bool,
@@ -23,6 +24,12 @@ pub(crate) struct Fade {
 }
 
 impl Fade {
+    pub(super) fn split(from: u32, to: u32, period: u32, step: u32) -> Self {
+        let mut fade = Self::new(0x25, from, to, 0);
+        fade.split_step = Some(step);
+        fade.interval = period;
+        fade
+    }
     // Only the destination is required, and a negative endpoint leaves a
     // solid engine-owned scratch surface in slot 0x20.
     // SYS4422 4399C0 / SYS4433 43A320: the fast-forward handler
@@ -35,6 +42,7 @@ impl Fade {
             Endpoint::Picture(slot as u32)
         };
         Ok(Self {
+            split_step: None,
             from: endpoint,
             to: endpoint,
             legacy: false,
@@ -71,6 +79,7 @@ impl Fade {
             region: None,
             legacy: true,
             mosaic: op == 0x36,
+            split_step: None,
             shake: None,
             from,
             to,
@@ -127,7 +136,11 @@ impl Fade {
                 }
             }
         };
+        let from = resolve(self.from)?;
         Ok(Transition {
+            split: self
+                .split_step
+                .map(|step| super::old_surface::Split::new(&from, step)),
             legacy: self.legacy,
             mosaic: self.mosaic,
             shake: self.shake,
@@ -146,7 +159,7 @@ impl Fade {
                 (Endpoint::Solid(_), _) => Some(false),
                 _ => None,
             },
-            from: resolve(self.from)?,
+            from,
             to: resolve(self.to)?,
             // SYS3324's fade-in and shake finalizer reads the region's
             // coordinates in the source too, unlike the intermediate draws.
@@ -166,6 +179,7 @@ impl Fade {
 }
 
 pub(crate) struct Transition {
+    split: Option<super::old_surface::Split>,
     area: Option<Area>,
     final_area: Option<Bitmap>,
     pub legacy: bool,
@@ -182,6 +196,15 @@ pub(crate) struct Transition {
 }
 
 impl Transition {
+    pub fn split_copies(&self) -> Option<[Bitmap; 2]> {
+        let split = self.split.as_ref()?;
+        let place = |img: &Bitmap| {
+            self.area
+                .as_ref()
+                .map_or_else(|| img.clone(), |area| area.place(img.clone()))
+        };
+        Some([place(&split.back), place(&split.scratch)])
+    }
     pub fn release_scratch(&self) -> bool {
         self.temporary_solid && self.done()
     }
@@ -219,6 +242,18 @@ impl Transition {
     }
     fn tick_inner(&mut self, dt: u32, skip: bool) -> Option<Bitmap> {
         self.elapsed += u64::from(dt);
+        if let Some(split) = &mut self.split {
+            let now = self.elapsed / u64::from(self.interval);
+            if self.alpha == Some(256) || !skip && self.alpha.is_some() && now == split.tick {
+                return None;
+            }
+            self.alpha = Some(if split.frame(&self.from, &self.to, now, skip) {
+                256
+            } else {
+                0
+            });
+            return Some(split.back.clone());
+        }
         if self.mosaic {
             if self.done() {
                 return None;

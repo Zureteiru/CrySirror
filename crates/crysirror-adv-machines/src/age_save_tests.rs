@@ -567,17 +567,17 @@ fn age_save_picker_yields_without_overwriting_output_and_config_only_gates_syste
     assert_eq!((kind.as_str(), pattern.as_str()), ("BIN", "SC????.BIN"));
     assert_eq!(s.ints[&6], 71);
     assert_eq!(s.pc, 9);
-    assert!(s.age.saves.disabled_commands().is_empty());
+    assert!(s.age.saves.disabled_commands(&s.scene).is_empty());
     step(&mut s, &[0x142, 0, 0]);
     assert_eq!(
-        s.age.saves.disabled_commands(),
+        s.age.saves.disabled_commands(&s.scene),
         &[0x9c63, 0x9c64, 0x9c65, 0x9c68, 0x9c6c, 0x9c6e, 0x9c6f]
     );
     step(&mut s, &[0x142, 0, u32::MAX]);
-    assert!(s.age.saves.disabled_commands().is_empty());
+    assert!(s.age.saves.disabled_commands(&s.scene).is_empty());
     step(&mut s, &[0x142, 0, 0]);
     step(&mut s, &[9]);
-    assert!(s.age.saves.disabled_commands().is_empty());
+    assert!(s.age.saves.disabled_commands(&s.scene).is_empty());
 }
 
 #[test]
@@ -716,4 +716,108 @@ fn age_save_legacy_width_is_catalog_specific_and_rejects_foreign_channels() {
     d.save_header[..8].copy_from_slice(b"S4IC450B");
     let job = Job::new(0x19f, 9, 7);
     assert!(job.execute(&fs, &d, None, None).is_err());
+}
+
+#[test]
+fn age_save_290_menu_gates_follow_input_and_do_not_disable_script_io() {
+    let mut s = State::default();
+    s.ints.insert(7, -4);
+    step(&mut s, &[0xb0, 3, 7]);
+    assert_eq!(s.pc, 3);
+    assert_eq!(s.age.saves.disabled_commands(&s.scene), [0x9c43]);
+    step(&mut s, &[0xfa]);
+    assert!(s.scene.waiting);
+    assert!(s.age.saves.disabled_commands(&s.scene).is_empty());
+    step(&mut s, &[0xb1, 0, 0]);
+    assert_eq!(s.age.saves.disabled_commands(&s.scene), [0x9c44]);
+    step(&mut s, &[0xb0, 0, 0]);
+    assert_eq!(s.age.saves.disabled_commands(&s.scene), [0x9c43, 0x9c44]);
+    let session: Session =
+        serde_json::from_slice(&serde_json::to_vec(&s.age.saves).unwrap()).unwrap();
+    assert_eq!(session.disabled_commands(&s.scene), [0x9c43, 0x9c44]);
+    let fs = Memory::default();
+    assert!(matches!(
+        io(&mut s, &fs, &dir(100), &[0xaa, 3, 9, 0, 3], None),
+        Completed::Saved(9)
+    ));
+    step(&mut s, &[0xb1, 3, 7]);
+    assert_eq!(s.age.saves.disabled_commands(&s.scene), [0x9c43]);
+    step(&mut s, &[0xb0, 0, 1]);
+    s.scene.waiting = false;
+    s.scene.choosing = true;
+    assert!(s.age.saves.disabled_commands(&s.scene).is_empty());
+    s.scene.choosing = false;
+    assert_eq!(s.age.saves.disabled_commands(&s.scene), [0x9c43]);
+}
+
+#[test]
+fn age_save_290_named_resume_restores_callback_and_skips_result_assignment() {
+    let fs = Memory::default();
+    let d = dir(200);
+    let mut s = State::default();
+    s.ints.extend([(7, 3), (9, 97)]);
+    s.age.callbacks.boundary = Some(0);
+    let read = [0x190, 3, 9, 3, 7];
+    assert!(matches!(
+        io(&mut s, &fs, &d, &read, None),
+        Completed::Status(9, 1)
+    ));
+    assert_eq!(s.pc, 5);
+    for invalid in [4, 0x01000000] {
+        assert!(matches!(
+            io(&mut s, &fs, &d, &[0x190, 3, 9, 0, invalid], None),
+            Completed::Status(9, 1)
+        ));
+    }
+    assert!(matches!(
+        io(&mut s, &fs, &d, &[0xaa, 3, 9, 0, 3], None),
+        Completed::Saved(9)
+    ));
+    assert_eq!(fs.list(Mount::Save, "").unwrap(), ["age-named-SLOT.DAT"]);
+    s.ints.insert(9, -26);
+    s.scene.waiting = true;
+    let Completed::Load(load) = io(&mut s, &fs, &d, &read, None) else {
+        panic!()
+    };
+    assert!(load.full && load.restore_scene);
+    load.apply(&mut s).unwrap();
+    assert_eq!((s.module, s.pc), (2, 0));
+    assert_eq!(s.ints[&9], 97);
+    assert!(!s.scene.waiting);
+    fs.write_atomic(&path("age-named-SLOT.DAT"), b"invalid")
+        .unwrap();
+    assert!(matches!(
+        io(&mut s, &fs, &d, &read, None),
+        Completed::RejectedResume(_)
+    ));
+    assert_eq!(s.ints[&9], 97);
+}
+
+#[test]
+fn age_save_290_bank_only_resume_retains_local_and_rejects_external_path() {
+    let fs = Memory::default();
+    let mut d = dir(100);
+    d.save_header[0x114..0x118].copy_from_slice(&16u32.to_le_bytes());
+    let mut s = State::default();
+    s.ints.insert(5, 500);
+    assert!(matches!(
+        io(&mut s, &fs, &d, &[0xaa, 3, 9, 0, 3], None),
+        Completed::Saved(9)
+    ));
+    s.ints.extend([(5, 0), (LOCAL, 37)]);
+    let read = [0x190, 9, 0, 0, 3];
+    let Completed::Load(load) = io(&mut s, &fs, &d, &read, None) else {
+        panic!()
+    };
+    assert!(!load.full && !load.restore_scene);
+    load.apply(&mut s).unwrap();
+    assert_eq!((s.ints[&5], s.ints[&LOCAL]), (500, 37));
+    for name in ["../SLOT.DAT", "C:\\REAL.DAT", "/tmp/REAL.DAT"] {
+        d.bytes[240..304].fill(0);
+        d.bytes[240..240 + name.len()].copy_from_slice(name.as_bytes());
+        let Output::AgeSave(Request::Disk(job)) = step(&mut s, &read) else {
+            panic!()
+        };
+        assert!(job.execute(&fs, &d, None, None).is_err());
+    }
 }

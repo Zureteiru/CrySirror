@@ -34,6 +34,12 @@ pub(crate) mod music;
 pub(crate) mod objects;
 #[path = "age_old_ops.rs"]
 pub(crate) mod old_ops;
+#[path = "age_old_slots.rs"]
+mod old_slots;
+#[path = "age_old_surface.rs"]
+mod old_surface;
+#[path = "age_old_values.rs"]
+mod old_values;
 #[path = "age_ops.rs"]
 mod ops;
 #[path = "age_resize.rs"]
@@ -62,6 +68,8 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Frame {
+    #[serde(default)]
+    ref_owner: u64,
     #[serde(default)]
     slot: Option<u32>,
     module: u32,
@@ -114,6 +122,7 @@ impl Frame {
         Self {
             module: s.module,
             slot: s.age.slot.take(),
+            ref_owner: std::mem::take(&mut s.age.old_values.active_owner),
             refs: std::mem::take(&mut s.age.refs),
             callbacks: std::mem::take(&mut s.age.callbacks),
             pc: s.pc,
@@ -126,6 +135,7 @@ impl Frame {
     fn restore(self, s: &mut State) {
         s.module = self.module;
         s.age.slot = self.slot;
+        s.age.old_values.active_owner = self.ref_owner;
         s.age.refs = self.refs;
         s.age.callbacks = self.callbacks;
         s.pc = self.pc;
@@ -627,10 +637,14 @@ impl Script {
     }
     fn instruction_arity(op: u32) -> Result<u32> {
         let argc = match op {
+            0x10 => 4,
+            0x2c => 5,
+            0x65 | 0x190 => 2,
+            0x81 | 0xb0 | 0xb1 => 1,
             0x330 => 2,
             0x332 | 0x335 | 0x337 | 0x33b => 4,
             0x334 => 1,
-            0x336 | 0x33e | 0x358 | 0x35a => 5,
+            0x333 | 0x336 | 0x33e | 0x358 | 0x35a => 5,
             0x338 | 0x33a => 6,
             0x339 => 7,
             0x363 | 0x364 => 3,
@@ -835,6 +849,9 @@ impl Script {
                 word(&self.bytes, p + 8 + 8 * i)?,
             );
         }
+        if matches!(op, 0x10 | 0x2c) {
+            return self.old_surface_op(s, op, raw[..11].try_into().unwrap());
+        }
         // SYS4485 handlers 45F340/45F640 consume the encoded operands
         // without dereferencing them. SYS4450 evaluates the rotations.
         // SYS4482 458980 also consumes both pan arguments without resolving them.
@@ -847,16 +864,13 @@ impl Script {
             if op != 0x1a7 {
                 vector::check_operand(*arg)?;
             }
-            if matches!(arg.0, 12..=14)
+            if matches!(arg.0, 6 | 8 | 12..=14)
                 && !(i == 0 && matches!(op, 0x61..=0x63 | 0x12c | 0x2c9))
-                && op != 0x1a7
+                // Address comparisons must retain the frame of each source.
+                && !(i > 0 && matches!(op, 0x66..=0x6b))
+                && !matches!(op, 0x65 | 0x1a7)
             {
-                let &(kind, index) = s
-                    .age
-                    .refs
-                    .get(&self.pointer(*arg)?)
-                    .context("unset local reference")?;
-                *arg = Arg(kind, index);
+                *arg = old_values::resolve_ref(self, s, *arg)?;
             }
         }
         if matches!(op,0x223..=0x225|0x24d|0x24f..=0x251) {
@@ -888,6 +902,8 @@ impl Script {
             Ok(n as u32)
         };
         match op {
+            0x65 | 0x81 => return self.old_value_op(s, op, a),
+            0xb0 | 0xb1 | 0x190 => return self.old_slot_op(s, op, a),
             0x2ef..=0x2f2 => return geometry::step(self, s, op, a),
             0x2c9 => return self.bind_vector(s, a),
             0x211 => return extension::step(self, s, op, a),
@@ -1011,7 +1027,7 @@ impl Script {
                 ));
             }
             0xc5..=0xc7 | 0x1ba => return self.mixer_op(s, op, a),
-            0x330 | 0x332 | 0x334..=0x33b | 0x33e => {
+            0x330 | 0x332..=0x33b | 0x33e => {
                 return self.model_op(s, op, a);
             }
             0x358 | 0x35a | 0x35b | 0x35f | 0x360 | 0x363 | 0x364 => {
@@ -1369,11 +1385,8 @@ impl Script {
                 );
                 let kind = num(3)?;
                 s.age.tiles.remove(&slot);
-                if op == 0x1f8 && matches!(kind, 1 | 2) {
-                    s.age.render_targets.insert(slot);
-                } else {
-                    s.age.render_targets.remove(&slot);
-                }
+                s.age
+                    .set_target_kind(slot, if op == 0x1f8 { kind } else { 0 });
                 if op == 0x1f8 && kind == 3 {
                     let edge = s.age.tile_edge.unwrap_or(w.max(h));
                     s.age.tiles.insert(slot, edge);
@@ -1574,7 +1587,7 @@ impl Script {
                 let rgb = if op == 0x1f9 { num(2)? } else { -1 };
                 s.age.set_load_color_key(slot, rgb);
                 s.age.blank.remove(&slot);
-                s.age.render_targets.remove(&slot);
+                s.age.set_target_kind(slot, 0);
                 s.age.tiles.remove(&slot);
                 return Ok(Output::Surface(slot, file));
             }
@@ -1777,6 +1790,23 @@ impl Script {
                                 && rect[3] > 0,
                             "invalid text rectangle"
                         );
+                        // AGE 3.37C 0x43c730 allocates the VWIN surface on
+                        // definition. Scripts may copy into it before any glyph.
+                        let vwin = matches!(
+                            &self.bytes[..7],
+                            b"SYS3288"
+                                | b"SYS3290"
+                                | b"SYS3309"
+                                | b"SYS3321"
+                                | b"SYS3324"
+                                | b"SYS3335"
+                        );
+                        if vwin {
+                            ensure!(
+                                rect[2] as u32 * rect[3] as u32 <= 16 << 20,
+                                "AGE layout surface limit"
+                            );
+                        }
                         s.age.history.start(slot)?;
                         s.age.messages.reset_layout(slot);
                         s.scene.layouts.insert(
@@ -1787,6 +1817,17 @@ impl Script {
                             },
                         );
                         s.scene.dirty = true;
+                        if vwin {
+                            let surface = 20 + slot;
+                            s.age.keys.insert(surface, 0x00ff00);
+                            s.age.tiles.remove(&surface);
+                            s.age.set_target_kind(surface, 0);
+                            s.age.drop_load_color_key(surface);
+                            s.age
+                                .blank
+                                .insert(surface, [rect[2] as u32, rect[3] as u32]);
+                            return Ok(Output::Surface(surface, u32::MAX));
+                        }
                         return Ok(Output::Continue);
                     }
                     0x72 => {
@@ -2001,6 +2042,8 @@ const DEFAULT_KEYS: [u32; 7] = [200, 205, 208, 203, 28, 57, 14];
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Display {
     #[serde(default)]
+    old_values: old_values::Values,
+    #[serde(default)]
     pub(crate) d2d: d2d::Drawings,
     #[serde(default)]
     pub(crate) live: live::Live,
@@ -2087,6 +2130,8 @@ pub(crate) struct Display {
     pub sources: BTreeMap<u32, u32>,
     #[serde(default)]
     pub render_targets: std::collections::BTreeSet<u32>,
+    #[serde(default)]
+    opaque_targets: std::collections::BTreeSet<u32>,
     // Both native record tables receive the same two policy bits on
     // declaration/reset. Resource identities diverge after a page boundary.
     #[serde(default)]

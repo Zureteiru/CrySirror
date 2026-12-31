@@ -652,3 +652,85 @@ fn fixed_sys4_playing_query_checks_signed_index() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn queue_recreates_released_target_before_next_object_binding() -> Result<()> {
+    let mut s = State::default();
+    let mut images = BTreeMap::new();
+    let canvas = [800, 600];
+    for (op, args) in [
+        (0x223, &[8, 54, 10, 1, 11, 1, 0, 10][..]),
+        (0x24f, &[8, 54, 10, 1, 11, 1, 0, 1, 0, 10][..]),
+    ] {
+        assert!(matches!(
+            run(&mut s, b"SYS4415 ", op, args)?,
+            Output::PrepareTransition(54)
+        ));
+        assert!(s.age.prepare_transition(54, &images, canvas)?);
+        assert_eq!(s.age.blank[&54], canvas);
+        assert!(s.age.render_targets.contains(&54));
+        images.insert(54, surface([3, 2], 91));
+        assert!(!s.age.prepare_transition(54, &images, canvas)?);
+        // Kind 2 is also a render target but differs from scratch kind 1.
+        run(&mut s, b"SYS4415 ", 0x1f8, &[54, 3, 2, 2])?;
+        assert!(s.age.prepare_transition(54, &images, canvas)?);
+        assert_eq!(s.age.blank[&54], [3, 2]);
+        assert!(!s.age.prepare_transition(54, &images, canvas)?);
+        images.clear();
+    }
+    images.insert(36, surface([7, 6], 0));
+    run(&mut s, b"SYS4422 ", 0x1f8, &[36, 7, 6, 2])?;
+    assert!(s.age.prepare_transition(54, &images, canvas)?);
+    assert_eq!(s.age.blank[&54], [7, 6]);
+    assert!(s.age.opaque_targets.contains(&54));
+    assert!(
+        s.age
+            .prepare_transition(55, &BTreeMap::new(), [8192, 8192])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn scratch_release_guards_follow_device_generation() -> Result<()> {
+    let mut s = State::default();
+    for (version, last) in [
+        (b"SYS4422 ", 37),
+        (b"SYS4424 ", 38),
+        (b"SYS4433 ", 38),
+        (b"SYS4438 ", 38),
+    ] {
+        for slot in 35..=39 {
+            let output = run(&mut s, version, 0x1fa, &[slot])?;
+            assert_eq!(
+                matches!(output, Output::Continue),
+                (36..=last).contains(&slot)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vwin_exists_before_first_glyph_and_survives_page_clear() -> Result<()> {
+    let mut s = State::default();
+    let rev = b"SYS3288 ";
+    s.age.keys.insert(21, 0x112233);
+    assert!(matches!(
+        run(&mut s, rev, 0x70, &[1, 800, 600, 0, 0])?,
+        Output::Surface(21, u32::MAX)
+    ));
+    assert_eq!(s.age.keys[&21], 0xff00);
+    assert_eq!(s.age.blank[&21], [800, 600]);
+    assert!(matches!(run(&mut s, rev, 0x71, &[1])?, Output::Continue));
+    assert_eq!(s.age.blank[&21], [800, 600]);
+    assert!(matches!(
+        run(&mut s, rev, 0x11, &[3, 21, 0, 0, 800, 600, 0, 0, 1])?,
+        Output::Blit(copy) if copy.source == 3 && copy.destination == 21
+    ));
+    assert!(run(&mut s, rev, 0x70, &[1, 8192, 8192, 0, 0]).is_err());
+    assert_eq!(s.age.blank[&21], [800, 600]);
+    run(&mut s, rev, 0x70, &[1, 740, 92, 30, 488])?;
+    assert_eq!(s.age.blank[&21], [740, 92]);
+    Ok(())
+}

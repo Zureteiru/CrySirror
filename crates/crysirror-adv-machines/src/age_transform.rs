@@ -105,14 +105,19 @@ impl Object {
         };
         Mat4::from_translation(anchor) * sampled * Mat4::from_translation(-anchor)
     }
-    pub(super) fn draw_matrix(&self, id: i32, range: &Range) -> Option<[f32; 16]> {
+    pub(super) fn draw_matrix(
+        &self,
+        id: i32,
+        range: &Range,
+        origin: [f32; 2],
+    ) -> Option<[f32; 16]> {
         // Layer applies the destination rectangle origin outside local_matrix.
         // The selected range is in screen coordinates, not sprite coordinates.
         // V24 is a float vector on the object. Only the host destination
         // rectangle is integral. Keep its fractional remainder in the matrix
         // so that both local and range transforms see the same input as 21A.
-        let point = Vec3::new(self.position[0], self.position[1], self.motion.z);
-        let [x, y] = self.position.map(|v| v as i32);
+        let point = Vec3::new(origin[0], origin[1], self.motion.z);
+        let [x, y] = origin.map(|v| v as i32);
         let pos = Vec3::new(x as f32, y as f32, 0.);
         let mut m = self.affine() * Mat4::from_translation(point);
         if inside(id, range.first, range.count) {
@@ -345,6 +350,39 @@ mod tests {
                 l["transform"]["local_matrix"].clone(),
             )?),
         ))
+    }
+
+    #[test]
+    fn crop_bounds_before_transform_preserves_source_and_map_position() -> Result<()> {
+        let mut s = State::default();
+        let v = b"SYS4415 ";
+        let bind = |s: &mut State, x, y, w, h| {
+            op(
+                s,
+                v,
+                0x1fb,
+                &[19i32, 0, x, y, w, h, 20, 30].map(|x| (0, x as u32)),
+            )
+        };
+        bind(&mut s, -2, -1, 7, 6)?;
+        op(&mut s, v, 0x1fd, &[19, 200, 300, 100].map(|x| (0, x)))?;
+        let (rect, m) = layer(&s, 19)?;
+        assert_eq!(rect, [22, 31, 4, 4]);
+        assert_eq!([22. + m.w_axis.x, 31. + m.w_axis.y], [44., 93.]);
+        assert_eq!(s.age.effect_rect(19), Some([20, 30, 7, 6]));
+        let atlas = [(0, ("atlas".into(), [4, 4]))].into();
+        let mut layers = crate::scene::Layers::new();
+        bind(&mut s, 2, 1, 8, 8)?;
+        s.age.draw_objects(&mut layers, &atlas);
+        assert_eq!(layers[&19]["rect"], serde_json::json!([20, 30, 2, 3]));
+        assert_eq!(layers[&19]["uv"], serde_json::json!([0.5, 0.25, 1.0, 1.0]));
+        for x in [i32::MIN, -4, 4, i32::MAX] {
+            layers.clear();
+            bind(&mut s, x, 0, 4, 4)?;
+            s.age.draw_objects(&mut layers, &atlas);
+            assert!(layers.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
