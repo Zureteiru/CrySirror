@@ -1089,7 +1089,7 @@ impl Player {
         }
         self.state.scene.animate(dt);
         let s = &mut self.state;
-        if &&s.pj.typing.is_none() && {
+        if s.pj.typing.is_none() && {
             let choosing = s.scene.choosing;
             let advance = s
                 .scene
