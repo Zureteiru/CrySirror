@@ -978,28 +978,29 @@ fn global_declarations(vars: &[Variable], names: &Names) -> Result<Vec<String>> 
     Ok(out)
 }
 
-/// The system-variable table for a release. Without a stock table for the
-/// release, a table is accepted when the project's own YSVR system records
-/// (type and dimensions per id) all agree with it; the nearest such release
-/// wins.
+/// The system-variable table for a release. The project's own YSVR system
+/// records (type and dimensions per id) decide: some compilers write 481 in
+/// every header and use the variables of 0.494. When the stock table of the
+/// release does not agree with them, or there is none, the nearest release
+/// whose table agrees wins.
 fn system_table(version: u32, vars: &[Variable]) -> Option<&'static Table> {
-    if let Some(t) = builtin(version) {
-        return Some(t);
-    }
     let records: Vec<_> = vars.iter().filter(|v| v.id < USER_VARIABLE_BASE && v.kind != 0).collect();
-    if records.is_empty() {
-        return None;
+    let agrees = |t: &Table| {
+        records.iter().all(|v| {
+            t.system
+                .get(usize::from(v.id))
+                .is_some_and(|(_, kind, dims)| *kind == v.kind && **dims == v.dims[..])
+        })
+    };
+    let stock = builtin(version);
+    if records.is_empty() || stock.is_some_and(agrees) {
+        return stock;
     }
     super::ybn_tables::TABLES
         .iter()
-        .filter(|t| {
-            records.iter().all(|v| {
-                t.system
-                    .get(usize::from(v.id))
-                    .is_some_and(|(_, kind, dims)| *kind == v.kind && **dims == v.dims[..])
-            })
-        })
+        .filter(|t| agrees(t))
         .min_by_key(|t| t.releases.iter().map(|r| r.abs_diff(version)).min())
+        .or(stock)
 }
 
 /// Load `ysbin/` through `read(file name)`. Every compiled script must lower
@@ -1206,6 +1207,18 @@ pub(crate) mod tests {
         assert!(std::ptr::eq(builtin(481).unwrap(), builtin(493).unwrap()));
         assert!(!std::ptr::eq(builtin(480).unwrap(), builtin(481).unwrap()));
         assert!(builtin(470).is_none() && builtin(100).is_none() && builtin(999).is_none());
+    }
+
+    #[test]
+    fn project_variables_decide_the_system_table() {
+        let of = |release: u32| crate::ybn_tables::TABLES.iter().find(|t| t.releases.contains(&release)).unwrap();
+        let vars: Vec<_> = of(494).system.iter().enumerate()
+            .map(|(id, (_, kind, dims))| Variable {
+                scope: 1, group: 1, script: 0, id: id as u16, kind: *kind, dims: dims.to_vec(), initial: Initial::Absent,
+            })
+            .collect();
+        assert_eq!(system_table(481, &vars).unwrap().releases, of(494).releases);
+        assert_eq!(system_table(481, &[]).unwrap().releases, of(481).releases);
     }
 
     #[test]
