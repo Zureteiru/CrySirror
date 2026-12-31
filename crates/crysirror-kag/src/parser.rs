@@ -3045,11 +3045,10 @@ impl AttributeParser<'_> {
 
     fn parse_attribute(&mut self) -> Result<Attribute> {
         if self.peek() == Some('*') {
+            // The native parser only steps over the marker, so the next
+            // attribute can follow it without a space (`[tag *name=value]`).
             self.bump();
-            if self.peek().is_none_or(is_kag_ws) {
-                return Ok(Attribute::Spread);
-            }
-            return Err(self.error_here("macro spread marker must be a standalone '*'"));
+            return Ok(Attribute::Spread);
         }
 
         let name_start = self.pos;
@@ -3605,6 +3604,18 @@ mod tests {
         assert_eq!(lit(&trans, "time"), Some("10"));
         assert_eq!(parser.next_tag().unwrap(), None);
         assert!(parser.macro_definition("paint").is_some());
+    }
+
+    #[test]
+    fn an_attribute_can_follow_the_spread_marker_without_a_space() {
+        let mut parser = KagParser::new();
+        parser
+            .load_scenario_text("first.ks", "[macro name=m][trans *time=20 rule=a][endmacro][m time=10 face=serif]")
+            .unwrap();
+        let trans = next(&mut parser);
+        assert_eq!(lit(&trans, "face"), Some("serif"));
+        assert_eq!(lit(&trans, "time"), Some("20"));
+        assert_eq!(lit(&trans, "rule"), Some("a"));
     }
 
     #[test]
