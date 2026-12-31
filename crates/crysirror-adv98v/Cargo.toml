@@ -1,0 +1,33 @@
+[package]
+name = "crysirror-adv98v"
+description = "IDES / Tuneup Adv98V (PC-9801) scenario interpreter, FDI/FAT12 reader, and GPC/GPA decoders over CrySirror services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:anyhow",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:crysirror-core",
+    "dep:crysirror-audio",
+    "dep:crysirror-runtime",
+    "dep:crysirror-tasks",
+    "dep:log",
+]
+
+[dependencies]
+encoding_rs = "0.8"
+anyhow = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+crysirror-core = { workspace = true, optional = true }
+crysirror-runtime = { workspace = true, optional = true }
+crysirror-pc98.workspace = true
+log = { version = "0.4", optional = true }
+crysirror-tasks = { workspace = true, optional = true }
+crysirror-audio = { workspace = true, optional = true }

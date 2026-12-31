@@ -54,6 +54,7 @@ mod kid;
 mod leaf;
 mod illusion;
 mod livemaker;
+mod adv98v;
 mod azsystem;
 mod adv_machines;
 mod comicmaker;
@@ -241,6 +242,18 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
     if let Some(exe) = main_exe(&client_dir, &names) {
         inputs.insert(scoped(&exe));
     }
+    if plan.engine == "ADV98V" {
+        if let Some(disks) = config["disks"].as_array().filter(|d| !d.is_empty()) {
+            inputs.extend(disks.iter().filter_map(Value::as_str).map(scoped));
+        } else if let Some(folder) = find(&names, "adv98v") {
+            let files = listing(&client_dir.join(folder))?;
+            for key in ["adv98v.ini", "adv98v.ovl"] {
+                if let Some(file) = find(&files, key) {
+                    inputs.insert(scoped(&format!("{folder}/{file}")));
+                }
+            }
+        }
+    }
     if plan.engine == "Siglus" && config["scene"].as_str()
         .and_then(|s| s.rsplit('/').next()).is_some_and(|f| f.eq_ignore_ascii_case(scene_patches::BASE)) {
         let folder = config["scene"].as_str().and_then(|p| p.rsplit_once('/')).map(|(d, _)| d);
@@ -364,6 +377,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = cyberworks_loose::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = yuka::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = lucifen::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = adv98v::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = azsystem::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = rugp::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = adv_machines::detect(dir, &names, &name, entry)? { return Ok(plan); }

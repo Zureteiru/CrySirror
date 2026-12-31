@@ -13,6 +13,7 @@ smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bg
 
 [dependencies]
 crysirror-lucifen.workspace = true
+crysirror-adv98v.workspace = true
 crysirror-azsystem.workspace = true
 crysirror-adv-machines.workspace = true
 crysirror-comicmaker.workspace = true

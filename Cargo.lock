@@ -2332,6 +2332,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-adv98v"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-pc98",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "encoding_rs",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-ai5win"
 version = "0.2.0"
 dependencies = [
@@ -3432,6 +3448,7 @@ dependencies = [
  "bzip2",
  "core-foundation 0.10.1",
  "crysirror-adv-machines",
+ "crysirror-adv98v",
  "crysirror-ai5win",
  "crysirror-amanatsu",
  "crysirror-aoi",
@@ -3853,6 +3870,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "crysirror-pc98"
+version = "0.2.0"
+dependencies = [
+ "delharc",
+ "encoding_rs",
 ]
 
 [[package]]
@@ -5452,6 +5477,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0d7a944e61df464668c5f51f56cc667396a8821434273112948ea0b66e405d7"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "delharc"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfdcd2bee8dc367afd9064f3b0849156a4c29fc70d98370dae62773594d04dd"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "chrono",
+ "memchr",
 ]
 
 [[package]]

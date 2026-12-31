@@ -45,6 +45,7 @@ compatibility ratings.
 
 | Engine | Adapter ID |
 | --- | --- |
+| [ADV98V](engines/adv98v.md) | `adv98v` |
 | [Aoi / AGS](engines/aoi.md) | `aoi` |
 | [ArcGameEngine](engines/arcgameengine.md) | `arcgameengine` |
 | [Artemis](engines/artemis.md) | `artemis` |

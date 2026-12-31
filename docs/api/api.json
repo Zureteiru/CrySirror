@@ -461,6 +461,16 @@
       ]
     },
     {
+      "adapter": "adv98v",
+      "config": [
+        {
+          "doc": "Floppy paths in DOS drive or installer order. Empty for a loose installation.",
+          "name": "disks",
+          "rust_type": "Vec<String>"
+        }
+      ]
+    },
+    {
       "adapter": "azsystem",
       "config": [
         {
@@ -32945,7 +32955,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "d8268aa4a914bc47",
+  "fingerprint": "bd7e9e93c7fdeba7",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

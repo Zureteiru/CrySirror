@@ -89,6 +89,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_cyberworks::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "yuka"))]
     crysirror_yuka::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "adv98v"))]
+    crysirror_adv98v::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "azsystem"))]
     crysirror_azsystem::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "rugp"))]

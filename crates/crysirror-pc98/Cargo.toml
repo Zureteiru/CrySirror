@@ -1,0 +1,12 @@
+[package]
+name = "crysirror-pc98"
+description = "PC-9801 disk images, indexed graphics and USDdrv containers"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+encoding_rs = "0.8"
+delharc = { version = "0.8.0", default-features = false }
