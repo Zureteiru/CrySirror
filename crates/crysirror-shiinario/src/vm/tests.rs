@@ -284,6 +284,28 @@ fn files_are_written_when_they_are_closed() {
 }
 
 #[test]
+fn files_beside_the_game_are_saves() {
+    let log = log();
+    log.borrow_mut().files.insert("data\\packed.bin".into(), b"from the archive".to_vec());
+    let (saved, packed) = ("data\\game.bin", "data\\packed.bin");
+    let vm = Script::default()
+        .op(0xaa82, &[])
+        .op(0x010e, &[T(saved), G(0)])
+        .op(0x00d2, &[T("12345678"), N(5), T(saved)])
+        .op(0x010e, &[T(saved), G(1)])
+        .op(0x00c8, &[T(saved), N(TEXT)])
+        // A file of the game stays as it is.
+        .op(0x00d2, &[T("other"), N(5), T(packed)])
+        .op(0x00c8, &[T(packed), N(TEXT + 8)])
+        .op(0x0123, &[T("data\\"), T("game.bin")])
+        .op(0x010e, &[T(saved), G(2)])
+        .run(&log);
+    assert_eq!([vm.var(0), vm.var(1), vm.var(2)], [0, 1, 0]);
+    assert_eq!(vm.mem.vec(TEXT, 24), b"12345\0\0\0from the archive");
+    assert!(!log.borrow().saves.contains_key("game.bin"));
+}
+
+#[test]
 fn flag_files_restore_their_banks() {
     let log = log();
     let game = "C:\\ShiinaRio\\flags";
