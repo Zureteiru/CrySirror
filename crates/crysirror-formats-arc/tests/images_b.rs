@@ -758,6 +758,17 @@ fn eagls_fixed_native_key_schedule() {
     }
     packed.push(seed);
     check("eagls/gr", "x.gr", &packed, PIX);
+    // Other builds use the C runtime generator or store the LZSS stream as is.
+    let stream = literals(&plain);
+    let mut packed = stream.clone();
+    let mut state = 0xe5u32;
+    for c in packed.iter_mut().take(0x174b) {
+        state = state.wrapping_mul(214013).wrapping_add(2531011);
+        *c ^= b"EAGLS_SYSTEM"[((state >> 16) & 0x7fff) as usize % 12];
+    }
+    packed.push(0xe5);
+    check("eagls/gr", "x.gr", &packed, PIX);
+    check("eagls/gr", "x.gr", &stream, PIX);
 }
 #[test]
 fn fc01_acd_black_and_white() {

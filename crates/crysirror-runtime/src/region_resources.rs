@@ -115,7 +115,21 @@ pub(crate) fn begin(
                 )?;
             }
             anyhow::ensure!(source.len()? == length, "label image changed during read");
-            let image = LabelImage::decode(&bytes, &|| cancel.check())?;
+            let decode = || LabelImage::decode(&bytes, &|| cancel.check());
+            #[cfg(feature = "arc-formats")]
+            let image = if path
+                .relative()
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gr"))
+                && !bytes.starts_with(b"BM")
+                && !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            {
+                crysirror_formats_arc::images_b::eagls_labels(&bytes, &|| cancel.check())?
+            } else {
+                decode()?
+            };
+            #[cfg(not(feature = "arc-formats"))]
+            let image = decode()?;
             output.shrink(image.labels.len());
             let mut size = image.size;
             if let Some(minimum) = minimum {

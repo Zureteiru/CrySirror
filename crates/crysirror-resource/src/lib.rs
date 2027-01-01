@@ -72,7 +72,7 @@ pub use registry::{ArchiveMount, FormatRegistry, Probe};
 pub use transforms::{ByteTransform, TransformRegistry, TransformSpec};
 pub use wave::{wave_forward_loop, WaveLoop, WaveSpec};
 mod wave_pcm;
-pub use wave_pcm::PcmWave;
+pub use wave_pcm::{PcmWave, wave_pcm_frame_at_offset};
 
 use anyhow::Result;
 use crysirror_core::service::AssetReader;

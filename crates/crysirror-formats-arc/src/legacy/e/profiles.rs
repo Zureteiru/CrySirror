@@ -6,14 +6,14 @@ fn options<'a>(cx: &'a DecodeContext, id: &str) -> Result<&'a serde_json::Value>
         .get(id)
         .with_context(|| format!("{id} requires an explicit caller profile"))
 }
-fn key(cx: &DecodeContext, id: &str) -> Result<Vec<u8>> {
+pub(super) fn key(cx: &DecodeContext, id: &str) -> Result<Vec<u8>> {
     let alias = options(cx, id)?
         .get("key_id")
         .and_then(|v| v.as_str())
         .context("profile key_id missing")?;
     Ok(cx.keys.key(cx.client, alias)?.with_bytes(|b| b.to_vec()))
 }
-fn sibling_name(cx: &DecodeContext, ext: &str) -> Result<String> {
+pub(super) fn sibling_name(cx: &DecodeContext, ext: &str) -> Result<String> {
     let path = cx
         .source_name
         .as_deref()
@@ -42,43 +42,6 @@ pub(super) fn dsk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
             u64::from(le32(p, 8)?) * 2048,
             le32(p, 12)? as u64,
         ));
-    }
-    checked_rows(s, cx, rows)
-}
-pub(super) fn eagls(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let name = options(cx, "eagls/pak")
-        .ok()
-        .and_then(|p| p.get("table"))
-        .and_then(|p| p.as_str())
-        .map(str::to_owned)
-        .unwrap_or(sibling_name(cx, "idx")?);
-    let dep = cx.open_sibling(&name)?;
-    let len = length(dep.as_ref())?;
-    ensure!(len >= 4, "short EAGLS index");
-    let mut data = index(dep.as_ref(), cx, 0, len - 4)?;
-    let mut seed = le32(&bytes(dep.as_ref(), len - 4, 4, 4)?, 0)?;
-    let key = key(cx, "eagls/pak")?;
-    ensure!(!key.is_empty(), "empty EAGLS index key");
-    for v in &mut data {
-        seed = seed.wrapping_mul(214013).wrapping_add(2531011);
-        *v ^= key[((seed >> 16) & 0x7fff) as usize % key.len()];
-    }
-    let mut c = Cursor::new(&data);
-    let mut rows = Vec::new();
-    let mut min = u64::MAX;
-    loop {
-        let path = sjis(zstr(c.take(20)?))?;
-        if path.is_empty() {
-            break;
-        }
-        limits(cx, rows.len() + 1)?;
-        let off = c.le32()? as u64;
-        let size = c.le32()? as u64;
-        min = min.min(off);
-        rows.push(Row::raw(path, off, size));
-    }
-    for r in &mut rows {
-        r.offset -= min;
     }
     checked_rows(s, cx, rows)
 }

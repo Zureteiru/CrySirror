@@ -1189,16 +1189,16 @@
       "kind": "archive",
       "status": "ported",
       "registration_group": "e",
-      "entrypoint": "profiles::eagls",
+      "entrypoint": "eagls::open",
       "implementation": [
         "src/legacy/e.rs",
-        "src/legacy/e/profiles.rs"
+        "src/legacy/e/eagls.rs"
       ],
       "variants": [
-        "Companion IDX and native PAK resource names/ranges"
+        "28-byte and 40-byte IDX records; event, older and plain script members"
       ],
       "limits": [
-        "IDX key is a client alias; linked script-member transform is a separate file format; no implicit filesystem scanning",
+        "Engine keys are built in and a client alias can replace the IDX key; GR members stay encoded for the image decoder; no implicit filesystem scanning",
         "Shared entry/index/count/resident budgets and canonical capability paths apply; unknown native layouts fail."
       ],
       "evidence": {

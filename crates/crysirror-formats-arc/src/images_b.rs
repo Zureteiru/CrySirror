@@ -2,6 +2,8 @@
 mod bitmap;
 mod dds;
 mod extended;
+mod gr_labels;
+pub use gr_labels::eagls_labels;
 mod ikura;
 mod ggd;
 pub use ggd::ikura_labels;

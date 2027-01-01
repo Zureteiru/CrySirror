@@ -24,6 +24,7 @@ ENGINES = {
     "cmvs": ["CMVS", "CVNS"],
     "cocos2d": ["Cocos2d"],
     "comicmaker": ["Comic Maker", "Comic Maker 2", "Comic Maker 3"],
+    "eagls": ["EAGLS"],
     "entisgls": ["EntisGLS"],
     "exhibit": ["ExHibit"],
     "flash": ["Flash Player"],

@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::bail;
 
+mod eagls;
 mod entis;
 pub use entis::decode_cotopha_context;
 mod extra;
@@ -36,7 +37,7 @@ pub(crate) static FORMATS: &[Legacy] = &[
     Legacy {
         id: "eagls/pak",
         probe: None,
-        open: profiles::eagls,
+        open: eagls::open,
     },
     Legacy {
         id: "dxlib/dx",

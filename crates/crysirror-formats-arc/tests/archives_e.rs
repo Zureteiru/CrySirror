@@ -1655,3 +1655,61 @@ fn ikura_wmsc_preserves_complete_tracks_and_rejects_short_final_wave() {
     data.pop();
     assert!(format.open(mem(data), &cx()).is_err());
 }
+
+fn crt(seed: u32) -> impl FnMut() -> usize {
+    let mut state = seed;
+    move || {
+        state = state.wrapping_mul(214013).wrapping_add(2531011);
+        ((state >> 16) & 0x7fff) as usize
+    }
+}
+/// An IDX in either record layout, with the native engine key.
+fn eagls_index(wide: bool, members: &[(&str, usize)]) -> Vec<u8> {
+    let mut t = Vec::new();
+    let mut at = 5963u32;
+    for (name, size) in members {
+        t.extend(fixed(name.as_bytes(), if wide { 24 } else { 20 }));
+        t.extend(at.to_le_bytes());
+        t.extend(vec![0; if wide { 4 } else { 0 }]);
+        t.extend((*size as u32).to_le_bytes());
+        t.extend(vec![0; if wide { 4 } else { 0 }]);
+        at += *size as u32;
+    }
+    t.resize(if wide { 400_000 } else { 280_000 }, 0);
+    let key = b"1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik,9ol.0p;/-@:^[]";
+    let mut random = crt(77);
+    for v in &mut t {
+        *v ^= key[random() % key.len()];
+    }
+    t.extend(77u32.to_le_bytes());
+    t
+}
+const SCRIPT_TEXT: &[u8] = b"$Start\n\r\n50(\"_VStr\",1)\r\n_Mode=1,\r\n42(\"DrawBG\",\"00draw.dat\")\r\n\0";
+
+#[test]
+fn eagls_layouts_and_script_ciphers() {
+    let plain: Vec<u8> = [vec![0; 3600], SCRIPT_TEXT.to_vec()].concat();
+    // A seed above 127 checks the sign extension.
+    let mut event = plain.clone();
+    let mut random = crt(0xa5u8 as i8 as i32 as u32);
+    for v in event[3600..].iter_mut().step_by(2) {
+        *v ^= b"EAGLS_SYSTEM"[random() % 12];
+    }
+    event.push(0xa5);
+    let old: Vec<u8> = [vec![0; 136_000], SCRIPT_TEXT.to_vec()].concat();
+    let mut advsys = old.clone();
+    for (i, v) in advsys[136_000..].iter_mut().enumerate() {
+        *v ^= b"ADVSYS"[i % 6];
+    }
+    for wide in [false, true] {
+        for (stored, expected) in [(&event, &plain), (&plain, &plain), (&advsys, &old)] {
+            let table = eagls_index(wide, &[("a.dat", stored.len()), ("b.ogg", 4)]);
+            let mut c = cx();
+            deps(&mut c, "dir/a.pak", vec![("dir/a.idx", table)]);
+            let volume = [stored.as_slice(), b"OggS"].concat();
+            let rows = extract("eagls/pak", volume, &c);
+            assert_eq!(rows[0], ("a.dat".into(), expected.clone()));
+            assert_eq!(rows[1], ("b.ogg".into(), b"OggS".to_vec()));
+        }
+    }
+}

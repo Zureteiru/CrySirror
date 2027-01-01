@@ -12,6 +12,7 @@ pub mod qnt;
 mod common;
 mod cyberworks;
 pub use cyberworks::{CyberworksPathEntry, cyberworks_path_entries, cyberworks_project_parameters};
+mod eagls;
 mod files;
 pub use audio::{audio_format_ids, register_audio};
 pub use files::{file_format_ids, register_files};

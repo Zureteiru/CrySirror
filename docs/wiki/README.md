@@ -58,6 +58,7 @@ compatibility ratings.
 | [CMVS / CVNS](engines/cmvs.md) | `cmvs` |
 | [Comic Maker](engines/comicmaker.md) | `comicmaker` |
 | [Cyberworks](engines/cyberworks.md) | `cyberworks` |
+| [EAGLS](engines/eagls.md) | `eagls` |
 | [EntisGLS / Entis GDS 1](engines/entisgls.md) | `entisgls`, `entisgds` |
 | [ExHibit](engines/exhibit.md) | `exhibit` |
 | [Flash](engines/flash.md) | `flash` |

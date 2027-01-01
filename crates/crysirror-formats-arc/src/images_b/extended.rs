@@ -9,7 +9,7 @@ pub fn decode(id: &str, b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageS
         "active-soft/edt" => active::edt(b),
         "fc01/acd" => fc01::acd(b),
         "fc01/mcg" => fc01::mcg(b, ctx),
-        "eagls/gr" => gr(b),
+        "eagls/gr" => bitmap::bmp(&gr_bitmap(b)?),
         "french-bread/ex3" => ex3(b),
         "ism/isg" => isg(b),
         "ivory/prs" => yb(b, false),
@@ -22,35 +22,56 @@ pub fn decode(id: &str, b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageS
         _ => bail!("unsupported extended format"),
     }
 }
-fn gr(b: &[u8]) -> Result<ImageSurface> {
-    let (&seed, data) = b.split_last().context("empty GR")?;
-    let mut data = data.to_vec();
-    let mut state = i64::from(u32::from(seed) ^ 0x75bd924);
-    for v in data.iter_mut().take(0x174b) {
-        let hi = state / 44488;
-        let lo = state % 44488;
-        state = 48271 * lo - 3399 * hi;
-        if state < 0 {
-            state += 2147483647;
+/// GR is an LZSS-packed bitmap whose first 0x174b bytes are XORed. The last
+/// byte is the seed. Engine revisions differ in the generator, and nothing in
+/// the file names it, so accept the one that yields a coherent bitmap header.
+pub(super) fn gr_bitmap(b: &[u8]) -> Result<Vec<u8>> {
+    let (&seed, body) = b.split_last().context("empty GR")?;
+    let keyed = |mut random: Box<dyn FnMut() -> usize>| {
+        let mut data = body.to_vec();
+        for v in data.iter_mut().take(0x174b) {
+            *v ^= crate::eagls::KEY[random() % 12];
         }
-        let idx = (state as f64 * 4.656612875245797e-10 * 256.) as usize;
-        *v ^= b"EAGLS_SYSTEM"[idx % 12];
+        data
+    };
+    let signed = i32::from(seed as i8) as u32;
+    let candidates: [&dyn Fn() -> Vec<u8>; 4] = [
+        &|| keyed(Box::new(crate::eagls::lehmer(seed.into()))),
+        &|| keyed(Box::new(crate::eagls::crt(seed.into()))),
+        &|| keyed(Box::new(crate::eagls::crt(signed))),
+        &|| b.to_vec(),
+    ];
+    for candidate in candidates {
+        let data = candidate();
+        if let Some(size) = gr_size(&data)? {
+            return lzss(&data, size, 0xfee, false);
+        }
     }
-    let header = super::util::lzss(&data, 30, 0xfee, false)?;
+    bail!("unknown GR encryption")
+}
+/// Unpacked length, or `None` when the data does not start with a bitmap.
+fn gr_size(data: &[u8]) -> Result<Option<usize>> {
+    let Ok(header) = lzss(data, 34, 0xfee, false) else {
+        return Ok(None);
+    };
+    let depth = usize::from(u16le(&header, 28)?);
+    if !header.starts_with(b"BM")
+        || u32le(&header, 14)? != 40
+        || u16le(&header, 26)? != 1
+        || ![1, 4, 8, 16, 24, 32].contains(&depth)
+    {
+        return Ok(None);
+    }
     let offset = u32le(&header, 10)? as usize;
     let w = u32le(&header, 18)? as usize;
-    let h = u32le(&header, 22)? as usize;
-    let depth = usize::from(u16le(&header, 28)?);
-    let size = offset
-        .checked_add(
-            w.div_ceil(4)
-                .checked_mul(4)
-                .and_then(|v| v.checked_mul(h))
-                .and_then(|v| v.checked_mul(depth / 8))
-                .context("GR dimensions overflow")?,
-        )
+    let h = (u32le(&header, 22)? as i32).unsigned_abs() as usize;
+    let size = w
+        .checked_mul(depth)
+        .map(|bits| bits.div_ceil(32) * 4)
+        .and_then(|stride| stride.checked_mul(h))
+        .and_then(|pixels| pixels.checked_add(offset))
         .context("GR size overflow")?;
-    bitmap::bmp(&lzss(&data, size, 0xfee, false)?)
+    Ok(Some(size))
 }
 fn ex3(b: &[u8]) -> Result<ImageSurface> {
     let mut r = Reader::new(b, 4);

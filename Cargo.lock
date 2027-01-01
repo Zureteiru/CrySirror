@@ -3067,6 +3067,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-eagls"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "crysirror-text",
+ "encoding_rs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-effekseer"
 version = "0.2.0"
 dependencies = [
@@ -3485,6 +3500,7 @@ dependencies = [
  "crysirror-core",
  "crysirror-cyberworks",
  "crysirror-director",
+ "crysirror-eagls",
  "crysirror-engine",
  "crysirror-entisgls",
  "crysirror-exhibit",

@@ -129,11 +129,10 @@ impl WaveSpec {
         Ok(out)
     }
 }
-/// Read the first forward, whole-frame sampler loop without decoding or
-/// copying the data chunk. RIFF sampler loop endpoints are inclusive.
-pub fn wave_forward_loop(
+pub(crate) fn find_wave_chunk<T>(
     reader: &dyn crysirror_core::service::AssetReader,
-) -> Result<Option<WaveLoop>> {
+    mut visit: impl FnMut(&[u8], u64, u64) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     use crate::read_exact_at;
     let len = reader.len()?;
     if len < 12 {
@@ -155,8 +154,22 @@ pub fn wave_forward_loop(
         let data = pos + 8;
         pos = data + size + (size & 1);
         ensure!(pos <= extent, "WAVE chunk exceeds RIFF extent");
-        if &chunk[..4] != b"smpl" {
-            continue;
+        if let Some(found) = visit(&chunk[..4], data, size)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Read the first forward, whole-frame sampler loop without decoding or
+/// copying the data chunk. RIFF sampler loop endpoints are inclusive.
+pub fn wave_forward_loop(
+    reader: &dyn crysirror_core::service::AssetReader,
+) -> Result<Option<WaveLoop>> {
+    use crate::read_exact_at;
+    find_wave_chunk(reader, |tag, data, size| {
+        if tag != b"smpl" {
+            return Ok(None);
         }
         ensure!(size >= 36, "truncated WAVE sampler header");
         let mut count = [0; 4];
@@ -181,8 +194,8 @@ pub fn wave_forward_loop(
                 play_count: u32::from_le_bytes(row[20..].try_into()?),
             }));
         }
-    }
-    Ok(None)
+        Ok(None)
+    })
 }
 
 #[cfg(test)]
