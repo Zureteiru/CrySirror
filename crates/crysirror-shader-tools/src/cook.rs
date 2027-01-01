@@ -140,6 +140,7 @@ fn compile(out: &Path, hash: &str, module: &naga::Module, module_info: &naga::va
     let pipeline = glsl::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone(), multiview: None };
     let mut text = String::new();
     let reflection = glsl::Writer::new(&mut text, &single, &info, &options, &pipeline, Default::default())?.write()?;
+    let text = without_early_return(text);
     let mut textures = Vec::new();
     let mut used_slots = BTreeMap::new();
     for (_, mapping) in reflection.texture_mapping {
@@ -179,4 +180,52 @@ fn compile(out: &Path, hash: &str, module: &naga::Module, module_info: &naga::va
         "entry": ep.name, "stage": stage, "file": dksh, "constants": constants,
         "uniforms": uniforms, "storage": storage, "textures": textures, "images": images,
     }))
+}
+
+/// uam can lose the last block of `main` when `main` has an early `return`. The
+/// return address is then the first instruction, and the shader starts again
+/// with the registers of its first run. uam inlines every other function and
+/// removes its returns, so `main` only calls the entry function here.
+fn without_early_return(text: String) -> String {
+    const MAIN: &str = "void main() {";
+    match text.split_once(MAIN) {
+        // naga always ends `main` with a `return;`.
+        Some((head, body)) if body.matches("return;").count() > 1 => {
+            format!("{head}void entry_function() {{{body}\n{MAIN}\n    entry_function();\n}}\n")
+        }
+        _ => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fragment(body: &str) -> String {
+        let source = format!("@fragment fn fs(@location(0) a: vec4<f32>) -> @location(0) vec4<f32> {{ {body} }}");
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let options = glsl::Options { version: glsl::Version::Desktop(460), ..Default::default() };
+        let pipeline =
+            glsl::PipelineOptions { shader_stage: naga::ShaderStage::Fragment, entry_point: "fs".into(), multiview: None };
+        let mut text = String::new();
+        glsl::Writer::new(&mut text, &module, &info, &options, &pipeline, Default::default()).unwrap().write().unwrap();
+        without_early_return(text)
+    }
+
+    #[test]
+    fn main_never_returns_early() {
+        let early = fragment("if a.x > 0.5 { return a * 2.0; } return a;");
+        let (head, main) = early.split_once("void main() {").unwrap();
+        assert!(head.contains("void entry_function() {"), "{early}");
+        assert_eq!(head.matches("return;").count(), 2, "{early}");
+        assert_eq!(main.trim(), "entry_function();\n}");
+        naga::front::glsl::Frontend::default()
+            .parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &early.replace("#version 460 core", "#version 450 core"))
+            .unwrap();
+        let single = fragment("return a;");
+        assert!(!single.contains("entry_function"), "{single}");
+    }
 }
