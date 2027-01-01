@@ -64,6 +64,7 @@ const FACADES: &[Facade] = &[
     facade!("wsh.dll", "Scripts.execWSH/execStorageWSH for JScript, VBScript, RubyScript and scalar PerlScript subsets", crate::classic_plugins::install),
     facade!("wmrdump.dll", "Window message log", crate::classic_plugins::install),
     facade!("tasktray.dll", "Per-window hints and engine notifications", crate::classic_plugins::install),
+    facade!("mousehook.dll", "Window mouse button hook callbacks before the engine input", crate::classic_plugins::install),
     facade!("htmlhelp.dll", "Help topics from CHM and HTML storage", crate::classic_plugins::install),
     facade!("savestruct.dll", "builtin structured serializers", |rt, _| { crate::storage_plugins::install_save_struct(rt); Ok(()) }),
     facade!("fstat.dll", "client-scoped storage metadata", |rt, _| { crate::storage_plugins::install_fstat(rt); Ok(()) }),

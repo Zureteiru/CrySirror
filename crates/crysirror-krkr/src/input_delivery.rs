@@ -343,6 +343,7 @@ impl KrkrVm {
                         delivery.call(delivery.window, event, [x,y,button,shift].map(Variant::Integer).to_vec());
                     } else if crate::irrlicht::events::route(rt, delivery.window, msg, w, [x, y], delivery.flags)?
                         || crate::plugin_ports::window_ex::dispatch_message(rt, delivery.window, msg, w, l)?
+                        || crate::classic_plugins::mouse_hook_event(rt, delivery.window, msg, x, y)?
                     {
                         delivery.actions.drain(..count);
                         if matches!(msg, 0x202 | 0x205)

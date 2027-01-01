@@ -9,6 +9,9 @@ fn run(script: &str) {
     run_files(script, |_| {});
 }
 fn run_files(script: &str, setup: impl FnOnce(&std::path::Path)) {
+    run_input(script, setup, |_| InputFrame::default());
+}
+fn run_input(script: &str, setup: impl FnOnce(&std::path::Path), input: impl Fn(u32) -> InputFrame) {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("assets")).unwrap();
     setup(&d.path().join("assets"));
@@ -19,8 +22,8 @@ fn run_files(script: &str, setup: impl FnOnce(&std::path::Path)) {
     let mut registry = AdapterRegistry::default();
     crysirror_krkr::register(&mut registry).unwrap();
     let mut runtime = Runtime::with_registry(p, &path, &d.path().join("state"), registry).unwrap();
-    for _ in 0..100 {
-        runtime.tick(1, InputFrame::default()).unwrap();
+    for n in 0..100 {
+        runtime.tick(1, input(n)).unwrap();
         if runtime.inspect()["sessions"][0]["native"]["log_tail"]
             .to_string()
             .contains("classic-ok")
@@ -374,6 +377,43 @@ w.tasktrayEnable=0;
 sender.sendUserMessage(0x8a1f,0,0x207);
 if(events!="d0u0c1")throw new Exception("tray "+events);
 Debug.message("classic-ok");"#,
+    )
+}
+
+#[test]
+fn mouse_hook_runs_before_the_window_and_can_keep_a_button() {
+    use crysirror_core::service::buttons::{MOUSE_LEFT, MOUSE_RIGHT};
+    run_input(
+        r#"Plugins.link("mousehook.dll");
+var w=new Window(),events="";
+if(w.mouseDownHook||w.mouseUpHook||mbXButton1!=3||mbXButton2!=4)throw new Exception("defaults");
+w.hookMouseDown=function(x,y,b){events+="h"+b+"@"+x;return b==mbRight;};
+w.hookMouseUp=function(x,y,b){events+="never";};
+w.onMouseDown=function(x,y,b,s){events+="d"+b;};
+w.onMouseUp=function(x,y,b,s){
+	events+="u"+b;
+	if(b==mbRight)return;
+	if(events!="h1@5u1h0@5d0u0")throw new Exception(events);
+	Debug.message("classic-ok");
+};
+w.mouseDownHook=true;
+w.startMouseHook();
+w.visible=true;"#,
+        |_| {},
+        |n| {
+            let held = match n {
+                10..13 => MOUSE_RIGHT,
+                20..23 => MOUSE_LEFT,
+                _ => 0,
+            };
+            InputFrame {
+                buttons_down: held,
+                buttons_pressed: if matches!(n, 10 | 20) { held } else { 0 },
+                pointer_x: 5,
+                pointer_y: 6,
+                ..Default::default()
+            }
+        },
     )
 }
 
