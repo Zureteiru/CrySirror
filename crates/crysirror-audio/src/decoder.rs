@@ -163,7 +163,8 @@ fn asc_channels(asc: &[u8]) -> Option<usize> {
 pub fn open_memory(bytes: Arc<[u8]>, extension: Option<&str>) -> Result<Box<dyn AudioSource>> {
     if let Some((start, len)) = crate::wave_ogg::ogg_range(&bytes[..bytes.len().min(4096)], bytes.len() as u64) {
         let payload: Arc<[u8]> = Arc::from(&bytes[start as usize..(start + len) as usize]);
-        return Ok(Box::new(Stream::from_bytes(payload, Some("ogg"))?));
+        let payload = crate::wave_ogg::Payload::new(Cursor::new(payload));
+        return Ok(Box::new(Stream::open(Box::new(payload), Some("ogg"))?));
     }
     if wma::is_asf(&bytes) || crate::wave_box::WaveBoxInfo::parse(&bytes).is_some() {
         return open_asset(Arc::new(crysirror_core::service::MemoryAssetReader(bytes)),extension);
@@ -829,7 +830,8 @@ pub fn open_asset(
         }
         if let Some((start,len))=crate::wave_ogg::ogg_range(&prefix[..n],reader.len()?) {
             let payload=crysirror_resource::subrange(reader,start,len)?;
-            return open_reader(Box::new(AssetMedia(crysirror_io::AssetIo::new(payload)?)),Some("ogg"));
+            let payload=crate::wave_ogg::Payload::new(AssetMedia(crysirror_io::AssetIo::new(payload)?));
+            return open_reader(Box::new(payload),Some("ogg"));
         }
     }
     open_reader(
