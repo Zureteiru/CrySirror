@@ -50,12 +50,8 @@ impl MajiroVm {
                 .replace('\\', "/");
             let requested = VfsPath::new(Mount::Asset, &name)?;
             let path =
-                if let Some(paths) = self.module_catalog.assets.get(&name.to_ascii_lowercase()) {
-                    ensure!(
-                        paths.len() == 1,
-                        "Majiro duplicate file providers need native archive precedence"
-                    );
-                    VfsPath::new(Mount::Asset, &paths[0])?
+                if let Some(path) = self.module_catalog.asset(&name) {
+                    VfsPath::new(Mount::Asset, path)?
                 } else {
                     requested
                 };

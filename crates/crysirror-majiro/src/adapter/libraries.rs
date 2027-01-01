@@ -10,6 +10,22 @@ pub(super) struct ModuleCatalog {
     paths: BTreeMap<String, String>,
     pub assets: Arc<BTreeMap<String, Vec<String>>>,
 }
+/// The place of an archive in the native search list. The program opens the
+/// groups in this order (45F27F, 45F552, 45FA7E), in each group the volumes 12
+/// to 1 and then the archive without a number. The first match wins, so a
+/// numbered volume replaces files of the archive that it adds to.
+fn search_rank(archive: &str) -> (usize, std::cmp::Reverse<u32>) {
+    const GROUPS: [&str; 7] = [
+        "update", "fastdata", "scenario", "data", "slowdata", "stream", "voice",
+    ];
+    let name = archive.to_ascii_lowercase();
+    let stem = name.strip_suffix(".arc").unwrap_or(&name);
+    let group = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let volume = stem[group.len()..].parse().unwrap_or(0);
+    let place = GROUPS.iter().position(|known| *known == group).unwrap_or(GROUPS.len());
+    (place, std::cmp::Reverse(volume))
+}
+
 pub(super) struct PendingLibrary {
     event: Event,
     path: String,
@@ -21,23 +37,24 @@ impl ModuleCatalog {
         script: &str,
         cancel: &Cancellation,
     ) -> Result<Self> {
-        let mut roots = std::collections::BTreeSet::new();
-        roots.insert(String::new());
-        roots.insert(
-            script
-                .rsplit_once('/')
-                .map(|(dir, _)| dir)
-                .unwrap_or("")
-                .to_owned(),
-        );
+        let script_root = script.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+        let mut archives = Vec::new();
         let names = storage.list(Mount::Asset, "")?;
         ensure!(names.len() <= 32768, "Majiro root directory index budget");
         for name in names {
             cancel.check()?;
             if name.to_ascii_lowercase().ends_with(".arc") {
                 if let Some(point) = storage.container_mount(&name)? {
-                    roots.insert(point);
+                    archives.push((search_rank(&name), point));
                 }
+            }
+        }
+        archives.sort();
+        // Loose files come before the archives (483210).
+        let mut roots = vec![String::new()];
+        for root in archives.into_iter().map(|(_, point)| point).chain([script_root]) {
+            if !roots.contains(&root) {
+                roots.push(root);
             }
         }
         ensure!(roots.len() <= 66, "Majiro module provider budget");
@@ -71,19 +88,24 @@ impl ModuleCatalog {
                 if !key.ends_with(".mjo") {
                     continue;
                 }
-                if let Some(previous) = paths.insert(key, path.clone()) {
-                    ensure!(
-                        previous == path,
-                        "Majiro duplicate module providers require native archive precedence mapping"
-                    );
-                }
-                ensure!(paths.len() <= 512, "Majiro module catalogue budget");
+                paths.entry(key).or_insert(path);
+                ensure!(paths.len() <= 4096, "Majiro module catalogue budget");
             }
         }
         Ok(Self {
             paths,
             assets: Arc::new(assets),
         })
+    }
+    /// The file that the native search list gives for this name.
+    pub(super) fn asset(&self, name: &str) -> Option<&String> {
+        self.assets.get(&name.to_ascii_lowercase())?.first()
+    }
+    /// The same for sounds: 483210 looks for a loose `.wav` or `.ogg` file only
+    /// after the archives.
+    pub(super) fn sound(&self, name: &str) -> Option<&String> {
+        let paths = self.assets.get(&name.to_ascii_lowercase())?;
+        paths.iter().find(|path| path.contains('/')).or_else(|| paths.first())
     }
     pub(super) fn resolve_name(&self, bytes: &[u8]) -> Result<&str> {
         self.resolve(bytes)
@@ -195,4 +217,18 @@ impl MajiroVm {
         self.library = None;
         Ok(true)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn archives_are_searched_in_the_native_order() {
+    let mut names = [
+        "voice.arc", "data10.arc", "data.arc", "extra.arc", "Scenario.arc", "data2.arc",
+        "scenario1.arc", "fastdata.arc", "update3.arc",
+    ];
+    names.sort_by_key(|name| search_rank(name));
+    assert_eq!(names, [
+        "update3.arc", "fastdata.arc", "scenario1.arc", "Scenario.arc", "data10.arc",
+        "data2.arc", "data.arc", "voice.arc", "extra.arc",
+    ]);
 }
