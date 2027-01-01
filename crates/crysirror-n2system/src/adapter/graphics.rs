@@ -75,7 +75,11 @@ impl N2SystemVm {
     /// screen-space red matte. Rendering parents are flattened, so propagate
     /// this relationship explicitly without making the mask a drawable image.
     pub(super) fn update_alpha_masks(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.alpha_masks.is_empty() && self.stenciled.is_empty() {
+            return Ok(());
+        }
         let mut changes = Vec::new();
+        let mut stenciled = BTreeSet::new();
         for entity in self.entities.nodes.values() {
             if !matches!(entity.kind, Kind::Visual) {
                 continue;
@@ -108,6 +112,12 @@ impl N2SystemVm {
                 }
                 parent = ancestor.parent;
             }
+            // A layer query is expensive: ask only where a stencil is or was.
+            if stencil.is_some() {
+                stenciled.insert(entity.id);
+            } else if !self.stenciled.contains(&entity.id) {
+                continue;
+            }
             let layer = self.layer(host, entity.id)?;
             let mut filter: LayerFilter = layer
                 .get("filter")
@@ -120,6 +130,7 @@ impl N2SystemVm {
                 changes.push(json!({"op":"set_filter","id":entity.id,"filter":filter}));
             }
         }
+        self.stenciled = stenciled;
         self.submit(host, changes, vec![])
     }
     pub(super) fn sample_mask_transitions(&mut self, host: &mut dyn HostServices) -> Result<()> {
@@ -412,15 +423,18 @@ impl N2SystemVm {
                     }
                 }
             }
-            if !ids.is_empty() {
-                let asset = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(6)?)?;
+            // Without its mask file, the original leaves the picture unchanged.
+            let asset = if ids.is_empty() {
+                None
+            } else {
+                resource::optional(self.catalog.as_ref().unwrap(), &args.string(6)?)?
+            };
+            if let Some(asset) = asset {
                 let from = args.value(2).number()? / 1000.;
                 let to = args.value(3).number()? / 1000.;
                 let feather = args.value(4).number()? / 1000.;
                 ensure!(
-                    [from, to, feather]
-                        .iter()
-                        .all(|v| v.is_finite() && (0. ..=1.).contains(v)),
+                    from.is_finite() && to.is_finite() && (0. ..=1.).contains(&feather),
                     "N2System transition amounts"
                 );
                 let progress = ScalarTween::new(
@@ -568,7 +582,11 @@ impl N2SystemVm {
                                 easing,
                             )?,
                         };
-                        for property in ["x", "y"] {
+                        // A picture that never moved has no motion to end.
+                        let status: Json = serde_json::from_slice(
+                            &host.query_engine(self.client, EngineQuery::LayerMotion(id))?,
+                        )?;
+                        for property in moving(&status) {
                             changes.push(json!({"op":"end_motion","id":id,"property":property}));
                         }
                         self.record_blur_path(id, &track)?;
@@ -642,6 +660,25 @@ impl N2SystemVm {
         }
         self.machine.complete(&mut state.thread, Value::Null)?;
         Ok(true)
+    }
+}
+
+/// The position properties that a layer motion status has a track for.
+fn moving(status: &Json) -> Vec<&'static str> {
+    let tracks = status["tracks"].as_array();
+    let has = |name: &str| tracks.is_some_and(|t| t.iter().any(|t| t["property"] == name));
+    ["x", "y"].into_iter().filter(|name| has(name)).collect()
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::{json, moving};
+
+    #[test]
+    fn a_curved_move_ends_only_motions_that_exist() {
+        assert!(moving(&json!({"tracks":[]})).is_empty());
+        let status = json!({"tracks":[{"property":"opacity"},{"property":"y","complete":true}]});
+        assert_eq!(moving(&status), ["y"]);
     }
 }
 

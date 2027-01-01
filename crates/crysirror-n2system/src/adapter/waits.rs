@@ -4,6 +4,17 @@
 use super::*;
 use crysirror_core::service::{MediaPhase, MediaRequest};
 
+/// Whether WaitText is over for one page. `dialogue` tells whether the text
+/// thread of the page has entered and whether it has halted. Scripts also wait
+/// for a page before they enter it; no dialogue runs then, so nothing blocks.
+pub(super) fn text_finished(line_read: bool, dialogue: Option<(bool, bool)>) -> bool {
+    match dialogue {
+        Some((false, _)) => true,
+        Some((true, halted)) => line_read && halted,
+        None => line_read,
+    }
+}
+
 impl N2SystemVm {
     pub(super) fn playback_wait_active(
         &self,
@@ -164,5 +175,21 @@ impl N2SystemVm {
             break;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::text_finished;
+
+    #[test]
+    fn a_page_that_did_not_enter_does_not_block_wait_text() {
+        assert!(text_finished(false, Some((false, false))));
+        // The page runs until its last line is read and its thread is over.
+        assert!(!text_finished(false, Some((true, false))));
+        assert!(!text_finished(true, Some((true, false))));
+        assert!(!text_finished(false, Some((true, true))));
+        assert!(text_finished(true, Some((true, true))));
+        assert!(text_finished(true, None) && !text_finished(false, None));
     }
 }

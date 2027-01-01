@@ -24,11 +24,32 @@ pub enum Kind {
         playing: bool,
     },
 }
+/// Each kind of object knows only its own request words and ignores all others:
+/// `Stop` on a picture or a misspelled word changes nothing. This is the answer
+/// for a word that the asked object does not handle here. The listed words mean
+/// something to a kind of object, but they are not implemented yet.
+pub fn has_no_effect(word: &str) -> bool {
+    !matches!(
+        word,
+        "NormalRender"
+            | "UnSmoothing"
+            | "CompulsorySuspend"
+            | "EntrustSuspend"
+            | "Increment"
+            | "Decrement"
+            | "Next"
+            | "Prev"
+    )
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entity {
     pub id: u32,
     pub name: String,
     pub parent: Option<u32>,
+    /// The object below which this thread finds and creates names, when that is
+    /// not the thread itself.
+    #[serde(default)]
+    pub scope: Option<u32>,
     pub kind: Kind,
     pub size: [f32; 2],
     pub locked: bool,
@@ -81,6 +102,7 @@ impl Entities {
                 id,
                 name,
                 parent,
+                scope: None,
                 kind,
                 size,
                 locked: false,
@@ -91,6 +113,21 @@ impl Entities {
         );
         Ok(id)
     }
+    /// The script code inside a text runs as a thread of its own, but its names
+    /// belong to the script that loaded the text.
+    pub fn text_thread(&mut self, name: String, loader: u32) -> Result<u32> {
+        let scope = self.scope(loader);
+        let id = self.root(name)?;
+        self.nodes.get_mut(&id).unwrap().scope = Some(scope);
+        Ok(id)
+    }
+    fn scope(&self, thread: u32) -> u32 {
+        self.nodes
+            .get(&thread)
+            .and_then(|e| e.scope)
+            .filter(|scope| self.nodes.contains_key(scope))
+            .unwrap_or(thread)
+    }
     /// Resolve every parent before allocating/replacing the final name.
     pub fn destination(&self, current: u32, path: &str) -> Result<(u32, String)> {
         let parts: Vec<_> = path.split('/').collect();
@@ -98,7 +135,7 @@ impl Entities {
             !parts.is_empty() && parts.len() <= 32 && path.len() <= 1024,
             "N2System entity path capacity"
         );
-        let mut parent = current;
+        let mut parent = self.scope(current);
         for (at, part) in parts.iter().enumerate() {
             ensure!(
                 !part.is_empty() && !part.contains(['*', '<', '>']),
@@ -174,7 +211,7 @@ impl Entities {
             !query.is_empty() && query.len() <= 1024,
             "N2System malformed entity query"
         );
-        let mut selected = vec![current];
+        let mut selected = vec![self.scope(current)];
         for (depth, part) in query.split('/').enumerate() {
             ensure!(
                 depth < 32 && !part.is_empty() && !part.contains('>'),
@@ -328,4 +365,35 @@ fn matches(pattern: &str, name: &str) -> bool {
         rest = &rest[found + chunk.len()..];
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_inside_a_text_uses_the_names_of_its_script() -> Result<()> {
+        let mut entities = Entities::default();
+        let main = entities.root("main".into())?;
+        let plate = entities.add("plate01".into(), Some(main), Kind::Visual, [1.; 2])?;
+        let text = entities.text_thread("dialogue:text0010".into(), main)?;
+        // The text finds the plate of the script, and its own plate is found
+        // by the script after the text.
+        assert_eq!(entities.query(text, main, "plate01")?, [plate]);
+        assert_eq!(entities.destination(text, "plate02")?, (main, "plate02".into()));
+        // A text that such code loads has the same scope.
+        let inner = entities.text_thread("dialogue:text0020".into(), text)?;
+        assert_eq!(entities.query(inner, main, "plate01")?, [plate]);
+        // Another thread keeps its own names.
+        let scene = entities.root("scene".into())?;
+        assert!(entities.query(scene, main, "plate01")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_object_ignores_the_words_that_it_does_not_know() {
+        assert!(["Start", "Stop", "Play", "Smooting"].into_iter().all(has_no_effect));
+        // These would change something in the original.
+        assert!(!["NormalRender", "UnSmoothing", "Next"].into_iter().any(has_no_effect));
+    }
 }

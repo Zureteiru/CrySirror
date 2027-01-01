@@ -57,6 +57,18 @@ fn ini(text: &str) -> BTreeMap<(String, String), String> {
     }
     result
 }
+/// Characters that may pass the right edge of a text box: those that must not
+/// start a line, without those that must not end one.
+fn hanging(settings: &BTreeMap<(String, String), String>) -> String {
+    let text = |key: &str| settings.get(&("テキスト".to_owned(), key.to_owned())).map_or("", String::as_str);
+    text("bad_start").chars().filter(|c| !text("bad_end").contains(*c)).collect()
+}
+#[test]
+fn hanging_characters_come_from_the_text_settings() {
+    let settings = ini("[テキスト]\nbad_start = 。、「\nbad_end = （「\n");
+    assert_eq!(hanging(&settings), "。、");
+    assert_eq!(hanging(&ini("")), "");
+}
 fn canvas(source: &crysirror_n2system::source::Source) -> Result<[u32; 2]> {
     use crysirror_n2system::{
         source::{Expr, Statement},
@@ -211,6 +223,7 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
             });
         }
     }
+    project["clients"][0]["config"]["hanging"] = hanging(&settings).into();
     Ok(Some(Plan {
         engine: "N2System",
         project,

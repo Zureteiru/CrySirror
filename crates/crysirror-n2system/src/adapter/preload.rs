@@ -89,7 +89,11 @@ impl N2SystemVm {
             return Ok(true);
         }
         if state.preload.is_none() {
-            let path = resource::resolve(self.catalog.as_ref().unwrap(), &args.string(0)?)?;
+            let catalog = self.catalog.as_ref().unwrap();
+            let Some(path) = resource::optional(catalog, &args.string(0)?)? else {
+                self.machine.complete(&mut state.thread, Value::Null)?;
+                return Ok(true);
+            };
             let key = resource::asset_key(&path)?;
             if self.preloaded.contains_key(&key) {
                 // Native duplicate hits return before considering the decode flag.

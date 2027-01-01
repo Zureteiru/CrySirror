@@ -11,6 +11,17 @@ pub(super) struct Choice {
     pub activation: u32,
     pub next: [Option<u32>; 4],
     pub disabled: bool,
+    /// What the shared widget was last told: area, order, visible, enabled.
+    pub published: Option<([f32; 4], i32, bool, bool)>,
+}
+/// The box around every part of a button.
+fn union(parts: impl Iterator<Item = ([f32; 4], i32, bool)>) -> Option<([f32; 4], i32, bool)> {
+    parts.reduce(|(a, order, visible), (b, other, shown)| {
+        let min = [a[0].min(b[0]), a[1].min(b[1])];
+        let max = [(a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3])];
+        let area = [min[0], min[1], max[0] - min[0], max[1] - min[1]];
+        (area, order.max(other), visible || shown)
+    })
 }
 impl N2SystemVm {
     pub(super) fn choice_owner(&self, mut id: u32) -> Option<u32> {
@@ -40,34 +51,51 @@ impl N2SystemVm {
         self.choices.insert(id, Choice::default());
         Ok(())
     }
-    fn usual(&self, id: u32) -> Option<u32> {
-        let group = self.entities.child(id, "MouseUsual")?;
-        let mut visuals = self
-            .entities
-            .nodes
-            .values()
-            .filter(|e| e.parent == Some(group) && matches!(e.kind, Kind::Visual));
-        let id = visuals.next()?.id;
-        if visuals.next().is_some() {
-            return None;
+    /// Scripts build a button from several pictures and texts, and add a
+    /// rectangle that they erase at once: it is never drawn and only widens
+    /// the area. So every part of MouseUsual counts, drawn or not.
+    fn button_area(
+        &self,
+        host: &mut dyn HostServices,
+        groups: &mut BTreeMap<u32, LayerSpec>,
+        id: u32,
+    ) -> Result<Option<([f32; 4], i32, bool)>> {
+        let Some(group) = self.entities.child(id, "MouseUsual") else {
+            return Ok(None);
+        };
+        let mut parts = Vec::new();
+        for part in self.entities.nodes.values() {
+            if part.parent == Some(group) && matches!(part.kind, Kind::Visual) {
+                parts.extend(self.canvas_rect(host, groups, part.id)?);
+            }
         }
-        Some(id)
+        Ok(union(parts.into_iter()))
     }
+    fn layer_spec(&self, host: &mut dyn HostServices, id: u32) -> Result<LayerSpec> {
+        serde_json::from_slice(&host.query_engine(self.client, EngineQuery::Layer(id))?)
+            .with_context(|| format!("N2System UI layer {id}"))
+    }
+    /// Area, order, and whether every group around the layer is shown. The
+    /// buttons of a screen share their groups, so `groups` keeps them.
     fn canvas_rect(
         &self,
         host: &mut dyn HostServices,
+        groups: &mut BTreeMap<u32, LayerSpec>,
         id: u32,
     ) -> Result<Option<([f32; 4], i32, bool)>> {
-        let layer: LayerSpec = serde_json::from_value(self.layer(host, id)?)?;
+        let layer = self.layer_spec(host, id)?;
         let mut ancestors = Vec::new();
         let mut parent = layer.parent;
         while let Some(id) = parent {
             ensure!(ancestors.len() < 128, "N2System UI parent depth");
-            let layer: LayerSpec = serde_json::from_value(self.layer(host, id)?)?;
-            parent = layer.parent;
-            ancestors.push(layer);
+            if !groups.contains_key(&id) {
+                groups.insert(id, self.layer_spec(host, id)?);
+            }
+            parent = groups[&id].parent;
+            ancestors.push(id);
         }
-        let visible = layer.visible && ancestors.iter().all(|l| l.visible);
+        let ancestors: Vec<_> = ancestors.iter().map(|id| &groups[id]).collect();
+        let visible = ancestors.iter().all(|l| l.visible);
         let mut hierarchy = HierarchyFrame::default();
         for parent in ancestors.iter().rev() {
             hierarchy.push(&parent.transform, [parent.rect[0], parent.rect[1]])?;
@@ -97,29 +125,35 @@ impl N2SystemVm {
     pub(super) fn refresh_choices(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let ids: Vec<_> = self.choices.keys().copied().collect();
         let mut ui = Vec::new();
+        let mut groups = BTreeMap::new();
         for id in ids {
-            let geometry = if let Some(visual) = self.usual(id) {
-                self.canvas_rect(host, visual)?
-            } else {
-                None
-            };
-            let widget = self.choices[&id].widget;
-            if let Some((rect, z, visible)) = geometry {
-                if !widget {
-                    ui.push(json!({"op":"put","widget":{"id":id,"rect":rect,"kind":"button","z":z,"visible":visible,
-                        "enabled":!self.choices[&id].disabled,
-                        "interaction_only":true,"activate_on_press":true,"keyboard_navigation":false,"focus_follows_pointer":true}}));
-                    self.choices.get_mut(&id).unwrap().widget = true;
-                } else {
-                    ui.push(json!({"op":"set_rect","id":id,"rect":rect}));
-                    ui.push(json!({"op":"set_visible","id":id,"visible":visible}));
-                    ui.push(
-                        json!({"op":"set_enabled","id":id,"enabled":!self.choices[&id].disabled}),
-                    );
+            let area = self.button_area(host, &mut groups, id)?;
+            let choice = self.choices.get_mut(&id).unwrap();
+            let Some((rect, z, visible)) = area else {
+                if choice.widget && choice.published.take().is_some() {
+                    ui.push(json!({"op":"set_visible","id":id,"visible":false}));
                 }
-            } else if widget {
-                ui.push(json!({"op":"set_visible","id":id,"visible":false}));
+                continue;
+            };
+            let enabled = !choice.disabled;
+            let state = Some((rect, z, visible, enabled));
+            if choice.published == state && choice.widget {
+                continue;
             }
+            choice.published = state;
+            if !choice.widget {
+                choice.widget = true;
+                ui.push(json!({"op":"put","widget":{"id":id,"rect":rect,"kind":"button","z":z,"visible":visible,
+                    "enabled":enabled,
+                    "interaction_only":true,"activate_on_press":true,"keyboard_navigation":false,"focus_follows_pointer":true}}));
+            } else {
+                ui.push(json!({"op":"set_rect","id":id,"rect":rect}));
+                ui.push(json!({"op":"set_visible","id":id,"visible":visible}));
+                ui.push(json!({"op":"set_enabled","id":id,"enabled":enabled}));
+            }
+        }
+        if ui.is_empty() {
+            return Ok(());
         }
         self.submit(host, vec![], ui)
     }
@@ -219,5 +253,19 @@ impl N2SystemVm {
             .map(|(id, _)| json!({"op":"blur","id":id}))
             .collect();
         self.submit(host, vec![], ui)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::union;
+
+    #[test]
+    fn a_button_covers_all_of_its_parts() {
+        let text = ([82., 436., 150., 47.], 30411, true);
+        let erased = ([62., 444., 180., 35.], 30410, true);
+        assert_eq!(union([text, erased].into_iter()), Some(([62., 436., 180., 47.], 30411, true)));
+        assert_eq!(union([erased].into_iter()), Some(erased));
+        assert_eq!(union(std::iter::empty()), None);
     }
 }

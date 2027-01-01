@@ -45,6 +45,7 @@ impl<'a> Arguments<'a> {
             }
             Value::String(s) => s.parse().context("N2System integer string")?,
             Value::Null => 0,
+            Value::Boolean(b) => i32::from(*b),
             _ => bail!("N2System integer argument {}", at + 1),
         })
     }
@@ -75,6 +76,9 @@ impl<'a> Arguments<'a> {
             Value::Null => 0.,
             Value::Number(n) => f64::from(*n),
             Value::String(s) => s.parse::<i32>().context("N2System time string")? as f64,
+            // A script function that is called with an argument too few passes
+            // its wait flag on as the time.
+            Value::Boolean(b) => f64::from(u8::from(*b)),
             _ => bail!("N2System time argument {}", at + 1),
         };
         ensure!(
@@ -97,6 +101,14 @@ impl<'a> Arguments<'a> {
                 .copied()
                 .context("N2System constant range"),
             _ => bail!("N2System constant argument {}", at + 1),
+        }
+    }
+    /// A request word. A word that is no constant, such as a misspelled one,
+    /// comes as text.
+    pub fn word(&self, at: usize) -> Result<&str> {
+        match self.value(at) {
+            Value::String(text) => Ok(text),
+            _ => self.constant(at),
         }
     }
     pub fn reference(&self, at: usize) -> Result<&Name> {
@@ -175,8 +187,72 @@ pub fn coordinate(
             "OutBottom" | "Bottom" if axis == 1 => parent_size,
             name => bail!("N2System coordinate {name} on axis {axis}"),
         },
+        Value::String(text) => match text.strip_prefix('@') {
+            Some(offset) => current + leading_integer(offset)?,
+            None => leading_integer(text)?,
+        },
         _ => bail!("N2System numeric/alignment coordinate required"),
     };
     ensure!(n.is_finite(), "N2System nonfinite coordinate");
     Ok(n)
+}
+
+/// Scripts also build a coordinate as text. The original reads it with the C
+/// library: one sign, then digits up to the first other character. A second
+/// sign therefore gives 0, and so does a second `@`. A word is still an error
+/// here.
+fn leading_integer(text: &str) -> Result<f32> {
+    let text = text.trim_start();
+    ensure!(
+        text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '@')),
+        "N2System numeric/alignment coordinate required, got text {text:?}"
+    );
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let n = if end == 0 { 0. } else { digits[..end].parse()? };
+    Ok(if text.starts_with('-') { -n } else { n })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flag_counts_as_a_number() -> Result<()> {
+        let flags = [false, true].map(|flag| Argument {
+            value: Value::Boolean(flag),
+            reference: None,
+        });
+        let args = Arguments { args: &flags };
+        assert_eq!((args.time(0)?, args.time(1)?), (0, 1));
+        assert_eq!((args.integer(0)?, args.integer(1)?), (0, 1));
+        // As a wait argument it still means "until the end".
+        assert_eq!((args.anim_wait(0, 500)?, args.anim_wait(1, 500)?), (0, 500));
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_word_can_be_unknown() -> Result<()> {
+        let args = [Value::constant("Stop").unwrap(), Value::String("Smooting".into()), Value::Null]
+            .map(|value| Argument { value, reference: None });
+        let args = Arguments { args: &args };
+        assert_eq!((args.word(0)?, args.word(1)?), ("Stop", "Smooting"));
+        assert!(args.word(2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_coordinate_can_be_text() -> Result<()> {
+        let read = |text: &str| coordinate(&Value::String(text.into()), 100., 10., 50., 1);
+        assert_eq!((read("35")?, read("-35")?, read("+7.9")?), (35., -35., 7.));
+        // A minus sign in front of a negative number: the second sign ends it.
+        assert_eq!(read("--220")?, 0.);
+        // Relative to the present position.
+        assert_eq!((read("@-30")?, read("@5")?), (70., 105.));
+        assert_eq!(read("@@7")?, 100.);
+        assert!(read("Somewhere").is_err() && read("").is_err());
+        Ok(())
+    }
 }

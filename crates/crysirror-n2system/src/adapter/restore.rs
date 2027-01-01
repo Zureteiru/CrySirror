@@ -195,6 +195,7 @@ impl N2SystemVm {
                         activation: 0,
                         next: c.next,
                         disabled: c.disabled,
+                        published: None,
                     },
                 )
             })

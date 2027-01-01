@@ -208,6 +208,22 @@ impl Machine {
             ..Default::default()
         })
     }
+    /// A process that `parent` creates. Its routine is found like that of a
+    /// call: in the current module, then in the modules of the callers.
+    pub fn start_process(
+        &self,
+        parent: &Thread,
+        module: &str,
+        routine: &str,
+        name: String,
+    ) -> Result<Thread> {
+        let owner = self
+            .resolve_in_thread(parent, &module_name(module)?, routine)?
+            .with_context(|| format!("N2System entry routine missing: {routine}"))?;
+        let mut thread = self.start(&owner, Some(routine), name)?;
+        thread.scopes = parent.inherited_scopes()?;
+        Ok(thread)
+    }
     pub fn complete(&mut self, thread: &mut Thread, result: Value) -> Result<()> {
         ensure!(thread.pending.is_some(), "N2System no pending native call");
         thread.push(result.into())?;
@@ -468,7 +484,7 @@ impl Machine {
                             if let Ok(n) = a.number() {
                                 Value::Delta(n)
                             } else {
-                                Value::String(format!("@{}", a.text()?))
+                                Value::String(format!("@{}", a.string()?))
                             }
                         }
                         'I' | 'D' => {
@@ -659,36 +675,35 @@ impl Machine {
                         .chunks_exact(2)
                         .map(|a| (Box::new(a[0].value.clone()), Box::new(a[1].value.clone())))
                         .collect::<Vec<_>>();
-                    let mut segments = Vec::new();
-                    let mut at = 0;
-                    while at < points.len() {
-                        ensure!(starting[at], "N2System Bezier segment start");
-                        let last = if at + 3 < points.len()
-                            && !starting[at + 1]
-                            && !starting[at + 2]
-                            && starting[at + 3]
-                        {
-                            at + 3
-                        } else {
-                            bail!("N2System Bezier needs four control points")
-                        };
-                        segments.push([
-                            points[at].clone(),
-                            points[at + 1].clone(),
-                            points[at + 2].clone(),
-                            points[last].clone(),
-                        ]);
-                        if last + 1 == points.len() {
-                            break;
-                        }
-                        at = last;
-                    }
+                    let segments = curve_segments(&starting)?
+                        .into_iter()
+                        .map(|segment| segment.map(|at| points[at].clone()))
+                        .collect();
                     thread.push(Value::Curve(segments).into())?;
                 }
             }
         }
         Ok(Step::Budget)
     }
+}
+/// Groups the points of a curve into cubic segments. `ends` marks the points
+/// in round brackets, which the curve passes; the others are control points.
+/// Native 44DA80 takes the first two control points of a segment and skips
+/// further ones up to the next end point.
+fn curve_segments(ends: &[bool]) -> Result<Vec<[usize; 4]>> {
+    ensure!(ends.first() == Some(&true), "N2System Bezier segment start");
+    let mut segments = Vec::new();
+    let mut at = 0;
+    while at + 1 < ends.len() {
+        let last = (at + 1..ends.len())
+            .find(|point| ends[*point])
+            .filter(|last| last - at > 2)
+            .context("N2System Bezier needs two control points between its ends")?;
+        segments.push([at, at + 1, at + 2, last]);
+        at = last;
+    }
+    ensure!(!segments.is_empty(), "N2System Bezier needs two ends");
+    Ok(segments)
 }
 impl Thread {
     fn push(&mut self, arg: Argument) -> Result<()> {
@@ -720,5 +735,42 @@ impl Thread {
         let _ = frame;
         self.selected |= pressed;
         self.push(Value::Boolean(pressed).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_finds_its_routine_like_a_call() -> Result<()> {
+        let mut machine = Machine::default();
+        for (name, text) in [
+            ("boot", "#include \"nss/effects.nss\"\nchapter main\n{\n}\n"),
+            ("effects", "function fire()\n{\n}\n"),
+            ("scene", "chapter main\n{\n}\n"),
+        ] {
+            machine.insert(name, Module::compile(crate::source::Source::parse(text)?)?)?;
+        }
+        // The start script called the scene; only the start script has the
+        // effects.
+        let mut caller = machine.start("scene", None, "main".into())?;
+        caller.scopes = vec!["boot".into()];
+        assert!(machine.start("scene", Some("fire"), "p".into()).is_err());
+        let process = machine.start_process(&caller, "scene", "fire", "p".into())?;
+        assert_eq!(process.frames[0].module, "effects");
+        assert_eq!(process.scopes, ["scene", "boot"]);
+        assert!(machine.start_process(&caller, "scene", "smoke", "p".into()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_curve_segment_uses_two_control_points_between_its_ends() {
+        let ends = |marks: &str| marks.bytes().map(|b| b == b'(').collect::<Vec<_>>();
+        assert_eq!(curve_segments(&ends("({{({{(")).unwrap(), [[0, 1, 2, 3], [3, 4, 5, 6]]);
+        assert_eq!(curve_segments(&ends("({{{{(")).unwrap(), [[0, 1, 2, 5]]);
+        for wrong in ["", "(", "((", "({(", "({{", "{{{("] {
+            assert!(curve_segments(&ends(wrong)).is_err(), "{wrong}");
+        }
     }
 }

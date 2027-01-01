@@ -60,12 +60,6 @@ impl Value {
             _ => bail!("N2System boolean operand required, got {self:?}"),
         }
     }
-    pub fn text(&self) -> Result<&str> {
-        match self.scalar() {
-            Self::String(s) => Ok(s),
-            _ => bail!("N2System string operand required, got {self:?}"),
-        }
-    }
     pub fn string(&self) -> Result<String> {
         Ok(match self.scalar() {
             Self::Null => "null".into(),
