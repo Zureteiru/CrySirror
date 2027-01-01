@@ -68,6 +68,22 @@ impl FrameClock {
         logical * 4 / self.speed_quarters
     }
 
+    pub(super) fn resize(
+        &mut self,
+        now: Instant,
+        was_minimized: bool,
+        minimized: bool,
+        opening: Option<Range<Instant>>,
+    ) {
+        // A live resize (including fullscreen) does not stop playback. Keep
+        // the whole interval and its fractional carry for the next mix.
+        match (was_minimized, minimized) {
+            (false, true) => self.finish_active_interval(now, opening),
+            (true, false) => self.reanchor(now),
+            _ => {}
+        }
+    }
+
     pub(super) fn finish_active_interval(&mut self, now: Instant, opening: Option<Range<Instant>>) {
         self.active_time = self
             .active_time
@@ -203,17 +219,40 @@ mod tests {
             clock.sample(start + Duration::from_millis(20), false, None),
             (20, Some(120))
         );
-        // Resizing an active window closes the current simulation sample but
-        // retains the time before the pause for the next visual publication.
-        clock.finish_active_interval(start + Duration::from_millis(28), None);
+        // Minimizing retains time before the pause for the next publication.
+        clock.resize(start + Duration::from_millis(28), false, true, None);
         let resume = start + Duration::from_secs(3600);
-        clock.reanchor(resume);
+        clock.resize(resume, true, false, None);
         assert_eq!(
             clock.sample(resume + Duration::from_millis(16), false, None),
             (16, Some(144))
         );
         let mut fixed = FrameClock::new(start, 100);
         assert_eq!(fixed.sample(resume, true, None), (16, None));
+    }
+
+    #[test]
+    fn live_resizes_keep_elapsed_mix_time_and_fractional_carry() {
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let mut clock = FrameClock::new(start, 0);
+        assert_eq!(clock.sample(at(6_500), false, None), (6, Some(6)));
+        // A fullscreen change can queue several resize notifications after
+        // one frame. No mixer work runs in the resize handler.
+        clock.resize(at(9_000), false, false, None);
+        clock.resize(at(20_750), false, false, None);
+        assert!(clock.until_next_tick(at(21_000), 15, None).is_zero());
+        assert_eq!(clock.sample(at(21_000), false, None), (15, Some(21)));
+    }
+
+    #[test]
+    fn live_resize_during_device_setup_excludes_only_the_open() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut clock = FrameClock::new(start, 0);
+        clock.resize(at(15), false, false, Some(at(5)..at(15)));
+        clock.resize(at(47), false, false, Some(at(5)..at(40)));
+        assert_eq!(clock.sample(at(55), false, Some(at(5)..at(40))), (20, Some(20)));
     }
 
     #[test]
@@ -234,8 +273,8 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut clock = FrameClock::new(start, 100);
-        clock.finish_active_interval(at(30), Some(at(8)..at(30)));
-        clock.reanchor(at(75));
+        clock.resize(at(30), false, true, Some(at(8)..at(30)));
+        clock.resize(at(75), true, false, Some(at(8)..at(75)));
         let setup = at(8)..at(168);
         assert_eq!(
             clock.sample(at(179), false, Some(setup.clone())),

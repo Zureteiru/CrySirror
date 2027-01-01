@@ -1472,15 +1472,14 @@ impl App {
                         return Ok(());
                     }
                     let restoring = w.minimized;
-                    if w.minimized {
-                        self.frame_clock.reanchor(now);
-                    } else {
-                        self.frame_clock
-                            .finish_active_interval(now, self.audio.device_opening_interval(now));
-                    }
-
-                    w.presented_bitmap = None;
                     w.minimized = size.width == 0 || size.height == 0;
+                    self.frame_clock.resize(
+                        now,
+                        restoring,
+                        w.minimized,
+                        self.audio.device_opening_interval(now),
+                    );
+                    w.presented_bitmap = None;
                     if !w.minimized
                         && (!cfg!(target_os = "windows")
                             || restoring
