@@ -38,14 +38,16 @@ fn from_header(raw: &[u8], hash: u32, magic: &[u8]) -> Option<u32> {
 fn infer(base: &ParsedArchive, ids: &BTreeSet<u32>, ctx: &DecodeContext) -> Result<Option<(u32, usize)>> {
     let mut votes = BTreeMap::new();
     let mut budget = PROBE_BYTES;
-    for e in base
+    // Each vote decodes a whole entry, so the smallest entries come first.
+    let mut samples: Vec<_> = base
         .entries
         .iter()
         .filter(|e| {
             ids.contains(&e.id) && !headers(&e.path).is_empty() && e.size >= 8
         })
-        .take(32)
-    {
+        .collect();
+    samples.sort_unstable_by_key(|e| (e.size, e.id));
+    for e in samples.into_iter().take(32) {
         ctx.check_cancelled()?;
         if e.size > budget {
             continue;
@@ -74,12 +76,14 @@ fn infer(base: &ParsedArchive, ids: &BTreeSet<u32>, ctx: &DecodeContext) -> Resu
                 break;
             }
         }
+        // Two entries that agree on one seed and period are enough. A tie, which
+        // entries shorter than a period leave open, needs another entry.
+        let mut passing = votes.iter().filter(|(_, count)| **count >= 2);
+        if let (Some((found, _)), None) = (passing.next(), passing.next()) {
+            return Ok(Some(*found));
+        }
     }
-    let mut passing = votes.into_iter().filter(|(_, count)| *count >= 2);
-    Ok(passing
-        .next()
-        .map(|(found, _)| found)
-        .filter(|_| passing.next().is_none()))
+    Ok(None)
 }
 
 fn validates(
@@ -280,6 +284,38 @@ mod tests {
             let opened = archive.open(0, &ctx).unwrap();
             assert_eq!(read_all(opened.as_ref(), 100).unwrap(), script);
         }
+    }
+
+    struct Counted(Arc<dyn AssetReader>, std::sync::atomic::AtomicU64);
+    impl AssetReader for Counted {
+        fn len(&self) -> crysirror_core::Result<u64> {
+            self.0.len()
+        }
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
+            let n = self.0.read_at(offset, out)?;
+            self.1.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    /// Opening an archive must not read its large pictures to find the seed.
+    #[test]
+    fn two_small_pictures_prove_a_seed_without_the_large_ones() {
+        let seed = 0x2abb_ccdd;
+        let body = |n: u8, size| [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), &vec![n; size]].concat();
+        let large = 1 << 20;
+        let archive = xp3_archive(&[
+            file("large.png", &body(1, large), Some(seed)),
+            file("a.png", &body(2, 300), Some(seed)),
+            file("b.png", &body(3, 300), Some(seed)),
+            file("c.png", &body(4, 300), Some(seed)),
+        ]);
+        let ctx = DecodeContext::new(ClientId(1));
+        let source = Arc::new(Counted(memory(archive), Default::default()));
+        let archive = Xp3.open(source.clone(), &ctx).unwrap();
+        assert!(source.1.load(std::sync::atomic::Ordering::Relaxed) < large as u64 / 2);
+        let opened = archive.open(0, &ctx).unwrap();
+        assert_eq!(read_all(opened.as_ref(), 2 << 20).unwrap(), body(1, large));
     }
 
     /// Short files cannot show the period: both periods have the same 31 bytes.
