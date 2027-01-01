@@ -329,11 +329,13 @@ pub struct Runtime<H: TjsHost = NoHost> {
     /// `@set` values shared by every script this instance compiles.
     pub pp_values: crate::frontend::diagnostic::PreprocessorValues,
     pub(crate) heap: Vec<Object>,
-    // Initial symbols are local to this runtime's native handles and extensions.
-    // None disables reuse when installing an extension can change the elements.
-    array_templates: Option<Vec<Option<symbol_table::SymbolTable>>>,
-    pub(crate) array_extensions: BTreeMap<String, Variant>,
-    pub(crate) array_class: Option<ObjectHandle>,
+    // Array instances share their initial symbols only while the class is unchanged.
+    array_class: ObjectHandle,
+    // Plug-ins append members to existing instances in registration order.
+    // Keep that order for new arrays too, but keep values only on the class.
+    array_plugin_order: Vec<String>,
+    array_template_revision: u64,
+    array_templates: Vec<Option<symbol_table::SymbolTable>>,
     /// Built-in instance methods (Array/Dictionary), allocated once and shared
     /// by every instance instead of one native object per instance.
     pub(crate) shared_natives: BTreeMap<&'static str, ObjectHandle>,
@@ -415,9 +417,10 @@ impl<H: TjsHost + 'static> Runtime<H> {
                 crate::frontend::diagnostic::initial_preprocessor_values(),
             )),
             heap: vec![Object::default()],
-            array_templates: Some(Vec::new()),
-            array_extensions: BTreeMap::new(),
-            array_class: None,
+            array_class: ObjectHandle(0),
+            array_plugin_order: Vec::new(),
+            array_template_revision: 0,
+            array_templates: Vec::new(),
             shared_natives: BTreeMap::new(),
             this_proxies: BTreeMap::new(),
             free_slots: Vec::new(),
@@ -589,26 +592,15 @@ impl<H: TjsHost + 'static> Runtime<H> {
     /// Keeps VM allocation paths (literals, split, host results) equivalent to
     /// constructor-created instances when a plugin extends the native class.
     pub fn register_array_extension(&mut self, name: &str, value: Variant) {
-        self.extend_new_arrays(name, value.clone());
+        if !self.array_plugin_order.iter().any(|key| key == name) {
+            self.array_plugin_order.push(name.to_owned());
+        }
+        self.set_object_member(self.array_class, name, value.clone());
         for object in &mut self.heap {
             if object.array_elements().is_some() {
                 object.set(name, value.clone());
             }
         }
-    }
-
-    /// `Array.name = value` in a script. A native class copies its members
-    /// into each new instance (`tTJSNativeClass::FuncCall`), so arrays that
-    /// already exist stay as they are.
-    pub(crate) fn extend_new_arrays(&mut self, name: &str, value: Variant) {
-        // An extension named like an index or length mutates the item list
-        // during installation. Such arrays always need the full setter path.
-        if matches!(name, "count" | "length") || object::parse_array_index_name(name).is_some() {
-            self.array_templates = None;
-        } else if let Some(templates) = &mut self.array_templates {
-            templates.clear();
-        }
-        self.array_extensions.insert(name.to_owned(), value);
     }
 
     pub fn alloc_array_object(&mut self, elements: Vec<Variant>) -> ObjectHandle {
@@ -624,19 +616,51 @@ impl<H: TjsHost + 'static> Runtime<H> {
             object.class_infos = vec!["Array".to_owned()];
             return self.alloc_object(object);
         }
-        let handle = self.alloc_object(Object::array(elements));
-        builtins::install_array_methods(self, handle);
-        if len < TEMPLATE_COUNT
-            && let Some(templates) = &mut self.array_templates
-        {
-            templates.resize_with(TEMPLATE_COUNT, || None);
-            templates[len] = Some(self.heap[handle.0].members.array_template());
+        // tTJSNativeClass::FuncCall (tjsNative.cpp) enumerates the current
+        // non-static members. A second map of script writes would retain
+        // deleted members and could not represent deleting a native method.
+        let class = &self.heap[self.array_class.0];
+        let revision = class.members.content_revision();
+        if self.array_template_revision != revision {
+            self.array_templates.clear();
+            self.array_template_revision = revision;
         }
-        handle
+        let mut array = Object::array(elements);
+        array.class_infos.push("Array".to_owned());
+        let mut reusable = len < TEMPLATE_COUNT;
+        let mut members = class.members.entries();
+        if !self.array_plugin_order.is_empty() {
+            members.sort_by_key(|(name, _)| self.array_plugin_order.iter().position(|key| key == name));
+        }
+        for (name, value) in members {
+            let flags = class.members.attributes(&name);
+            if flags & 0x10000 != 0 {
+                continue; // TJS_STATICMEMBER
+            }
+            // Numeric and length setters affect elements, not just symbols.
+            reusable &= !matches!(name.as_str(), "count" | "length")
+                && object::parse_array_index_name(&name).is_none();
+            if flags == 0 {
+                array.set(name, value);
+            } else {
+                array.set(name.clone(), value);
+                array.members.set_attributes(&name, flags);
+            }
+        }
+        if reusable {
+            self.array_templates.resize_with(TEMPLATE_COUNT, || None);
+            self.array_templates[len] = Some(array.members.array_template());
+        }
+        self.alloc_object(array)
     }
 
     fn array_template(&self, len: usize) -> Option<&symbol_table::SymbolTable> {
-        self.array_templates.as_ref()?.get(len)?.as_ref()
+        // The collector must also reject stale templates: an older instance
+        // may now be the only object retaining a deleted member.
+        if self.array_template_revision != self.heap[self.array_class.0].members.content_revision() {
+            return None;
+        }
+        self.array_templates.get(len)?.as_ref()
     }
 
     /// Allocates a TJS Dictionary: an ordinary object carrying the `Dictionary`

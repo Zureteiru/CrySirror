@@ -18,7 +18,7 @@ mod regexp;
 pub(crate) fn install<H: TjsHost + 'static>(runtime: &mut Runtime<H>) {
     let array = runtime.register_global_native("Array", native_array::<H>);
     install_array_methods(runtime, array);
-    runtime.array_class = Some(array);
+    runtime.array_class = array;
     let dictionary = runtime.register_global_native("Dictionary", native_dictionary::<H>);
     install_dictionary_methods(runtime, dictionary);
     let regexp = runtime.register_global_native("RegExp", native_regexp::<H>);
@@ -76,9 +76,7 @@ fn native_array<H: TjsHost + 'static>(
     _this_obj: Option<ObjectHandle>,
     args: Vec<Variant>,
 ) -> Result<Variant> {
-    let handle = runtime.alloc_object(Object::array(args));
-    install_array_methods(runtime, handle);
-    Ok(Variant::Object(handle))
+    Ok(Variant::Object(runtime.alloc_array_object(args)))
 }
 
 /// `new Dictionary()`: `tTJSDictionaryClass::CreateNew` builds a
@@ -365,7 +363,7 @@ fn random_generator<H: TjsHost + 'static>(
     Ok(Variant::Object(handle))
 }
 
-pub(crate) fn install_array_methods<H: TjsHost + 'static>(
+fn install_array_methods<H: TjsHost + 'static>(
     runtime: &mut Runtime<H>,
     handle: ObjectHandle,
 ) {
@@ -406,9 +404,6 @@ pub(crate) fn install_array_methods<H: TjsHost + 'static>(
     runtime.set_shared_native(handle, "Array.sort", "sort", array_sort::<H>);
     runtime.set_shared_native(handle, "Array.reverse", "reverse", array_reverse::<H>);
     runtime.set_shared_native(handle, "Array.find", "find", array_find::<H>);
-    for (name, value) in runtime.array_extensions.clone() {
-        runtime.set_object_member(handle, name, value);
-    }
 }
 
 pub fn install_dictionary_methods<H: TjsHost + 'static>(
@@ -890,8 +885,8 @@ fn array_sort<H: TjsHost + 'static>(
             }
         }
 
-        runtime.heap[handle.0] = Object::array(elements);
-        install_array_methods(runtime, handle);
+        runtime.heap[handle.0].array_clear();
+        runtime.heap[handle.0].array_extend(elements);
         return Ok(Variant::Void);
     }
     let mode = args
@@ -960,15 +955,10 @@ fn array_reverse<H: TjsHost + 'static>(
     _args: Vec<Variant>,
 ) -> Result<Variant> {
     let handle = require_this(this_obj, "Array.reverse")?;
-    let elements = runtime.heap[handle.0]
-        .array_elements()
-        .ok_or_else(|| TjsError::runtime("Array.reverse called on a non-array object"))?
-        .iter()
-        .cloned()
-        .rev()
-        .collect::<Vec<_>>();
-    runtime.heap[handle.0] = Object::array(elements);
-    install_array_methods(runtime, handle);
+    let super::ObjectKind::Array { elements } = &mut runtime.heap[handle.0].kind else {
+        return Err(TjsError::runtime("Array.reverse called on a non-array object"));
+    };
+    elements.reverse();
     Ok(Variant::Object(handle))
 }
 
@@ -1335,7 +1325,6 @@ fn assign_array_struct<H: TjsHost + 'static>(
         let value = deep_clone_struct_value(runtime, &value, &mut stack)?;
         runtime.heap[dest.0].array_push(value);
     }
-    install_array_methods(runtime, dest);
     Ok(())
 }
 

@@ -539,7 +539,11 @@ impl SymbolTable {
         let i = table.bucket_of(hash_name(name));
         let bucket = &mut table.buckets[i];
         if let Some(symbol) = bucket.head.as_deref_mut().into_iter().chain(&mut bucket.chain).find(|s| s.name == name) {
-            symbol.attributes = bits & 0x11000;
+            let attributes = bits & 0x11000;
+            if symbol.attributes != attributes {
+                symbol.attributes = attributes;
+                self.note_write();
+            }
         }
     }
 
