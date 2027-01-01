@@ -1371,6 +1371,25 @@ impl HostServices for SharedHost {
         }
         Ok(self.channel_audio.is_playing(client.0, channel))
     }
+    fn query_engine_value(
+        &mut self,
+        client: ClientId,
+        query: &crysirror_core::service::EngineQuery,
+    ) -> crysirror_core::Result<Option<Box<dyn std::any::Any>>> {
+        use crysirror_core::service::EngineQuery as Q;
+        if !self.clients.contains(&client) {
+            return Err(Error::NotFound);
+        }
+        Ok(match *query {
+            Q::LayerSequence(id) => Some(Box::new(
+                self.engine
+                    .layers
+                    .sequence_status(client, id)
+                    .map_err(|e| Error::Io(e.to_string()))?,
+            )),
+            _ => None,
+        })
+    }
     fn query_engine(
         &mut self,
         client: ClientId,

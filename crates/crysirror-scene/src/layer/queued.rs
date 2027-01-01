@@ -2,7 +2,11 @@
 //! Owner-scoped externally clocked incremental channel queues. Unlike a
 //! normalized tween these retain velocity, activation, bank and loop state.
 use super::motion::MotionProperty;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use crysirror_core::{
+    service::{EngineQuery, HostServices},
+    state::ClientId,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -271,6 +275,21 @@ pub struct SequenceStatus {
     pub complete: bool,
 }
 impl SequenceStatus {
+    /// The state of the sequence of a layer, if it has one.
+    pub fn query(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        layer: u32,
+    ) -> Result<Option<Self>> {
+        let query = EngineQuery::LayerSequence(layer);
+        if let Some(value) = host.query_engine_value(client, &query)? {
+            return match value.downcast() {
+                Ok(status) => Ok(*status),
+                Err(_) => bail!("sequence state has another type"),
+            };
+        }
+        Ok(serde_json::from_slice(&host.query_engine(client, query)?)?)
+    }
     /// Whether this channel is owned by a retained zero-divisor or explicitly
     /// IEEE-enabled linear record.
     /// Nonfinite transport/restore is allowed only with this explicit provenance;
