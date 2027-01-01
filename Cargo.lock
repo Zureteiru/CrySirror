@@ -2632,6 +2632,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-bruns"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "crysirror-text",
+ "encoding_rs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-capfs"
 version = "0.2.0"
 dependencies = [
@@ -3490,6 +3507,7 @@ dependencies = [
  "crysirror-azsystem",
  "crysirror-bgi-integrated",
  "crysirror-bishop",
+ "crysirror-bruns",
  "crysirror-catsystem2",
  "crysirror-circus",
  "crysirror-cm3d2",

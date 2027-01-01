@@ -59,6 +59,7 @@ mod azsystem;
 mod adv_machines;
 mod novel;
 mod ikura;
+mod bruns;
 mod eagls;
 mod lcscript;
 mod marble;
@@ -325,6 +326,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "game".into());
     if let Some(plan) = ikura::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
+    if let Some(plan) = bruns::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = eagls::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = lcscript::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = marble::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }

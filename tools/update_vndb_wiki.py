@@ -19,6 +19,7 @@ ENGINES = {
     "azsystem": ["AZ System"],
     "bgi": ["BGI/Ethornell"],
     "bishop": ["BSXX"],
+    "bruns": ["Bruns"],
     "catsystem2": ["CatSystem2"],
     "circus": ["adv32"],
     "cmvs": ["CMVS", "CVNS"],

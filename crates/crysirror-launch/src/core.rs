@@ -89,6 +89,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_cyberworks::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "yuka"))]
     crysirror_yuka::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "bruns"))]
+    crysirror_bruns::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "eagls"))]
     crysirror_eagls::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "ikura"))]

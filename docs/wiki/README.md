@@ -53,6 +53,7 @@ compatibility ratings.
 | [AZ System](engines/azsystem.md) | `azsystem` |
 | [BGI / Ethornell](engines/bgi.md) | `bgi` |
 | [Bishop / BSXX](engines/bishop.md) | `bishop` |
+| [Bruns](engines/bruns.md) | `bruns` |
 | [CatSystem2](engines/catsystem2.md) | `catsystem2` |
 | [Circus](engines/circus.md) | `circus` |
 | [CMVS / CVNS](engines/cmvs.md) | `cmvs` |
