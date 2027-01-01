@@ -252,12 +252,12 @@ fn window_of_layer(rt: &Rt, h: ObjectHandle) -> Result<ObjectHandle> {
 
 /// TVP_ACTION_INVOKE_BEGIN/MEMBER/END (base/EventIntf.h:195-216): build the
 /// event dictionary and call the owner's `action`, when it has one.
-fn action(rt: &mut Rt, owner: ObjectHandle, target: ObjectHandle, event: &str, fields: &[&str], a: &[Variant]) -> Result<()> {
+pub(crate) fn action(rt: &mut Rt, owner: ObjectHandle, target: ObjectHandle, event: &str, fields: &[&str], a: &[Variant]) -> Result<Variant> {
     if a.len() < fields.len() {
         return Err(TjsError::bad_param_count());
     }
     if !rt.object_valid(owner) || !has_member(rt, owner, "action") {
-        return Ok(());
+        return Ok(Variant::Void);
     }
     let ev = rt.alloc_dictionary_object();
     rt.set_object_member(ev, "type", Variant::String(event.into()));
@@ -265,8 +265,7 @@ fn action(rt: &mut Rt, owner: ObjectHandle, target: ObjectHandle, event: &str, f
     for (name, value) in fields.iter().zip(a) {
         rt.set_object_member(ev, *name, value.clone());
     }
-    rt.call_object_method(owner, "action", vec![Variant::self_bound(ev)])?;
-    Ok(())
+    rt.call_object_method(owner, "action", vec![Variant::self_bound(ev)])
 }
 
 fn layer_action(rt: &mut Rt, t: Option<ObjectHandle>, event: &str, fields: &[&str], a: &[Variant]) -> Result<ObjectHandle> {

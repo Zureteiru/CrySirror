@@ -204,3 +204,43 @@ fn caption_system_menu_delivers_original_object_and_restore() {
         "{log}"
     );
 }
+
+#[test]
+fn default_menu_click_forwards_to_the_constructor_owner_once() {
+    let (_dir, mut runtime) = fixture(
+        r#"
+        var w = new Window(); w.visible = true;
+        var file = new MenuItem(w, "File"); w.menu.add(file);
+        class Receiver {
+            var calls = 0;
+            function action(e) {
+                calls++;
+                Debug.message("menu_action", calls, e.type, e.target.caption);
+                return 42;
+            }
+        }
+        var receiver = new Receiver();
+        var item = new MenuItem(receiver, "Open"); file.add(item);
+        item.enabled = false; item.click(); item.enabled = true;
+        Debug.message("menu_return", item.onClick());
+        item.click();
+        class Custom extends MenuItem {
+            function Custom(o) { super.MenuItem(o, "Custom"); }
+            function onClick() { Debug.message("menu_override"); }
+        }
+        var custom = new Custom(receiver); custom.click();
+        "#,
+    );
+    runtime.tick(0, InputFrame::default()).unwrap();
+    runtime.host.engine.ui.menus.set_native_bars(true);
+    let id = runtime.host.engine.ui.menus.get(1, 1).unwrap().items[0].children[0].id;
+    runtime.host.engine.ui.activate_menu_item(1, 1, id).unwrap();
+    runtime.tick(16, InputFrame::default()).unwrap();
+    let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("menu_return, 42"), "{log}");
+    assert!(log.contains("menu_override"), "{log}");
+    assert_eq!(log.matches("menu_action,").count(), 3, "{log}");
+    for n in 1..=3 {
+        assert!(log.contains(&format!("menu_action, {n}, onClick, Open")), "{log}");
+    }
+}
