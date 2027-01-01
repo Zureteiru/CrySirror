@@ -31,6 +31,7 @@ ENGINES = {
     "ikura": ["Ikura GDL"],
     "kid": ["KID Engine"],
     "krkr": ["KiriKiri", "KRKR2/KAG3"],
+    "lcscript": ["LC-Script Engine"],
     "leaf": ["AQUAPLUS Engine", "TtT", "xlvns"],
     "livemaker": ["LiveMaker"],
     "luca": ["Luca System"],

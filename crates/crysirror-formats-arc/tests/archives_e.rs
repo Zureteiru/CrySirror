@@ -1715,6 +1715,40 @@ fn eagls_layouts_and_script_ciphers() {
 }
 
 #[test]
+fn lcscript_directory_and_script_masks() {
+    let snx = [1u32, 0, 0x11, 0, 5].map(u32::to_le_bytes).concat();
+    for mask in [1u8, 0x37] {
+        let word = u32::from_le_bytes([mask; 4]);
+        let mut t = (2 ^ word).to_le_bytes().to_vec();
+        for (name, kind, at, size) in [("INIT", 1u32, 0u32, 20u32), ("BG", 3, 20, 4)] {
+            t.extend((at ^ word).to_le_bytes());
+            t.extend((size ^ word).to_le_bytes());
+            let name: Vec<u8> = name.bytes().map(|b| b ^ mask).collect();
+            t.extend(fixed(&name, 64));
+            t.extend(kind.to_le_bytes());
+        }
+        let mut volume: Vec<u8> = snx.iter().map(|b| b ^ (mask + 1)).collect();
+        volume.extend(b"\x89PNG");
+        let mut c = cx();
+        deps(&mut c, "game", vec![("game.lst", t)]);
+        let rows = extract("lcscript/lst", volume, &c);
+        assert_eq!(rows[0], ("INIT.SNX".into(), snx.clone()));
+        assert_eq!(rows[1], ("BG.PNG".into(), b"\x89PNG".to_vec()));
+    }
+    let word = 0xccccccccu32;
+    let mut t = (1 ^ word).to_le_bytes().to_vec();
+    t.extend(word.to_le_bytes());
+    t.extend((3 ^ word).to_le_bytes());
+    t.extend(fixed(&b"a.bmp".map(|b| b ^ 0xcc), 36));
+    let mut c = cx();
+    deps(&mut c, "moon", vec![("moon.lst", t)]);
+    assert_eq!(
+        extract("lcscript/lst", b"ABC".to_vec(), &c)[0],
+        ("a.bmp".into(), b"ABC".to_vec())
+    );
+}
+
+#[test]
 fn marble_script_key_comes_from_the_engine_image() {
     let text = b"*mark 0\0*win_close\0!S016=12\0*gra AGAMEOVER,5\0*sleep 2000\0*end\0".repeat(8);
     let volume = |body: &[u8]| {

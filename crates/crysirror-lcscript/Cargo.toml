@@ -1,0 +1,23 @@
+[package]
+name = "crysirror-lcscript"
+description = "LC-Script Engine SNX interpreter over CrySirror services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-tasks.workspace = true
+crysirror-text.workspace = true
+encoding_rs = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+tempfile = "3.12"

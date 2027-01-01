@@ -60,6 +60,7 @@ mod adv_machines;
 mod novel;
 mod ikura;
 mod eagls;
+mod lcscript;
 mod marble;
 mod comicmaker;
 mod rugp;
@@ -325,6 +326,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
         .unwrap_or_else(|| "game".into());
     if let Some(plan) = ikura::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = eagls::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
+    if let Some(plan) = lcscript::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = marble::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     // CatSystem2 installers can carry the actual capability root in data/.
     // Select it from its own startup/INT content, without executing the wrapper.

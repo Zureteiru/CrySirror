@@ -3511,6 +3511,7 @@ dependencies = [
  "crysirror-kaguya",
  "crysirror-kid",
  "crysirror-krkr",
+ "crysirror-lcscript",
  "crysirror-leaf",
  "crysirror-livemaker",
  "crysirror-luca",
@@ -3582,6 +3583,23 @@ dependencies = [
  "wgpu",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "crysirror-lcscript"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "crysirror-core",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "crysirror-text",
+ "encoding_rs",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

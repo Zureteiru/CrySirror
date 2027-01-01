@@ -66,6 +66,7 @@ compatibility ratings.
 | [KaGuYa](engines/kaguya.md) | `kaguya` |
 | [KID](engines/kid.md) | `kid` |
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |
+| [LC-Script Engine](engines/lcscript.md) | `lcscript` |
 | [Leaf](engines/leaf.md) | `leaf` |
 | [LiveMaker](engines/livemaker.md) | `livemaker` |
 | [Lucifen](engines/lucifen.md) | `lucifen` |

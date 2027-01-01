@@ -76,3 +76,58 @@ pub(super) fn archive(
         .context("missing archive format")?
         .open(metadata_file(dir, path)?.into_reader(), &cx)
 }
+
+#[derive(serde::Serialize)]
+pub(super) struct LcBank<'a> {
+    pub file: &'a str,
+    index: &'a str,
+    records: u64,
+}
+
+pub(super) fn lc_banks<'a>(
+    dir: &SourcePath,
+    names: &'a [String],
+    selected: Option<&str>,
+) -> Result<Option<(&'a str, Vec<LcBank<'a>>)>> {
+    let get = |s: &str| find(names, s).map(String::as_str);
+    if get("SoundPackSEVo.lst").is_some() && get("SoundPackSEVo").is_some() {
+        // Installers and uninstallers often sort before the actual game.
+        for candidate in with_ext(names, "exe")
+            .filter(|n| selected.is_none_or(|s| s.eq_ignore_ascii_case(n)))
+            .take(64)
+        {
+            let bin = candidate.as_str();
+            let Some((stem, _)) = bin.rsplit_once('.') else {
+                continue;
+            };
+            let mut banks = Vec::new();
+            for idx in with_ext(names, "lst") {
+                let base = idx.rsplit_once('.').unwrap().0;
+                let Some(pack) = get(base) else { continue };
+                if !base
+                    .to_ascii_lowercase()
+                    .strip_prefix(&stem.to_ascii_lowercase())
+                    .is_some_and(|s| s.bytes().all(|v| v.is_ascii_digit()))
+                    && !base.eq_ignore_ascii_case("SoundPackSEVo")
+                {
+                    continue;
+                }
+                let size = metadata_file(dir, idx)?.metadata()?.len();
+                if size >= 80
+                    && (size - 4) % 76 == 0
+                    && metadata_file(dir, pack)?.metadata()?.len() > 0
+                {
+                    banks.push(LcBank {
+                        file: pack,
+                        index: idx,
+                        records: (size - 4) / 76,
+                    });
+                }
+            }
+            if banks.len() > 1 && windows_image(dir, bin)? {
+                return Ok(Some((bin, banks)));
+            }
+        }
+    }
+    Ok(None)
+}

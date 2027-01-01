@@ -15,6 +15,7 @@ smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bg
 crysirror-lucifen.workspace = true
 crysirror-eagls.workspace = true
 crysirror-ikura.workspace = true
+crysirror-lcscript.workspace = true
 crysirror-marble.workspace = true
 crysirror-adv98v.workspace = true
 crysirror-azsystem.workspace = true

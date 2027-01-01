@@ -21,6 +21,7 @@ mod h;
 mod i;
 mod j;
 mod ikura;
+mod lcscript;
 mod tmrhiro;
 
 /// How a parsed entry's stored bytes become its logical bytes.
@@ -115,7 +116,7 @@ impl ArchiveFormat for Legacy {
         let archive = finish(self.id, source, context, rows)?;
         Ok(if encrypted_malie {
             e::malie::wrap(archive, context)
-        } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe" | "yuka-script/ykc" | "azsystem/arc" | "azsystem/arc2" | "tmrhiro/pac" | "tmrhiro/mus" | "comicmaker/icm95" | "comicmaker/cm3" | "eagls/pak" | "ivory/mbl") {
+        } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe" | "yuka-script/ykc" | "azsystem/arc" | "azsystem/arc2" | "tmrhiro/pac" | "tmrhiro/mus" | "comicmaker/icm95" | "comicmaker/cm3" | "eagls/pak" | "ivory/mbl" | "lcscript/lst") {
             b::folded_names(archive)
         } else {
             archive
@@ -202,6 +203,7 @@ pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
         .chain(i::FORMATS)
         .chain(j::FORMATS)
         .chain(ikura::FORMATS)
+        .chain(lcscript::FORMATS)
         .chain(e::malie::ADDITIONAL_FORMATS)
 }
 pub(crate) fn magic(source: &dyn AssetReader, at: u64, expected: &[u8]) -> Result<bool> {
