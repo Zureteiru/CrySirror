@@ -1826,7 +1826,7 @@ pub enum TransitionEffect {
         mask: Option<String>,
     },
 }
-/// Siglus wipe speed modes 0-3.
+/// Shared easing for scalar motion tracks and scene transitions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Easing {
@@ -1847,10 +1847,22 @@ pub enum Easing {
     /// Engine-owned parameterized progress families, including overshooting
     /// spring/back curves and periodic/quantized envelopes.
     Progress { shape: crysirror_image::progress_curve::ProgressShape },
+    /// Directional Penner easing, including back, elastic and bounce.
+    Penner { curve: crate::easing::Curve, side: crate::easing::Side },
+    /// Alternating passes through an optional directional easing. An even
+    /// number of passes finishes at the starting value.
+    PingPong {
+        segments: u32,
+        curve: Option<crate::easing::Curve>,
+        side: crate::easing::Side,
+    },
 }
 impl Easing {
     pub fn validate(self) -> Result<()> {
         if let Self::Progress { shape } = self { shape.validate()?; }
+        if let Self::PingPong { segments, .. } = self {
+            crysirror_image::progress_curve::ProgressShape::Triangle { segments }.validate()?;
+        }
         Ok(())
     }
     /// Binary64 evaluation for integer envelope tables. The existing binary32
@@ -1866,6 +1878,11 @@ impl Easing {
                 if direction == ProgressDirection::Out {1. - cube} else {cube}
             }
             Self::Progress { shape } => shape.apply(p),
+            Self::Penner { curve, side } => crate::easing::ease(curve, side, p),
+            Self::PingPong { segments, curve, side } => {
+                let phase = ProgressShape::Triangle { segments }.apply(p);
+                curve.map_or(phase, |curve| crate::easing::ease(curve, side, phase))
+            }
             Self::Linear => p,
             Self::EaseIn => p * p,
             Self::EaseOut => 1. - (1. - p) * (1. - p),
@@ -1881,6 +1898,7 @@ impl Easing {
         let p = raw.clamp(0., 1.);
         match self {
             Easing::Progress { shape } => shape.apply(f64::from(p)) as f32,
+            Easing::Penner { .. } | Easing::PingPong { .. } => self.apply_f64(f64::from(p)) as f32,
             Easing::Linear => p,
             Easing::EaseIn => p * p,
             Easing::EaseOut => 1. - (1. - p) * (1. - p),

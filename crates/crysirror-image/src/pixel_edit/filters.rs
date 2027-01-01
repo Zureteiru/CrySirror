@@ -23,6 +23,67 @@ pub fn from_yuv([y, u, v]: [f64; 3]) -> [u8; 3] {
 fn lum(p: &[u8]) -> u8 {
     ((77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) >> 8) as u8
 }
+
+/// Key a straight-alpha frame by its YUV chroma distance. Similarity is
+/// one minus the acceptance radius. Softness and spill are the outer
+/// widths of the alpha ramp and desaturation band. Preview shows the matte.
+pub fn chroma_key(
+    surface: &mut ImageSurface,
+    key: [u8; 3],
+    [similarity, softness, spill]: [f64; 3],
+    preview: bool,
+) -> Result<()> {
+    surface.validate()?;
+    ensure!(
+        [similarity, softness, spill].iter().all(|n| (0.0..=1.0).contains(n)),
+        "chroma key parameters outside 0..=1"
+    );
+    let [_, ku, kv] = yuv(key);
+    for pixel in surface.rgba.chunks_exact_mut(4) {
+        let [y, u, v] = yuv([pixel[0], pixel[1], pixel[2]]);
+        let distance = ((u - ku).powi(2) + (v - kv).powi(2)).sqrt() - (1. - similarity);
+        let ramp = |width: f64| {
+            if distance <= 0. {
+                0.
+            } else if width == 0. || distance >= width {
+                1.
+            } else {
+                let t = distance / width;
+                t * t * (3. - 2. * t)
+            }
+        };
+        let a = (f64::from(pixel[3]) * ramp(softness)).round() as u8;
+        if preview {
+            pixel.copy_from_slice(&[a, a, a, 255]);
+        } else {
+            pixel[3] = a;
+            if spill > 0. && distance < spill {
+                let saturation = ramp(spill);
+                pixel[..3].copy_from_slice(&from_yuv([y, u * saturation, v * saturation]));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyed_frame_preserves_foreground_and_previews_matte() -> Result<()> {
+    let mut image = ImageSurface {
+        width: 2,
+        height: 1,
+        rgba: vec![0, 255, 0, 255, 255, 0, 0, 130],
+    };
+    let key = [0, 255, 0];
+    let options = [0.99, 0.2, 0.2];
+    let mut matte = image.clone();
+    chroma_key(&mut image, key, options, false)?;
+    assert_eq!(image.rgba[3], 0);
+    assert_eq!(&image.rgba[4..], &[255, 0, 0, 130]);
+    chroma_key(&mut matte, key, options, true)?;
+    assert_eq!(matte.rgba, [0, 0, 0, 255, 130, 130, 130, 255]);
+    assert!(chroma_key(&mut image, key, [f64::NAN; 3], false).is_err());
+    Ok(())
+}
 fn get(s: &ImageSurface, x: i32, y: i32) -> Pixel {
     let x = x.clamp(0, s.width as i32 - 1) as usize;
     let y = y.clamp(0, s.height as i32 - 1) as usize;

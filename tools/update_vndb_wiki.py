@@ -34,6 +34,7 @@ ENGINES = {
     "krkr": ["KiriKiri", "KRKR2/KAG3"],
     "lcscript": ["LC-Script Engine"],
     "leaf": ["AQUAPLUS Engine", "TtT", "xlvns"],
+    "lightvn": ["Light.vn"],
     "livemaker": ["LiveMaker"],
     "luca": ["Luca System"],
     "lucifen": ["Lucifen"],

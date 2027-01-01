@@ -69,6 +69,7 @@ compatibility ratings.
 | [KiriKiri / TJS / KAG](engines/krkr.md) | `krkr` |
 | [LC-Script Engine](engines/lcscript.md) | `lcscript` |
 | [Leaf](engines/leaf.md) | `leaf` |
+| [Light.vn](engines/lightvn.md) | `lightvn` |
 | [LiveMaker](engines/livemaker.md) | `livemaker` |
 | [Lucifen](engines/lucifen.md) | `lucifen` |
 | [LUCA System](engines/luca.md) | `luca` |

@@ -1,0 +1,24 @@
+[package]
+name = "crysirror-lightvn"
+description = "Light.vn native scenario adapter"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+crysirror-core.workspace = true
+crysirror-asset.workspace = true
+crysirror-image.workspace = true
+crysirror-physics.workspace = true
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-scene.workspace = true
+crysirror-tasks.workspace = true
+regex = "1"
+roxmltree = "0.21"
+serde.workspace = true
+serde_json.workspace = true

@@ -12,11 +12,13 @@ nfs = ["crysirror-network/nfs", "crysirror-siglus-integrated/nfs", "crysirror-bg
 smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bgi-integrated/smb", "crysirror-softpal/smb", "crysirror-rfvp-integrated/smb", "crysirror-cmvs-integrated/smb"]
 
 [dependencies]
+roxmltree = "0.21"
 crysirror-lucifen.workspace = true
 crysirror-bruns.workspace = true
 crysirror-eagls.workspace = true
 crysirror-ikura.workspace = true
 crysirror-lcscript.workspace = true
+crysirror-lightvn.workspace = true
 crysirror-marble.workspace = true
 crysirror-adv98v.workspace = true
 crysirror-azsystem.workspace = true

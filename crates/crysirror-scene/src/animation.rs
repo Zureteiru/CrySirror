@@ -116,6 +116,9 @@ impl ScalarTween {
         }
         let elapsed = now_ms - self.started_ms;
         if elapsed >= self.duration_ms {
+            if matches!(self.easing, crate::layer::Easing::PingPong { segments, .. } if segments % 2 == 0) {
+                return self.start;
+            }
             return self.end;
         }
         let ratio = elapsed as f64 / self.duration_ms as f64;
@@ -148,6 +151,19 @@ impl ScalarTween {
 mod scalar_tween_tests {
     use super::*;
     use crate::layer::Easing;
+    #[test]
+    fn alternating_passes_retrace_and_hold_the_last_endpoint() {
+        use crate::easing::{Curve, Side};
+        let curve = |segments| Easing::PingPong { segments, curve: Some(Curve::Quad), side: Side::In };
+        let tween = ScalarTween::new(5., 13., 10, 80, curve(2)).unwrap();
+        assert_eq!(tween.sample(30), 7.);
+        assert_eq!(tween.sample(50), 13.);
+        assert_eq!(tween.sample(70), 7.);
+        assert_eq!(tween.sample(90), 5.);
+        assert_eq!(tween.sample(910), 5.);
+        assert_eq!(ScalarTween::new(5., 13., 0, 80, curve(3)).unwrap().sample(90), 13.);
+        assert!(curve(0).validate().is_err());
+    }
     #[test]
     fn reversed_motion_and_serialized_continuation_have_no_jump() {
         let mut tween = ScalarTween::new(0., 1., 100, 400, Easing::Smooth).unwrap();

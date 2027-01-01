@@ -2,7 +2,8 @@
 //! Penner's easing curves, `f(t)` from 0 to 1 over `t` from 0 to 1.
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Curve {
     Sine,
     Quad,
@@ -32,7 +33,8 @@ impl Curve {
 }
 
 /// Where the curve is slow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     In,
     Out,
