@@ -519,6 +519,7 @@ mod tests {
             budget: &mut u32,
         ) -> Result<Tick> {
             let mut services = Services {
+                pointer_glide: None,
                 string_variables:&mut self.strings,
                 client: CLIENT,
                 tasks: &mut self.tasks,
