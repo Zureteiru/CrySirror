@@ -18,7 +18,7 @@ pub(super) struct PlainEffect {
     pub process: Option<ImageJob>,
     pub rebuild_view: bool,
 }
-/// Native frame-callback transforms 443C10/4435C0/4439D0/4437C0. Each reads the
+/// Native frame-callback transforms 443C10/4435C0/4437C0/4439D0. Each reads the
 /// presented frame inside the entity rectangle and leaves destination alpha.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColorEffect {
@@ -38,10 +38,12 @@ impl ColorEffect {
         })
     }
     /// Native luma is three independently truncated terms,
-    /// (77*c0>>8)+(151*c1>>8)+(28*c2>>8), then optional saturated channel offsets.
+    /// (77*B>>8)+(151*G>>8)+(28*R>>8), then optional saturated channel offsets.
+    /// The callbacks work on BGRA bytes: Sepia (436690 -> 4437C0) lifts R and G,
+    /// KitanoBlue (4367C0 -> 4439D0) lifts B and G.
     fn effects(self) -> Arc<[u8]> {
         let luma = json!({"kind":"fixed_luma","spec":{
-            "coefficients":[77,151,28],"groups":[0,1,2],
+            "coefficients":[28,151,77],"groups":[0,1,2],
             "fractional_bits":8,"amount256":256}});
         let lift = |channel: u8, write_mask: u8, add: u32| {
             let table = (0..256u32).map(|v| (v + add).min(255)).collect::<Vec<_>>();
@@ -50,8 +52,8 @@ impl ColorEffect {
         let list = match self {
             Self::NegaPosi => vec![json!({"kind":"invert"})],
             Self::Monochrome => vec![luma],
-            Self::Sepia => vec![luma, lift(0, 1, 80), lift(1, 2, 20)],
-            Self::KitanoBlue => vec![luma, lift(1, 6, 30)],
+            Self::Sepia => vec![luma, lift(0, 3, 30)],
+            Self::KitanoBlue => vec![luma, lift(2, 4, 80), lift(1, 2, 20)],
         };
         Arc::from(serde_json::to_vec(&list).expect("static effect list"))
     }
@@ -203,10 +205,13 @@ impl N2SystemVm {
                 return self.native_create_particles(host, current, state, args, kind);
             }
         }
+        let mut color = None;
         if effect {
+            let name = args.string(6)?;
+            color = ColorEffect::from_name(&name);
             ensure!(
-                args.string(6)?.eq_ignore_ascii_case("Plain"),
-                "N2System unknown capture effect"
+                color.is_some() || name.eq_ignore_ascii_case("Plain"),
+                "N2System unknown capture effect {name}"
             );
         }
         if state.capture.is_none() {
@@ -276,7 +281,7 @@ impl N2SystemVm {
                 PlainEffect {
                     passive: false,
                     pending: None,
-                    color: None,
+                    color,
                     process: None,
                     rebuild_view: false,
                 },
@@ -656,12 +661,12 @@ mod color_effect_tests {
     fn native_frame_callbacks() {
         // 443C10: 255-c on RGB, alpha untouched.
         assert_eq!(run(ColorEffect::NegaPosi, [10, 200, 255, 255]), [245, 55, 0, 255]);
-        // 4435C0: 77*200>>8 + 151*100>>8 + 28*50>>8 = 60+58+5.
-        assert_eq!(run(ColorEffect::Monochrome, [200, 100, 50, 255]), [123, 123, 123, 255]);
-        // 4439D0: gray 123 -> [203,143,123]; saturation at 255.
-        assert_eq!(run(ColorEffect::Sepia, [200, 100, 50, 255]), [203, 143, 123, 255]);
+        // 4435C0: 28*200>>8 + 151*100>>8 + 77*50>>8 = 21+58+15.
+        assert_eq!(run(ColorEffect::Monochrome, [200, 100, 50, 255]), [94, 94, 94, 255]);
+        // 4437C0: gray 94, then R/G +30; saturation at 255.
+        assert_eq!(run(ColorEffect::Sepia, [200, 100, 50, 255]), [124, 124, 94, 255]);
         assert_eq!(run(ColorEffect::Sepia, [255, 255, 255, 255]), [255, 255, 253, 255]);
-        // 4437C0: gray, then G/B +30.
-        assert_eq!(run(ColorEffect::KitanoBlue, [200, 100, 50, 255]), [123, 153, 153, 255]);
+        // 4439D0: gray, then B +80 and G +20.
+        assert_eq!(run(ColorEffect::KitanoBlue, [200, 100, 50, 255]), [94, 114, 174, 255]);
     }
 }
