@@ -1,4 +1,4 @@
-//! Embeds the Windows player icon and names the macOS player.
+//! Embeds the Windows player resources and names the macOS player.
 //! The menu bar shows the executable's file name
 //! unless the program carries an `Info.plist`; outside an app bundle that is a
 //! section of the executable.
@@ -36,10 +36,13 @@ fn main() {
         println!("cargo::rerun-if-changed={ICON}");
         winresource::WindowsResource::new()
             .set_icon(ICON)
+            // host.c imports GetWindowSubclass by name. Select Common Controls
+            // v6 at process startup, before any CLI or window code can run.
+            .set_manifest_file("windows/crysirror.manifest")
             .set("ProductName", "CrySirror")
             .set("FileDescription", "CrySirror")
             .compile_for("crysirror")
-            .expect("compile the CrySirror executable icon");
+            .expect("compile the CrySirror executable resources");
     }
     if os == "linux" {
         println!("cargo::rerun-if-changed=linux");
