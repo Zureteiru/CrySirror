@@ -96,6 +96,7 @@ fn compile(out: &Path, hash: &str, module: &naga::Module, module_info: &naga::va
     let values = constants.iter().map(|(k, bits)| (k.clone(), f64::from_bits(*bits))).collect();
     let (specialized, _) = naga::back::pipeline_constants::process_overrides(module, module_info, Some((ep.stage, &ep.name)), &values)?;
     let mut single = specialized.into_owned();
+    small_arrays_to_uniforms(&mut single);
     naga::compact::compact(&mut single, naga::compact::KeepUnused::No);
     let aliases = super::combined::split(&mut single)?;
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&single)?;
@@ -197,6 +198,36 @@ fn without_early_return(text: String) -> String {
     }
 }
 
+/// Read-only arrays that fit a uniform buffer, by their WGSL name. The layer
+/// filters are 144 bytes each, so 455 of them fit.
+const SMALL_ARRAYS: &[&str] = &["filters"];
+const UNIFORM_BYTES: u32 = 64 * 1024;
+
+/// Bind `SMALL_ARRAYS` as uniform buffers. UAM reads storage buffers through
+/// global addresses; in the long fragment entries of the quad shader the GPU
+/// then reads from a wrong address and stops with a page fault. A uniform read
+/// has no address register, is faster, and is zero outside the bound range.
+fn small_arrays_to_uniforms(module: &mut naga::Module) {
+    let arrays: Vec<_> = module
+        .global_variables
+        .iter()
+        .filter(|(_, g)| matches!(g.space, naga::AddressSpace::Storage { access } if access == naga::StorageAccess::LOAD))
+        .filter(|(_, g)| g.name.as_deref().is_some_and(|name| SMALL_ARRAYS.contains(&name)))
+        .filter_map(|(handle, g)| match module.types[g.ty].inner {
+            naga::TypeInner::Array { base, size: naga::ArraySize::Dynamic, stride } => Some((handle, base, stride)),
+            _ => None,
+        })
+        .collect();
+    for (handle, base, stride) in arrays {
+        let Some(count) = std::num::NonZeroU32::new(UNIFORM_BYTES / stride) else { continue };
+        let inner = naga::TypeInner::Array { base, size: naga::ArraySize::Constant(count), stride };
+        let ty = module.types.insert(naga::Type { name: None, inner }, naga::Span::UNDEFINED);
+        let global = module.global_variables.get_mut(handle);
+        global.ty = ty;
+        global.space = naga::AddressSpace::Uniform;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +258,30 @@ mod tests {
             .unwrap();
         let single = fragment("return a;");
         assert!(!single.contains("entry_function"), "{single}");
+    }
+
+    #[test]
+    fn a_small_read_only_array_becomes_a_uniform_buffer() {
+        let source = "
+            struct Filter { color: vec4<f32>, scale: vec4<f32> }
+            @group(0) @binding(0) var<storage, read> filters: array<Filter>;
+            @group(0) @binding(1) var<storage, read> others: array<Filter>;
+            @fragment fn main(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4<f32> {
+                let f = filters[i];
+                return f.color * f.scale + others[i].color;
+            }";
+        let mut module = naga::front::wgsl::parse_str(source).unwrap();
+        small_arrays_to_uniforms(&mut module);
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let space = |name: &str| module.global_variables.iter().find(|(_, g)| g.name.as_deref() == Some(name)).unwrap().1.space;
+        assert_eq!(space("filters"), naga::AddressSpace::Uniform);
+        assert!(matches!(space("others"), naga::AddressSpace::Storage { .. }));
+        let options = glsl::Options { version: glsl::Version::Desktop(460), ..Default::default() };
+        let pipeline = glsl::PipelineOptions { shader_stage: naga::ShaderStage::Fragment, entry_point: "main".into(), multiview: None };
+        let mut text = String::new();
+        glsl::Writer::new(&mut text, &module, &info, &options, &pipeline, Default::default()).unwrap().write().unwrap();
+        assert!(text.contains("uniform") && text.contains("[2048]"), "{text}");
     }
 }
