@@ -58,6 +58,7 @@ crysirror-entisgls = {workspace=true,features=["runtime"]}
 crysirror-nexas = {workspace=true,features=["runtime"]}
 crysirror-sugarpot = {workspace=true,features=["runtime"]}
 crysirror-nsystem = {workspace=true,features=["runtime"]}
+crysirror-packdat = {workspace=true,features=["runtime"]}
 crysirror-rscript = {workspace=true,features=["runtime"]}
 crysirror-n2system = {workspace=true,features=["runtime"]}
 crysirror-reallive.workspace = true

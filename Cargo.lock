@@ -3546,6 +3546,7 @@ dependencies = [
  "crysirror-nexas",
  "crysirror-nscripter",
  "crysirror-nsystem",
+ "crysirror-packdat",
  "crysirror-pasture",
  "crysirror-propeller",
  "crysirror-puppet",
@@ -3963,6 +3964,20 @@ dependencies = [
  "encoding_rs",
  "log",
  "md-5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "crysirror-packdat"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "encoding_rs",
  "serde",
  "serde_json",
 ]
