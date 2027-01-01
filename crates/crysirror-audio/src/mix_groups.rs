@@ -178,6 +178,10 @@ impl MixGroups {
         self.order.retain(|i| *i != id);
         Ok(())
     }
+    /// No group gain is fading.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.slots.iter().flatten().all(|g| g.gain.left == 0)
+    }
     pub(crate) fn step(&mut self) {
         for &id in &self.order {
             let parent = self.slots[id].as_ref().unwrap().parent;
