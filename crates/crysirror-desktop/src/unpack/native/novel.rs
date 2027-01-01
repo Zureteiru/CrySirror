@@ -52,13 +52,13 @@ pub(super) fn bank(
 }
 
 fn vndat(path: &str, file: Reader, cancel: &Cancellation) -> Result<Provider> {
-    let mut members = crysirror_launch::novel_assets::vndat(file.clone(), &|| cancel.check())?;
+    let mut members = crysirror_launch::novel_assets::vndat(file, &|| cancel.check())?;
     members.retain(|(name, _)| {
         !name
             .split('/')
             .any(|s| super::super::discovery::private(&s.to_ascii_lowercase()))
     });
-    Members::ranges(path, file, members)
+    Members::indexed(path, members, |data| Ok(data.clone()))
 }
 
 #[cfg(test)]
