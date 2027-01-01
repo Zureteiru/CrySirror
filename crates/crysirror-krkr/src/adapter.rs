@@ -137,6 +137,8 @@ impl Config {
 mod input_delivery;
 #[path = "modal_window.rs"]
 pub(crate) mod modal_window;
+#[path = "script_block.rs"]
+pub(crate) mod script_block;
 
 struct FramePass {
     fence: u64,
@@ -719,6 +721,7 @@ impl KrkrVm {
             }
             self.flush(h)?;
             if self.modal_boundary()? {return Ok(false);}
+            self.script_block_boundary()?;
             if !crate::progress::poll(self.rt.as_mut().unwrap(), h, self.client)? { return Ok(false); }
             {
                 let rt=self.rt.as_mut().unwrap();
@@ -775,7 +778,8 @@ impl KrkrVm {
             let rt = self.rt.as_mut().unwrap();
             if rt.is_suspended() {
                 let _span = crysirror_tasks::profile::span_current("krkr.script.resume");
-                rt.resume_suspended().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let result = rt.resume_suspended().map(|_| ());
+                self.finish_script_block(result)?;
             } else {
                 // A program close may have suspended in onCloseQuery's save
                 // or confirmation. Decide only after its entire caller stack
