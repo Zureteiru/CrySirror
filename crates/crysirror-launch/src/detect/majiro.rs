@@ -28,13 +28,16 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
     if archives.is_empty() {
         return Ok(None);
     }
-    {
-        native_plan(dir, name, archives).map(Some)
-    }
+    native_plan(dir, names, name, archives).map(Some)
 }
-fn native_plan(dir: &SourcePath, name: &str, archives: Vec<String>) -> Result<Plan> {
+fn native_plan(
+    dir: &SourcePath,
+    names: &[String],
+    name: &str,
+    archives: Vec<String>,
+) -> Result<Plan> {
     use crysirror_core::{service::AssetReader, state::ClientId};
-    use crysirror_resource::{read_all, ArchiveFormat, DecodeContext};
+    use crysirror_resource::{ArchiveFormat, DecodeContext, read_all};
     use std::sync::{Arc, Mutex};
     struct File(Mutex<crate::source_path::SourceFile>);
     impl AssetReader for File {
@@ -62,10 +65,35 @@ fn native_plan(dir: &SourcePath, name: &str, archives: Vec<String>) -> Result<Pl
     cx.limits.max_entry_size = 1024 * 1024 * 1024;
     let root = dir.canonicalize()?;
     let mut mounts = Vec::new();
-    let mut env = None;
-    let mut environment = None;
-    let mut script = None;
-    for (index, file) in archives.into_iter().enumerate() {
+    let loose = |key| {
+        find(names, key)
+            .filter(|file| dir.join(file).is_file())
+            .cloned()
+    };
+    let mut environment = loose("majiro.env");
+    let mut env = environment
+        .as_deref()
+        .map(|file| read_bounded(dir, file, 256 * 1024))
+        .transpose()?;
+    let mut script = loose("start.mjo");
+    if let Some(path) = &script {
+        metadata_file(dir, path)?;
+    }
+    // Keep the original mount identities. Use the same rank and mount-name
+    // tie breaker as ModuleCatalog, independently for the two boot files.
+    let mut providers: Vec<_> = archives
+        .into_iter()
+        .enumerate()
+        .map(|(index, file)| {
+            (
+                crysirror_majiro::adapter::archive_search_rank(&file),
+                format!("__majiro/{index}"),
+                file,
+            )
+        })
+        .collect();
+    providers.sort();
+    for (_, target, file) in providers {
         let full = dir.join(&file).canonicalize()?;
         ensure!(full.starts_with(&root), "Majiro archive escapes game root");
         let a = crysirror_formats_arc::MajiroArc.open(
@@ -74,24 +102,16 @@ fn native_plan(dir: &SourcePath, name: &str, archives: Vec<String>) -> Result<Pl
             )?))),
             &cx,
         )?;
-        let target = format!("__majiro/{index}");
         for e in a.entries() {
-            if e.path.eq_ignore_ascii_case("majiro.env")
+            if env.is_none()
+                && e.path.eq_ignore_ascii_case("majiro.env")
                 && (file.to_ascii_lowercase().starts_with("fastdata")
                     || file.to_ascii_lowercase().starts_with("update"))
             {
-                ensure!(
-                    env.is_none(),
-                    "multiple Majiro ENV providers require native patch precedence mapping"
-                );
                 env = Some(read_all(a.open(e.id, &cx)?.as_ref(), 256 * 1024)?);
                 environment = Some(format!("{target}/{}", e.path));
             }
-            if e.path.eq_ignore_ascii_case("start.mjo") {
-                ensure!(
-                    script.is_none(),
-                    "multiple Majiro entry providers require native patch precedence mapping"
-                );
+            if script.is_none() && e.path.eq_ignore_ascii_case("start.mjo") {
                 script = Some(format!("{target}/{}", e.path));
             }
         }
@@ -102,7 +122,7 @@ fn native_plan(dir: &SourcePath, name: &str, archives: Vec<String>) -> Result<Pl
             options: json!({"format":"majiro/arc","profile":"game"}),
         });
     }
-    let env = env.context("Majiro essential majiro.env absent from fastdata/update")?;
+    let env = env.context("Majiro essential majiro.env absent from root or fastdata/update")?;
     let env = crysirror_majiro::environment::parse(&env)?;
     let mut config = json!({"script":script.context("original Majiro start.mjo absent")?,"run_mode":1,"keyboard_lock_policy":"engine_logical","environment":environment.context("original Majiro ENV provider")?,"settings_profile":"portable_client","font_fallback":"default","media_policy":"installed_resources"});
     // Native program lookup may include bin/, as on original installation media.
@@ -114,10 +134,11 @@ fn native_plan(dir: &SourcePath, name: &str, archives: Vec<String>) -> Result<Pl
                 full.starts_with(&root),
                 "Majiro executable metadata escapes game root"
             );
-            config["executable"] = json!(file
-                .strip_prefix(dir)?
-                .to_str()
-                .context("Majiro executable name encoding")?);
+            config["executable"] = json!(
+                file.strip_prefix(dir)?
+                    .to_str()
+                    .context("Majiro executable name encoding")?
+            );
         }
     }
     let width = env
@@ -142,4 +163,96 @@ fn native_plan(dir: &SourcePath, name: &str, archives: Vec<String>) -> Result<Pl
         mounts,
         evidence: vec![],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // V2 uses a 12-byte index record followed by the names and payloads.
+    fn archive(path: &Path, name: &str, payload: &[u8]) -> Result<()> {
+        let mut bytes = b"MajiroArcV2.000\0".to_vec();
+        let data = 40 + name.len() as u32 + 1;
+        for n in [1, 40, data, 0, data, payload.len() as u32] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes.extend(name.as_bytes());
+        bytes.push(0);
+        bytes.extend(payload);
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn boot_uses_the_first_provider_of_each_file_and_keeps_other_mounts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        archive(&root.join("fastdata.arc"), "majiro.env", b"invalid")?;
+        archive(&root.join("update.arc"), "majiro.env", b"invalid")?;
+        archive(
+            &root.join("UPDATE2.ARC"),
+            "Majiro.ENV",
+            b"CLIENT_WIDTH 800\nCLIENT_HEIGHT 600",
+        )?;
+        for name in [
+            "scenario.arc",
+            "scenario2.arc",
+            "scenario10.arc",
+            "data12.arc",
+        ] {
+            archive(&root.join(name), "Start.MJO", b"entry")?;
+        }
+
+        let plan = super::super::detect(root)?;
+        assert_eq!(plan.mounts.len(), 7);
+        let config = &plan.project["clients"][0]["config"];
+        let mounted = |source: &str| {
+            plan.mounts
+                .iter()
+                .find(|m| m.source == source)
+                .unwrap()
+                .target
+                .clone()
+        };
+        assert_eq!(
+            config["environment"],
+            format!("{}/Majiro.ENV", mounted("UPDATE2.ARC"))
+        );
+        assert_eq!(
+            config["script"],
+            format!("{}/Start.MJO", mounted("scenario10.arc"))
+        );
+        assert_eq!(plan.project["canvas"], json!([800, 600]));
+
+        std::fs::write(root.join("Start.mjo"), b"loose")?;
+        std::fs::write(
+            root.join("MAJIRO.env"),
+            b"CLIENT_WIDTH 640\nCLIENT_HEIGHT 480",
+        )?;
+        let plan = super::super::detect(root)?;
+        let config = &plan.project["clients"][0]["config"];
+        assert_eq!(config["script"], "Start.mjo");
+        assert_eq!(config["environment"], "MAJIRO.env");
+        assert!(plan.evidence.iter().any(|e| e.path == "MAJIRO.env"));
+        assert_eq!(plan.project["canvas"], json!([640, 480]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_winning_env_is_not_replaced_by_a_lower_priority_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        archive(
+            &root.join("fastdata.arc"),
+            "majiro.env",
+            b"CLIENT_WIDTH 800\nCLIENT_HEIGHT 600",
+        )?;
+        archive(&root.join("update.arc"), "majiro.env", b"invalid")?;
+        archive(&root.join("scenario.arc"), "start.mjo", b"entry")?;
+        let error = super::super::detect(root)
+            .err()
+            .expect("invalid update must fail");
+        assert!(format!("{error:#}").contains("Majiro ENV missing value"));
+        Ok(())
+    }
 }

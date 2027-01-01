@@ -14,7 +14,7 @@ pub(super) struct ModuleCatalog {
 /// groups in this order (45F27F, 45F552, 45FA7E), in each group the volumes 12
 /// to 1 and then the archive without a number. The first match wins, so a
 /// numbered volume replaces files of the archive that it adds to.
-fn search_rank(archive: &str) -> (usize, std::cmp::Reverse<u32>) {
+pub fn search_rank(archive: &str) -> (usize, std::cmp::Reverse<u32>) {
     const GROUPS: [&str; 7] = [
         "update", "fastdata", "scenario", "data", "slowdata", "stream", "voice",
     ];

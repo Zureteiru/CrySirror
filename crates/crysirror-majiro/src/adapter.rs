@@ -25,6 +25,7 @@ mod controllers;
 mod media;
 pub use media::MediaPolicy;
 mod libraries;
+pub use libraries::search_rank as archive_search_rank;
 mod text_buffer;
 mod native_audio;
 mod voice_pan;
