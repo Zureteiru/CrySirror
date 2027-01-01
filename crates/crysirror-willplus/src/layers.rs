@@ -15,20 +15,20 @@ use crysirror_lua::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PARAM_POS: i64 = 1;
-pub const PARAM_COLOR: i64 = 2;
-pub const PARAM_SIZE: i64 = 3;
-pub const PARAM_SCALE: i64 = 4;
-pub const PARAM_RECT: i64 = 5;
-pub const PARAM_ROTATE: i64 = 6;
-pub const PARAM_CENTERZ: i64 = 7;
-pub const EFFECT_OPACITY: i64 = 1;
-pub const EFFECT_POS: i64 = 2;
-pub const EFFECT_SCALE: i64 = 3;
-pub const EFFECT_ROTATE: i64 = 4;
-pub const TRANSITION_ERASE: i64 = 2;
+pub const PARAM_POS: i64 = 0;
+pub const PARAM_COLOR: i64 = 6;
+pub const PARAM_SIZE: i64 = 8;
+pub const PARAM_SCALE: i64 = 2;
+pub const PARAM_RECT: i64 = 7;
+pub const PARAM_ROTATE: i64 = 1;
+pub const PARAM_CENTERZ: i64 = 3;
+pub const EFFECT_OPACITY: i64 = 0;
+pub const EFFECT_POS: i64 = 1;
+pub const EFFECT_SCALE: i64 = 2;
+pub const EFFECT_ROTATE: i64 = 3;
+pub const TRANSITION_ERASE: i64 = 1;
 pub const LAYER_STD: i64 = 1;
-pub const LAYER_PNA: i64 = 2;
+pub const LAYER_PNA: i64 = 0;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Params {
