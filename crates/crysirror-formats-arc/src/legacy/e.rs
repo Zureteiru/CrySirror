@@ -460,8 +460,8 @@ fn index_profile(
     Ok(out)
 }
 fn int(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let (rows, known_decode) = int_rows(s, cx)?;
-    int_aliases::coalesce(s, cx, rows, known_decode)
+    let (rows, _) = int_rows(s, cx)?;
+    int_aliases::first_rows(s, cx, rows)
 }
 fn int_rows(s: &dyn AssetReader, cx: &DecodeContext) -> Result<(Vec<Row>, bool)> {
     cx.check_cancelled()?;
