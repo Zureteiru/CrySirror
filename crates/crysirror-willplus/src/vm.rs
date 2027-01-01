@@ -213,6 +213,9 @@ pub struct State {
     /// A log layer scrolled: the host runs `onLogDraw` after the Lua call.
     #[serde(skip)]
     pub log_redraw: bool,
+    /// Mode and slot of the saves since the last call of the save callbacks.
+    #[serde(skip)]
+    pub saved: Vec<(i64, i64)>,
     /// Voice of the line on screen (voice repeat).
     pub line_voice: Option<(String, String)>,
     pub master_volume: Option<i64>,
@@ -611,6 +614,11 @@ impl Machine {
             self.lua_depth -= 1;
             applied?;
         }
+        if self.lua_depth == 0 && result.is_ok() && !self.state.saved.is_empty() {
+            self.lua_depth += 1;
+            self.after_save(host);
+            self.lua_depth -= 1;
+        }
         if self.lua_depth == 0 && result.is_ok() && !self.state.processes.is_empty() {
             self.lua_depth += 1;
             let ran = self.run_processes(host);
@@ -618,6 +626,25 @@ impl Machine {
             ran?;
         }
         result
+    }
+
+    /// After a save the program draws the slot again (ten slots on a page) and
+    /// moves the mark of the newest save. It ignores errors of the two calls:
+    /// the save screen is not open after a quick save.
+    fn after_save(&mut self, host: &mut dyn HostServices) {
+        use crysirror_lua::Value as V;
+        for (mode, slot) in std::mem::take(&mut self.state.saved) {
+            if !matches!(self.system.lua.global("updateNewIconC"), V::Function(_)) {
+                continue; // Scripts of later releases draw the slot themselves.
+            }
+            let slot = V::Int((slot - 1).rem_euclid(10) + 1);
+            for (name, args) in [("initThumbnail", vec![V::Bool(true), slot, V::Bool(true)]), ("updateNewIconC", vec![V::Int(mode)])] {
+                if let Err(error) = self.lua_call(host, name, args) {
+                    log::debug!("AdvHD {name} after a save: {error:#}");
+                }
+            }
+            self.dirty = true;
+        }
     }
 
     /// Load the VNTextPatch tunnel table once; a game without `sjis_ext.bin`
@@ -2147,9 +2174,11 @@ impl Bridge<'_> {
                     self.state.cursor = [f64::NAN; 2];
                 } else if Some(process) == named("LUA_PROCESS_SAVEGAME") {
                     crate::save::save_slot(self.state, self.checkpoint.as_deref(), self.checkpoint_text, self.global_written, self.services, self.client, crate::save::MODE_NORMAL, int(args, 1)?)?;
+                    self.state.saved.push((crate::save::MODE_NORMAL, int(args, 1)?));
                 } else if Some(process) == named("LUA_PROCESS_QUICKSAVEGAME") {
                     let next = crate::save::newest_in(self.state, self.services, self.client, crate::save::MODE_QUICK) % 5 + 1;
                     crate::save::save_slot(self.state, self.checkpoint.as_deref(), self.checkpoint_text, self.global_written, self.services, self.client, crate::save::MODE_QUICK, next)?;
+                    self.state.saved.push((crate::save::MODE_QUICK, next));
                 } else if Some(process) == named("LUA_PROCESS_SELECTSAVEGAME") {
                     crate::save::save_slot(self.state, self.checkpoint.as_deref(), self.checkpoint_text, self.global_written, self.services, self.client, crate::save::MODE_SELECT, 0)?;
                 } else if Some(process) == named("LUA_PROCESS_RTSNAP") {
@@ -3163,6 +3192,35 @@ end
         let mut vm = Machine::new(ClientId(1), vec!["script".into()], "START");
         let out = vm.lua_call(&mut host, "saveAndCheck", vec![]).unwrap();
         assert_eq!(out.first().map(|v| v.truthy()), Some(true), "save slot must be visible to initThumbnail in the same Lua call");
+    }
+
+    #[test]
+    fn a_save_redraws_its_slot_and_ignores_script_errors() {
+        let lua = r#"
+function checkInitVersion() end
+function initLegacyGame() end
+function initSystemScreen() end
+calls = ""
+function initThumbnail(save, slot, effect)
+  calls = calls .. tostring(save) .. slot .. tostring(effect) .. ";"
+  if slot == 2 then error("no save screen") end
+end
+function updateNewIconC(mode) calls = calls .. "m" .. mode .. ";" end
+function save(slot)
+  cfunc.LegacyGame__lua_NeedProcess(LUA_PROCESS_SAVEGAME, slot)
+  calls = calls .. "saved;"
+end
+function isCalls(expected) return calls == expected end
+"#;
+        let mut host = StubHost::new();
+        install_stub_lua(&host, lua);
+        let mut vm = Machine::new(ClientId(1), vec!["script".into()], "START");
+        for slot in [20, 2] {
+            vm.lua_call(&mut host, "save", vec![crysirror_lua::Value::Int(slot)]).unwrap();
+        }
+        let expected = crysirror_lua::Value::str("saved;true10true;m0;saved;true2true;m0;");
+        let same = vm.lua_call(&mut host, "isCalls", vec![expected]).unwrap();
+        assert_eq!(same.first().map(|v| v.truthy()), Some(true));
     }
 
     #[test]
