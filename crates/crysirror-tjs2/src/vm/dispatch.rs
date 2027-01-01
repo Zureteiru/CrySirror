@@ -670,9 +670,6 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
             return Err(TjsError::member_not_found(name));
         }
         let value = self.materialize_code_object(value);
-        if self.runtime.array_class == Some(handle) {
-            self.runtime.extend_new_arrays(name, value.clone());
-        }
         self.runtime.heap[handle.0].set(name, value);
         Ok(())
     }
