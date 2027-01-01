@@ -77,3 +77,25 @@ fn a_script_subclass_keeps_its_own_finalize() {
         Variant::String("script:boom:Object".into())
     );
 }
+
+/// A field may have the name of its class: `new` takes the constructor from
+/// the class object, where only the methods are.
+#[test]
+fn a_field_named_like_the_class_does_not_hide_the_constructor() {
+    assert_eq!(
+        run(r#"
+            class Base {
+                var base;
+                function Base(a) { base = a; }
+            }
+            class Fade extends Base {
+                var Fade = void;
+                var own;
+                function Fade(a, b) { super.Base(a); own = b; }
+            }
+            var fade = new Fade(3, 4);
+            return fade.base + ":" + fade.own + ":" + typeof fade.Fade;
+            "#,),
+        Variant::String("3:4:void".into())
+    );
+}
