@@ -273,6 +273,7 @@ impl Vm {
         let cb = |k: &str| d[k].as_u64().filter(|c| *c > 0).map_or(Then::Nothing, Then::Js);
         let text = d["text"].as_str().unwrap_or("").to_string();
         let (ok, ng) = if kind == Kind::Prompt { (cb("ok"), cb("ok")) } else { (cb("ok"), cb("ng")) };
-        self.open_modal(kind, &text, None, ok, ng, None);
+        let labels = d["labels"][0].as_str().zip(d["labels"][1].as_str());
+        self.open_modal(kind, &text, labels, ok, ng, None);
     }
 }

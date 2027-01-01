@@ -361,3 +361,54 @@ fn an_orthographic_camera_keeps_upstreams_arguments() {
     assert!((o[1] - 800. / 600.).abs() < 1e-6);
     assert_eq!(cam["camera"]["near"], 0.1);
 }
+
+/// Plug-ins play their clicks with howler.js and read the volume per slot.
+#[test]
+fn a_plug_in_plays_a_sound_with_howler() {
+    let mut v = vm("6.00", &[("data/scenario/first.ks", "[s]"), ("data/sound/click.ogg", "")]);
+    run(&mut v, 100);
+    v.eval_script(
+        "f.v = TG.stat.map_se_volume['0'] || TG.config.defaultSeVolume; f.end = 0; \
+         f.s = new Howl({ src: './data/sound/click.ogg', volume: 0.5, onend: function () { f.end += 1; } }); f.s.play();",
+    );
+    v.requests().unwrap();
+    run(&mut v, 100);
+    let heard: Vec<_> = v.audio.playing.values().cloned().collect();
+    assert_eq!(heard, [("data/sound/click.ogg".to_string(), false)]);
+    assert_eq!(v.js.emb_string("f.end"), "1");
+}
+
+/// Save plug-ins set the button texts of the confirm box and put them back.
+#[test]
+fn an_element_is_visible_again_after_fade_out_and_show() {
+    let mut v = vm("6.00", &[("data/scenario/first.ks", "[s]")]);
+    run(&mut v, 100);
+    v.eval_script("TYRANO.kag.stat.f.n = 0; $('.layer_menu').show().css('opacity', 0.5).fadeOut(50, function () { TYRANO.kag.stat.f.n++; });");
+    v.requests().unwrap();
+    run(&mut v, 200);
+    let menu = v.stage.menu;
+    assert!(!v.dom.node(menu).style.display);
+    assert_eq!(v.js.get_json("TYRANO.kag.stat.f.n"), 1);
+    v.eval_script("$('.layer_menu').show();");
+    v.requests().unwrap();
+    assert!(v.dom.node(menu).style.display);
+    assert_eq!(v.dom.node(menu).style.opacity, 0.5);
+}
+
+#[test]
+fn a_plug_in_sets_the_texts_of_the_confirm_box() {
+    let mut v = vm("6.00", &[("data/scenario/first.ks", "[s]")]);
+    run(&mut v, 100);
+    v.eval_script("f.d = TG.ftag.master_tag.dialog_config; f.d.j_ok.text('Delete'); f.d.j_cancel.text('Keep'); $.confirm('Sure?', function () {});");
+    v.requests().unwrap();
+    run(&mut v, 100);
+    assert!(v.modal_open());
+    for text in ["Delete", "Keep"] {
+        assert!(v.dom.descendants(v.dom.root).into_iter().any(|n| v.dom.text(n) == text), "{text}");
+    }
+    v.modal_click("modal:cancel").unwrap();
+    v.eval_script("f.d.j_ok.text(''); f.d.j_cancel.text(''); $.confirm('Sure?', function () {});");
+    v.requests().unwrap();
+    run(&mut v, 100);
+    assert!(!v.dom.descendants(v.dom.root).into_iter().any(|n| v.dom.text(n) == "Delete"));
+}
