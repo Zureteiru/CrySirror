@@ -19,8 +19,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<String> {
 }
 
 /// Archives whose names are indexed, in the order of a lookup.
-const FOLDERS: [&str; 9] = [
-    "script", "config", "system", "visual", "bgm", "se", "face", "stand", "effect",
+const FOLDERS: [&str; 10] = [
+    "script", "config", "system", "visual", "bgm", "se", "face", "stand", "effect", "movie",
 ];
 
 fn find_file(names: &BTreeMap<String, String>, pack: &str, file: &str) -> Option<String> {

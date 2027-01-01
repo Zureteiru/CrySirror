@@ -51,8 +51,8 @@ string names and constants of the variables that all files share.
 
 Releases from 2020 on put `VER-1.00` and a NUL byte in front of this layout and
 store UTF-8. `normalize` rewrites their text to CP932. Their host function
-numbers are a third table, which this crate does not know yet. The first call
-stops with an error that says so.
+numbers use a third table. The adapter translates recognized selectors to the
+split layout and reports the original number for unmapped calls.
 
 The step function is `0x4e4f70` with the jump table `0x4e5ce8`. Only the
 differences are listed:
@@ -76,6 +76,10 @@ results use three buffers in turn. A fourth holds the text of a number.
 `adapter/split.rs` translates the 426 host function numbers of this program
 (table `0x57a670`) to the numbers of the older one. Text functions, pointer
 questions and menu settings have no older number and are answered there.
+
+In the VER-1.00 switch at `0x89da88`, opcodes 63 through 68 correspond to
+61 through 66 above. The host switch at `0x70c8f4` has 602 entries. The
+adapter maps supported entries through the split table.
 
 ## TDM45 configuration
 
