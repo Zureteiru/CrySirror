@@ -2266,7 +2266,8 @@ fn install_layer(rt: &mut Rt) {
             // krkrz tTJSNI_BaseLayer::DoBoxBlur (LayerIntf.cpp): a box blur
             // of the clip rect over (-xblur,-yblur)..(xblur,yblur); the alpha
             // face (dfAlpha, or dfAuto on an alpha layer) weights colour by
-            // alpha (DoBoxBlurForAlpha).
+            // alpha (DoBoxBlurForAlpha). All other faces blur the four
+            // channels alone.
             ("doBoxBlur", |rt, t, a| {
                 const M: &str = "Layer.doBoxBlur";
                 let h = this_of(rt, t, M)?;
@@ -2285,9 +2286,7 @@ fn install_layer(rt: &mut Rt) {
                 let alpha_weighted = match face {
                     0 => true,
                     128 => l.kind != 1,
-                    _ => {
-                        return Err(unsupported(&format!("{M} with face={face}"), "per-channel box blur faces"));
-                    }
+                    _ => false,
                 };
                 let [cx, cy, cw, ch] = clip_of(&l);
                 if cw <= 0 || ch <= 0 {
