@@ -1,12 +1,20 @@
 // MadoCrypt archive evidence follows xp3-brute PR #4 (docs/third-party/xp3-brute.txt).
 use super::*;
 
-const HEADERS: &[&[u8]] = &[
-    b"TLG0.0\0sds\x1a",
-    b"TLG5.0\0raw\x1a",
-    b"TLG6.0\0raw\x1a",
-    b"KBAD100\0",
+/// Known first bytes of the files with an extension.
+const HEADERS: &[(&str, &[&[u8]])] = &[
+    ("tlg", &[b"TLG0.0\0sds\x1a", b"TLG5.0\0raw\x1a", b"TLG6.0\0raw\x1a", b"KBAD100\0"]),
+    ("png", &[b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"]),
+    // Version 0, first page, position 0.
+    ("ogg", &[b"OggS\0\x02\0\0\0\0\0\0\0\0"]),
 ];
+fn headers(path: &str) -> &'static [&'static [u8]] {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    HEADERS
+        .iter()
+        .find(|(known, _)| extension.eq_ignore_ascii_case(known))
+        .map_or(&[], |(_, headers)| headers)
+}
 const PROBE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn from_header(raw: &[u8], hash: u32, magic: &[u8]) -> Option<u32> {
@@ -33,11 +41,7 @@ fn infer(base: &ParsedArchive, ids: &BTreeSet<u32>, ctx: &DecodeContext) -> Resu
         .entries
         .iter()
         .filter(|e| {
-            ids.contains(&e.id)
-                && e.path
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tlg"))
-                && e.size >= 8
+            ids.contains(&e.id) && !headers(&e.path).is_empty() && e.size >= 8
         })
         .take(32)
     {
@@ -49,13 +53,13 @@ fn infer(base: &ParsedArchive, ids: &BTreeSet<u32>, ctx: &DecodeContext) -> Resu
         let Ok(raw) = base.open(e.id, ctx) else {
             continue;
         };
-        let mut head = [0; 11];
+        let mut head = [0; 16];
         let n = e.size.min(head.len() as u64) as usize;
         if crysirror_resource::read_exact_at(raw.as_ref(), 0, &mut head[..n]).is_err() {
             continue;
         }
         let hash = base.xp3(e.id).context("missing XP3 Adler-32")?.adler32;
-        for header in HEADERS {
+        for header in headers(&e.path) {
             if let Some(seed) = from_header(&head[..n], hash, header) {
                 let Ok((plain, decoded)) = checksums(raw.as_ref(), e.size, &key(seed ^ hash), ctx)
                 else {
@@ -251,5 +255,26 @@ mod tests {
         ctx.resolver = None;
         let single = Xp3.open(memory(xp3_archive(&[a])), &ctx).unwrap();
         assert!(single.open(0, &ctx).is_err());
+    }
+
+    /// An archive that has no TLG picture proves its seed with PNG pictures or
+    /// Ogg sounds.
+    #[test]
+    fn png_and_ogg_headers_prove_a_seed_too() {
+        let (seed, script) = (0x2abb_ccdd, b"Scripts.execStorage(\"system/Initialize.tjs\");");
+        let picture = |n: u8| [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), &[n; 40]].concat();
+        let sound = |n: u8| [b"OggS\0\x02\0\0\0\0\0\0\0\0".as_slice(), &[n; 50]].concat();
+        for bodies in [[picture(1), picture(2)], [sound(3), sound(4)], [picture(5), sound(6)]] {
+            let name = |body: &[u8]| if body[0] == b'O' { "x.ogg" } else { "x.PNG" };
+            let archive = xp3_archive(&[
+                file("startup.tjs", script, Some(seed)),
+                file(name(&bodies[0]), &bodies[0], Some(seed)),
+                file(name(&bodies[1]), &bodies[1], Some(seed)),
+            ]);
+            let ctx = DecodeContext::new(ClientId(1));
+            let archive = Xp3.open(memory(archive), &ctx).unwrap();
+            let opened = archive.open(0, &ctx).unwrap();
+            assert_eq!(read_all(opened.as_ref(), 100).unwrap(), script);
+        }
     }
 }
