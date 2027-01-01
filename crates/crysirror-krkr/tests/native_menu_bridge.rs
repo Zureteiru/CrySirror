@@ -70,6 +70,28 @@ fn host_menu_selection_reaches_tjs_callback_without_canvas_pointer_input() {
 }
 
 #[test]
+fn an_item_with_another_owner_takes_the_window_of_its_parent() {
+    let (_dir, mut runtime) = fixture(
+        r#"
+        var w = new Window(); w.visible = true;
+        class Action extends MenuItem {
+            function Action(owner, name) { super.MenuItem(owner, name); }
+            function onClick() { Debug.message("other_owner", caption); }
+        }
+        var file = new MenuItem(global, "File"), item = new Action(%[], "Item");
+        file.add(item); w.menu.add(file);
+    "#,
+    );
+    runtime.tick(0, InputFrame::default()).unwrap();
+    runtime.host.engine.ui.menus.set_native_bars(true);
+    let item = runtime.host.engine.ui.menus.get(1, 1).unwrap().items[0].children[0].id;
+    runtime.host.engine.ui.activate_menu_item(1, 1, item).unwrap();
+    runtime.tick(16, InputFrame::default()).unwrap();
+    let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("other_owner, Item"), "{log}");
+}
+
+#[test]
 fn empty_popup_ex_is_not_reported_as_a_cancelled_selection() {
     let (_dir, mut runtime) = fixture(
         r#"

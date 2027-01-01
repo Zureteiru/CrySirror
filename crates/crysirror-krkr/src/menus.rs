@@ -41,13 +41,14 @@ fn state_mut(rt: &mut Rt, h: ObjectHandle) -> Result<&mut MenuState> {
         .get_mut(&h.0)
         .ok_or_else(|| TjsError::runtime("MenuItem is not constructed"))
 }
-fn make(rt: &mut Rt, h: ObjectHandle, window: usize, caption: String) -> Result<()> {
+/// The owner of an item can be any object: KiriKiri only keeps it as the target
+/// of `action` (tTJSNI_BaseMenuItem::Construct). The window of an item is the
+/// one of its root menu, so an item with another owner gets it from `attach`.
+fn make(rt: &mut Rt, h: ObjectHandle, owner: usize, caption: String) -> Result<()> {
     if rt.host().menus.contains_key(&h.0) {
         return Ok(());
     }
-    if !rt.host().windows.contains_key(&window) {
-        return Err(TjsError::runtime("MenuItem owner is not an engine Window"));
-    }
+    let window = if rt.host().windows.contains_key(&owner) { owner } else { 0 };
     let id = (1..=1024)
         .find(|id| !rt.host().menus.values().any(|m| m.id == *id))
         .ok_or_else(|| TjsError::runtime("native menu limit"))?;
@@ -69,14 +70,9 @@ fn make(rt: &mut Rt, h: ObjectHandle, window: usize, caption: String) -> Result<
             bitmaps:Default::default(),
         },
     );
-    rt.set_object_member(h,"owner",Variant::Object(ObjectHandle(window)));
+    rt.set_object_member(h,"owner",Variant::Object(ObjectHandle(owner)));
     let children = rt.alloc_array_object(vec![]);
     rt.set_object_member(h, "__crysirror_menu_children", Variant::Object(children));
-    rt.set_object_member(
-        h,
-        "__crysirror_menu_window",
-        Variant::Object(ObjectHandle(window)),
-    );
     Ok(())
 }
 pub fn root(rt: &mut Rt, window: ObjectHandle) -> Result<ObjectHandle> {
@@ -110,9 +106,6 @@ fn detach(rt: &mut Rt, child: ObjectHandle) -> Result<()> {
 }
 fn attach(rt: &mut Rt, parent: ObjectHandle, child: ObjectHandle, index: usize) -> Result<()> {
     let window = state(rt, parent)?.window;
-    if state(rt, child)?.window != window {
-        return Err(TjsError::runtime("menu items belong to different windows"));
-    }
     let mut ancestor = Some(parent.0);
     let mut depth = 0;
     while let Some(h) = ancestor {
@@ -129,6 +122,12 @@ fn attach(rt: &mut Rt, parent: ObjectHandle, child: ObjectHandle, index: usize) 
     let index = index.min(state(rt, parent)?.children.len());
     state_mut(rt, parent)?.children.insert(index, child.0);
     state_mut(rt, child)?.parent = Some(parent.0);
+    let mut items = vec![child];
+    while let Some(item) = items.pop() {
+        let item = state_mut(rt, item)?;
+        item.window = window;
+        items.extend(item.children.iter().map(|child| ObjectHandle(*child)));
+    }
     let array = children_array(rt, parent)?;
     rt.array_insert(array, index, Variant::Object(child));
     Ok(())
