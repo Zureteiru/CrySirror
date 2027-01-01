@@ -2,9 +2,9 @@
 //! TyranoScript projects: `data/scenario/first.ks` with the engine in
 //! `tyrano/plugins/kag/`, at the game directory or in the packaged
 //! application folder (`resources/app`, `www`, `package.nw`). The release
-//! is the one the engine's own `readme.txt` announces ("TyranoScript …
-//! Ver4.50"), else the profile whose tag set matches the shipped
-//! `kag.tag*.js` (releases sharing a tag set resolve to the newest); the
+//! is the profile whose tag set matches the shipped `kag.tag*.js`; the
+//! engine's own `readme.txt` ("TyranoScript … Ver4.50") chooses between
+//! releases that match equally well (without it the newest); the
 //! frame is `Config.tjs` `scWidth`/`scHeight`; the first scenario is
 //! index.html's `#first_scenario_file` value, else first.ks.
 use super::*;
@@ -62,7 +62,7 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
     }
     let profiles = crysirror_tyrano::profile::Profiles::builtin();
     let Some(matched) = profiles.match_tags(&tags) else { return Ok(None) };
-    let version = engine_readme_version(&base).unwrap_or(matched);
+    let version = engine_readme_version(&base).filter(|v| profiles.fits_as_well(v, &matched, &tags)).unwrap_or(matched);
     let cfg = if base.join("data/system/Config.tjs").is_file() { crysirror_tyrano::parse_config(&text(base.join("data/system/Config.tjs"))?) } else { Default::default() };
     let dim = |k: &str, d: u32| cfg.get(k).and_then(|v| v.trim().parse::<f32>().ok()).map_or(d, |v| v as u32);
     let canvas = [dim("scWidth", 640), dim("scHeight", 480)];
