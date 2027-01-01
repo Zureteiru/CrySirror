@@ -58,6 +58,7 @@ mod adv98v;
 mod azsystem;
 mod adv_machines;
 mod novel;
+mod ikura;
 mod comicmaker;
 mod rugp;
 mod lucifen;
@@ -320,6 +321,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "game".into());
+    if let Some(plan) = ikura::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     // CatSystem2 installers can carry the actual capability root in data/.
     // Select it from its own startup/INT content, without executing the wrapper.
     for prefix in std::iter::once("").chain(find(&names,"data").map(String::as_str)) {

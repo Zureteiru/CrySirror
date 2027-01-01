@@ -2,6 +2,9 @@
 mod bitmap;
 mod dds;
 mod extended;
+mod ikura;
+mod ggd;
+pub use ggd::ikura_labels;
 mod util;
 use anyhow::{ensure, Context, Result};
 use crysirror_image::{
@@ -41,6 +44,8 @@ pub const FORMATS: &[&str] = &[
     "french-bread/ex3",
     "ism/isg",
     "ivory/prs",
+    "ikura/gga",
+    "ikura/ggd",
     "mebius/mcg",
     "pajamas/ep",
     "silky/akb",
@@ -61,6 +66,8 @@ pub fn probe(id: &str, path: &str, b: &[u8]) -> bool {
         "fc01/mcg" => b.starts_with(b"MCG "),
         "french-bread/ex3" => b.starts_with(b"LLIF"),
         "ism/isg" => b.starts_with(b"ISM IMAGEFILE\0"),
+        "ikura/ggd" => ggd::probe(b),
+        "ikura/gga" => b.starts_with(b"GGA00000"),
         "ivory/prs" => b.starts_with(b"YB") && b.get(3) == Some(&3),
         "triangle/yb" => b.starts_with(b"YB") && b.get(3) == Some(&4),
         "mebius/mcg" => b.starts_with(b"MCG") && b.get(3).is_some_and(|&v| v < 8),
@@ -110,6 +117,8 @@ pub fn decode(id: &str, b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageS
     // The path-only formats deliberately still validate their complete payload below.
     ensure!(probe(id, ctx.path, b), "image does not match {id}");
     let image = match id {
+        "ikura/ggd" => ggd::decode(b)?,
+        "ikura/gga" => ikura::decode(b)?,
         "png/png" => decode_png(b)?,
         "jpeg/jpeg" | "google/webp" => decode_standard(b)?,
         "microsoft/bmp" => bitmap::bmp(b)?,

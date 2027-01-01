@@ -133,6 +133,14 @@ pub fn sniff(bytes: &[u8]) -> Result<Container> {
             return Ok(Container::Omv);
         }
     }
+    // Some PS files start with application data. Require a pack followed by
+    // a valid video sequence before identifying one away from byte zero.
+    let prefix = &bytes[..bytes.len().min(64 * 1024)];
+    if let Some(pack) = prefix.windows(4).position(|w| w == [0, 0, 1, 0xba])
+        && mpeg_probe::find_sequence_header(&prefix[pack + 4..]).is_some()
+    {
+        return Ok(Container::Mpeg);
+    }
     bail!("unrecognized video container")
 }
 

@@ -1,0 +1,21 @@
+[package]
+name = "crysirror-ikura"
+description = "Ikura GDL native ISF script adapter"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-formats-arc.workspace = true
+crysirror-image.workspace = true
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-tasks.workspace = true
+encoding_rs = "0.8"
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1581,6 +1581,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("director", config("crates/crysirror-director/src/lib.rs")),
             ("yuuki", config("crates/crysirror-yuuki/src/lib.rs")),
             ("lucifen", config("crates/crysirror-lucifen/src/lib.rs")),
+            ("ikura", config("crates/crysirror-ikura/src/lib.rs")),
             ("adv98v", config("crates/crysirror-adv98v/src/adapter.rs")),
             ("azsystem", config("crates/crysirror-azsystem/src/lib.rs")),
             ("pajamas", config("crates/crysirror-adv-machines/src/lib.rs")),

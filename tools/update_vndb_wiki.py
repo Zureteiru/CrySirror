@@ -27,6 +27,7 @@ ENGINES = {
     "entisgls": ["EntisGLS"],
     "exhibit": ["ExHibit"],
     "flash": ["Flash Player"],
+    "ikura": ["Ikura GDL"],
     "kid": ["KID Engine"],
     "krkr": ["KiriKiri", "KRKR2/KAG3"],
     "leaf": ["AQUAPLUS Engine", "TtT", "xlvns"],

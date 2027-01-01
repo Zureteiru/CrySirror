@@ -1578,3 +1578,80 @@ fn cyberworks_installed_2005_directory_and_scenario_boundaries() -> anyhow::Resu
     assert_eq!(counts, [42202, 6330, 935, 41000]);
     Ok(())
 }
+
+#[test]
+fn ikura_range_boundaries() {
+    let mut old = vec![32, 0];
+    old.extend(fixed(b"A.ISF", 12));
+    old.extend(34u32.to_le_bytes());
+    old.extend([0; 12]);
+    old.extend(37u32.to_le_bytes());
+    old.extend(b"abc");
+    assert_eq!(
+        extract("ikura/drs", old.clone(), &cx()),
+        [("A.ISF".into(), b"abc".to_vec())]
+    );
+    let format = crysirror_formats_arc::legacy_archive("ikura/drs").unwrap();
+    old[30] = 38;
+    assert!(format.open(mem(old), &cx()).is_err());
+
+    let mut new = fixed(b"SM2MPX10", 32);
+    put(&mut new, 8, 1);
+    put(&mut new, 12, 52);
+    put(&mut new, 28, 32);
+    new.extend(fixed(b"B.ISF", 12));
+    new.extend(64u32.to_le_bytes());
+    new.extend(2u32.to_le_bytes());
+    new.resize(64, 0);
+    new.extend(b"ab\0\0");
+    assert_eq!(
+        extract("ikura/drs", new.clone(), &cx()),
+        [("B.ISF".into(), b"ab".to_vec())]
+    );
+    let mut padded = vec![0; 4096];
+    padded.extend_from_slice(&new);
+    assert_eq!(
+        extract("ikura/drs", padded.clone(), &cx()),
+        [("B.ISF".into(), b"ab".to_vec())]
+    );
+    padded.truncate(4096 + 65);
+    assert!(format.open(mem(padded), &cx()).is_err());
+    put(&mut new, 44, 8);
+    assert!(format.open(mem(new), &cx()).is_err());
+}
+
+#[test]
+fn ikura_wmsc_preserves_complete_tracks_and_rejects_short_final_wave() {
+    let format = crysirror_formats_arc::legacy_archive("ikura/drs").unwrap();
+    let mut data = vec![0; 4096];
+    let mut h = fixed(b"SM2MPX10", 32);
+    put(&mut h, 8, 2);
+    put(&mut h, 12, 72);
+    h[16..20].copy_from_slice(b"wmsc");
+    put(&mut h, 28, 32);
+    data.extend(h);
+    for (name, off, size) in [("A.WAV", 80u32, 4u32), ("B.WAV", 96, 4156)] {
+        data.extend(fixed(name.as_bytes(), 12));
+        data.extend(off.to_le_bytes());
+        data.extend(size.to_le_bytes());
+    }
+    data.resize(4096 + 80, 0);
+    data.extend(b"test");
+    data.resize(4096 + 96, 0);
+    data.extend(b"RIFF");
+    data.extend(4148u32.to_le_bytes());
+    data.extend(b"WAVE");
+    data.resize(4256, 0);
+    let bank = format.open(mem(data.clone()), &cx()).unwrap();
+    let reader = bank.open(0, &cx()).unwrap();
+    assert_eq!(read_all(reader.as_ref(), 4).unwrap(), b"test");
+    assert_eq!(bank.entries()[1].stored_size, 64);
+    assert!(bank.open(1, &cx()).is_err());
+    for pos in [16, 51, 64, 96, 100, 104] {
+        let mut bad = data.clone();
+        bad[4096 + pos] ^= 0x40;
+        assert!(format.open(mem(bad), &cx()).is_err(), "{pos}");
+    }
+    data.pop();
+    assert!(format.open(mem(data), &cx()).is_err());
+}

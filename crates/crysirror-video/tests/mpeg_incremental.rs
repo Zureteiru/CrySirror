@@ -4,7 +4,8 @@ use crysirror_video::mpeg::{self, AudioChunk, VideoFrame};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 fn oracle_video(bytes: &[u8], limit: usize) -> Vec<VideoFrame> {
-    let header = crysirror_video::mpeg_probe::find_sequence_header(&bytes[..bytes.len().min(65536)]);
+    let header =
+        crysirror_video::mpeg_probe::find_sequence_header(&bytes[..bytes.len().min(65536)]);
     let duration = header
         .as_ref()
         .and_then(|h| crysirror_video::mpeg_probe::fps_from_frame_rate_code(h.frame_rate_code))
@@ -241,4 +242,51 @@ fn local_movie_prefix_matches_pinned_video_and_audio_helpers() {
         "exact local prefix: 12 RGBA/PTS frames, 2 PCM/PTS chunks; video bytes={} audio bytes={}",
         video_stats.encoded_bytes, s.encoded_bytes
     );
+}
+
+#[test]
+fn application_prefix_keeps_ps_timestamps_pixels_and_mp2_audio() {
+    let fixture = include_bytes!("fixtures/media_av.mpg");
+    let mut prefixed = vec![0x55; 4096];
+    prefixed.extend_from_slice(fixture);
+    assert_eq!(
+        crysirror_video::sniff(&prefixed).unwrap(),
+        crysirror_video::Container::Mpeg
+    );
+    assert!(crysirror_video::sniff(&prefixed[..4112]).is_err());
+    let mut movie = crysirror_video::open_mpeg_seekable(Cursor::new(prefixed.clone())).unwrap();
+    assert_eq!(movie.info().width, 32);
+    let mut frames = Vec::new();
+    mpeg::decode_video(
+        Cursor::new(&prefixed),
+        || false,
+        |f| {
+            frames.push(f);
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(frames.len(), 8);
+    assert_eq!(frames, oracle_video(fixture, usize::MAX));
+    for frame in frames {
+        let actual = movie.next_frame().unwrap().unwrap();
+        assert_eq!(actual.rgba, frame.rgba);
+    }
+    assert!(movie.next_frame().unwrap().is_none());
+    let audio = |input: &[u8]| {
+        let mut chunks = Vec::new();
+        mpeg::decode_audio(
+            Cursor::new(input),
+            || false,
+            |chunk| {
+                chunks.push(chunk);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        chunks
+    };
+    let expected = audio(fixture);
+    assert!(!expected.is_empty());
+    assert_eq!(audio(&prefixed), expected);
 }

@@ -43,7 +43,8 @@ pub struct PacketRange {
 
 /// Locate elementary-stream payloads without copying them.
 pub fn packet_ranges(data: &[u8]) -> Vec<PacketRange> {
-    match detect_kind(data) {
+    let (kind, start) = detect_kind(data, 0);
+    match kind {
         ContainerKind::Es | ContainerKind::Auto => (!data.is_empty())
             .then(|| PacketRange {
                 stream_type: StreamType::MpegVideo,
@@ -52,14 +53,13 @@ pub fn packet_ranges(data: &[u8]) -> Vec<PacketRange> {
             })
             .into_iter()
             .collect(),
-        ContainerKind::MpegPs => packet_ranges_ps(data),
+        ContainerKind::MpegPs => packet_ranges_ps(data, start),
         ContainerKind::MpegTs => packet_ranges_ts(data),
     }
 }
 
-fn packet_ranges_ps(data: &[u8]) -> Vec<PacketRange> {
+fn packet_ranges_ps(data: &[u8], mut pos: usize) -> Vec<PacketRange> {
     let mut packets = Vec::new();
-    let mut pos = 0usize;
     while let Some((start, sid)) = find_start_code(data, pos) {
         let stream_type = if (0xE0..=0xEF).contains(&sid) {
             StreamType::MpegVideo
@@ -177,6 +177,7 @@ pub struct Demuxer {
     stream_type: StreamType,
 
     buf: Vec<u8>,
+    probe_pts: Option<i64>,
 
     // TS state
     ts_video_pid: Option<u16>,
@@ -191,6 +192,7 @@ impl Demuxer {
             kind: ContainerKind::Auto,
             stream_type: StreamType::MpegVideo,
             buf: Vec::new(),
+            probe_pts: None,
             ts_video_pid: None,
             ts_audio_pid: None,
             ts_private_audio_pid: None,
@@ -203,6 +205,7 @@ impl Demuxer {
             kind: ContainerKind::Es,
             stream_type: kind,
             buf: Vec::new(),
+            probe_pts: None,
             ts_video_pid: None,
             ts_audio_pid: None,
             ts_private_audio_pid: None,
@@ -221,10 +224,21 @@ impl Demuxer {
     /// This is the preferred API for memory-sensitive callers because it allows
     /// reusing `out` capacity across calls.
     pub fn push_into(&mut self, data: &[u8], pts_90k: Option<i64>, out: &mut Vec<Packet>) {
+        let previous = self.buf.len();
         self.buf.extend_from_slice(data);
 
         if self.kind == ContainerKind::Auto {
-            self.kind = detect_kind(&self.buf);
+            if !data.is_empty() {
+                self.probe_pts = self.probe_pts.or(pts_90k);
+            }
+            let (kind, start) = detect_kind(&self.buf, previous);
+            self.kind = kind;
+            if start != 0 {
+                self.buf.drain(..start);
+            }
+            if matches!(kind, ContainerKind::MpegTs | ContainerKind::MpegPs) {
+                self.probe_pts = None;
+            }
         }
 
         match self.kind {
@@ -232,7 +246,7 @@ impl Demuxer {
                 if !self.buf.is_empty() {
                     out.push(Packet {
                         stream_type: self.stream_type,
-                        pts_90k,
+                        pts_90k: self.probe_pts.take().or(pts_90k),
                         data: std::mem::take(&mut self.buf),
                     });
                 }
@@ -454,20 +468,41 @@ impl Demuxer {
     }
 }
 
-fn detect_kind(buf: &[u8]) -> ContainerKind {
-    // TS: sync byte 0x47 with 188-byte periodicity.
-    if buf.len() >= 188 * 3 && buf[0] == 0x47 && buf[188] == 0x47 && buf[376] == 0x47 {
-        return ContainerKind::MpegTs;
+// Match the sequence probe's bounded prefix. A program stream can have
+// several KiB of non-MPEG data before the first pack. Return that pack's
+// offset so unrelated start codes in the prefix cannot be taken for PES.
+fn detect_kind(buf: &[u8], previous: usize) -> (ContainerKind, usize) {
+    const PROBE_BYTES: usize = 64 * 1024;
+    const TS_SYNC_BYTES: usize = 188 * 2 + 1;
+    let mut from = previous.saturating_sub(3);
+    if buf.first() == Some(&0x47) {
+        if buf.len() < TS_SYNC_BYTES {
+            return (ContainerKind::Auto, 0);
+        }
+        if buf[188] == 0x47 && buf[376] == 0x47 {
+            return (ContainerKind::MpegTs, 0);
+        }
+        // The previous short read could only check the TS candidate.
+        if previous < TS_SYNC_BYTES {
+            from = 0;
+        }
     }
-    // PS: pack start code 00 00 01 BA.
-    if buf
-        .windows(4)
-        .take(4096)
-        .any(|w| w == [0x00, 0x00, 0x01, 0xBA])
-    {
-        return ContainerKind::MpegPs;
+
+    // Retain up to three bytes of overlap for a split start code. Scan
+    // each byte a bounded number of times even with one-byte reads.
+    let probe = &buf[..buf.len().min(PROBE_BYTES)];
+    while let Some((at, code)) = find_start_code(probe, from) {
+        match code {
+            0xba => return (ContainerKind::MpegPs, at),
+            0xb3 => return (ContainerKind::Es, 0),
+            _ => from = at + 1,
+        }
     }
-    ContainerKind::Es
+    if buf.len() >= PROBE_BYTES {
+        (ContainerKind::Es, 0)
+    } else {
+        (ContainerKind::Auto, 0)
+    }
 }
 
 fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, u8)> {

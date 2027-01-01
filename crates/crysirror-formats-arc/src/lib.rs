@@ -19,6 +19,8 @@ mod images;
 mod malie_dzi;
 pub mod images_a;
 pub mod images_b;
+pub use images_b::ikura_labels;
+pub mod ikura_gan;
 pub mod images_c;
 pub mod images_d;
 mod legacy;
