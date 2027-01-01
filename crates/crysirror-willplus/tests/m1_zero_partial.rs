@@ -335,7 +335,7 @@ fn property_groups_10_11_set_clip_and_source_crop() {
     machine.execute(&mut host, &program, &instruction, 0).unwrap();
     machine.flush(&mut host).unwrap();
     assert_eq!(machine.state.layers["sprite"].clip, None);
-    assert!(host.layers()[&root].get("clip").is_none());
+    assert!(host.layers()[&root]["clip"].is_null());
 }
 
 #[test]
@@ -709,7 +709,7 @@ fn tone_0x3d_0x3e_and_erase_0x38_0x53_0x13_work() {
     machine.execute(&mut host, &program, &ins[1], 32).unwrap();
     assert_eq!(machine.state.screen_tone, None);
     machine.flush(&mut host).unwrap();
-    assert!(host.layers()[&leaf_id].get("filter").is_none());
+    assert!(host.layers()[&leaf_id]["filter"].is_null());
 
     for idx in 2..=4 {
         machine.execute(&mut host, &program, &ins[idx], 48).unwrap();

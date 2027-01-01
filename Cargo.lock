@@ -5238,6 +5238,7 @@ dependencies = [
  "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
+ "crysirror-scene",
  "crysirror-tasks",
  "crysirror-text",
  "crysirror-translation",

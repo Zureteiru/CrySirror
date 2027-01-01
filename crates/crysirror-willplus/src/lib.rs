@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 pub mod adapter;
 pub mod bootstrap;
+mod frame;
 pub mod layers;
 pub mod log;
 pub mod message;
