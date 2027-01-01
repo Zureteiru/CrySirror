@@ -70,6 +70,9 @@ fn make(rt: &mut Rt, h: ObjectHandle, owner: usize, caption: String) -> Result<(
             bitmaps:Default::default(),
         },
     );
+    // Keep the constructor's action target alive even when the script
+    // replaces the public owner member or reparents the item.
+    rt.set_object_member(h, "__crysirror_menu_action_owner", Variant::Object(ObjectHandle(owner)));
     rt.set_object_member(h,"owner",Variant::Object(ObjectHandle(owner)));
     let children = rt.alloc_array_object(vec![]);
     rt.set_object_member(h, "__crysirror_menu_children", Variant::Object(children));
@@ -358,7 +361,15 @@ pub fn install(rt: &mut Rt) {
         class,
         &[
             ("finalize", |_, _, _| Ok(Variant::Void)), // Native base finalizer is explicitly empty.
-            ("onClick", |_, _, _| Ok(Variant::Void)), // Default event handler; script subclasses override it.
+            // MenuItemIntf.cpp:308-322. An override decides whether to invoke
+            // this default handler, for both host activation and script clicks.
+            ("onClick", |rt, this, _| {
+                let item = this_of(rt, this, "MenuItem.onClick")?;
+                let Some(owner) = rt.object_member(item, "__crysirror_menu_action_owner").object_handle() else {
+                    return Ok(Variant::Void);
+                };
+                crate::native_members::action(rt, owner, item, "onClick", &[], &[])
+            }),
             ("click", |rt, this, _| {
                 let h = this_of(rt, this, "MenuItem.click")?;
                 if state(rt, h)?.enabled {
