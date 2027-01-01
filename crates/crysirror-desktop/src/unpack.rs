@@ -94,7 +94,13 @@ impl Source {
         Ok(Self {
             client,
             engine: c.adapter.clone(),
-            providers: rt.host.fs.archive_providers(client),
+            // Launch mounts expose bare Marble stems. Export reopens the
+            // volumes to add the extension that belongs to each of them.
+            providers: if c.adapter == "marble" {
+                Vec::new()
+            } else {
+                rt.host.fs.archive_providers(client)
+            },
             storage: rt.host.fs.storage(client)?,
             images: rt.assets.decoders.clone(),
             config: c.config.clone(),
@@ -144,7 +150,7 @@ impl Source {
                 );
                 canonical(path)?;
                 let ext = extension(path);
-                let kind = category(&self.engine, &name, &point, &ext);
+                let kind = member_category(&self.engine, &name, &point, path, &ext);
                 *scopes.entry(kind.to_owned()).or_default() += 1;
                 if !ext.is_empty()
                     && ext.len() <= 24
@@ -202,6 +208,18 @@ fn extension(path: &str) -> String {
         .unwrap_or("")
         .to_ascii_lowercase()
 }
+fn member_category(engine: &str, pack: &str, point: &str, path: &str, ext: &str) -> &'static str {
+    if engine == "lightvn"
+        && ext == "txt"
+        && path
+            .split('/')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Shaders"))
+    {
+        return "other";
+    }
+    category(engine, pack, point, ext)
+}
 fn category(engine: &str, pack: &str, point: &str, ext: &str) -> &'static str {
     // Cyberworks numbers different media with the same .dat extension.
     // Its detector classifies each index before mounting it.
@@ -215,6 +233,11 @@ fn category(engine: &str, pack: &str, point: &str, ext: &str) -> &'static str {
         }
     }
     match (engine, ext) {
+        ("ikura", "isf") | ("bruns", "bso") | ("lcscript", "snx") | ("eagls", "dat") => "scripts",
+        ("ikura", "gg0" | "gg1" | "gg2" | "gg3" | "ggd") | ("marble", "prs") | ("eagls", "gr") => {
+            "images"
+        }
+        ("bruns", "um3") | ("marble", "way") => "audio",
         (
             "ai5win",
             "gp4" | "akb" | "gcc" | "gpr" | "mmo" | "g16" | "g24" | "g32" | "gpx" | "vsp" | "pms"
@@ -412,7 +435,7 @@ impl Catalog {
             for path in files {
                 cancel.check()?;
                 let ext = extension(path);
-                let kind = category(&self.engine, &pack.name, &pack.point, &ext);
+                let kind = member_category(&self.engine, &pack.name, &pack.point, path, &ext);
                 if scope != "all" && scope != kind && scope.strip_prefix('.') != Some(ext.as_str())
                 {
                     continue;
@@ -420,6 +443,7 @@ impl Catalog {
                 progress(report.written + report.failed, total, path);
                 let png = request.format == Format::Png && kind == "images" && ext != "png";
                 let result = write_entry(
+                    &self.engine,
                     &root,
                     &directory,
                     pack,
@@ -455,6 +479,7 @@ struct Report {
 }
 
 fn write_entry(
+    engine: &str,
     root: &Dir,
     folder: &str,
     pack: &Pack,
@@ -465,9 +490,24 @@ fn write_entry(
 ) -> Result<()> {
     canonical(path)?;
     cancel.check()?;
-    let reader = pack.provider.open(path)?;
+    let reader = crysirror_formats_arc::protected::open(
+        engine,
+        path,
+        pack.provider.open(path)?,
+        MAX_DECODED_BYTES as u64,
+        &|| cancel.check(),
+    )?;
     let output = if png.is_some() {
         format!("{folder}/{path}.png")
+    } else if matches!(extension(path).as_str(), "mcdat" | "um3") {
+        // These suffixes hide the media type.
+        let mut head = [0; 16];
+        let size = reader.len()?.min(16) as usize;
+        crysirror_resource::read_exact_at(reader.as_ref(), 0, &mut head[..size])?;
+        match crysirror_formats_arc::protected::media_extension(&head[..size]) {
+            Some(ext) => format!("{folder}/{path}.{ext}"),
+            None => format!("{folder}/{path}"),
+        }
     } else {
         format!("{folder}/{path}")
     };

@@ -29,7 +29,7 @@ fn source(dir: &SourcePath, state: &Path, engine: &str) -> Result<Source> {
     })
 }
 
-fn registry() -> Result<FormatRegistry> {
+pub(super) fn registry() -> Result<FormatRegistry> {
     let mut formats = FormatRegistry::default();
     crysirror_formats_arc::register(&mut formats)?;
     formats.register(Arc::new(crysirror_artemis::pfs::Pf8))?;
@@ -37,7 +37,18 @@ fn registry() -> Result<FormatRegistry> {
     Ok(formats)
 }
 
-fn mount(
+/// Decode context that can open files beside the container.
+pub(super) fn context(source: &Source, name: &str, cancel: &Cancellation) -> DecodeContext {
+    let mut cx = DecodeContext::new(source.client).with_cancellation(cancel.clone());
+    cx.source_name = Some(name.into());
+    let root = source.installation.clone();
+    cx.resolver = Some(Arc::new(move |path: &str| {
+        Ok(root.open_read(&VfsPath::new(Mount::Asset, path)?)?)
+    }));
+    cx
+}
+
+pub(super) fn mount(
     source: &Source,
     formats: &FormatRegistry,
     name: &str,
@@ -49,12 +60,7 @@ fn mount(
     if format == "kid/lnk" {
         return native::kid(name, file);
     }
-    let mut cx = DecodeContext::new(source.client).with_cancellation(cancel.clone());
-    cx.source_name = Some(name.into());
-    let root = source.installation.clone();
-    cx.resolver = Some(Arc::new(move |path: &str| {
-        Ok(root.open_read(&VfsPath::new(Mount::Asset, path)?)?)
-    }));
+    let cx = context(source, name, cancel);
     let (_, bank) = formats.open(file, Some(format), &cx)?;
     Ok(Arc::new(ArchiveMount::new(bank, cx)?))
 }
@@ -85,6 +91,14 @@ pub(super) fn fallback(
     cancel: &Cancellation,
     err: anyhow::Error,
 ) -> Result<Catalog> {
+    if let Some(report) = err.downcast_ref::<crate::detect::RecognitionOnly>()
+        && matches!(
+            report.engine,
+            "ikura" | "lightvn" | "bruns" | "marble" | "saisys" | "eagls" | "lcscript"
+        )
+    {
+        return source(dir, state, report.engine)?.scan(cancel);
+    }
     if let Some(name) = entry.filter(|p| extension(p) == "xp3") {
         return single(dir, name, "kirikiri/xp3", state, cancel)
             .with_context(|| format!("game detection: {err:#}"));

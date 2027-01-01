@@ -12,6 +12,14 @@ pub(super) type Provider = Arc<dyn VfsProvider>;
 
 fn folders(engine: &str) -> &'static [&'static str] {
     match engine {
+        "saisys" => &["grd", "cat", "midi", "wav", "scn"],
+        "bruns" => &["scene", "voice", "music", "effect", "parts", "image"],
+        "lightvn" => &[
+            "data", "scripts", "images", "bgm", "voices", "movies", "sfx",
+        ],
+        "eagls" => &["cg", "wave", "script", "movie"],
+        "marble" | "lcscript" => &[],
+        "ikura" => &["cdda"],
         "unity" | "amanatsu" => &[
             "abdata",
             "lib",
@@ -117,7 +125,7 @@ fn folders(engine: &str) -> &'static [&'static str] {
     }
 }
 
-fn private(name: &str) -> bool {
+pub(super) fn private(name: &str) -> bool {
     name.starts_with('.')
         || matches!(name, "save" | "saves" | "savedata" | "save_data")
         || name.strip_prefix("save").is_some_and(|r| {
@@ -165,6 +173,9 @@ fn loose(engine: &str, path: &str, ext: &str) -> bool {
     }
     if matches!(ext, "txt" | "json" | "js" | "dat") {
         return match engine {
+            "saisys" => path.starts_with("scn/") && ext == "txt",
+            "eagls" => path.starts_with("script/") && ext == "dat",
+            "lightvn" => path.starts_with("scripts/") && ext == "txt",
             "rmmv" | "vnm" | "cocos2d" | "tyrano" => {
                 matches!(ext, "json" | "js" | "txt") && path.contains('/')
             }
@@ -188,6 +199,9 @@ fn loose(engine: &str, path: &str, ext: &str) -> bool {
         ("unity" | "amanatsu", _) => {
             path.contains("streamingassets/") && category(engine, "", "", ext) != "other"
         }
+        ("saisys", "") => path.starts_with("grd/") || path.starts_with("cat/"),
+        ("lightvn", "mcdat") => path.starts_with("data/_/"),
+        ("eagls", "ani") | ("saisys", "scn") | ("bruns", "cfg") => true,
         ("krkr", "xp3") => false,
         ("nscripter", "nscript" | "nt2" | "nt3")
         | ("siglus", "gan" | "anm" | "gan2")
@@ -304,9 +318,59 @@ impl Source {
             }
         }
 
+        // With an index, export logical assets once. The generic export
+        // worker opens each physical reader using the logical member name.
+        if engine == "lightvn"
+            && let Some((index, _)) = files
+                .iter()
+                .find(|(p, _)| p.eq_ignore_ascii_case("Data/_/0.mcdat"))
+        {
+            let reader = self.reader(index)?;
+            match crysirror_formats_arc::protected::mcdat_index(reader, &|| cancel.check()) {
+                Ok(entries) => {
+                    let root = self.installation.clone();
+                    let entries = entries.into_iter().filter(|(name, _)| {
+                        !name
+                            .split('/')
+                            .any(|part| private(&part.to_ascii_lowercase()))
+                    });
+                    self.providers
+                        .push(Members::indexed(index, entries, move |physical| {
+                            Ok(root.open_read(&VfsPath::new(Mount::Asset, physical)?)?)
+                        })?);
+                    files.retain(|(path, _)| {
+                        !path.to_ascii_lowercase().starts_with("data/_/")
+                            || extension(path) != "mcdat"
+                    });
+                }
+                Err(err) => {
+                    cancel.check()?;
+                    self.warnings.push(format!("{index}: {err:#}"));
+                }
+            }
+        }
+        let mut pictures = Vec::new();
         let mut loose_files = Vec::new();
         for (path, native) in files {
             cancel.check()?;
+            // Extensionless TScenario resources are ordinary image files.
+            // Keep only the mapping, not hundreds of open file handles.
+            if engine == "saisys" && extension(&path).is_empty() {
+                let mut head = [0; 8];
+                let file = self.reader(&path)?;
+                crysirror_resource::read_exact_at(file.as_ref(), 0, &mut head)?;
+                let ext = if head == *b"\x89PNG\r\n\x1a\n" {
+                    "png"
+                } else if &head[..2] == b"BM" {
+                    "bmp"
+                } else {
+                    self.warnings
+                        .push(format!("unknown image header in {path}"));
+                    continue;
+                };
+                pictures.push((format!("{path}.{ext}"), path));
+                continue;
+            }
             if !native {
                 loose_files.push(path);
                 continue;
@@ -321,6 +385,13 @@ impl Source {
                 Ok(None) => {}
                 Err(err) => self.warnings.push(format!("{path}: {err:#}")),
             }
+        }
+        if !pictures.is_empty() {
+            let root = self.installation.clone();
+            self.providers
+                .push(Members::indexed("pictures", pictures, move |path| {
+                    Ok(root.open_read(&VfsPath::new(Mount::Asset, path)?)?)
+                })?);
         }
         if !loose_files.is_empty() {
             let root = self.installation.clone();
@@ -337,6 +408,12 @@ impl Source {
 fn native_file(engine: &str, path: &str, ext: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     match engine {
+        "marble" => ext == "mbl" && path.starts_with("mg_"),
+        "ikura" => matches!(path, "data" | "isf" | "ggd" | "voice" | "se" | "wmsc"),
+        "lightvn" => ext == "vndat" && path.starts_with("data/"),
+        "eagls" => ext == "pak" && path.contains('/'),
+        // Volumes have no extension. A companion LST names their members.
+        "lcscript" => ext.is_empty() && !path.contains('/'),
         "unity" | "amanatsu" => unity::candidate(path, name, ext),
         "cocos2d" => path == "res/framework_precompiled.zip",
         "artemis" => {

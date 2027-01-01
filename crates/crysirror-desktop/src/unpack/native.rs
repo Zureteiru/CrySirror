@@ -5,6 +5,8 @@ use super::*;
 use crysirror_resource::{io::memory, read_exact_at, subrange};
 use std::io::{self, Read, Seek, SeekFrom};
 
+mod novel;
+
 type Open = dyn Fn(&str) -> Result<Reader> + Send + Sync;
 pub(super) struct Members {
     name: String,
@@ -108,6 +110,19 @@ impl Source {
         let limited =
             |max| crysirror_resource::io::read_all_checked(file.as_ref(), max, &|| cancel.check());
         let reader = match self.engine.as_str() {
+            // The directory is a companion file.
+            engine @ ("eagls" | "lcscript") => {
+                let format = if engine == "eagls" {
+                    "eagls/pak"
+                } else {
+                    "lcscript/lst"
+                };
+                let formats = direct::registry()?;
+                return Ok(Some(direct::mount(self, &formats, path, format, cancel)?));
+            }
+            "marble" | "ikura" | "lightvn" => {
+                return novel::bank(self, path, file, cancel);
+            }
             "cocos2d" => {
                 use crysirror_resource::zip;
                 let data = limited(64 << 20)?;

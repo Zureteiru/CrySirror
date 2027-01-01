@@ -334,6 +334,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = lcscript::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = marble::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = saisys::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
+    if let Some(report) = novel::recognize(dir, &names, explicit_exe)? { return Err(report.into()); }
     // CatSystem2 installers can carry the actual capability root in data/.
     // Select it from its own startup/INT content, without executing the wrapper.
     for prefix in std::iter::once("").chain(find(&names,"data").map(String::as_str)) {

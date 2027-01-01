@@ -461,6 +461,151 @@
       ]
     },
     {
+      "adapter": "bruns",
+      "config": [
+        {
+          "doc": "Client-relative directory containing brunsNNNN.bso scene files.",
+          "name": "directory",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Initial program number.",
+          "name": "scene",
+          "rust_type": "i32"
+        },
+        {
+          "doc": "Initial a3:define-set number.",
+          "name": "set",
+          "rust_type": "i32"
+        },
+        {
+          "doc": "Logical screen dimensions from the application's window configuration.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "eagls",
+      "config": [
+        {
+          "doc": "Directory containing original event scripts, loose or mounted.",
+          "name": "scripts",
+          "rust_type": "String"
+        },
+        {
+          "doc": "First event file relative to the script directory.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Logical width and height from the installation.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "ikura",
+      "config": [
+        {
+          "doc": "Startup member under the mounted ISF volume.",
+          "name": "entry",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
+      "adapter": "lcscript",
+      "config": [
+        {
+          "doc": "Client-relative path of the plain binary SNX entry.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Logical dimensions of the text presentation in pixels.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "lightvn",
+      "config": [
+        {
+          "doc": "Scenario folder relative to the installation.",
+          "name": "scripts",
+          "rust_type": "String"
+        },
+        {
+          "doc": "UTF-8 initial script relative to the scenario folder.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Optional project-local command dictionary.",
+          "name": "commands",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Native logical width and height.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "marble",
+      "config": [
+        {
+          "doc": "Relative path to the original editor script, normally MAIN.S.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Command vocabulary selected by the engine executable.",
+          "name": "profile",
+          "rust_type": "Profile"
+        }
+      ]
+    },
+    {
+      "adapter": "saisys",
+      "config": [
+        {
+          "doc": "Client-relative SCN folder.",
+          "name": "scenarios",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Directory containing extensionless PNGs.",
+          "name": "graphics",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Directory containing standard MIDI files.",
+          "name": "music",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Directory containing waveform assets and voice subfolders.",
+          "name": "sounds",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Scenario source extension, without the dot.",
+          "name": "extension",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Optional filename containing the original staff labels.",
+          "name": "executable",
+          "rust_type": "Option<String>"
+        }
+      ]
+    },
+    {
       "adapter": "adv98v",
       "config": [
         {
@@ -29997,7 +30142,7 @@
       "used_by": "`TransitionSpec.effect`"
     },
     {
-      "doc": "Siglus wipe speed modes 0-3.",
+      "doc": "Shared easing for scalar motion tracks and scene transitions.",
       "fields": [
         {
           "default": null,
@@ -30052,6 +30197,18 @@
           "doc": "Engine-owned parameterized progress families, including overshooting spring/back curves and periodic/quantized envelopes.",
           "name": "progress",
           "rust_type": "shape: crysirror_image::progress_curve::ProgressShape"
+        },
+        {
+          "default": null,
+          "doc": "Directional Penner easing, including back, elastic and bounce.",
+          "name": "penner",
+          "rust_type": "curve: crate::easing::Curve, side: crate::easing::Side"
+        },
+        {
+          "default": null,
+          "doc": "Alternating passes through an optional directional easing. An even number of passes finishes at the starting value.",
+          "name": "ping_pong",
+          "rust_type": "segments: u32, curve: Option<crate::easing::Curve>, side: crate::easing::Side"
         }
       ],
       "name": "Easing",
@@ -32955,7 +33112,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "bd7e9e93c7fdeba7",
+  "fingerprint": "007ef5d20f1d19ed",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

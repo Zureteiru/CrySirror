@@ -148,6 +148,9 @@ impl Ui {
     fn update(&mut self, mut v: Value) {
         if let Some(packs) = v["archives"].as_array_mut() {
             self.packs = std::mem::take(packs);
+            if let Some(note) = v["notice"].as_str() {
+                self.warnings = format!("\n{note}");
+            }
             if let Some(w) = v["warnings"].as_array().filter(|v| !v.is_empty()) {
                 self.warnings = format!(
                     " · {} skipped\n{}",
