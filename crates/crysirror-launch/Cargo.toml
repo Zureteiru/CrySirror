@@ -85,6 +85,7 @@ crysirror-bishop.workspace = true
 crysirror-resource.workspace = true
 crysirror-network = { workspace = true, default-features = false, features = ["http"] }
 crysirror-formats-arc.workspace = true
+zip = { version = "9.10.1", default-features = false }
 crysirror-tjs2.workspace = true
 crysirror-runtime = { workspace = true, features = ["arc-formats", "blackcyc-formats"] }
 crysirror-wgpu.workspace = true

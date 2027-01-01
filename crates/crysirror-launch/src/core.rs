@@ -329,6 +329,7 @@ pub fn bootstrap_interruptible(rt: Runtime, plan: &Plan, cancelled: impl Fn() ->
 /// The caller owns the runtime and the lifetime of its scoped readers.
 pub fn prepare_resources(mut rt: Runtime, plan: &Plan, cancelled: impl Fn() -> bool) -> Result<Core> {
     ensure!(!cancelled(), "native launch cancelled");
+    crate::novel_assets::mount(&mut rt, &cancelled)?;
     // Installed-game launch presents the selected scoped directory as virtual
     // media. The executable stem is its compatibility label, not an assertion
     // about an OS optical drive or the source disc's physical volume label.

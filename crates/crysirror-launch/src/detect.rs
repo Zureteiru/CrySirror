@@ -57,6 +57,7 @@ mod livemaker;
 mod adv98v;
 mod azsystem;
 mod adv_machines;
+mod novel;
 mod comicmaker;
 mod rugp;
 mod lucifen;
@@ -82,7 +83,7 @@ use crysirror_translation::siglus as scene_patches;
 /// runtime. Kept separate from Plan so no caller can start a placeholder VM.
 #[derive(Debug, serde::Serialize)]
 pub struct RecognitionOnly {
-    engine: &'static str,
+    pub engine: &'static str,
     profile: &'static str,
     playable: bool,
     executable: String,

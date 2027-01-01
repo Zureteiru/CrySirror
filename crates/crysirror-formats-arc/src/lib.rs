@@ -27,6 +27,7 @@ pub mod livemaker;
 pub mod minori;
 mod nscripter;
 mod psarc;
+pub mod protected;
 pub mod rugp;
 mod simple;
 mod whale;
