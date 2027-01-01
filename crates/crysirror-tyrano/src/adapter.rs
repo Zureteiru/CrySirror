@@ -238,6 +238,11 @@ fn run_script(config: Config, files: Files, images: Arc<dyn crysirror_core::serv
             prev_buttons = tick.input.buttons_down;
             last_pointer = (px, py);
             let down = tick.input.buttons_down & buttons::MOUSE_LEFT != 0;
+            if !down && !was_down && tick.input.buttons_pressed & buttons::MOUSE_LEFT != 0 {
+                // A short tap went down and up between two frames.
+                vm.pointer(px, py, true, false)?;
+                was_down = true;
+            }
             vm.pointer(px, py, down, was_down)?;
             was_down = down;
             vm.buttons(tick.input.buttons_down, tick.input.buttons_pressed)?;
