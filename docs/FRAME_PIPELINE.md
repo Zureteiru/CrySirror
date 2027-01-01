@@ -24,6 +24,12 @@ simulation cap and converts logical task deadlines back to real time. A rate
 change preserves the elapsed part of the current interval at its old rate.
 Presentation statistics always use unscaled wall time.
 
+On Windows, live windowed and fullscreen playback primes the output device
+once. If the first audible submission is shorter than 60 ms, leading silence
+fills the difference to cover the first device pull and a surface resize.
+This can delay the first sound by up to 60 ms. A resize adds no further
+padding. Fixed-step runs and PCM capture keep the original sample sequence.
+
 ## Glyph views
 
 `Paint::GlyphView` follows the source glyph run's reveal clock. To apply a

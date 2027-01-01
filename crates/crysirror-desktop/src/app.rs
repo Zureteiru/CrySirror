@@ -480,6 +480,8 @@ fn engine_name(rt: &Runtime) -> String {
 impl App {
     pub fn run(mut core: Core, options: RunOptions) -> Result<()> {
         let audio = Audio::new(options.muted);
+        #[cfg(all(windows, feature = "audio"))]
+        let audio = audio.with_startup_buffer(options.frames.is_none());
         #[cfg(feature = "gamepad")]
         let gamepad = match crate::gamepad::Backend::new() {
             Ok(backend) => Some(backend),
