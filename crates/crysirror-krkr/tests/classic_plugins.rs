@@ -50,6 +50,27 @@ fn run_input(script: &str, setup: impl FnOnce(&std::path::Path), input: impl Fn(
         runtime.inspect()["sessions"][0]["native"]["log_tail"]
     );
 }
+/// The start of a module and its CodeView record.
+fn module(build: &str) -> Vec<u8> {
+    [b"MZ..RSDS".as_slice(), &[7; 20], format!("c:\\work\\{build}.pdb\0").as_bytes()].concat()
+}
+#[test]
+fn a_renamed_plugin_is_known_by_its_debug_record() {
+    run_files(
+        r#"Plugins.link("sound.dll");Plugins.link("sound.dll");
+if(typeof global.Base64=="undefined")throw new Exception("interface");
+var failed=0;
+try{Plugins.link("other.dll");}catch(e){failed++;}
+try{Plugins.link("absent.dll");}catch(e){failed++;}
+if(failed!=2)throw new Exception("unknown modules");
+Debug.message("classic-ok");"#,
+        |assets| {
+            std::fs::create_dir(assets.join("plugin")).unwrap();
+            std::fs::write(assets.join("plugin/sound.dll"), module("Base64")).unwrap();
+            std::fs::write(assets.join("other.dll"), module("other_build")).unwrap();
+        },
+    )
+}
 #[test]
 fn file_and_character_codecs() {
     run(r#"

@@ -235,6 +235,35 @@ fn kind(rt: &Rt, name: &str) -> Option<&'static str> {
     }
 }
 
+/// The module name in the CodeView record of a DLL: `RSDS`, a 16-byte id, the
+/// age, and the path of the `.pdb` file with a zero at the end.
+fn build_name(module: &[u8]) -> Option<String> {
+    module.windows(4).enumerate().filter(|(_, w)| *w == b"RSDS").find_map(|(at, _)| {
+        let path = module.get(at + 24..)?;
+        let path = &path[..path.iter().take(260).position(|b| *b == 0)?];
+        let file = path.rsplit(|b| matches!(b, b'\\' | b'/')).next()?;
+        let stem = file.len().checked_sub(4).filter(|n| file[*n..].eq_ignore_ascii_case(b".pdb"))?;
+        canonical(&format!("{}.dll", std::str::from_utf8(&file[..stem]).ok()?)).ok()
+    })
+}
+
+/// Some games give a plug-in another file name. Its debug record still has the
+/// name of the build, so the same built-in interface can serve it.
+fn renamed(rt: &mut Rt, name: &str) -> Result<Option<String>> {
+    for path in [name.to_owned(), format!("plugin/{name}"), format!("system/{name}")] {
+        if !crate::natives::storage_exists(rt, &path)? {
+            continue;
+        }
+        let module = rt.read_storage_binary(&path, "")?;
+        let Some(build) = build_name(&module).filter(|build| kind(rt, build).is_some()) else {
+            continue;
+        };
+        rt.host_mut().push_log(format!("{name} is a renamed {build}"));
+        return Ok(Some(build));
+    }
+    Ok(None)
+}
+
 pub fn install(rt: &mut Rt, plugins: crysirror_tjs2::runtime::ObjectHandle) {
     methods(
         rt,
@@ -242,12 +271,16 @@ pub fn install(rt: &mut Rt, plugins: crysirror_tjs2::runtime::ObjectHandle) {
         &[
             ("finalize", |_, _, _| Ok(Variant::Void)), // Original native base has an empty finalizer.
             ("link", |rt, _, args| {
-                let name = canonical(&string(&args, 0, "Plugins.link")?)?;
+                let mut name = canonical(&string(&args, 0, "Plugins.link")?)?;
                 if kind(rt, &name).is_none() {
-                    return Err(unsupported(
-                        &format!("Plugins.link(\"{name}\")"),
-                        "an engine facade or explicitly configured registration-only shell; native DLLs are never loaded",
-                    ));
+                    let Some(build) = renamed(rt, &name)? else {
+                        return Err(unsupported(
+                            &format!("Plugins.link(\"{name}\")"),
+                            "an engine facade or explicitly configured registration-only shell; native DLLs are never loaded",
+                        ));
+                    };
+                    rt.host_mut().loaded_plugins.insert(name);
+                    name = build;
                 }
                 let first = !rt.host().loaded_plugins.contains(&name);
                 // The M2 Motion distributions share one global class set.
