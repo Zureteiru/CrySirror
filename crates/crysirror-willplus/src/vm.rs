@@ -2313,6 +2313,8 @@ impl Bridge<'_> {
             //Pointer warp toward a button (mouseAutoMove setting): the host
             //does not move the OS pointer, so no auto-move is ever running.
             ("lua_AutoCursor", "AutoCursor") => vec![],
+            // The pointer is never moved here, so there is nothing to put back.
+            ("lua_AutoCursor", "RestoreCursor") => vec![],
             ("lua_AutoCursor", "IsMove") => vec![V::Bool(false)],
             ("lua_AutoCursor", "GetCursorPos") => vec![V::Num(self.state.cursor[0]), V::Num(self.state.cursor[1])],
             //Scale for effect delays measured since construction (1 = as authored).
