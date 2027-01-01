@@ -1706,17 +1706,18 @@
     {
       "id": "ivory/mbl",
       "kind": "archive",
-      "status": "partial",
+      "status": "ported",
       "registration_group": "e",
-      "entrypoint": "mbl",
+      "entrypoint": "marble::open",
       "implementation": [
-        "src/legacy/e.rs"
+        "src/legacy/e.rs",
+        "src/legacy/e/marble.rs"
       ],
       "variants": [
-        "MBL native 16/32-byte filename layouts"
+        "MBL filename fields of 16, 56 or a declared number of bytes; XOR, negated and plain scenarios"
       ],
       "limits": [
-        "mg_data encrypted layout not implemented as a built-in native decoder",
+        "The scenario key is read from the EXE.DAT beside the volume or a client alias; members fail to open when neither fits",
         "Shared entry/index/count/resident budgets and canonical capability paths apply; unknown native layouts fail."
       ],
       "evidence": {

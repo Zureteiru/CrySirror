@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MPL-2.0
+use super::*;
+impl Player {
+    fn dialogue_paint(&self, bounds: [i32; 2]) -> Result<serde_json::Value> {
+        use crysirror_text::grid::{
+            CellCursor, CellGlyph, CellGroup, CellLayoutOptions, layout_cell_groups,
+        };
+        let s = &self.state;
+        let normal = self.text_settings.normal;
+        let size = if s.dialogue.large { 30 } else { normal };
+        let text = if s.speaker.is_empty() {
+            s.text.clone()
+        } else {
+            format!("{}\n{}", s.speaker, s.text)
+        };
+        let prefix = text.len() - s.text.len();
+        let changes = &s.dialogue.sizes;
+        if changes.len() <= 1 && (prefix == 0 || !s.dialogue.large) {
+            return Ok(
+                json!({"kind":"text","font":"default","color":[255,255,255,255],"size":size,"text":text}),
+            );
+        }
+        // The script switches size at the current byte cursor. Reflow only
+        // mixed pages, keeping the speaker independent of body formatting.
+        let mut groups = Vec::new();
+        let mut sizes = Vec::new();
+        let mut next = changes.iter().peekable();
+        let mut large = changes.is_empty() && s.dialogue.large;
+        for (pos, character) in text.char_indices() {
+            while let Some(&&(at, value)) = next.peek() {
+                if prefix + at > pos {
+                    break;
+                }
+                large = value;
+                next.next();
+            }
+            let px = if pos >= prefix && large { 30 } else { normal };
+            let newline = character == '\n';
+            let advance = if newline {
+                0
+            } else if crysirror_text::unit_flow::half_cell(character) {
+                i32::from(px.div_ceil(2))
+            } else {
+                i32::from(px)
+            };
+            let glyphs = if newline {
+                Vec::new()
+            } else {
+                sizes.push(px);
+                vec![CellGlyph {
+                    character,
+                    position: [0, 0],
+                }]
+            };
+            groups.push(CellGroup {
+                glyphs,
+                advance,
+                reset_before: None,
+                automatic_wrap: true,
+                break_before: false,
+                break_after: newline,
+            });
+        }
+        let pitch = i32::from(normal.max(30));
+        let layout = layout_cell_groups(
+            &groups,
+            &CellLayoutOptions {
+                bounds,
+                size: pitch,
+                spacing: [0, 0],
+                half_width: true,
+                half_spacing: false,
+                hanging: 0,
+                forbidden_line_start: String::new(),
+                indent_pairs: Vec::new(),
+                cell_widths: Vec::new(),
+            },
+            &mut CellCursor::at_start(),
+            false,
+        )?;
+        let glyphs: Vec<_> = layout
+            .glyphs
+            .into_iter()
+            .zip(sizes)
+            .map(|(g, px)| {
+                let [x, y] = g.position;
+                json!({"character":g.character,"size":px,"baseline":[x,y+pitch]})
+            })
+            .collect();
+        Ok(json!({"kind":"glyph_run","font":"default","size":size,"glyphs":glyphs}))
+    }
+
+    pub(super) fn present(&mut self, h: &mut dyn HostServices) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let mut ops = vec![];
+        let offset = self.state.shake.as_ref().map_or([0; 2], |v| v.offset);
+        let mut put = |id: u32, mut rect: [i32; 4], paint: Option<serde_json::Value>| {
+            rect[0] = rect[0].wrapping_add(offset[0]);
+            rect[1] = rect[1].wrapping_add(offset[1]);
+            if let Some(paint) = paint {
+                ops.push(
+                    json!({"op":"put","layer":{"id":id,"order":[id,id],"rect":rect,"paint":paint}}),
+                );
+            }
+        };
+        let s = &self.state;
+        let mut back_rect = [0, 0, 800, 600];
+        let background = if let Some(asset) = s.bg_anim.as_ref().and_then(|bg| bg.image()) {
+            Some(json!({"kind":"image","asset":asset}))
+        } else if let Some(scroll) = &s.scroll {
+            back_rect = scroll.rect();
+            Some(json!({"kind":"image","asset":scroll.image.name}))
+        } else if let Some(path) = &s.image {
+            Some(json!({"kind":"image","asset":path,"tint":[255,255,255,255]}))
+        } else {
+            s.background.map(|c| json!({"kind":"solid","color":c}))
+        };
+        put(1, back_rect, background);
+        if let Some(bg) = &s.bg_anim {
+            bg.draw(s.image.as_deref(), &mut put);
+        }
+        let mut shown = 0;
+        let mut portrait_masks = [false; 8];
+        for &(slot, x, y) in portraits(s.portraits.len(), s.vars.system[24] != 0) {
+            let Some(image) = &s.portraits[slot] else {
+                continue;
+            };
+            portrait_masks[shown] = image.masks[0];
+            portrait_masks[shown + 4] = image.masks[1];
+            let [w, h] = image.size;
+            put(
+                2 + shown as u32,
+                [s.vars.system[x].wrapping_sub(w / 2), s.vars.system[y], w, h],
+                Some(json!({"kind":"image","asset":image.name,"tint":[255,255,255,255]})),
+            );
+            if let Some((asset, [dx, dy, pw, ph])) = &image.patch {
+                put(
+                    6 + shown as u32,
+                    [
+                        s.vars.system[x].wrapping_sub(w / 2).wrapping_add(*dx),
+                        s.vars.system[y].wrapping_add(*dy),
+                        *pw,
+                        *ph,
+                    ],
+                    Some(json!({"kind":"image","asset":asset})),
+                );
+            }
+            shown += 1;
+        }
+        for (i, obj) in s.objects.visible.iter().enumerate() {
+            let [w, h] = obj.image.size;
+            put(
+                i as u32 + 10,
+                [obj.x, obj.y, w, h],
+                Some(json!({"kind":"image","asset":obj.image.name,"tint":[255,255,255,255]})),
+            );
+        }
+        let overlay = s.overlay.as_ref().filter(|_| s.vars.system[35] != 0);
+        if let Some(image) = overlay {
+            let [w, h] = image.size;
+            let alpha = match s.vars.system[23] {
+                0 => 255,
+                v => v.clamp(0, 255),
+            };
+            put(
+                190,
+                [s.vars.system[21], s.vars.system[22], w, h],
+                Some(json!({"kind":"image","asset":image.name,"tint":[255,255,255,alpha]})),
+            );
+        }
+        let visible = !s.hidden && !s.text.is_empty();
+        let fullscreen = s.vars.system[150] != 0;
+        put(
+            200,
+            if fullscreen {
+                [0, 0, 800, 600]
+            } else {
+                [24, 414, 752, 162]
+            },
+            visible.then(|| json!({"kind":"solid","color":[0,0,0,192]})),
+        );
+        if visible {
+            let rect = if fullscreen {
+                [42, 36, 716, 528]
+            } else {
+                [42, 432, 716, 130]
+            };
+            put(201, rect, Some(self.dialogue_paint([rect[2], rect[3]])?));
+        }
+        if let Some(menu) = &s.menu {
+            menu.draw(s.selected, &mut put);
+        }
+        self.anim.draw(&mut put);
+        if let Some(roll) = &self.roll {
+            roll.draw(&mut put);
+        }
+        if let Some(modal) = &self.modal {
+            modal.draw(&mut put);
+        }
+        if let Some(modal::Modal::Viewer(v)) = &self.modal {
+            v.draw(s, &mut ops)
+        }
+        for op in &mut ops {
+            let layer = &mut op["layer"];
+            let Some(id @ 2..=9) = layer["id"].as_u64() else {
+                continue;
+            };
+            if id >= 6 {
+                layer["order"] = json!([id - 4, id]);
+            }
+            if portrait_masks[id as usize - 2] {
+                let name = layer["paint"]["asset"]
+                    .as_str()
+                    .context("missing portrait asset")?;
+                let mask = Image::mask_name(name).context("invalid portrait mask name")?;
+                layer["filter"]["mask"] = json!({"asset":mask,"channel":"red"});
+            }
+        }
+        for (i, part) in s.parts.iter().enumerate() {
+            ops.push(part.layer(140 + i as u32, offset));
+        }
+        if let Some(menu) = &s.menu
+            && !self.pointer_missed
+        {
+            menu.highlights(s.selected, &mut ops, offset);
+        }
+        self.masks.draw(&mut ops);
+        s.effect.draw(&mut ops);
+        if let Some(fx) = &s.effects {
+            fx.draw(&mut ops);
+        }
+        // Removal is strict. Reconcile every drawable, including sparse modal
+        // and transient media layers, against the last accepted host batch.
+        let mut next = BTreeSet::new();
+        for op in &ops {
+            let id = u32::try_from(
+                op["layer"]["id"]
+                    .as_u64()
+                    .context("missing Marble layer ID")?,
+            )?;
+            ensure!(next.insert(id), "duplicate Marble layer {id}");
+        }
+        ops.extend(
+            self.live_layers
+                .difference(&next)
+                .map(|id| json!({"op":"remove","id":id})),
+        );
+        if let Some(ms) = self.roll.as_mut().and_then(|roll| roll.fade_ms.take()) {
+            ops.push(json!({"op":"transition","transition":{"effect":{"kind":"crossfade"},"duration_ms":ms}}));
+        }
+        let mut delay = None;
+        if let Some(code) = self.transition
+            && self.loading.is_none()
+        {
+            let effect = match (code, &s.wipe) {
+                (5, Some(mask)) => json!({"kind":"mask","asset":mask.name,"fade":4}),
+                _ => json!({"kind":"crossfade"}),
+            };
+            let ticks = if s.vars.system[16] > 0 {
+                s.vars.system[16].min(120)
+            } else {
+                6
+            };
+            let ms = ticks as u64 * 30;
+            ops.push(json!({"op":"transition","transition":{"effect":effect,"duration_ms":ms}}));
+            delay = Some(ms);
+        }
+        if !ops.is_empty() {
+            h.submit_engine(self.id, 1, &serde_json::to_vec(&json!({"layers":ops}))?)?;
+        }
+        if let Some(ms) = delay {
+            self.state.deadline = self.state.deadline.max(h.now_ms().saturating_add(ms));
+            self.transition = None;
+        }
+        self.live_layers = next;
+        self.dirty = false;
+        Ok(())
+    }
+}

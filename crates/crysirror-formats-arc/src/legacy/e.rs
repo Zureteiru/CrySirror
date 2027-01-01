@@ -10,6 +10,7 @@ mod int_aliases;
 mod int_executable;
 pub(super) mod int_fwp;
 pub(super) mod malie;
+mod marble;
 mod pac3;
 mod profiles;
 mod structured;
@@ -154,7 +155,7 @@ pub(crate) static FORMATS: &[Legacy] = &[
     Legacy {
         id: "ivory/mbl",
         probe: None,
-        open: mbl,
+        open: marble::open,
     },
     Legacy {
         id: "libido/bid",
@@ -844,38 +845,6 @@ fn gzip(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     }
     name_unnamed(&mut rows);
     Ok(rows)
-}
-fn mbl(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let h = bytes(s, 0, 8, 8)?;
-    let n = le32(&h, 0)? as usize;
-    limits(cx, n)?;
-    ensure!(n > 0, "empty MBL");
-    for (start, name) in [(4, 16), (8, le32(&h, 4)? as usize)] {
-        if name == 0 || name > 16384 {
-            continue;
-        }
-        let attempt = (|| -> Result<Vec<Row>> {
-            let t = index(s, cx, start, n as u64 * (name as u64 + 8))?;
-            let mut rows = Vec::new();
-            for p in t.chunks_exact(name + 8) {
-                rows.push(Row::raw(
-                    sjis(zstr(&p[..name]))?,
-                    le32(p, name)? as u64,
-                    le32(p, name + 4)? as u64,
-                ));
-            }
-            let e = rows.last().unwrap();
-            ensure!(
-                e.offset + e.stored == length(s)?,
-                "MBL final entry mismatch"
-            );
-            checked_rows(s, cx, rows)
-        })();
-        if let Ok(r) = attempt {
-            return Ok(r);
-        }
-    }
-    bail!("unsupported MBL layout; mg_data requires explicit entry transform profile")
 }
 fn bid(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let start = le32(&bytes(s, 0, 4, 4)?, 0)? as u64;

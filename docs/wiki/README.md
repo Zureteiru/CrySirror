@@ -74,6 +74,7 @@ compatibility ratings.
 | [MAGES.](engines/mages.md) | `mages` |
 | [Majiro](engines/majiro.md) | `majiro` |
 | [Malie](engines/malie.md) | `malie` |
+| [Marble](engines/marble.md) | `marble` |
 | [minori](engines/minori.md) | `minori` |
 | [N2System](engines/n2system.md) | `n2system` |
 | [NekoSDK](engines/nekosdk.md) | `nekosdk` |

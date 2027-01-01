@@ -38,6 +38,7 @@ ENGINES = {
     "mages": ["MAGES. Engine"],
     "majiro": ["Majiro"],
     "malie": ["Malie"],
+    "marble": ["Marble"],
     "minori": ["Musica"],
     "n2system": ["N2System"],
     "nekosdk": ["NekoSDK"],

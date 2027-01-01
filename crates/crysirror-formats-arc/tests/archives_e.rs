@@ -1713,3 +1713,34 @@ fn eagls_layouts_and_script_ciphers() {
         }
     }
 }
+
+#[test]
+fn marble_script_key_comes_from_the_engine_image() {
+    let text = b"*mark 0\0*win_close\0!S016=12\0*gra AGAMEOVER,5\0*sleep 2000\0*end\0".repeat(8);
+    let volume = |body: &[u8]| {
+        let mut b = 1u32.to_le_bytes().to_vec();
+        b.extend(fixed(b"MAIN\0S\0", 16));
+        b.extend(28u32.to_le_bytes());
+        b.extend((body.len() as u32).to_le_bytes());
+        b.extend(body);
+        b
+    };
+    let key = b"\x82\xed\x82\xf1key";
+    let masked: Vec<u8> = text.iter().zip(key.iter().cycle()).map(|(a, b)| a ^ b).collect();
+    let image = [b"MZ\x90\0rb\0mg_data.mbl\0".as_slice(), key, b"\0other\0"].concat();
+    let negated: Vec<u8> = text.iter().map(|b| b.wrapping_neg()).collect();
+    for body in [&masked, &negated, &text] {
+        let mut c = cx();
+        deps(&mut c, "mg_data.mbl", vec![("EXE.DAT", image.clone())]);
+        let rows = extract("ivory/mbl", volume(body), &c);
+        assert_eq!(rows[0], ("MAIN.S".into(), text.clone()));
+    }
+    // Without the image the member is listed but cannot be opened.
+    let c = cx();
+    let bank = crysirror_formats_arc::legacy_archive("ivory/mbl")
+        .unwrap()
+        .open(Arc::new(MemoryAssetReader(volume(&masked).into())), &c)
+        .unwrap();
+    assert_eq!(bank.entries()[0].path, "MAIN.S");
+    assert!(bank.open(0, &c).is_err());
+}

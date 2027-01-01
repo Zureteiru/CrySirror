@@ -3518,6 +3518,7 @@ dependencies = [
  "crysirror-mages",
  "crysirror-majiro",
  "crysirror-malie",
+ "crysirror-marble",
  "crysirror-minori",
  "crysirror-n2system",
  "crysirror-naughty-dog",
@@ -3736,6 +3737,23 @@ dependencies = [
  "flate2",
  "log",
  "quick-xml 0.37.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "crysirror-marble"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "crysirror-text",
+ "encoding_rs",
  "serde",
  "serde_json",
 ]
