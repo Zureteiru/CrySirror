@@ -603,7 +603,13 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
         {
             return Ok(());
         }
-        if !flags.ignore_prop {
+        // A class object that has the member itself is done here: the first
+        // attempt of `tTJSInterCodeContext::PropSet` succeeds and no superclass
+        // getter runs. The base class may not exist yet at this point, because
+        // KAG overrides patch classes before they define the last base.
+        let own_class_member = self.is_bytecode_class(handle)
+            && self.runtime.heap[handle.0].get_raw(name).is_some();
+        if !flags.ignore_prop && !own_class_member {
             let receiver = self.inherited_member_this(handle, caller_this);
             let mut current = self.super_class_handle(handle)?;
             while let Some(class_handle) = current {

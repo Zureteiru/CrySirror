@@ -2892,10 +2892,10 @@ impl ObjectBuilder {
     }
 
     fn lower_super_expr(&mut self, lowerer: &mut Lowerer) -> Result<Value> {
+        // Released games have functions with `super` outside a class, in event
+        // handlers that replace a method. Only the use of the value can fail.
         let Some(expr) = lowerer.enclosing_super_expr(&self.object) else {
-            return Err(TjsError::mir(
-                "cannot get super outside a class with extends",
-            ));
+            return Ok(lowerer.const_void());
         };
         let super_value = self.lower_expr_in_global_context(lowerer, &expr)?;
         let dst = self.temp();

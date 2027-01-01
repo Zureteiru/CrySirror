@@ -1630,6 +1630,47 @@ fn class_body_own_member_shadows_the_inherited_native_constant() {
     );
 }
 
+/// A write to a member that the class itself has runs no superclass getter, so
+/// a KAG override can patch a class before its base class exists.
+#[test]
+fn a_class_member_is_replaced_before_the_base_class_exists() {
+    let mut runtime = Runtime::new();
+    let file = compile_source_to_bytecode(
+        "class-member-before-base.tjs",
+        r#"
+        class Derived extends Later { function hook() { return 1; } }
+        Derived.hook = function() { return 2; } incontextof Derived;
+        class Later { function Later() {} }
+        var d = new Derived();
+        return d.hook();
+        "#,
+    )
+    .expect("compile");
+    assert_eq!(
+        runtime.execute_file(&file).expect("execute"),
+        Variant::Integer(2)
+    );
+}
+
+/// A replaced method can name `super` outside a class. The script still loads,
+/// and only the call of that method fails.
+#[test]
+fn super_without_a_class_fails_when_it_is_used() {
+    let mut runtime = Runtime::new();
+    let file = compile_source_to_bytecode(
+        "super-without-class.tjs",
+        r#"
+        class Window { function wheel() { return 1; } }
+        Window.wheel = function() { super.wheel(...) incontextof this; return 2; } incontextof Window;
+        var w = new Window();
+        try { w.wheel(); } catch(e) { return 3; }
+        return 4;
+        "#,
+    )
+    .expect("compile");
+    assert_eq!(runtime.execute_file(&file).expect("execute"), Variant::Integer(3));
+}
+
 /// A name a *script* class in the chain declares is not answered from the
 /// class link: the class's own body installs it (a derived class runs it as
 /// `super.Base()`), and its initialisers must still run.  This is the
