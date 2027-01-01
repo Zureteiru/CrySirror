@@ -24,7 +24,8 @@ jobs:
   desktop:
     name: Desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Windows needs about 90 minutes without cached compiler results.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +42,9 @@ jobs:
     env:
       CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs }}
       SCCACHE_GHA_ENABLED: 'true'
+      # Entries of a pull request serve only that pull request. Writing them
+      # would evict the entries of the main branch, which serve every build.
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
       SCCACHE_GHA_VERSION: crysirror-release-v1-${{ matrix.os }}
     defaults:
       run:
@@ -144,6 +148,7 @@ jobs:
     env:
       CRYSIRROR_NIGHTLY: nightly-2026-09-17
       SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
       SCCACHE_GHA_VERSION: crysirror-web-v1
     steps:
       - name: Check out source

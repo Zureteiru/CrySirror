@@ -24,7 +24,9 @@ permissions:
   packages: write
 
 concurrency:
-  group: console-image-${{ github.repository }}-${{ inputs.platform }}
+  # A group keeps one waiting run and cancels the others, so each pull request
+  # has its own group.
+  group: console-image-${{ github.repository }}-${{ inputs.platform }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
