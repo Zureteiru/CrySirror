@@ -398,6 +398,14 @@ impl MalieVm {
     fn ini(&self, section: &str, key: &str) -> Option<&str> {
         self.ini.get(section)?.get(&key.to_ascii_lowercase()).map(String::as_str)
     }
+    /// The name of the loaded font. The scripts can be ready before the font is,
+    /// then the message window already has the name from the configuration.
+    fn use_font(&mut self, alias: String) {
+        if let Some(adv) = &mut self.adv {
+            adv.font.clone_from(&alias);
+        }
+        self.config.font = alias;
+    }
     fn prepare(&mut self, h: &mut dyn HostServices) -> Result<bool> {
         if !self.font_ready {
             if let Some(path) = &self.config.font_source {
@@ -417,7 +425,7 @@ impl MalieVm {
                     FontLoadState::Failed(e) => bail!("Malie font preparation: {e}"),
                     FontLoadState::Ready(info) => {
                         library.release_job(self.font_job.take().unwrap())?;
-                        self.config.font = info.alias;
+                        self.use_font(info.alias);
                         self.font_handle = Some(info.handle);
                         self.font_ready = true;
                     }
@@ -1377,5 +1385,18 @@ impl crysirror_runtime::runtime::VmFactory for Factory {
             client,
             serde_json::from_value(spec.config.clone())?,
         )?))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_font_that_loads_after_the_scripts_reaches_the_message_window() {
+        let config = serde_json::json!({"executable": "malie.exe", "canvas": [800, 600], "font": "malie-default", "title": null});
+        let mut vm = MalieVm::new(ClientId(1), serde_json::from_value(config).unwrap()).unwrap();
+        vm.adv = Some(Adv::new([800., 600.], vm.config.font.clone(), 20.));
+        vm.use_font("malie-default#1".into());
+        assert_eq!(vm.adv.as_ref().unwrap().font, "malie-default#1");
+        assert_eq!(vm.config.font, "malie-default#1");
     }
 }
