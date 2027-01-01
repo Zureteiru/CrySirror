@@ -240,7 +240,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
         inputs.insert(scoped(&mount.source));
     }
     let config = &plan.project["clients"][0]["config"];
-    for key in ["script", "scene", "gameexe", "executable", "movie"] {
+    for key in ["script", "scene", "gameexe", "executable", "movie", "environment"] {
         if let Some(path) = config[key].as_str() {
             if client_dir.join(path).is_file() {
                 inputs.insert(scoped(path));
