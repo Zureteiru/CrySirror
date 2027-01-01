@@ -44,8 +44,6 @@ use std::collections::BTreeMap;
 use crate::bytecode::BytecodeFile;
 use crate::compile_source_to_bytecode;
 use crate::error::{Result, TjsError, TjsErrorKind};
-use crate::runtime::builtins::install_array_methods;
-use crate::runtime::object::Object;
 use crate::runtime::{ObjectHandle, Runtime, TjsHost, Variant};
 
 /// A host with the text storage `Array.load`/`Array.save` use, plus the binary
@@ -170,8 +168,7 @@ fn load_replaces_the_items_and_keeps_the_receivers_members() {
 #[test]
 fn load_keeps_a_native_member_installed_on_the_instance() {
     let mut runtime = Runtime::with_host(StorageHost::with(&[("settings.cfu", "first\n")]));
-    let array = runtime.alloc_object(Object::array(Vec::new()));
-    install_array_methods(&mut runtime, array);
+    let array = runtime.alloc_array_object(Vec::new());
     runtime.register_object_native(array, "save2", save2);
     runtime.set_global_member("arr", Variant::Object(array));
 
@@ -602,4 +599,93 @@ fn length_extensions_keep_their_setter_effects() {
             assert_eq!(rt.object_member(a, "count"), Variant::Integer(2));
         }
     }
+}
+
+#[test]
+fn deleting_array_class_members_only_affects_future_instances() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let result = run(
+        &mut rt,
+        r#"
+        Array.mark = 5;
+        var old = [1], key = "mark";
+        var removed = delete Array.mark;
+        var literal = [2], made = new Array();
+        Array[key] = 7;
+        var middle = [3];
+        delete Array[key];
+        var last = [4];
+        return [removed, typeof Array.mark, old.mark, typeof literal.mark,
+            typeof made.mark, middle.mark, typeof last.mark].join("|");
+        "#,
+    );
+    assert_eq!(result, Variant::String("1|undefined|5|undefined|undefined|7|undefined".into()));
+}
+
+#[test]
+fn deleted_native_array_methods_stay_deleted_after_cache_rebuild() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let result = run(
+        &mut rt,
+        r#"
+        var old = [1];
+        delete Array.push;
+        Array.marker = 9;
+        var fresh = [2], made = new Array();
+        old.push(3);
+        return [old.join(","), typeof fresh.push, typeof made.push].join("|");
+        "#,
+    );
+    assert_eq!(result, Variant::String("1,3|undefined|undefined".into()));
+}
+
+#[test]
+fn array_mutations_preserve_the_original_class_members() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let result = run(
+        &mut rt,
+        r#"
+        Array.mark = 1;
+        var a = [2, 1], b = [2, 1], c = [2, 1];
+        Array.mark = 2;
+        a.reverse();
+        b.sort(function(x, y) { return x < y; });
+        c.assignStruct([3]);
+        return [a.mark, b.mark, c.mark, a.join(","), b.join(","), c[0]].join("|");
+        "#,
+    );
+    assert_eq!(result, Variant::String("1|1|1|1,2|1,2|3".into()));
+}
+
+#[test]
+fn array_templates_respect_native_member_attributes() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let class = rt.global_member("Array").object_handle().unwrap();
+    rt.set_object_member(class, "tag", Variant::Integer(8));
+    let first = rt.alloc_array_object(vec![]);
+    rt.heap[class.0].members.set_attributes("tag", 0x10000);
+    let second = rt.alloc_array_object(vec![]);
+    rt.heap[class.0].members.set_attributes("tag", 0x1000);
+    let third = rt.alloc_array_object(vec![]);
+    assert_eq!(rt.object_member(first, "tag"), Variant::Integer(8));
+    assert!(!rt.has_object_member(second, "tag"));
+    assert_eq!(rt.object_member(third, "tag"), Variant::Integer(8));
+    assert_eq!(rt.native_member_attributes(third, "tag"), 0x1000);
+}
+
+#[test]
+fn old_arrays_retain_deleted_class_values_until_collected() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let class = rt.global_member("Array").object_handle().unwrap();
+    let value = rt.alloc_dictionary_object();
+    rt.set_object_member(class, "tag", Variant::Object(value));
+    let old = rt.alloc_array_object(vec![]);
+    assert!(rt.delete_object_member(class, "tag"));
+    rt.collect_garbage(&[Variant::Object(old)]);
+    assert!(rt.object_valid(value));
+    assert_eq!(rt.object_member(old, "tag"), Variant::Object(value));
+    let fresh = rt.alloc_array_object(vec![]);
+    assert!(!rt.has_object_member(fresh, "tag"));
+    rt.collect_garbage(&[Variant::Object(fresh)]);
+    assert!(!rt.object_valid(value));
 }

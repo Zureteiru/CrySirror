@@ -50,7 +50,8 @@ impl<H: TjsHost + 'static> Runtime<H> {
         }
         let mut roots: Vec<ObjectHandle> = vec![ObjectHandle(0), self.global];
         roots.extend(self.shared_natives.values().copied());
-        for v in self.array_extensions.values().chain(extra).chain(self.resume_value.as_ref()) {
+        roots.push(self.array_class);
+        for v in extra.iter().chain(self.resume_value.as_ref()) {
             value_handles(v, &mut roots);
         }
         for file in &self.script_files {
@@ -98,7 +99,7 @@ impl<H: TjsHost + 'static> Runtime<H> {
                 }
                 _ => {}
             }
-            // Shared native functions and extensions are already rooted above.
+            // The Array class keeps its current members alive.
             // Only an exact match to the current template can skip these symbols.
             let initial = matches!(
                 &object.kind,
