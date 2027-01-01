@@ -169,6 +169,9 @@ pub struct Layers {
 pub trait Geometry {
     fn records(&mut self, path: &str) -> Result<Vec<Option<([i32; 2], [u32; 2])>>>;
     fn image_size(&mut self, path: &str) -> Result<[u32; 2]>;
+    fn thumbnail_size(&self) -> [f64; 2] {
+        crate::vm::THUMB_SIZE
+    }
 }
 
 fn ease(kind: i64, t: f64) -> f64 {
@@ -650,7 +653,7 @@ impl Layers {
                     Kind::Pna { path } => geometry.image_size(path)?.map(f64::from),
                     Kind::Text { size, .. } => *size,
                     Kind::PnaRef { path, record } => geometry.records(path)?.get(*record).copied().flatten().map_or([0., 0.], |(_, s)| s.map(f64::from)),
-                    Kind::Thumbnail { .. } => crate::vm::THUMB_SIZE,
+                    Kind::Thumbnail { .. } => geometry.thumbnail_size(),
                     Kind::Preview { size } | Kind::LogPreview { size, .. } | Kind::Log { size, .. } => *size,
                 };
                 four(match kind {
