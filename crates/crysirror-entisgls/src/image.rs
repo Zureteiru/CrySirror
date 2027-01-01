@@ -557,11 +557,11 @@ impl Variables {
             Void => anyhow::bail!("void Cotopha variable"),
         })
     }
-    fn object(&mut self, r: &mut Reader, bits: u32, depth: u32) -> Result<Value> {
-        let desc = r.descriptor(bits, depth)?;
+    fn object(&mut self, r: &mut Reader, bits: u32, depth: u32, extended: bool) -> Result<Value> {
+        let desc = r.descriptor(bits, depth, extended)?;
         self.instantiate(&desc, depth)
     }
-    fn read(&mut self, mut r: Reader, bits: u32, id: usize) -> Result<()> {
+    fn read(&mut self, mut r: Reader, bits: u32, id: usize, extended: bool) -> Result<()> {
         let count = r.word()?;
         ensure!(count <= 262144, "Cotopha variable count");
         for _ in 0..count {
@@ -569,13 +569,13 @@ impl Variables {
             let name = r.string(n)?;
             let length = if id == 1 { r.word()? } else { u32::MAX };
             let value = if length & 0x80000000 != 0 {
-                self.object(&mut r, bits, 0)?
+                self.object(&mut r, bits, 0, extended)?
             } else {
                 let nested = self.allocate()?;
                 for _ in 0..length {
                     let n = r.word()?;
                     let key = r.string(n)?;
-                    let v = self.object(&mut r, bits, 0)?;
+                    let v = self.object(&mut r, bits, 0, extended)?;
                     self.add(nested, Some(key), v)?;
                 }
                 Value::Table(nested)
@@ -692,18 +692,44 @@ impl Image {
                 functions.insert(name, pc);
             }
         }
-        let mut variables = Variables::default();
-        if let Some(mut classes) = record(b"classinf") {
-            variables.classes = classes.classes(code.len())?;
-        }
-        // Reserve both roots before expanding nested globals.
-        variables.allocate()?;
-        variables.allocate()?;
-        for (id, key) in [b"global  ", b"data    "].into_iter().enumerate() {
-            if let Some(table) = record(key) {
-                variables.read(table, bits, id)?
+        let mut extended = true;
+        let classes = if let Some(mut table) = record(b"classinf") {
+            match table.classes(code.len(), true) {
+                Ok(parsed) => parsed,
+                Err(first) => {
+                    let mut compact = record(b"classinf").unwrap();
+                    match compact.classes(code.len(), false) {
+                        Ok(parsed) => {
+                            extended = false;
+                            parsed
+                        }
+                        Err(_) => return Err(first),
+                    }
+                }
             }
-        }
+        } else {
+            Default::default()
+        };
+        let load_variables = |extended: bool| -> Result<Variables> {
+            let mut variables = Variables {
+                classes: classes.clone(),
+                ..Variables::default()
+            };
+            // Reserve both roots before expanding nested globals.
+            variables.allocate()?;
+            variables.allocate()?;
+            for (id, key) in [b"global  ", b"data    "].into_iter().enumerate() {
+                if let Some(table) = record(key) {
+                    variables.read(table, bits, id, extended)?;
+                }
+            }
+            Ok(variables)
+        };
+        let mut variables = match load_variables(extended) {
+            Ok(v) => v,
+            Err(first) if extended => load_variables(false).map_err(|_| first)?,
+            Err(err) => return Err(err),
+        };
         if let Some(mut native) = record(b"initnfnc") {
             let init = native.addresses()?;
             ensure!(
