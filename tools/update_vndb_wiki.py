@@ -58,6 +58,7 @@ ENGINES = {
     "rpg2k": ["RPG-Maker 2000"],
     "rscript": ["codeX RScript"],
     "rugp": ["rUGP"],
+    "saisys": ["SaiSys"],
     "shiinario": ["Shiina Rio"],
     "siglus": ["SiglusEngine"],
     "silky": ["Silky Engine", "SILWIN"],

@@ -3563,6 +3563,7 @@ dependencies = [
  "crysirror-rscript",
  "crysirror-rugp",
  "crysirror-runtime",
+ "crysirror-saisys",
  "crysirror-scene",
  "crysirror-script-js",
  "crysirror-shiinario",
@@ -4481,6 +4482,21 @@ dependencies = [
  "tempfile",
  "toml_edit",
  "web-time",
+]
+
+[[package]]
+name = "crysirror-saisys"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-formats-arc",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-tasks",
+ "encoding_rs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

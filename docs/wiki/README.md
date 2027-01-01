@@ -93,6 +93,7 @@ compatibility ratings.
 | [RFVP / FAVORITE View Point](engines/rfvp.md) | `rfvp` |
 | [RScript](engines/rscript.md) | `rscript` |
 | [rUGP](engines/rugp.md) | `rugp` |
+| [SaiSys](engines/saisys.md) | `saisys` |
 | [ShiinaRio](engines/shiinario.md) | `shiinario` |
 | [Silky MES](engines/silky.md) | `silky` |
 | [Siglus](engines/siglus.md) | `siglus` |

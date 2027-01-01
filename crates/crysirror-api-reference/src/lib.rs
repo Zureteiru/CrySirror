@@ -1587,6 +1587,7 @@ pub fn generate() -> api_doc::ApiDocs {
             ("lcscript", config("crates/crysirror-lcscript/src/lib.rs")),
             ("lightvn", config("crates/crysirror-lightvn/src/lib.rs")),
             ("marble", config("crates/crysirror-marble/src/lib.rs")),
+            ("saisys", config("crates/crysirror-saisys/src/lib.rs")),
             ("adv98v", config("crates/crysirror-adv98v/src/adapter.rs")),
             ("azsystem", config("crates/crysirror-azsystem/src/lib.rs")),
             ("pajamas", config("crates/crysirror-adv-machines/src/lib.rs")),

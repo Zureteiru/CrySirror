@@ -1,0 +1,19 @@
+[package]
+name = "crysirror-saisys"
+description = "SaiSys native scenario adapter"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+crysirror-formats-arc.workspace = true
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-tasks.workspace = true
+encoding_rs = "0.8"
+serde.workspace = true
+serde_json.workspace = true

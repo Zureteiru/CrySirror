@@ -137,6 +137,7 @@ members = [
     "crates/crysirror-lcscript",
     "crates/crysirror-lightvn",
     "crates/crysirror-marble",
+    "crates/crysirror-saisys",
     "crates/crysirror-adv98v",
     "crates/crysirror-azsystem",
     "crates/crysirror-adv-machines",
@@ -190,6 +191,7 @@ crysirror-ikura = { path = "crates/crysirror-ikura" }
 crysirror-lcscript = { path = "crates/crysirror-lcscript" }
 crysirror-lightvn = { path = "crates/crysirror-lightvn" }
 crysirror-marble = { path = "crates/crysirror-marble" }
+crysirror-saisys = { path = "crates/crysirror-saisys" }
 crysirror-adv98v = { path = "crates/crysirror-adv98v" }
 crysirror-azsystem = { path = "crates/crysirror-azsystem" }
 crysirror-adv-machines = { path = "crates/crysirror-adv-machines" }
