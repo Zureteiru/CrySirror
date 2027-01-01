@@ -641,7 +641,7 @@ mod tests {
     fn missing_file_missing_native_frame_and_malformed_data_remain_distinct() -> Result<()> {
         let root = tempfile::tempdir()?;
         std::fs::write(root.path().join("native.hg3"), fixture())?;
-        std::fs::write(root.path().join("bad.hg3"), b"not an image")?;
+        std::fs::write(root.path().join("bad.hg3"), b"HG-3, but not an image")?;
         let mut rt = runtime(root.path())?;
         let pool = TaskPool::new("cat-hg3-errors", 1, 3)?;
         let client = ClientId(1);
