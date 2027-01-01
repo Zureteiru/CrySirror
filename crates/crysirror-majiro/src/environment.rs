@@ -28,11 +28,10 @@ pub fn parse(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
             key.is_ascii() && key.len() <= 64 && out.len() < 4096,
             "Majiro ENV token budget"
         );
-        ensure!(
-            out.insert(key.to_owned(), value.replace('|', " "))
-                .is_none(),
-            "duplicate Majiro ENV key"
-        );
+        // A key can repeat. The search in the native list answers with the first
+        // record.
+        out.entry(key.to_owned())
+            .or_insert_with(|| value.replace('|', " "));
     }
     Ok(out)
 }
