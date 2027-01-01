@@ -15,6 +15,7 @@ fn headers(path: &str) -> &'static [&'static [u8]] {
         .find(|(known, _)| extension.eq_ignore_ascii_case(known))
         .map_or(&[], |(_, headers)| headers)
 }
+const PERIODS: [usize; 2] = [31, 32];
 const PROBE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn from_header(raw: &[u8], hash: u32, magic: &[u8]) -> Option<u32> {
@@ -34,7 +35,7 @@ fn from_header(raw: &[u8], hash: u32, magic: &[u8]) -> Option<u32> {
         .then_some(seed)
 }
 
-fn infer(base: &ParsedArchive, ids: &BTreeSet<u32>, ctx: &DecodeContext) -> Result<Option<u32>> {
+fn infer(base: &ParsedArchive, ids: &BTreeSet<u32>, ctx: &DecodeContext) -> Result<Option<(u32, usize)>> {
     let mut votes = BTreeMap::new();
     let mut budget = PROBE_BYTES;
     for e in base
@@ -61,28 +62,30 @@ fn infer(base: &ParsedArchive, ids: &BTreeSet<u32>, ctx: &DecodeContext) -> Resu
         let hash = base.xp3(e.id).context("missing XP3 Adler-32")?.adler32;
         for header in headers(&e.path) {
             if let Some(seed) = from_header(&head[..n], hash, header) {
-                let Ok((plain, decoded)) = checksums(raw.as_ref(), e.size, &key(seed ^ hash), ctx)
-                else {
-                    break;
-                };
-                if plain != hash && decoded == hash {
-                    *votes.entry(seed).or_insert(0usize) += 1;
-                    break;
+                for period in PERIODS {
+                    let key = repeated(key(seed ^ hash), period);
+                    let Ok((plain, decoded)) = checksums(raw.as_ref(), e.size, &key, ctx) else {
+                        break;
+                    };
+                    if plain != hash && decoded == hash {
+                        *votes.entry((seed, period)).or_insert(0usize) += 1;
+                    }
                 }
+                break;
             }
         }
     }
     let mut passing = votes.into_iter().filter(|(_, count)| *count >= 2);
     Ok(passing
         .next()
-        .map(|(seed, _)| seed)
+        .map(|(found, _)| found)
         .filter(|_| passing.next().is_none()))
 }
 
 fn validates(
     base: &ParsedArchive,
     ids: &BTreeSet<u32>,
-    seed: u32,
+    (seed, period): (u32, usize),
     ctx: &DecodeContext,
 ) -> Result<bool> {
     let mut sorted: Vec<_> = base
@@ -100,7 +103,8 @@ fn validates(
         budget -= e.size;
         let hash = base.xp3(e.id).context("missing XP3 Adler-32")?.adler32;
         let raw = base.open(e.id, ctx)?;
-        let (plain, decoded) = checksums(raw.as_ref(), e.size, &key(seed ^ hash), ctx)?;
+        let key = repeated(key(seed ^ hash), period);
+        let (plain, decoded) = checksums(raw.as_ref(), e.size, &key, ctx)?;
         if plain == hash {
             continue;
         }
@@ -116,10 +120,10 @@ fn recover(
     base: &ParsedArchive,
     protected: &BTreeSet<u32>,
     ctx: &DecodeContext,
-) -> Result<Option<u32>> {
-    if let Some(seed) = infer(base, protected, ctx)? {
-        if validates(base, protected, seed, ctx)? {
-            return Ok(Some(seed));
+) -> Result<Option<(u32, usize)>> {
+    if let Some(found) = infer(base, protected, ctx)? {
+        if validates(base, protected, found, ctx)? {
+            return Ok(Some(found));
         }
     }
     for sibling in ["fgimage.xp3", "arc/fgimage.xp3"] {
@@ -141,9 +145,9 @@ fn recover(
             continue;
         }
         let ids = take_protected(&mut index.archive);
-        if let Some(seed) = infer(&index.archive, &ids, ctx)? {
-            if validates(&base, protected, seed, ctx)? {
-                return Ok(Some(seed));
+        if let Some(found) = infer(&index.archive, &ids, ctx)? {
+            if validates(&base, protected, found, ctx)? {
+                return Ok(Some(found));
             }
         }
     }
@@ -174,12 +178,12 @@ pub(in crate::xp3) fn open_auto(
         // reader in charge, including its error on an unconfigured filter.
         let candidate = recover(&base, &protected, ctx);
         ctx.check_cancelled()?;
-        if let Ok(Some(seed)) = candidate {
+        if let Ok(Some((seed, period))) = candidate {
             return Ok(Box::new(AdlerArchive {
                 base,
                 protected,
-                mado_seed: Some(seed),
-                report: serde_json::json!({"family":"MadoCrypt","period":31}),
+                mado: Some((seed, period)),
+                report: serde_json::json!({"family":"MadoCrypt","period":period}),
             }));
         }
         for id in protected {
@@ -275,6 +279,31 @@ mod tests {
             let archive = Xp3.open(memory(archive), &ctx).unwrap();
             let opened = archive.open(0, &ctx).unwrap();
             assert_eq!(read_all(opened.as_ref(), 100).unwrap(), script);
+        }
+    }
+
+    /// Short files cannot show the period: both periods have the same 31 bytes.
+    #[test]
+    fn the_checksums_choose_a_period_of_32_bytes() {
+        let seed = 0x2abb_ccdd;
+        let body = |n: u8| [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), &[n; 300]].concat();
+        for period in PERIODS {
+            let protect = |name: &'static str, body: Vec<u8>| {
+                let (name, mut bytes, hash, flag) = file(name, &body, None);
+                apply(&repeated(key(seed ^ hash), period), 0, &mut bytes);
+                (name, bytes, hash, flag)
+            };
+            let script = (0..500).map(|n| n as u8).collect::<Vec<_>>();
+            let archive = xp3_archive(&[
+                protect("startup.tjs", script.clone()),
+                protect("a.png", body(1)),
+                protect("b.png", body(2)),
+            ]);
+            let ctx = DecodeContext::new(ClientId(1));
+            let archive = Xp3.open(memory(archive), &ctx).unwrap();
+            assert_eq!(archive.entry_metadata(0)["adler_xor"]["period"], period);
+            let opened = archive.open(0, &ctx).unwrap();
+            assert_eq!(read_all(opened.as_ref(), 500).unwrap(), script);
         }
     }
 }
