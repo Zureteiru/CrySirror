@@ -140,6 +140,8 @@ pub struct Lua {
     /// Instruction budget per outermost `call`.
     pub budget: u64,
     pub dialect: Dialect,
+    /// Enable Shift-JIS-aware string lexing and `%q` formatting for CP932 chunks.
+    pub sjis: bool,
     steps: u64,
     allocations: usize,
     pub random: u64,
@@ -205,6 +207,7 @@ impl Lua {
             registry: Vec::new(),
             budget: 200_000_000,
             dialect,
+            sjis: false,
             steps: 0,
             allocations: 0,
             random: 0x2545_f491_4f6c_dd1d,
@@ -277,13 +280,13 @@ impl Lua {
 
     /// Compile source text in this VM's dialect and instantiate it.
     pub fn compile(&mut self, source: &[u8], chunkname: &str) -> Result<Value> {
-        let proto = crate::compile::compile(source, chunkname, self.dialect)?;
+        let proto = crate::compile::compile_sjis(source, chunkname, self.dialect, self.sjis)?;
         self.load(proto)
     }
 
     /// Load source or any supported binary chunk (Lua 5.1/5.3, LuaJIT).
     pub fn load_any(&mut self, bytes: &[u8], chunkname: &str) -> Result<Value> {
-        let proto = crate::loader::load_any(bytes, chunkname, self.dialect)?;
+        let proto = crate::loader::load_any_sjis(bytes, chunkname, self.dialect, self.sjis)?;
         self.load(proto)
     }
 
@@ -457,6 +460,22 @@ impl Lua {
         match self.funcs.get(f.0) {
             Some(Function::Lua { proto, upvalues }) => proto.env_upvalue.and_then(|i| upvalues.get(usize::from(i)).copied()),
             _ => None,
+        }
+    }
+
+    /// Lua 5.1 `setfenv` of the function that runs now. Closures that it
+    /// created before keep their environment.
+    pub(crate) fn set_running_env(&mut self, env: Value) {
+        let Some(frame) = self.frames.last_mut() else { return };
+        let Some(index) = frame.proto.env_upvalue.map(usize::from) else { return };
+        let cell = self.cells.insert(Cell::Closed(env));
+        if let Some(upvalue) = frame.upvalues.get_mut(index) {
+            *upvalue = cell;
+        }
+        if let Some(Function::Lua { upvalues, .. }) = self.funcs.get_mut(frame.func.0)
+            && let Some(upvalue) = upvalues.get_mut(index)
+        {
+            *upvalue = cell;
         }
     }
 
@@ -1197,7 +1216,12 @@ impl Lua {
                 self.top = slot + 1 + nargs;
                 let results = host.call(self, id, args);
                 self.top = saved;
-                self.place(slot, results?, wanted)
+                let results = results?;
+                if self.yielding.is_some() {
+                    self.pending_call = Some((slot, wanted));
+                    return Ok(());
+                }
+                self.place(slot, results, wanted)
             }
         }
     }
@@ -1298,6 +1322,9 @@ impl Lua {
 
     /// `coroutine.resume`: Ok(values) on yield or return, Err(value) on error.
     pub fn resume(&mut self, id: u32, args: Vec<Value>, host: &mut dyn Host) -> Result<std::result::Result<Vec<Value>, Value>> {
+        if self.depth == 0 && self.current == MAIN_THREAD {
+            self.steps = 0;
+        }
         match self.thread_status(id) {
             CoStatus::Suspended => {}
             CoStatus::Dead => return Ok(Err(Value::str("cannot resume dead coroutine"))),

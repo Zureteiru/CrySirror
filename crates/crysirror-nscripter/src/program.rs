@@ -8,6 +8,9 @@ pub const MAX_SCRIPT: usize = 16 * 1024 * 1024;
 pub struct Statement {
     pub line: usize,
     pub body: String,
+    /// Full unsplit dialogue line when this statement starts a text line
+    /// (consumed by `NSCALL_text` when `luacall text` is active).
+    pub raw_text: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -106,6 +109,7 @@ impl Program {
                             p.statements.push(Statement {
                                 line,
                                 body: body.into(),
+                                raw_text: None,
                             });
                         }
                         start = at + 1;
@@ -125,6 +129,7 @@ impl Program {
                         p.statements.push(Statement {
                             line,
                             body: body.into(),
+                            raw_text: None,
                         });
                     }
                 }
@@ -144,6 +149,8 @@ impl Program {
 // Split native text controls without moving drawing or reveal algorithms into the VM.
 // Internal statements retain the original physical line for skip/error semantics.
 fn append_text(out: &mut Vec<Statement>, line: usize, raw: &str) -> Result<()> {
+    let first_index = out.len();
+    let full_raw = raw.to_owned();
     let raw = raw.strip_prefix('`').unwrap_or(raw);
     let mut start = 0;
     let mut at = 0;
@@ -168,6 +175,7 @@ fn append_text(out: &mut Vec<Statement>, line: usize, raw: &str) -> Result<()> {
             out.push(Statement {
                 line,
                 body: format!("\u{1f}{}", &raw[start..at]),
+                raw_text: None,
             });
         }
         terminal = false;
@@ -204,7 +212,7 @@ fn append_text(out: &mut Vec<Statement>, line: usize, raw: &str) -> Result<()> {
             }
             _ => unreachable!(),
         };
-        out.push(Statement { line, body });
+        out.push(Statement { line, body, raw_text: None });
         at = end;
         start = end;
     }
@@ -215,6 +223,7 @@ fn append_text(out: &mut Vec<Statement>, line: usize, raw: &str) -> Result<()> {
             out.push(Statement {
                 line,
                 body: format!("\u{1f}{tail}"),
+                raw_text: None,
             });
         }
         terminal = raw.ends_with('/');
@@ -228,7 +237,11 @@ fn append_text(out: &mut Vec<Statement>, line: usize, raw: &str) -> Result<()> {
         out.push(Statement {
             line,
             body: "br".into(),
+            raw_text: None,
         });
+    }
+    if let Some(first) = out.get_mut(first_index) {
+        first.raw_text = Some(full_raw);
     }
     Ok(())
 }
@@ -257,6 +270,7 @@ impl Value {
 pub enum Token {
     Num(i32),
     Str(String),
+    Indirect(bool, Box<Token>),
     IntVar(u16),
     StrVar(u16),
     IntAlias(String),
@@ -280,6 +294,14 @@ pub struct Tokens {
 }
 impl Tokens {
     pub fn new(text: &str) -> Result<Self> {
+        Self::lex(text, false)
+    }
+    /// Lexes a dynamic `NSExec` command string, tolerating a stray trailing quote
+    /// after a completed quoted argument (as in `caption "score""`).
+    pub fn new_forgiving(text: &str) -> Result<Self> {
+        Self::lex(text, true)
+    }
+    fn lex(text: &str, forgiving: bool) -> Result<Self> {
         let mut values = Vec::new();
         let mut s = text;
         while !s.is_empty() {
@@ -323,10 +345,17 @@ impl Tokens {
                 continue;
             }
             if c == '"' || c == '`' {
+                if forgiving && s.len() == 1 && matches!(values.last(), Some(Token::Str(_))) {
+                    break;
+                }
                 let end = s[1..].find(c).context("unterminated quoted value")? + 1;
                 values.push(Token::Str(s[1..end].into()));
                 s = &s[end + 1..];
             } else if c == '%' || c == '$' {
+                let indirect = s.as_bytes().get(1) == Some(&b'%');
+                if indirect { s = &s[1..]; }
+                let string = c == '$';
+                let c = if indirect { '%' } else { c };
                 let end = 1 + s[1..]
                     .bytes()
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
@@ -346,7 +375,7 @@ impl Tokens {
                 } else {
                     Token::StrAlias(name.to_ascii_lowercase())
                 };
-                values.push(token);
+                values.push(if indirect { Token::Indirect(string, Box::new(token)) } else { token });
                 s = &s[end..];
             } else if c == '#' {
                 ensure!(
@@ -439,7 +468,7 @@ impl Tokens {
         ensure!(
             matches!(
                 t,
-                Token::IntVar(_) | Token::StrVar(_) | Token::IntAlias(_) | Token::StrAlias(_)
+                Token::Indirect(..) | Token::IntVar(_) | Token::StrVar(_) | Token::IntAlias(_) | Token::StrAlias(_)
                     | Token::ArrayRef { .. }
             ),
             "native destination variable required"
@@ -450,7 +479,8 @@ impl Tokens {
         self.binary(vars, 0)
     }
     fn binary(&mut self, vars: &Variables, min: u8) -> Result<Value> {
-        let mut left = match self.take()? {
+        let token = self.take()?;
+        let mut left = match if matches!(token, Token::Indirect(..)) { vars.resolve(token)? } else { token } {
             Token::Num(n) => Value::Int(n),
             Token::Str(s) | Token::Label(s) => Value::Str(s),
             Token::IntAlias(ref name) => {
@@ -590,6 +620,12 @@ impl Variables {
     }
     pub fn resolve(&self, dest: Token) -> Result<Token> {
         Ok(match dest {
+            Token::Indirect(string, index) => {
+                let Token::IntVar(index) = self.resolve(*index)? else { bail!("integer pointer required") };
+                let n = self.ints.get(&index).copied().unwrap_or_default();
+                ensure!((0..10000).contains(&n), "indirect variable index {n}");
+                if string { Token::StrVar(n as u16) } else { Token::IntVar(n as u16) }
+            }
             Token::IntAlias(name) => Token::IntVar(self.index(&name)?),
             Token::StrAlias(name) => Token::StrVar(self.index(&name)?),
             Token::ArrayRef { no, dims } => {

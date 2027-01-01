@@ -18,6 +18,15 @@ pub(super) struct Effect {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct NativeState {
+    pub plugins: plugins::Plugins,
+    pub gaiji_count: u32,
+    pub luasubs: BTreeSet<String>,
+    pub luacalls: BTreeSet<String>,
+    pub lua_anim_mode: bool,
+    pub lua_anim_interval_ms: u64,
+    pub lua_anim_last_ms: u64,
+    pub page_tag: Option<String>,
+    pub in_pretext: bool,
     pub declarations: BTreeMap<String, Vec<Value>>,
     pub effects: BTreeMap<i32, Effect>,
     pub window: Option<[i32; 4]>,
@@ -209,6 +218,9 @@ impl NscripterVm {
         let mut ops = vec![];
         if self.state.text_published {
             ops.push(json!({"op":"set_visible","id":TEXT,"visible":true}));
+            for i in 0..self.state.native.gaiji_count {
+                ops.push(json!({"op":"set_visible","id":TEXT+0x10000+i,"visible":true}));
+            }
         }
         if self.state.native.window_published {
             ops.push(json!({"op":"set_visible","id":WINDOW,"visible":true}));
@@ -224,6 +236,9 @@ impl NscripterVm {
         let mut ops = vec![];
         if self.state.text_published {
             ops.push(json!({"op":"set_visible","id":TEXT,"visible":false}));
+            for i in 0..self.state.native.gaiji_count {
+                ops.push(json!({"op":"set_visible","id":TEXT+0x10000+i,"visible":false}));
+            }
         }
         if self.state.native.shadow_published {
             ops.push(json!({"op":"set_visible","id":SHADOW,"visible":false}));
@@ -235,7 +250,7 @@ impl NscripterVm {
         self.state.native.text_visible = false;
         Ok(())
     }
-    fn effect(&mut self, id: i32, host: &mut dyn HostServices) -> Result<()> {
+    pub(super) fn effect(&mut self, id: i32, host: &mut dyn HostServices) -> Result<()> {
         if id == 0 {
             return Ok(());
         }
@@ -299,6 +314,21 @@ impl NscripterVm {
         } else {
             ("l", name)
         };
+        if let Some(spec) = path.strip_prefix('>') {
+            let mut parts = spec.split(',');
+            let w: u32 = parts.next().context("solid sprite width")?.parse()?;
+            let h: u32 = parts.next().context("solid sprite height")?.parse()?;
+            let fill = color(parts.next().context("solid sprite color")?)?;
+            ensure!(w > 0 && h > 0 && parts.next().is_none(), "solid sprite dimensions or color count");
+            layer["id"] = json!(id);
+            layer["rect"][2] = json!(w);
+            layer["rect"][3] = json!(h);
+            layer["paint"] = json!({"kind":"solid","color":fill});
+            self.state.native.animations.remove(&id);
+            self.layer(id, layer);
+            if present { self.effect(effect,host)?; }
+            return Ok(());
+        }
         let Some(path) = self.resolve_asset(path, host)? else {
             log::warn!("nscripter: image '{path}' unavailable; leaving layer {id} unchanged");
             return Ok(());
@@ -514,6 +544,8 @@ impl NscripterVm {
                 },
                 intro: None,
                 parameters: AudioParameters {
+                    gain: self.state.native.declarations.get(&format!("mevol/{channel}"))
+                        .and_then(|a| a.first()).and_then(|v| v.int().ok()).unwrap_or(100).clamp(0,100) as f32 / 100.,
                     looping,
                     bus: if channel == 100 {
                         PcmBus::Music
@@ -601,6 +633,9 @@ impl NscripterVm {
             }
             "nsa" | "sar" => {
                 t.end()?;
+                if command == "nsa" && self.config.archives.is_empty() {
+                    self.mount_ns2(host)?;
+                }
                 let storage = host.storage(self.client)?;
                 ensure!(
                     !self.config.archives.is_empty(),
@@ -863,6 +898,11 @@ impl NscripterVm {
                 let n = number(t, &self.state.vars, 0, 999)?;
                 t.comma()?;
                 let name = t.expr(&self.state.vars)?.string()?;
+                if let Some(layer) = name.strip_prefix('*') {
+                    t.end()?;
+                    self.bind_plugin(layer.parse()?, n as u32, command == "lsp")?;
+                    return Ok(true);
+                }
                 t.comma()?;
                 let x = number(t, &self.state.vars, -32767, 32767)?;
                 t.comma()?;
@@ -1000,6 +1040,12 @@ impl NscripterVm {
                     )?;
                 }
             }
+            "btndef" if matches!(t.peek(), Some(Token::Word(w)) if w == "clear") => {
+                t.take()?;
+                t.end()?;
+                self.state.native.button_atlas = None;
+                self.state.native.buttons.clear();
+            }
             "btndef" => {
                 let name = t.expr(&self.state.vars)?.string()?;
                 t.end()?;
@@ -1126,14 +1172,23 @@ impl NscripterVm {
         Ok(())
     }
     pub(super) fn show_buttons(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        self.show_buttons_modal(host, true)
+    }
+    pub(super) fn show_buttons_modal(&mut self, host: &mut dyn HostServices, modal: bool) -> Result<()> {
         let atlas = match &self.state.native.button_atlas {
             Some(path) => Some((path.clone(), host.image_size(self.client, path)?)),
             None => None,
         };
         let mut ui = vec![
-            json!({"op":"put","widget":{"id":BUTTONS,"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"kind":"panel","modal":true,"z":30000,"color":[0,0,0,0]}}),
+            json!({"op":"put","widget":{"id":BUTTONS,"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"kind":"panel","modal":modal,"z":30000,"color":[0,0,0,0]}}),
         ];
         let mut layers = vec![];
+        for sprite in self.state.native.buttons.iter().filter_map(|b| b.sprite) {
+            if let Some(layer) = self.state.layers.get_mut(&sprite) {
+                layer["visible"] = json!(true);
+                self.state.dirty.insert(sprite);
+            }
+        }
         self.flush(host)?;
         for (index, button) in self.state.native.buttons.iter().enumerate() {
             let id = BUTTONS + 1 + index as u32;
@@ -1238,8 +1293,115 @@ impl NscripterVm {
         input.buttons_pressed = 0;
         Ok(None)
     }
+
+    pub(super) fn poll_bexec(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: &mut InputFrame,
+        str_var: u16,
+        int_var: Option<u16>,
+    ) -> Result<Option<VmYield>> {
+        let events: Vec<crysirror_scene::ui::UiEvent> =
+            serde_json::from_slice(&host.query_engine(self.client, EngineQuery::UiEvents)?)?;
+        let selected = events.iter().find(|e| {
+            e.kind == "activate"
+                && e.widget.owner == self.client.0
+                && (BUTTONS + 1..BUTTONS + 1 + self.state.native.buttons.len() as u32)
+                    .contains(&e.widget.id)
+        });
+        let key = |bit: u64| input.buttons_pressed & bit != 0;
+        let deadline = self
+            .state
+            .native
+            .button_timeout
+            .map(|ms| self.state.native.button_started.saturating_add(ms));
+        let timed_out = deadline.is_some_and(|until| host.now_ms() >= until);
+        let result: Option<(String, i32)> = if let Some(event) = selected {
+            let num = self.state.native.buttons[(event.widget.id - BUTTONS - 1) as usize].number;
+            Some((format!("S{num}"), num))
+        } else if key(buttons::MOUSE_LEFT) {
+            Some(("LCLICK".into(), 0))
+        } else if key(buttons::MOUSE_RIGHT) {
+            Some(("RCLICK".into(), -1))
+        } else if key(buttons::MOUSE_MIDDLE) {
+            Some(("MCLICK".into(), 0))
+        } else if key(buttons::ENTER) {
+            Some(("ENTER".into(), 0))
+        } else if key(buttons::SPACE) {
+            Some(("SPACE".into(), 0))
+        } else if key(buttons::ESCAPE) {
+            Some(("ESC".into(), 0))
+        } else if key(buttons::WHEEL_UP) {
+            Some(("WHEELUP".into(), 0))
+        } else if key(buttons::WHEEL_DOWN) {
+            Some(("WHEELDOWN".into(), 0))
+        } else if key(buttons::PAGE_UP) {
+            Some(("PAGEUP".into(), 0))
+        } else if key(buttons::PAGE_DOWN) {
+            Some(("PAGEDOWN".into(), 0))
+        } else if input.buttons_down & buttons::CTRL != 0 || self.state.native.skip_mode {
+            Some(("CTRL".into(), 0))
+        } else if timed_out {
+            Some(("TIMEOUT".into(), 0))
+        } else {
+            None
+        };
+        let Some((text, num)) = result else {
+            let mut layers = vec![];
+            for index in 0..self.state.native.buttons.len() {
+                let id = BUTTONS + 1 + index as u32;
+                let interaction: Option<crysirror_scene::ui::WidgetInteraction> =
+                    serde_json::from_slice(
+                        &host.query_engine(self.client, EngineQuery::UiInteraction(id))?,
+                    )?;
+                let visible = interaction.is_some_and(|s| s.hovered || s.focused);
+                match self.state.native.buttons[index].sprite {
+                    Some(sprite) => {
+                        if let Some(animation) = self.state.native.animations.get_mut(&sprite) {
+                            animation.fixed_cell = Some(
+                                u32::from(visible)
+                                    .min(u32::from(animation.sequence.cells.max(1)) - 1),
+                            );
+                        }
+                    }
+                    None => layers.push(json!({"op":"set_visible","id":id,"visible":visible})),
+                }
+            }
+            self.submit(host, layers, vec![])?;
+            return Ok(Some(match deadline {
+                Some(until) => VmYield::WaitUntil(until),
+                None => VmYield::WaitForInput,
+            }));
+        };
+        let has_panel = !self.state.native.buttons.is_empty();
+        let layers: Vec<Json> = self
+            .state
+            .native
+            .buttons
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.sprite.is_none())
+            .map(|(i, _)| json!({"op":"remove","id":BUTTONS + 1 + i as u32}))
+            .collect();
+        let ui = if has_panel {
+            vec![json!({"op":"remove","id":BUTTONS})]
+        } else {
+            vec![]
+        };
+        if !layers.is_empty() || !ui.is_empty() {
+            self.submit(host, layers, ui)?;
+        }
+        self.state.native.button_timeout = None;
+        self.state.vars.strings.insert(str_var, text);
+        if let Some(iv) = int_var {
+            self.state.vars.ints.insert(iv, num);
+        }
+        self.state.wait = Wait::None;
+        input.buttons_pressed = 0;
+        Ok(None)
+    }
 }
-fn color(value: &str) -> Result<[u8; 4]> {
+pub(super) fn color(value: &str) -> Result<[u8; 4]> {
     ensure!(
         value.len() == 7 && value.starts_with('#'),
         "native #RRGGBB required"
@@ -1292,5 +1454,14 @@ fn case_path(
         Ok(Some(found))
     } else {
         Ok(None)
+    }
+}
+
+impl NativeState {
+    pub(super) fn movie_gain(&self) -> f32 {
+        let level = |key: &str, default| self.declarations.get(key)
+            .and_then(|v| v.first()).and_then(|v| v.int().ok()).unwrap_or(default);
+        if level("mute/master",0) != 0 || level("mute/avi",0) != 0 { return 0.; }
+        (level("mastervol",100) * level("movievol",100)) as f32 / 10000.
     }
 }

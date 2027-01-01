@@ -125,8 +125,13 @@ variables, calls and loops, sprites and sprite animation, ruby, selections,
 buttons, menus, backlog, skip/auto, audio and movies. Loose files take precedence
 over archives; numbered NSA patches take precedence over the base archive.
 
+`system.lua` of NScripter 2.8 and newer runs in the built-in Lua interpreter:
+`luasub` commands, `luacall` events and the `NS*` functions. Archives of the NS2
+format are mounted when no NSA archive is present. `exec_dll` and `setlayer`
+support a fixed list of plug-ins and never load a DLL.
+
 Saves created by CrySirror are not interchangeable with original NScripter
-`.dat` save files. Native DLL calls, Lua execution and `drawsp3` are unavailable.
+`.dat` save files. Unknown plug-in messages and `drawsp3` are unavailable.
 
 ## Circus
 
