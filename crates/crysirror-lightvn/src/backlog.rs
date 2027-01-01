@@ -310,6 +310,8 @@ pub(super) struct Backlog {
     scroll: usize,
     icons: Vec<([i32; 4], String)>,
     hovered: Option<usize>,
+    /// Mark of the position in the early releases: image, left, top, travel.
+    ball: Option<(String, [i32; 3])>,
 }
 impl Default for Backlog {
     fn default() -> Self {
@@ -326,6 +328,7 @@ impl Default for Backlog {
             scroll: 0,
             icons: vec![],
             hovered: None,
+            ball: None,
         }
     }
 }
@@ -340,7 +343,7 @@ impl Backlog {
     pub(super) fn valid(&self) -> bool {
         self.entries.len() <= 4096
             && self.entries.iter().map(|e| e.body.len()).sum::<usize>() <= MAX_HISTORY
-            && self.icons.len() <= 128
+            && self.icons.len() <= 129
             && self.hovered.is_none_or(|i| i < self.icons.len())
             && self.buttons.len() <= 2
             && self.buttons.iter().all(|s| s.len() <= 1024)
@@ -403,6 +406,14 @@ impl Player {
                     self.s.letters.active = None;
                 }
             }
+            ("backlogConfig", [name, ball, x, y, travel, files @ ..]) => {
+                let place = [x.parse()?, y.parse()?, travel.parse()?];
+                b.ball = Some((ball.to_string(), place));
+                let args: Vec<_> = std::iter::once(*name)
+                    .chain(files.iter().copied())
+                    .collect();
+                return self.backlog_command(h, op, &args);
+            }
             ("backlogShow", []) => {
                 ensure!(b.target.is_some(), "backlog needs a textbox");
                 b.open = true;
@@ -454,6 +465,12 @@ impl Player {
             .first()
             .filter(|_| history.open)
             .map(|f| self.s.image(h, self.id, f))
+            .transpose()?;
+        let ball = history
+            .ball
+            .as_ref()
+            .filter(|_| history.open)
+            .map(|(f, place)| anyhow::Ok((self.s.image(h, self.id, f)?, *place)))
             .transpose()?;
         let b = &mut self.s.letters.history;
         let name = b.target.as_ref().context("backlog needs a textbox")?;
@@ -519,6 +536,20 @@ impl Player {
                     .style
                     .paint(h, self.id, &label.content, label.rect, false, usize::MAX)?;
             ops.push(json!({"op":"set_paint","id":id,"paint":paint}));
+            if let Some(((paint, [w, hgt]), [left, top, travel])) = ball {
+                let top = top.saturating_add((f64::from(travel) * at / 100.) as i32);
+                let rect = [
+                    left.saturating_sub(x),
+                    top.saturating_sub(y),
+                    w as i32,
+                    hgt as i32,
+                ];
+                let i = VOICE_LAYER;
+                ops.push(json!({"op":"put","layer":{"id":i,"parent":id,"order":[label.order,i],"rect":rect,"paint":paint}}));
+                // No file: the mark does not react.
+                b.icons
+                    .push(([left, top, w as i32, hgt as i32], String::new()));
+            }
             if let Some((paint, [w, hgt])) = button {
                 for (n, (_, voice)) in visible.iter().enumerate() {
                     let Some(file) = voice else { continue };
@@ -561,8 +592,9 @@ impl Player {
             self.backlog_command(h, "backlog_scroll", &[direction])?;
         }
         let b = &self.s.letters.history;
-        let hover = b.icons.iter().position(|([x, y, w, h], _)| {
-            input.pointer_x >= *x
+        let hover = b.icons.iter().position(|([x, y, w, h], file)| {
+            !file.is_empty()
+                && input.pointer_x >= *x
                 && input.pointer_x < x.saturating_add(*w)
                 && input.pointer_y >= *y
                 && input.pointer_y < y.saturating_add(*h)
@@ -661,6 +693,24 @@ mod tests {
         assert_eq!(p.s.letters.labels["history"].content, "A one");
         p.backlog_command(&mut h, "backlogHide", &[])?;
         assert!(p.s.letters.history.icons.is_empty());
+        let args = [
+            "history",
+            "ball.png",
+            "90",
+            "10",
+            "30",
+            "play.png",
+            "hover.png",
+        ];
+        p.backlog_command(&mut h, "backlogConfig", &args)?;
+        p.backlog_command(&mut h, "backlogShow", &[])?;
+        assert_eq!(
+            p.s.letters.history.icons[0],
+            ([90, 40, 8, 6], String::new())
+        );
+        p.scroll_history_to(&mut h, 0.)?;
+        assert_eq!(p.s.letters.history.icons[0].0[1], 10);
+        p.backlog_command(&mut h, "backlogHide", &[])?;
         p.backlog_command(&mut h, "backlogReset", &[])?;
         assert!(p.s.letters.history.entries.is_empty());
         Ok(())

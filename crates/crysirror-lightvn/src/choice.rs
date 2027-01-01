@@ -28,6 +28,12 @@ struct Button {
     condition: Option<String>,
     threshold: u8,
     opacity: u8,
+    /// The name does not match the top of the active stack.
+    #[serde(default)]
+    inactive: bool,
+    /// The script that made the button.
+    #[serde(default)]
+    script: String,
 }
 impl Button {
     fn contains(&self, xy: [i32; 2]) -> bool {
@@ -53,6 +59,8 @@ impl Button {
         json!({"kind":"image","asset":self.images[state],"tint":[255,255,255,255]})
     }
 }
+const ACTIVE_LIMIT: usize = 256;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Choices {
     pub(super) skin: Option<[String; 3]>,
@@ -64,6 +72,13 @@ pub(super) struct Choices {
     space: String,
     buttons: Vec<Button>,
     group: Option<String>,
+    /// Name patterns. Only buttons that match the last one react.
+    #[serde(default)]
+    active: Vec<String>,
+    /// Scripts that turn off the buttons of all others while they run, with
+    /// their depth in the call stack.
+    #[serde(default)]
+    regions: Vec<(usize, String)>,
     waiting: bool,
     top_only: bool,
     focus: Option<usize>,
@@ -166,12 +181,12 @@ impl Choices {
     }
     pub fn valid(&self) -> bool {
         self.buttons.len() <= 256
+            && self.active.len() <= ACTIVE_LIMIT
             && self
                 .buttons
                 .iter()
                 .all(|b| b.forced.is_none_or(|i| i <= 2) && b.action.len() <= 4096)
             && self.focus.is_none_or(|i| i < self.buttons.len())
-            && (!self.waiting || self.group.is_some())
     }
     pub fn resume(&mut self) {
         self.waiting = false;
@@ -179,12 +194,22 @@ impl Choices {
     pub fn waiting(&self) -> bool {
         self.waiting
     }
+    fn refresh_active(&mut self) -> Result<()> {
+        let top = self.active.last();
+        let re = top.map(|s| objects::pattern_regex(s)).transpose()?;
+        for b in &mut self.buttons {
+            b.inactive = re.as_ref().is_some_and(|re| !re.is_match(&b.name));
+        }
+        Ok(())
+    }
     fn eligible(&self) -> Vec<usize> {
         self.buttons
             .iter()
             .enumerate()
             .filter(|(_, b)| {
                 !b.name.is_empty()
+                    && !b.inactive
+                    && self.regions.last().is_none_or(|(_, s)| b.script == *s)
                     && b.space == self.space
                     && b.remove_at.is_none()
                     && b.opacity >= b.threshold
@@ -270,6 +295,8 @@ impl Choices {
 
 impl Player {
     pub(super) fn poll_buttons(&mut self, h: &mut dyn HostServices, f: InputFrame) -> Result<()> {
+        let depth = self.s.stack.len();
+        self.s.choices.regions.retain(|(d, _)| *d <= depth);
         if self.s.events.locked || self.s.choices.buttons.is_empty() {
             return Ok(());
         }
@@ -443,7 +470,14 @@ impl Player {
                 let mut body = body;
                 while matches!(
                     body.first(),
-                    Some(&("カメラ付着" | "on_camera" | "透明無視" | "ignoreTrans"))
+                    Some(
+                        &("カメラ付着"
+                            | "カメラ無視"
+                            | "nocamera"
+                            | "on_camera"
+                            | "透明無視"
+                            | "ignoreTrans")
+                    )
                 ) {
                     body = &body[1..];
                 }
@@ -483,6 +517,8 @@ impl Player {
                     condition: None,
                     threshold: 255,
                     opacity: if hidden { 0 } else { 255 },
+                    inactive: false,
+                    script: self.s.at.file.clone(),
                 };
                 let index = panel
                     .buttons
@@ -528,6 +564,9 @@ impl Player {
                     }
                     panel.buttons[index] = b;
                 }
+                if !panel.active.is_empty() {
+                    panel.refresh_active()?;
+                }
                 self.s.animations.remove(id);
                 self.publish(h, json!(ops))?;
             }
@@ -564,16 +603,43 @@ impl Player {
                 b.has_label = true;
                 self.publish(h,json!([{"op":"put","layer":{"id":id,"order":[order,id],"rect":rect,"paint":{"kind":"text","font":font,"size":size,"text":text,"color":[255,255,255,255]}}}]))?;
             }
+            ("btnAliveRegion", []) => {
+                let region = (self.s.stack.len(), self.s.at.file.clone());
+                panel.regions.retain(|(depth, _)| *depth < region.0);
+                panel.regions.push(region);
+            }
+            ("btnsAllActive", []) | ("btnsActiveStack", ["clear"]) => {
+                panel.active.clear();
+                panel.refresh_active()?;
+            }
+            ("btnsActiveStack", ["pop"]) => {
+                panel.active.pop();
+                panel.refresh_active()?;
+            }
+            ("btnsOnlyActive", [name]) | ("btnsActiveStack", ["push" | "overwrite", name]) => {
+                match (op, args[0]) {
+                    ("btnsOnlyActive", _) => panel.active.clear(),
+                    (_, "overwrite") => drop(panel.active.pop()),
+                    _ => {}
+                }
+                ensure!(panel.active.len() < ACTIVE_LIMIT, "active button stack");
+                panel.active.push(name.to_string());
+                panel.refresh_active()?;
+            }
             ("setButtonGroup", [prefix]) => {
                 panel.group = Some(prefix.to_string());
                 panel.focus = None;
                 panel.last_pointer = None;
             }
-            ("wait", [_, prefix]) => {
-                ensure!(
-                    panel.group.as_deref() == Some(*prefix) && !panel.eligible().is_empty(),
-                    "unknown button group"
-                );
+            ("wait", [_, group @ ..]) => {
+                // Without a group, every button ends the wait.
+                if let [prefix] = group {
+                    ensure!(
+                        panel.group.as_deref() == Some(*prefix),
+                        "unknown button group"
+                    );
+                }
+                ensure!(!panel.eligible().is_empty(), "no button to wait for");
                 panel.waiting = true;
             }
             _ => bail!("unsupported button arguments for {op}"),
@@ -603,6 +669,8 @@ fn hit_test_only_the_selected_group() -> Result<()> {
         condition: None,
         threshold: 255,
         opacity: 255,
+        inactive: false,
+        script: String::new(),
     };
     let mut p = Choices {
         buttons: vec![sample("a1", 0), sample("b", 2), sample("a2", 1)],
@@ -619,5 +687,19 @@ fn hit_test_only_the_selected_group() -> Result<()> {
     assert!(p.handle(f, buttons::MOUSE_LEFT)?.1.is_empty());
     f.pointer_x = 11;
     assert_eq!(p.handle(f, buttons::MOUSE_LEFT)?.1, ["jump a2"]);
+    p.group = None;
+    p.waiting = true;
+    assert!(p.valid());
+    assert_eq!(p.handle(f, buttons::MOUSE_LEFT)?.1, ["jump b"]);
+    assert!(!p.waiting());
+    p.group = Some("a".into());
+    for (pattern, action) in [("(?!)", None), ("(?!a2).*", Some("jump a1")), ("b", None)] {
+        p.active = vec![pattern.into()];
+        p.refresh_active()?;
+        assert_eq!(
+            p.handle(f, buttons::MOUSE_LEFT)?.1.first().map(|s| &**s),
+            action
+        );
+    }
     Ok(())
 }
