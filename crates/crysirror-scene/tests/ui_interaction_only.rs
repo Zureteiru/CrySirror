@@ -152,6 +152,53 @@ fn losing_window_focus_cancels_capture_without_activating_the_modal_button() {
 }
 
 #[test]
+fn a_tap_inside_one_frame_sends_its_press_and_release_events_once() {
+    let mut engine = EngineSystems::default();
+    engine
+        .submit(
+            ClientId(7),
+            &ServiceBatch {
+                ui: vec![widget(serde_json::json!({
+                    "id": 5, "rect": [10, 10, 80, 40], "kind": "button",
+                    "key_events": [
+                        {"buttons": buttons::MOUSE_LEFT, "edge": "press", "event": "down"},
+                        {"buttons": buttons::MOUSE_LEFT, "edge": "release", "event": "up"}
+                    ]
+                }))],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for (down, pressed, expected) in [
+        (0, 0, &[][..]),
+        // Down and up before the frame was sampled.
+        (0, buttons::MOUSE_LEFT, &["down", "up", "activate"][..]),
+        (0, 0, &[][..]),
+        // A button that stays down for two frames.
+        (buttons::MOUSE_LEFT, buttons::MOUSE_LEFT, &["down"][..]),
+        (buttons::MOUSE_LEFT, 0, &[][..]),
+        (0, 0, &["up", "activate"][..]),
+        (0, 0, &[][..]),
+    ] {
+        engine
+            .tick(
+                8,
+                InputFrame {
+                    pointer_x: 30,
+                    pointer_y: 20,
+                    buttons_down: down,
+                    buttons_pressed: pressed,
+                },
+                [100, 60],
+            )
+            .unwrap();
+        let events = engine.ui.drain_subtree_events(7, 5);
+        let kinds: Vec<_> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, expected, "down={down}, pressed={pressed}");
+    }
+}
+
+#[test]
 fn context_menu_survives_deactivation_without_accepting_the_pending_press() {
     let mut engine = EngineSystems::default();
     let menu = serde_json::from_value(serde_json::json!({
