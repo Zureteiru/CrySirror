@@ -479,6 +479,19 @@ impl Machine {
                 self.steps += 1;
                 let [a, b] = self.regs;
                 let mut next = self.pc + 1;
+                // VER-1.00 switch at 0x89da88 moves the conversion, return
+                // and three absolute branches two places later.
+                let op = if script.renumbered {
+                    match op {
+                        61 | 62 | 69 | 70 => 60,
+                        63..=68 => op - 2,
+                        // Per-call argument annotations, separate from the value stack.
+                        71..=73 => 60,
+                        _ => op,
+                    }
+                } else {
+                    op
+                };
                 match op {
                     0 => self.regs[0] = x as i32,
                     // Labels of the old layout: the compiler still writes them,
@@ -1101,6 +1114,30 @@ mod tests {
         ])?;
         assert_eq!(memory.local.integers, [9, 7]);
         assert_eq!(memory.global.integers, [8]);
+        Ok(())
+    }
+
+    #[test]
+    fn ver100_absolute_branches_and_annotations() -> Result<()> {
+        let code = [
+            (0, 0),
+            (66, 2),
+            (28, 0),
+            (0, 1),
+            (67, 5),
+            (28, 0),
+            (71, 0),
+            (72, 0),
+            (65, 9),
+            (28, 0),
+            (0, 42),
+        ];
+        let mut script = Script::parse(&crate::build::split(&[], (&code, NAMES), &[]))?;
+        script.renumbered = true;
+        let mut memory = Memory::default();
+        let mut machine = Machine::load(&script, &mut memory)?;
+        assert_eq!(machine.run(&script, &mut memory, true, 100)?, Stop::End);
+        assert_eq!(machine.accumulator(), 42);
         Ok(())
     }
 
