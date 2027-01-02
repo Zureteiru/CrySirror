@@ -715,7 +715,10 @@ fn layer_filter(css: &str, unsupported: &mut std::collections::BTreeSet<String>)
             }
             "brightness" => {
                 let b = amount(&arg).max(0.);
-                mul = mul.map(|m| m * b);
+                if b > 1. {
+                    unsupported.insert(format!("filter {name}({arg}) above 100%"));
+                }
+                mul = mul.map(|m| m * b.min(1.));
                 any = true;
             }
             "sepia" => {
@@ -1203,6 +1206,17 @@ mod tests {
         // 16px characters in 100px: six per line.
         let ys: Vec<f32> = l.boxes[&p].pieces.iter().map(|p| p.y).collect();
         assert_eq!(ys.iter().filter(|y| **y == ys[0]).count(), 6);
+    }
+
+    #[test]
+    fn a_brightness_above_one_keeps_a_valid_multiplier() {
+        let mut unsupported = std::collections::BTreeSet::new();
+        let (filter, _) = layer_filter("brightness(400%)", &mut unsupported);
+        assert_eq!(filter.unwrap()["multiply"], json!([1.0, 1.0, 1.0]));
+        assert_eq!(unsupported.len(), 1);
+        let (filter, _) = layer_filter("brightness(0.5)", &mut unsupported);
+        assert_eq!(filter.unwrap()["multiply"], json!([0.5, 0.5, 0.5]));
+        assert_eq!(unsupported.len(), 1);
     }
 
     #[test]
