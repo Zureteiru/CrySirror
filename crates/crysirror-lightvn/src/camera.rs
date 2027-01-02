@@ -25,7 +25,9 @@ pub(super) fn options<'a, 'b>(mut a: &'a [&'b str], fixed: bool) -> (&'a [&'b st
     let mut view = if fixed { View::Fixed } else { View::Auto };
     while a.len() > 1 {
         let v = match a.last().copied().unwrap() {
-            "on_camera" | "カメラ付着" | "绑定视角" => View::Fixed,
+            "on_camera" | "カメラ付着" | "カメラ無視" | "nocamera" | "绑定视角" => {
+                View::Fixed
+            }
             "2DView" | "2D視点" | "2D视角" => View::Flat,
             "3DView" | "3D視点" | "3D视角" => View::Perspective,
             "lock_y" | "y軸固定" | "锁定Y轴" => View::LockY,

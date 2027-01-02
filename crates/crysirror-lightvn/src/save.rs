@@ -349,6 +349,43 @@ impl State {
     }
 }
 impl Player {
+    /// Only the early releases have a command for the pages of the save menu.
+    pub(super) fn early(&self) -> bool {
+        let dict = self.dict.as_deref();
+        dict.is_some_and(|d| d.get("savedataPage").is_some())
+    }
+    /// Page, pages and slots on a page. The slot numbers of the early releases
+    /// count within the page.
+    fn slot_page(&self) -> Option<[i32; 3]> {
+        if !self.early() {
+            return None;
+        }
+        let var = |name: &str, default: i32| {
+            let value = self.s.vars.get(name).and_then(|v| v.integer().ok());
+            value.unwrap_or(default).clamp(1, 255)
+        };
+        let pages = var("vn_slotPageMax", 1);
+        let page = var("vn_slotPageNum", 1).min(pages);
+        Some([page, pages, var("vn_slotsPerPage", 6)])
+    }
+    /// Gives the variables that the save menus of these releases show.
+    pub(super) fn fill_slot_page(&mut self) -> Result<()> {
+        let Some([page, _, count]) = self.slot_page() else {
+            return Ok(());
+        };
+        let slots = &self.s.saves.catalog()?.slots;
+        for n in 1..=count {
+            let item = slots.get(&number((page - 1) * count + n)?);
+            for (name, key) in [("vn_saveinfo", "date"), ("vn_saveinfoStr", "text")] {
+                let text = item.and_then(|i| i.info.get(key)).cloned();
+                let text = Value::Text(text.unwrap_or_default());
+                self.s.vars.insert(format!("{name}{n}"), text);
+            }
+        }
+        let page = Value::Num(page.into());
+        self.s.vars.insert("vn_slotPageNum".into(), page);
+        Ok(())
+    }
     pub(super) fn request_slots(
         &mut self,
         h: &mut dyn HostServices,
@@ -359,6 +396,7 @@ impl Player {
             return Ok(false);
         }
         let needs = line.contains("lvSave")
+            || line.contains("vn_saveinfo") && self.slot_page().is_some()
             || line.contains("SaveData/lightvn-")
             || line.split_whitespace().any(|token| {
                 matches!(
@@ -424,8 +462,23 @@ impl Player {
             };
             return Ok(());
         }
+        let paged = self.slot_page();
+        if let ("savedataPage", [step], Some([page, pages, _])) = (op, a, paged) {
+            let page = match *step {
+                "+" => page + 1,
+                "-" => page - 1,
+                n => n.parse()?,
+            };
+            let page = Value::Num(page.clamp(1, pages).into());
+            self.s.vars.insert("vn_slotPageNum".into(), page);
+            return Ok(());
+        }
         let mut slot = |v: &str| -> Result<u16> {
-            number(self.s.evaluate(h, self.id, self.dict.as_deref(), v)?)
+            let n = self.s.evaluate(h, self.id, self.dict.as_deref(), v)?;
+            number(match paged {
+                Some([page, _, count]) if (1..=count).contains(&n) => (page - 1) * count + n,
+                _ => n,
+            })
         };
         let thumb = |a: &[&str]| -> Result<Option<[u32; 2]>> {
             if a.is_empty() {
@@ -513,7 +566,7 @@ impl Player {
             text.retain(|c| !matches!(c, '\r' | '\n'));
         }
         let info = BTreeMap::from([
-            ("text".into(), text),
+            ("text".into(), ruby::split(&text).0.into_owned()),
             ("script".into(), s.at.file.clone()),
             ("line".into(), s.at.pc.to_string()),
         ]);
@@ -719,7 +772,11 @@ impl Player {
         slot: u16,
         entry: Box<Entry>,
     ) -> Result<()> {
-        if let Some(Value::Text(pattern)) = self.s.vars.get("vn_save_time_format") {
+        let pattern = match self.s.vars.get("vn_save_time_format") {
+            Some(Value::Text(pattern)) => Some(pattern.as_str()),
+            _ => self.early().then_some("%Y/%m/%d %H:%M"),
+        };
+        if let Some(pattern) = pattern {
             let sample = clock::Sample::start(h, self.id, pattern)?;
             self.pending = Some(platform::Pending::Slots(Pending::Date(slot, entry, sample)));
         } else {
@@ -1562,6 +1619,30 @@ mod tests {
         }
         assert!(p.execute(&mut h, "rollback").is_err());
         assert!(p.execute(&mut h, "rollback_points_max -1").is_err());
+        Ok(())
+    }
+    #[test]
+    fn early_save_menus_count_within_a_page() -> Result<()> {
+        let mut p = player()?;
+        let dict =
+            "<ScriptStrings><Commands><Command cmd=\"savedataPage\"/></Commands></ScriptStrings>";
+        p.dict = Some(Arc::new(Dictionary::parse(dict.as_bytes())?));
+        p.s.saves.catalog = Some(Arc::new(sample()));
+        for (name, n) in [("vn_slotsPerPage", 3.), ("vn_slotPageMax", 2.)] {
+            p.s.vars.insert(name.into(), Value::Num(n));
+        }
+        let mut h = Host::default();
+        for (step, page, text) in [
+            ("-", 1, ""),
+            ("+", 2, "Hello"),
+            ("+", 2, "Hello"),
+            ("1", 1, ""),
+        ] {
+            p.save_control(&mut h, "savedataPage", &[step])?;
+            p.fill_slot_page()?;
+            assert_eq!(p.slot_page(), Some([page, 2, 3]));
+            assert_eq!(p.s.vars["vn_saveinfoStr1"], Value::Text(text.into()));
+        }
         Ok(())
     }
     #[test]

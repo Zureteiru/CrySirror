@@ -22,8 +22,8 @@ fn canonical(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Index a stored Light.vn bank, returning logical names and bounded byte ranges.
-pub fn vndat(file: Reader, check: &dyn Fn() -> Result<()>) -> Result<Vec<(String, (u64, u64))>> {
+/// Index a stored Light.vn bank, returning logical names and their data.
+pub fn vndat(file: Reader, check: &dyn Fn() -> Result<()>) -> Result<Vec<(String, Reader)>> {
     check()?;
     // Bound the central directory before zip allocates its entry map. The
     // VNDAT profile has a single disk, 32-bit directory and no ZIP comment.
@@ -44,7 +44,7 @@ pub fn vndat(file: Reader, check: &dyn Fn() -> Result<()>) -> Result<Vec<(String
         size <= 16 << 20 && word(&end_record[16..]) + size == len - 22,
         "invalid VNDAT directory range"
     );
-    let mut zip = zip::ZipArchive::new(crysirror_resource::AssetIo::new(file)?)?;
+    let mut zip = zip::ZipArchive::new(crysirror_resource::AssetIo::new(file.clone())?)?;
     ensure!(
         zip.len() == count && !zip.has_duplicate_names(),
         "invalid VNDAT member count or duplicate names"
@@ -59,18 +59,25 @@ pub fn vndat(file: Reader, check: &dyn Fn() -> Result<()>) -> Result<Vec<(String
         if entry.is_dir() {
             continue;
         }
+        // The cipher of the early releases adds a header of 12 bytes.
+        let header = if entry.encrypted() { 12 } else { 0 };
+        let size = entry.compressed_size();
         ensure!(
-            !entry.encrypted()
-                && entry.compression() == zip::CompressionMethod::Stored
-                && entry.compressed_size() == entry.size(),
+            entry.compression() == zip::CompressionMethod::Stored
+                && size.checked_sub(header) == Some(entry.size()),
             "unsupported VNDAT storage for {name}"
         );
         let offset = entry.data_start().context("missing VNDAT data offset")?;
         ensure!(
-            offset <= end && entry.size() <= end - offset,
+            offset <= end && size <= end - offset,
             "VNDAT member outside payload"
         );
-        members.push((name, (offset, entry.size())));
+        let mut data = crysirror_resource::subrange(file.clone(), offset, size)?;
+        if entry.encrypted() {
+            data = crysirror_formats_arc::protected::lightvn_zip_member(data, entry.crc32())
+                .with_context(|| format!("VNDAT member {name}"))?;
+        }
+        members.push((name, data));
     }
     Ok(members)
 }
@@ -148,11 +155,8 @@ impl Banks {
                 path.to_ascii_lowercase().ends_with(".vndat"),
                 "unknown Light.vn bank"
             );
-            for (name, (start, len)) in vndat(file.clone(), check)? {
-                self.insert(
-                    name,
-                    Member::Stored(crysirror_resource::subrange(file.clone(), start, len)?),
-                )?;
+            for (name, data) in vndat(file, check)? {
+                self.insert(name, Member::Stored(data))?;
             }
         }
         Ok(())

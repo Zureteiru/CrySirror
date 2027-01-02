@@ -8,7 +8,11 @@ use crysirror_core::{
     service::AssetReader,
 };
 use crysirror_resource::{io, read_exact_at};
-use std::{collections::BTreeMap, io::Read, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    sync::{Arc, Mutex},
+};
 
 type Reader = Arc<dyn AssetReader>;
 type Check<'a> = &'a dyn Fn() -> Result<()>;
@@ -161,6 +165,7 @@ fn lightvn(source: Reader, len: u64, head: &[u8]) -> Result<Reader> {
     // Projects can also ship plain files.
     let plain = head.is_empty()
         || media_extension(head).is_some()
+        || head.get(4..8) == Some(b"ftyp".as_slice())
         || [b"PK\x03\x04".as_slice(), b"\0\x01\0\0", b"\0\0\x01\xba"]
             .iter()
             .any(|magic| head.starts_with(magic));
@@ -191,6 +196,116 @@ fn lightvn(source: Reader, len: u64, head: &[u8]) -> Result<Reader> {
         return Ok(source);
     }
     Ok(Arc::new(Masked { source, mask }))
+}
+
+/// State of the traditional PKWARE cipher (APPNOTE 6.1).
+#[derive(Clone, Copy)]
+struct ZipKeys([u32; 3]);
+
+const CRC32: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut v = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            v = if v & 1 != 0 { v >> 1 ^ 0xedb8_8320 } else { v >> 1 };
+            bit += 1;
+        }
+        table[i] = v;
+        i += 1;
+    }
+    table
+};
+
+impl ZipKeys {
+    fn new(password: &[u8]) -> Self {
+        let mut keys = Self([0x1234_5678, 0x2345_6789, 0x3456_7890]);
+        password.iter().for_each(|&b| keys.update(b));
+        keys
+    }
+    fn update(&mut self, plain: u8) {
+        let crc = |k: u32, b: u8| k >> 8 ^ CRC32[usize::from(k as u8 ^ b)];
+        let [a, b, c] = &mut self.0;
+        *a = crc(*a, plain);
+        *b = b
+            .wrapping_add(*a & 0xff)
+            .wrapping_mul(0x0808_8405)
+            .wrapping_add(1);
+        *c = crc(*c, (*b >> 24) as u8);
+    }
+    fn decrypt(&mut self, data: &mut [u8]) {
+        for v in data {
+            let t = self.0[2] | 2;
+            *v ^= (t.wrapping_mul(t ^ 1) >> 8) as u8;
+            self.update(*v);
+        }
+    }
+}
+
+/// An encrypted stored member. The cipher depends on all bytes before the
+/// current one, so the reader keeps its state at fixed steps and at the end
+/// of the last read.
+struct ZipMember {
+    source: Reader,
+    marks: Mutex<(Vec<ZipKeys>, (u64, ZipKeys))>,
+}
+impl ZipMember {
+    const HEADER: u64 = 12;
+    const STEP: u64 = 64 << 10;
+}
+impl AssetReader for ZipMember {
+    fn len(&self) -> crysirror_core::Result<u64> {
+        Ok(self.source.len()? - Self::HEADER)
+    }
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
+        let len = self.len()?;
+        let end = len.min(offset.saturating_add(out.len() as u64));
+        if offset >= end {
+            return Ok(0);
+        }
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        let (steps, last) = &mut *marks;
+        let step = (offset / Self::STEP).min(steps.len() as u64 - 1);
+        let (mut at, mut keys) = (step * Self::STEP, steps[step as usize]);
+        if (at..=offset).contains(&last.0) {
+            (at, keys) = *last;
+        }
+        let mut block = [0; 4096];
+        while at < end {
+            // Stop at each step to keep the state there.
+            let next = (at / Self::STEP + 1) * Self::STEP;
+            let size = (end.min(next) - at).min(block.len() as u64) as usize;
+            let part = &mut block[..size];
+            read_exact_at(self.source.as_ref(), Self::HEADER + at, part)
+                .map_err(|e| crysirror_core::Error::Io(format!("{e:#}")))?;
+            keys.decrypt(part);
+            let skip = offset.saturating_sub(at).min(size as u64) as usize;
+            if skip < size {
+                let to = (at + skip as u64 - offset) as usize;
+                out[to..to + size - skip].copy_from_slice(&part[skip..]);
+            }
+            at += size as u64;
+            if at == steps.len() as u64 * Self::STEP {
+                steps.push(keys);
+            }
+        }
+        *last = (at, keys);
+        Ok((end - offset) as usize)
+    }
+}
+
+/// Open a stored member of an early Light.vn bank. These releases encrypt
+/// the members of the ZIP file and have no mask. `source` starts with the
+/// encryption header, whose last byte is the high byte of `crc`.
+pub fn lightvn_zip_member(source: Reader, crc: u32) -> Result<Reader> {
+    let mut head = [0; ZipMember::HEADER as usize];
+    read_exact_at(source.as_ref(), 0, &mut head)?;
+    let mut keys = ZipKeys::new(LIGHTVN_KEY);
+    keys.decrypt(&mut head);
+    ensure!(head[11] == (crc >> 24) as u8, "unknown VNDAT password");
+    let marks = Mutex::new((vec![keys], (0, keys)));
+    Ok(Arc::new(ZipMember { source, marks }))
 }
 
 /// TScenario text masked with a single byte. Line ends identify the byte.
@@ -339,9 +454,52 @@ mod tests {
             assert_eq!(run("lightvn", "a.txt", &b)?, plain, "{size}");
         }
         assert_eq!(run("lightvn", "a.ogg", b"OggS plain")?, b"OggS plain");
+        let film = b"\0\0\0\x28ftypM4V \0\0\0\0";
+        assert_eq!(run("lightvn", "a.mp4", film)?, film);
         let script = "\r\nscript system/start.txt\r\n// 開始\r\n".repeat(4);
         for text in [&script, "\u{feff}ground bg 0 0 1\r\n"] {
             assert_eq!(run("lightvn", "a.txt", text.as_bytes())?, text.as_bytes());
+        }
+        Ok(())
+    }
+    #[test]
+    fn lightvn_zip_members_allow_random_access() -> Result<()> {
+        // Written by 7-Zip: -mem=ZipCrypto -mx0.
+        let member = [
+            0xe0, 0x7c, 0xb6, 0x4f, 0x5c, 0xa6, 0x48, 0x46, 0x8a, 0xa3, 0x6e, 0x3d, 0x1d, 0x14,
+            0x89, 0x46, 0x31, 0x1b, 0x82, 0x53, 0x63, 0xcc, 0xa3, 0x82, 0x84, 0x7f, 0x57, 0x06,
+            0x2c, 0xcd, 0x41, 0x99, 0x85, 0x14, 0x19, 0xd9, 0x54, 0x50,
+        ];
+        let file = lightvn_zip_member(io::memory(member.to_vec()), 0xfe0f_205c)?;
+        let data = io::read_all_checked(file.as_ref(), 64, &|| Ok(()))?;
+        assert_eq!(data, b"bookmark start\nscript_end\n");
+        assert!(lightvn_zip_member(io::memory(member.to_vec()), 0).is_err());
+
+        let plain: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
+        let mut keys = ZipKeys::new(LIGHTVN_KEY);
+        let mut data = [&[0; 12], plain.as_slice()].concat();
+        for v in &mut data {
+            let mut byte = [*v];
+            // The key stream is the same in both directions.
+            let before = keys;
+            keys.decrypt(&mut byte);
+            keys = before;
+            keys.update(*v);
+            *v = byte[0];
+        }
+        let file = lightvn_zip_member(io::memory(data), 0)?;
+        for (at, size) in [
+            (150_000, 10),
+            (65_530, 20),
+            (65_550, 5000),
+            (0, 200_000),
+            (199_990, 50),
+            (131_072, 1),
+            (200_000, 4),
+        ] {
+            let mut out = vec![0; size];
+            let n = file.read_at(at as u64, &mut out)?;
+            assert_eq!(out[..n], plain[at..(at + size).min(plain.len())]);
         }
         Ok(())
     }
