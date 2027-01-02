@@ -3939,6 +3939,7 @@ dependencies = [
  "crysirror-core",
  "crysirror-formats-arc",
  "crysirror-image",
+ "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
  "crysirror-scene",

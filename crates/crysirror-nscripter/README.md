@@ -38,7 +38,10 @@ operations still need migration under the engine-wide async requirement.
 `nscripter-state.json` global/file-log metadata do not interchange with original
 NScripter `.dat`, global or log formats. Framework snapshots remain separate and
 reject pending work or prepared-image reconstruction that cannot yet be restored.
-`drawsp3`, native DLL execution and Lua execution fail visibly; other unsupported
+`src/lua.rs` runs `system.lua` with `crysirror-lua`: `luasub` commands, `luacall`
+events and the `NS*` functions, each in a coroutine. `src/plugins.rs` implements
+the messages of known plug-ins; no DLL is loaded. `drawsp3`, other plug-in
+messages and unknown `NS*` functions fail visibly; other unsupported
 commands/profiles also retain explicit errors. Window/transition pixel parity
 and whole-game compatibility require separate validation.
 

@@ -2,7 +2,10 @@
 //! audio and UI state are CrySirror services; no legacy engine is hosted.
 #![forbid(unsafe_code)]
 mod commands;
+mod lua;
 mod native;
+mod ns2;
+mod plugins;
 mod program;
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::{
@@ -147,6 +150,11 @@ enum Wait {
     Buttons {
         variable: u16,
     },
+    Bexec {
+        str_var: u16,
+        int_var: Option<u16>,
+    },
+    NextFrame,
     AutoClick {
         until: u64,
         page: bool,
@@ -288,6 +296,7 @@ pub struct NscripterVm {
     save_write: Option<Box<dyn crysirror_core::service::StorageWrite>>,
     frame_capture: Option<(crysirror_core::image_processing::ImageJob, bool)>,
     screenshot: Option<(u32, u32, Vec<u8>)>,
+    lua: Option<lua::LuaRuntime>,
 }
 impl NscripterVm {
     pub fn new(client: ClientId, config: Config) -> Result<Self> {
@@ -307,6 +316,7 @@ impl NscripterVm {
             save_write: None,
             frame_capture: None,
             screenshot: None,
+            lua: None,
         })
     }
     fn load(&mut self, host: &mut dyn HostServices) -> Result<bool> {
@@ -433,6 +443,12 @@ impl NscripterVm {
             self.submit(host, vec![json!({"op":"remove","id":TEXT+3})], vec![])?;
             self.state.native.shadow_published = false;
         }
+        if self.state.native.gaiji_count > 0 {
+            let ops = (0..self.state.native.gaiji_count)
+                .map(|i| json!({"op":"remove","id":TEXT+0x10000+i})).collect();
+            self.submit(host, ops, vec![])?;
+            self.state.native.gaiji_count = 0;
+        }
         self.state.text_published = false;
         self.state.text.clear();
         self.state.glyphs.clear();
@@ -481,7 +497,25 @@ impl NscripterVm {
         let color = self.state.native.color.unwrap_or(self.config.text.color);
         let bold = self.state.native.bold;
         let positions: Vec<[i32; 2]> = layout.glyphs.iter().map(|g| g.position).collect();
-        self.state.glyphs.extend(layout.glyphs.into_iter().map(|g|json!({"character":g.character,"baseline":[g.position[0],g.position[1]+i32::from(size)],"color":color,"bold":bold})));
+        let rect = self.window_rect();
+        let mut images = Vec::new();
+        for g in layout.glyphs {
+            let mut character = g.character;
+            if let Some(path) = self.state.native.plugins.gaiji.get(&character) {
+                if let Some(asset) = self.resolve_asset(path, host)? {
+                    let id = TEXT + 0x10000 + self.state.native.gaiji_count;
+                    self.state.native.gaiji_count += 1;
+                    images.push(json!({"op":"put","layer":{"id":id,"order":[10001,0],
+                        "rect":[rect[0]+g.position[0],rect[1]+g.position[1],size,size],
+                        "paint":{"kind":"image","asset":asset}}}));
+                    character = ' ';
+                }
+            }
+            self.state.glyphs.push(json!({"character":character,"baseline":[g.position[0],g.position[1]+i32::from(size)],"color":color,"bold":bold}));
+        }
+        if !images.is_empty() {
+            self.submit(host, images, vec![])?;
+        }
         let ruby_size = i32::from(size) / 2;
         for (first, len, reading) in &ruby {
             let Some(start) = positions.get(*first) else { continue };
@@ -497,6 +531,90 @@ impl NscripterVm {
         self.publish_text(layer, host)?;
         self.state.text_published = true;
         self.state.wait = Wait::Reveal { page, click };
+        Ok(())
+    }
+    fn put_text_with_controls(&mut self, raw: &str, host: &mut dyn HostServices) -> Result<()> {
+        let suppress_newline = raw.ends_with('/');
+        let body = raw.strip_suffix('/').unwrap_or(raw);
+        let mut plain = String::new();
+        let bytes = body.as_bytes();
+        let mut at = 0;
+        while at < body.len() {
+            let c = body[at..].chars().next().unwrap();
+            if c == '#'
+                && body
+                    .get(at + 1..at + 7)
+                    .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                if !plain.is_empty() {
+                    self.text(&plain, host)?;
+                    plain.clear();
+                }
+                self.state.native.color = Some(native::color(&body[at..at + 7])?);
+                at += 7;
+                continue;
+            }
+            if c == '!' && bytes.get(at + 1).is_some_and(|b| matches!(*b, b's' | b'w' | b'd')) {
+                let kind = bytes[at + 1];
+                if kind == b's' && bytes.get(at + 2) == Some(&b'd') {
+                    let default_sp = self.state.native.default_speed[1].clamp(0, 1000);
+                    self.state.speed = if default_sp > 0 { default_sp as u64 } else { 20 };
+                    at += 3;
+                    continue;
+                }
+                let mut end = at + 2;
+                while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+                if end > at + 2 {
+                    let val: i32 = body[at + 2..end].parse().unwrap_or(0);
+                    match kind {
+                        b's' => self.state.speed = val.clamp(0, 1000) as u64,
+                        b'w' => {
+                            let ms = val.clamp(0, 600_000) as u64;
+                            self.state.wait = Wait::Time(host.now_ms().saturating_add(ms));
+                        }
+                        b'd' => {
+                            let ms = val.clamp(0, 600_000) as u64;
+                            self.state.wait = Wait::Delay(host.now_ms().saturating_add(ms));
+                        }
+                        _ => {}
+                    }
+                    at = end;
+                    continue;
+                }
+            }
+            if c == '\\' {
+                if !plain.is_empty() {
+                    plain.push('\u{2}');
+                    self.text(&plain, host)?;
+                    plain.clear();
+                } else {
+                    self.state.wait = Wait::Click { page: true };
+                }
+                at += 1;
+                continue;
+            }
+            if c == '@' {
+                if !plain.is_empty() {
+                    plain.push('\u{1}');
+                    self.text(&plain, host)?;
+                    plain.clear();
+                } else {
+                    self.state.wait = Wait::Click { page: false };
+                }
+                at += 1;
+                continue;
+            }
+            plain.push(c);
+            at += c.len_utf8();
+        }
+        if !suppress_newline && !plain.is_empty() {
+            plain.push('\n');
+        }
+        if !plain.is_empty() {
+            self.text(&plain, host)?;
+        }
         Ok(())
     }
     fn poll_wait(
@@ -569,6 +687,11 @@ impl NscripterVm {
             | Wait::Capture) => self.poll_extended(wait, host, input),
             Wait::Image { next } => self.poll_image(host, next),
             Wait::Buttons { variable } => self.poll_buttons(host, input, variable),
+            Wait::Bexec { str_var, int_var } => self.poll_bexec(host, input, str_var, int_var),
+            Wait::NextFrame => {
+                self.state.wait = Wait::None;
+                Ok(None)
+            }
             Wait::Delay(until) if host.now_ms() < until && !pressed => {
                 Ok(Some(VmYield::WaitUntil(until)))
             }
@@ -716,6 +839,8 @@ impl NscripterVm {
         if !self.load(host)? {
             return Ok(VmYield::BudgetExhausted);
         }
+        self.state.native.plugins.input(&mut input);
+        self.record_lua_input(&input);
         if input.buttons_pressed & (buttons::ENTER | buttons::SPACE | buttons::MOUSE_LEFT) != 0
             && matches!(
                 self.state.wait,
@@ -745,10 +870,32 @@ impl NscripterVm {
         self.poll_persistent(host)?;
         self.update_cursors(host)?;
         self.update_animations(host)?;
+        self.trigger_lua_animation(host)?;
         if let Some(yielded) = self.poll_wait(host, &mut input)? {
             return Ok(yielded);
         }
         for _ in 0..budget.min(4096) {
+            if self.has_active_lua() {
+                self.step_lua(host)?;
+                if self.save_write.is_some() && matches!(self.state.wait, Wait::None) {
+                    return Ok(VmYield::BudgetExhausted);
+                }
+                if !matches!(self.state.wait, Wait::None) {
+                    return Ok(match self.state.wait {
+                        Wait::NextFrame => VmYield::WaitUntil(host.now_ms().saturating_add(1)),
+                        Wait::Time(t) => VmYield::WaitUntil(t),
+                        Wait::Audio { .. } | Wait::Image { .. } | Wait::Movie { .. } | Wait::Quake { .. } | Wait::Capture => VmYield::BudgetExhausted,
+                        _ => VmYield::WaitForInput,
+                    });
+                }
+                continue;
+            }
+            if !self.state.define && self.lua.is_none() {
+                self.ensure_lua_loaded(host)?;
+                if self.has_active_lua() {
+                    continue;
+                }
+            }
             if self.state.halted {
                 if self.persistent_write.is_some() || self.persistent_dirty {
                     return Ok(VmYield::BudgetExhausted);
@@ -764,6 +911,44 @@ impl NscripterVm {
                 .cloned()
                 .context("native execution fell off script without end")?;
             let before = self.state.clone();
+            if let Some(raw_text) = stmt.raw_text.clone() {
+                if let Some(label) = self.state.native.pretext_gosub.clone() {
+                    if !self.state.native.in_pretext {
+                        ensure!(self.state.calls.len() < 128, "native gosub nesting");
+                        self.state.native.in_pretext = true;
+                        self.state.calls.push(Call {
+                            next: before.pc,
+                            params: vec![],
+                            cursor: 0,
+                        });
+                        self.state.pc = self.program.as_ref().unwrap().label(&label)?;
+                        continue;
+                    }
+                    self.state.native.in_pretext = false;
+                }
+                if self.state.native.luacalls.contains("text") {
+                    self.state.pc += 1;
+                    let program = self.program.as_ref().unwrap();
+                    while program
+                        .statements
+                        .get(self.state.pc)
+                        .is_some_and(|s| s.line == stmt.line && s.raw_text.is_none())
+                    {
+                        self.state.pc += 1;
+                    }
+                    let encoded = self.encode_lua_str(&raw_text);
+                    if let Err(e) = self.start_lua_call(
+                        "text",
+                        vec![crysirror_lua::Value::bytes(&encoded)],
+                        lua::LuaFrameKind::CallText,
+                        host,
+                    ) {
+                        self.state = before;
+                        return Err(e.context(format!("NScripter line {}: {}", stmt.line, stmt.body)));
+                    }
+                    continue;
+                }
+            }
             self.state.pc += 1;
             if let Err(e) = self.execute(&stmt.body, host) {
                 self.state = before;
@@ -793,6 +978,7 @@ impl NscripterVm {
                     self.state.pc = before.pc;
                 }
                 return Ok(match self.state.wait {
+                    Wait::NextFrame => VmYield::WaitUntil(host.now_ms().saturating_add(1)),
                     Wait::Time(t) => VmYield::WaitUntil(t),
                     Wait::Audio { .. } | Wait::Movie { .. } | Wait::Quake { .. } | Wait::Capture => VmYield::BudgetExhausted,
                     _ => VmYield::WaitForInput,
@@ -802,6 +988,10 @@ impl NscripterVm {
         Ok(VmYield::BudgetExhausted)
     }
     fn execute(&mut self, body: &str, host: &mut dyn HostServices) -> Result<()> {
+        if let Some(tag) = body.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            self.state.native.page_tag = Some(tag.to_owned());
+            return Ok(());
+        }
         if let Some(text) = body.strip_prefix('\u{1f}') {
             return self.text(text, host);
         }
@@ -821,12 +1011,29 @@ impl NscripterVm {
             return self.text(&text, host);
         }
         let mut t = Tokens::new(body)?;
-        let command = t.word()?.trim_start_matches('_').to_owned();
-        if self.native_command(&command, &mut t, host)? {
+        let word = t.word()?;
+        let forced_builtin = word.starts_with('_');
+        let command = word.trim_start_matches('_').to_owned();
+        self.execute_parsed(&command, forced_builtin, &mut t, host)
+    }
+    fn execute_parsed(
+        &mut self,
+        command: &str,
+        forced_builtin: bool,
+        t: &mut Tokens,
+        host: &mut dyn HostServices,
+    ) -> Result<()> {
+        if !forced_builtin && self.state.native.luasubs.contains(command) {
+            return self.start_lua_sub(command, t.clone(), host);
+        }
+        if !forced_builtin && self.state.subroutines.contains(command) {
+            return self.call(command, t, false);
+        }
+        if self.native_command(command, t, host)? {
             return Ok(());
         }
-        match command.as_str() {
-            "select" | "selnum" | "selgosub" => self.select(&mut t, host, command.as_str())?,
+        match command {
+            "select" | "selnum" | "selgosub" => self.select(t, host, command)?,
             "game" => {
                 t.end()?;
                 ensure!(self.state.define, "game outside define section");
@@ -834,6 +1041,7 @@ impl NscripterVm {
                 self.state.define = false;
                 self.layer(BG,json!({"id":BG,"rect":[0,0,self.config.canvas[0],self.config.canvas[1]],"order":[-10000,0],"paint":{"kind":"solid","color":[0,0,0,255]}}));
                 self.flush(host)?;
+                self.ensure_lua_loaded(host)?;
             }
             "caption" => {
                 let title = t.expr(&self.state.vars)?.string()?;
@@ -889,7 +1097,7 @@ impl NscripterVm {
                 } else {
                     let a = left.int()?;
                     let b = right.int()?;
-                    Value::Int(match command.as_str() {
+                    Value::Int(match command {
                         "inc" | "add" => a.wrapping_add(b),
                         "dec" | "sub" => a.wrapping_sub(b),
                         "mul" => a.wrapping_mul(b),
@@ -915,7 +1123,7 @@ impl NscripterVm {
             "gosub" => {
                 let label = t.expr(&self.state.vars)?.string()?;
                 self.state.native.visited.insert(label.trim_start_matches('*').to_ascii_lowercase());
-                self.call(&label, &mut t, true)?;
+                self.call(&label, t, true)?;
             }
             "getparam" => loop {
                 let dest = t.variable()?;
@@ -947,7 +1155,7 @@ impl NscripterVm {
                 };
             }
             "if" | "notif" => {
-                self.condition(&mut t, command == "notif", host)?;
+                self.condition(t, command == "notif", host)?;
             }
             "for" => {
                 let Token::IntVar(var) = self.state.vars.resolve(t.variable()?)? else {
@@ -1062,16 +1270,16 @@ impl NscripterVm {
                 self.flush(host)?;
             }
             "lsp" | "lsph" => {
-                let no = number(&mut t, &self.state.vars, 0, 999)? as u32;
+                let no = number(t, &self.state.vars, 0, 999)? as u32;
                 t.comma()?;
                 let name = t.expr(&self.state.vars)?.string()?;
                 t.comma()?;
-                let x = number(&mut t, &self.state.vars, -32767, 32767)?;
+                let x = number(t, &self.state.vars, -32767, 32767)?;
                 t.comma()?;
-                let y = number(&mut t, &self.state.vars, -32767, 32767)?;
+                let y = number(t, &self.state.vars, -32767, 32767)?;
                 let opacity = if t.peek().is_some() {
                     t.comma()?;
-                    number(&mut t, &self.state.vars, 0, 255)?
+                    number(t, &self.state.vars, 0, 255)?
                 } else {
                     255
                 };
@@ -1086,20 +1294,18 @@ impl NscripterVm {
                 self.layer(SPRITE+no,json!({"id":SPRITE+no,"rect":[x,y,w,h],"order":[1000-no as i32,0],"visible":command=="lsp","opacity":opacity,"paint":{"kind":"image","asset":path}}));
             }
             "vsp" => {
-                let no = number(&mut t, &self.state.vars, 0, 999)? as u32;
+                let no = number(t, &self.state.vars, 0, 999)? as u32;
                 t.comma()?;
-                let visible = number(&mut t, &self.state.vars, 0, 1)?;
+                let visible = number(t, &self.state.vars, 0, 1)?;
                 t.end()?;
-                let l = self
-                    .state
-                    .layers
-                    .get_mut(&(SPRITE + no))
-                    .context("vsp sprite missing")?;
+                let Some(l) = self.state.layers.get_mut(&(SPRITE + no)) else {
+                    return Ok(());
+                };
                 l["visible"] = json!(visible == 1);
                 self.state.dirty.insert(SPRITE + no);
             }
             "csp" => {
-                let no = number(&mut t, &self.state.vars, -1, 999)?;
+                let no = number(t, &self.state.vars, -1, 999)?;
                 t.end()?;
                 let ids = if no == -1 {
                     self.state
@@ -1130,11 +1336,16 @@ impl NscripterVm {
             }
             "end" => {
                 t.end()?;
-                self.state.halted = true;
+                if self.state.native.luacalls.contains("end")
+                    && !self.lua.as_ref().is_some_and(|l| l.end_called)
+                {
+                    let _ = self.start_lua_call("end", vec![], lua::LuaFrameKind::CallEnd, host)?;
+                } else {
+                    self.state.halted = true;
+                }
             }
-            name if self.state.subroutines.contains(name) => self.call(name, &mut t, false)?,
             other => {
-                if !self.extended_command(other, &mut t, host)? {
+                if !self.extended_command(other, t, host)? {
                     bail!("unsupported NScripter native command `{command}`")
                 }
             }
@@ -1350,6 +1561,7 @@ fn token_source(t: &Token) -> String {
         Token::Num(n) => n.to_string(),
         Token::Str(s) => format!("\"{s}\""),
         Token::Label(s) => format!("*{s}"),
+        Token::Indirect(string, index) => format!("{}{}", if *string { "$" } else { "%" }, token_source(index)),
         Token::IntVar(n) => format!("%{n}"),
         Token::StrVar(n) => format!("${n}"),
         Token::IntAlias(n) => format!("%{n}"),
@@ -1413,10 +1625,14 @@ impl VmAdapter for NscripterVm {
             ));
         }
         if self.program.is_none()
-            || matches!(self.state.wait, Wait::Audio { .. } | Wait::Image { .. })
+            || self.has_active_lua()
+            || matches!(
+                self.state.wait,
+                Wait::Audio { .. } | Wait::Image { .. } | Wait::NextFrame
+            )
         {
             return Err(Error::Unsupported(
-                "NScripter snapshot during pending source/audio work",
+                "NScripter snapshot during pending source/audio/lua work",
             ));
         }
         serde_json::to_vec(&Snapshot {
@@ -1500,6 +1716,7 @@ impl VmAdapter for NscripterVm {
         .map_err(|e| Error::Io(format!("{e:#}")))?;
         self.loading = None;
         self.pending_image = None;
+        self.lua = None;
         self.source = validate.0.source;
         self.state = validate.0.state;
         self.program = Some(validate.1);
