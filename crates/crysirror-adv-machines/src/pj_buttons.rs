@@ -73,11 +73,11 @@ struct Area {
     inside: bool,
 }
 
-// Each ANM2 directory entry carries its own type and resource ID.
+// Each ANM2/ANM4 directory entry carries its own type and resource ID.
 // A graphic tagged 0x11 can precede the sound tagged 0x20.
-fn animation_name(bytes: &[u8], count: usize, tag: u8, id: u32) -> Result<String> {
+fn animation_name(bytes: &[u8], dir: usize, count: usize, tag: u8, id: u32) -> Result<String> {
     ensure!(id < 16, "ANM2 resource index {id}");
-    let entry = bytes[32..32 + count * 32]
+    let entry = bytes[dir..dir + count * 32]
         .chunks_exact(32)
         .find(|r| r[0] == (tag | id as u8))
         .context("missing ANM2 resource tag")?;
@@ -86,18 +86,24 @@ fn animation_name(bytes: &[u8], count: usize, tag: u8, id: u32) -> Result<String
 pub type Atlas = ([[i32; 2]; 2], Images);
 pub fn button_frames(bytes: &[u8]) -> Result<Atlas> {
     let mut cues = Images::default();
-    ensure!(bytes.starts_with(b"ANM2"), "unsupported button program");
+    let dir = if bytes.starts_with(b"ANM2") {
+        32
+    } else if bytes.starts_with(b"ANM4") {
+        48
+    } else {
+        anyhow::bail!("unsupported button program");
+    };
     let mut frames = [[0; 2]; 2];
     for (n, xy) in frames.iter_mut().enumerate() {
         let mut p = word(bytes, 12 + n * 4)? as usize;
         let end = word(bytes, 16 + n * 4)? as usize;
         let count = word(bytes, 4)? as usize;
         ensure!(
-            count <= 16 && p >= 32 + count * 32 && p <= end && end <= bytes.len(),
+            count <= 16 && p >= dir + count * 32 && p <= end && end <= bytes.len(),
             "invalid ANM2 atlas directory"
         );
         if word(bytes, p)? == 0x10 {
-            cues.states[n].cue = Some(animation_name(bytes, count, 0x20, word(bytes, p + 4)?)?);
+            cues.states[n].cue = Some(animation_name(bytes, dir, count, 0x20, word(bytes, p + 4)?)?);
             p += 8;
         }
         ensure!(
@@ -627,26 +633,29 @@ pub(crate) struct Images {
     pub states: [Visual; 5],
 }
 pub fn images(bytes: &[u8], size: [i32; 2]) -> Result<Images> {
-    ensure!(
-        bytes.starts_with(b"ANM2"),
-        "unsupported PJADV button animation"
-    );
+    let dir = if bytes.starts_with(b"ANM2") {
+        32
+    } else if bytes.starts_with(b"ANM4") {
+        48
+    } else {
+        anyhow::bail!("unsupported PJADV button animation");
+    };
     let count = word(bytes, 4)? as usize;
     ensure!(
-        (1..=16).contains(&count) && bytes.len() >= 32 + count * 32,
+        (1..=16).contains(&count) && bytes.len() >= dir + count * 32,
         "invalid ANM2 directory"
     );
-    let name = |n: u32, tag: u8| animation_name(bytes, count, tag, n);
+    let name = |n: u32, tag: u8| animation_name(bytes, dir, count, tag, n);
     let mut result = Images::default();
     for (i, v) in result.states.iter_mut().enumerate() {
         let mut at = word(bytes, 12 + 4 * i)? as usize;
-        let end = if i == 4 {
+        let end = if i == 4 && dir == 32 {
             bytes.len()
         } else {
             word(bytes, 16 + 4 * i)? as usize
         };
         ensure!(
-            at >= 32 + count * 32 && at <= end && end <= bytes.len() && end - at <= 4096,
+            at >= dir + count * 32 && at <= end && end <= bytes.len() && end - at <= 4096,
             "invalid ANM2 state {i}"
         );
         while at < end {

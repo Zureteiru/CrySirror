@@ -5048,3 +5048,34 @@ fn pj_click_wait_consumes_two_arguments_and_restores_remaining_time() -> Result<
     assert!(pj(&[0x80000202, 1]).is_err());
     Ok(())
 }
+
+#[test]
+fn pj_button_sidecar_def_is_indexed_and_placed_from_atlas() -> Result<()> {
+    let mut code = PJ_HEADER.to_vec();
+    code.resize(32, 0);
+    // 0x0102010a: register rectangular button with graphic index 1 ("SYS_MW_BT01").
+    code.extend(words(&[
+        0x0102010a, 1, 0, 10, 20, 79, 67, 0, 1, 0xffff0001,
+    ]));
+    let mut names = [b"PJADV_FL0001".to_vec(), words(&[1]), b"SYS_MW_BT01".to_vec()].concat();
+    names.resize(48, 0);
+    let mut script = pajamas::Script::new(code, vec![], names)?;
+    assert!(script.layer_definitions()?.contains("sys_mw_bt01"));
+    script.layer_definition(
+        "sys_mw_bt01",
+        b"type=button\r\nsrc=sys_mw_files.EPA\r\nfilepos=1, 1, 69, 47\r\nxpos=238\r\nypos=721\r\nanime=sys_mw_bt01.bnm\r\n",
+    )?;
+    assert!(script.layer_definitions()?.is_empty());
+    let mut s = start();
+    assert!(
+        matches!(script.step(&mut s)?, Output::Picture(_, ref src) if src == "sys_mw_files.EPA")
+    );
+    let mut anm4 = b"ANM4".to_vec();
+    anm4.extend(words(&[0, 48, 56, 76, 96, 116, 136, 144, 164, 184, 204]));
+    anm4.extend(words(&[0, 0]));
+    anm4.extend(words(&[0x1a, 83, 182, 0, 0]));
+    anm4.extend(words(&[0x1a, 83, 230, 0, 0]));
+    let (frames, _) = pj_buttons::button_frames(&anm4)?;
+    assert_eq!(frames, [[83, 182], [83, 230]]);
+    Ok(())
+}
