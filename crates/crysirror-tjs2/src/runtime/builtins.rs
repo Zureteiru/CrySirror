@@ -368,7 +368,7 @@ fn install_array_methods<H: TjsHost + 'static>(
     handle: ObjectHandle,
 ) {
     runtime.add_object_class_info(handle, "Array");
-    runtime.set_shared_native(handle, "Array.add", "add", array_push::<H>);
+    runtime.set_shared_native(handle, "Array.add", "add", array_add::<H>);
     runtime.set_shared_native(handle, "Array.push", "push", array_push::<H>);
     runtime.set_shared_native(handle, "Array.insert", "insert", array_insert::<H>);
     runtime.set_shared_native(handle, "Array.erase", "erase", array_erase::<H>);
@@ -442,6 +442,18 @@ pub fn install_dictionary_methods<H: TjsHost + 'static>(
 
 fn require_this(this_obj: Option<ObjectHandle>, name: &str) -> Result<ObjectHandle> {
     this_obj.ok_or_else(|| TjsError::runtime(format!("{name} requires an object instance")))
+}
+
+/// Returns the index of the new element; `push` returns the new length.
+fn array_add<H: TjsHost + 'static>(
+    runtime: &mut Runtime<H>,
+    this_obj: Option<ObjectHandle>,
+    args: Vec<Variant>,
+) -> Result<Variant> {
+    match array_push(runtime, this_obj, args)? {
+        Variant::Integer(length) => Ok(Variant::Integer(length - 1)),
+        other => Ok(other),
+    }
 }
 
 fn array_push<H: TjsHost + 'static>(
