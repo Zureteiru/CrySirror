@@ -2706,7 +2706,7 @@ impl LayerSystem {
             .and_then(|()| {
                 if !commands.is_empty() { self.targets.advance(); }
                 self.sync_puppets();
-                self.validate_touched(client, journal.keys().copied())?;
+                self.validate_touched(client, journal.keys().copied(), &side.8)?;
                 if validate_crossfades {
                     self.validate_crossfades()?;
                 }
@@ -3492,8 +3492,10 @@ impl LayerSystem {
         Ok(())
     }
     /// Global invariants plus the layers a batch touched (still present).
-    fn validate_touched(&self, client: ClientId, ids: impl Iterator<Item = u32>) -> Result<()> {
-        self.sequences.validate(|owner,id|self.clients.get(&owner).is_some_and(|layers|layers.contains_key(&id)))?;
+    fn validate_touched(&self, client: ClientId, ids: impl Iterator<Item = u32> + Clone, valid: &queued::Sequences) -> Result<()> {
+        let exists = |owner: u32, id: u32| self.clients.get(&owner).is_some_and(|layers| layers.contains_key(&id));
+        let removed = ids.clone().any(|id| !exists(client.0, id));
+        self.sequences.validate_changes(valid, removed, exists)?;
         if let Some(t) = &self.transition {
             t.spec.validate()?;
             ensure!(t.serial <= self.transition_serial, "transition serial");
