@@ -38,7 +38,7 @@ mod layer_blend;
 pub mod pvr;
 pub mod nine_slice;
 pub mod ymv;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 mod exhibit_gyu;
 mod fixed_blend;
@@ -284,6 +284,19 @@ fn decode_reader(mut reader: image::io::Reader<Cursor<&[u8]>>) -> Result<ImageSu
 }
 struct Standard;
 struct Pdt;
+struct Psd;
+impl ImageDecoder for Psd {
+    fn decode(&self, bytes: &[u8]) -> Result<ImageSurface> {
+        let document = psd::Document::parse(bytes)?;
+        let image = ImageSurface {
+            width: document.width,
+            height: document.height,
+            rgba: document.merged_rgba()?.context("PSD without a merged picture")?,
+        };
+        image.validate()?;
+        Ok(image)
+    }
+}
 impl ImageDecoder for Pdt {
     fn decode(&self, bytes: &[u8]) -> Result<ImageSurface> {
         let p = pdt::decode_pdt(bytes)?;
@@ -331,6 +344,7 @@ impl Default for DecoderRegistry {
             this.decoders.insert(extension.into(), Arc::new(Standard));
         }
         this.decoders.insert("pdt".into(), Arc::new(Pdt));
+        this.decoders.insert("psd".into(), Arc::new(Psd));
         this.formats.insert(exhibit_gyu::ID, Arc::new(exhibit_gyu::Format));
         this.formats.insert("circus/crx", Arc::new(crx::Format));
         this.formats.insert(kiss_tex::ID, Arc::new(kiss_tex::Format));

@@ -95,7 +95,7 @@ impl Resources {
             self.diag(format!("missing image {native}"));
             return None;
         };
-        if !asset.ends_with(".wcg") && !asset.ends_with(".bmp") {
+        if asset.ends_with(".lim") {
             self.diag(format!("{native}: native image format of {asset} is not mapped"));
             return None;
         }
