@@ -249,12 +249,8 @@ impl Bridge<'_> {
     pub(super) fn primary_sprite_states(&mut self) -> Result<Vec<(u16, SequenceStatus)>> {
         let mut states = Vec::new();
         for object in self.services.primary.objects.iter().copied() {
-            let state = serde_json::from_slice::<Option<SequenceStatus>>(
-                &self
-                    .host
-                    .query_engine(self.client, EngineQuery::LayerSequence(actor(object)))?,
-            )?
-            .context("Circus primary sprite owner disappeared")?;
+            let state = SequenceStatus::query(self.host, self.client, actor(object))?
+                .context("Circus primary sprite owner disappeared")?;
             states.push((object, state));
         }
         Ok(states)
