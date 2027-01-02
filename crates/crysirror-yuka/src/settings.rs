@@ -186,12 +186,13 @@ pub(crate) struct Area {
     pub third_sound: Option<i32>,
 }
 
-/// A script a click, a hover or a key starts from any wait.
+/// A script a click, a hover, a mouse button or a key starts from any wait.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Shortcut {
     pub script: String,
     pub area: Option<Area>,
     pub keys: Vec<i32>,
+    pub mouse: key::Bits,
     pub hover: bool,
 }
 
@@ -428,6 +429,18 @@ impl Settings {
 
 pub(crate) fn mask(codes: &[i32]) -> key::Bits {
     codes.iter().fold(0, |bits, code| bits | virtual_key(*code))
+}
+
+/// Host input bit of an `AreaSetMouseInScript` mouse button code (1..=5).
+pub(crate) fn mouse_trigger(code: i32) -> key::Bits {
+    match code {
+        1 => key::MOUSE_LEFT,
+        2 => key::MOUSE_RIGHT,
+        3 => key::MOUSE_MIDDLE,
+        4 => key::WHEEL_UP,
+        5 => key::WHEEL_DOWN,
+        _ => 0,
+    }
 }
 
 /// Host input bits of a Windows virtual-key code. The key pad shares the bits

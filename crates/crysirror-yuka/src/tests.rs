@@ -558,3 +558,19 @@ fn a_save_brings_its_last_selection_along() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mouse_in_script_triggers_registered_button_during_key_wait() -> Result<()> {
+    let mut run = Run::new(&[
+        (
+            "start.yks",
+            "@KeyWaitFunctionSet 8 ; @AreaSetMouseInScript 7 \"menu.yks\" 3 ; @KeyWait ;",
+        ),
+        ("menu.yks", "$Flag:1 @= 9 ; @Wait 1000 ;"),
+    ])?;
+    run.until("key")?;
+    run.step(buttons::MOUSE_MIDDLE, [10, 10])?;
+    run.until("time")?;
+    assert_eq!(run.flag(1), 9);
+    Ok(())
+}

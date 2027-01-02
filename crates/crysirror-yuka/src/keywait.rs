@@ -113,7 +113,9 @@ pub(crate) fn key_action(p: &Player, functions: i32) -> Option<Action> {
     }
     if functions & bit::SCRIPTS != 0 {
         for shortcut in settings.shortcuts.values() {
-            if !shortcut.script.is_empty() && pressed & mask(&shortcut.keys) != 0 {
+            if !shortcut.script.is_empty()
+                && pressed & (mask(&shortcut.keys) | shortcut.mouse) != 0
+            {
                 return Some(Action::Script(shortcut.script.clone(), false));
             }
         }
