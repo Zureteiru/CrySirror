@@ -6,6 +6,7 @@
 mod release;
 mod retained;
 mod gain_envelope;
+mod steady;
 pub(crate) mod source_meter;
 use crate::decoder::{AudioSource, Clip, SourceBufferStatus, SourceRead, StereoFrame};
 use crate::doppler::{DopplerInfo, DopplerSettings};
@@ -2581,7 +2582,25 @@ impl Mixer {
             .collect();
         let sample_count = out.len()*2;
         let taps = [0,sample_count/4,sample_count/4+sample_count/2,sample_count.saturating_sub(2)];
-        for (frame_index,sample) in out.iter_mut().enumerate() {
+        let mut frame_index = 0;
+        let mut next_check = 0;
+        let mut check_gap = 1;
+        while frame_index < out.len() {
+            // Most of the time no control moves. Such a run is mixed voice by
+            // voice; every frame with a change takes the full path below.
+            if frame_index >= next_check {
+                let run = self.steady_run(out.len() - frame_index, &live, &spatial, &rates);
+                if run > 0 {
+                    self.mix_steady(out, frame_index..frame_index + run, &live, &rates, &taps)?;
+                    frame_index += run;
+                    next_check = frame_index + 1;
+                    check_gap = 1;
+                    continue;
+                }
+                next_check = frame_index + check_gap;
+                check_gap = (check_gap * 2).min(32);
+            }
+            let sample = &mut out[frame_index];
             self.groups.step();
             for c in self.clients.values_mut() {
                 c.dialogue_voices = 0;
@@ -2996,6 +3015,7 @@ impl Mixer {
                 "non-finite mixed audio"
             );
             self.stats.peak = self.stats.peak.max(sample[0].abs()).max(sample[1].abs());
+            frame_index += 1;
         }
         self.stats.rendered_frames = self.stats.rendered_frames.saturating_add(out.len() as u64);
         self.service_sources()?;
