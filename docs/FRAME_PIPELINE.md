@@ -12,15 +12,23 @@ milliseconds before admitting each new frame. Simulation still advances by at
 most 250 ms per frame. A pending frame keeps its presentation sample across
 polls. Fixed-step and headless runs use logical time.
 
-Desktop closes the current simulation sample on resize. It retains elapsed
-presentation time while the window is active, and reanchors on resuming from
-minimize, lifecycle suspend or audio-device reopening to exclude inactive time.
+Resizing an active desktop window, including switching fullscreen, keeps the
+current simulation interval and its fractional milliseconds for the next tick
+and audio mix. Minimizing or suspending closes the active interval. Resuming
+reanchors the clock to exclude inactive time. Initial audio-device setup
+is excluded only for the part that overlaps the sample.
 The published time is transient. A successful framework restore returns to the
 restored logical clock. A long interval during active playback is accounted for
 in full. On macOS the Debug speed control scales active time before the
 simulation cap and converts logical task deadlines back to real time. A rate
 change preserves the elapsed part of the current interval at its old rate.
 Presentation statistics always use unscaled wall time.
+
+On Windows, live windowed and fullscreen playback primes the output device
+once. If the first audible submission is shorter than 60 ms, leading silence
+fills the difference to cover the first device pull and a surface resize.
+This can delay the first sound by up to 60 ms. A resize adds no further
+padding. Fixed-step runs and PCM capture keep the original sample sequence.
 
 ## Glyph views
 
