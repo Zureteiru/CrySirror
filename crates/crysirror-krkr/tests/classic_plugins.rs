@@ -9,6 +9,9 @@ fn run(script: &str) {
     run_files(script, |_| {});
 }
 fn run_files(script: &str, setup: impl FnOnce(&std::path::Path)) {
+    run_input(script, setup, |_| InputFrame::default());
+}
+fn run_input(script: &str, setup: impl FnOnce(&std::path::Path), input: impl Fn(u32) -> InputFrame) {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("assets")).unwrap();
     setup(&d.path().join("assets"));
@@ -19,8 +22,8 @@ fn run_files(script: &str, setup: impl FnOnce(&std::path::Path)) {
     let mut registry = AdapterRegistry::default();
     crysirror_krkr::register(&mut registry).unwrap();
     let mut runtime = Runtime::with_registry(p, &path, &d.path().join("state"), registry).unwrap();
-    for _ in 0..100 {
-        runtime.tick(1, InputFrame::default()).unwrap();
+    for n in 0..100 {
+        runtime.tick(1, input(n)).unwrap();
         if runtime.inspect()["sessions"][0]["native"]["log_tail"]
             .to_string()
             .contains("classic-ok")
@@ -46,6 +49,27 @@ fn run_files(script: &str, setup: impl FnOnce(&std::path::Path)) {
         "script did not finish {:?}",
         runtime.inspect()["sessions"][0]["native"]["log_tail"]
     );
+}
+/// The start of a module and its CodeView record.
+fn module(build: &str) -> Vec<u8> {
+    [b"MZ..RSDS".as_slice(), &[7; 20], format!("c:\\work\\{build}.pdb\0").as_bytes()].concat()
+}
+#[test]
+fn a_renamed_plugin_is_known_by_its_debug_record() {
+    run_files(
+        r#"Plugins.link("sound.dll");Plugins.link("sound.dll");
+if(typeof global.Base64=="undefined")throw new Exception("interface");
+var failed=0;
+try{Plugins.link("other.dll");}catch(e){failed++;}
+try{Plugins.link("absent.dll");}catch(e){failed++;}
+if(failed!=2)throw new Exception("unknown modules");
+Debug.message("classic-ok");"#,
+        |assets| {
+            std::fs::create_dir(assets.join("plugin")).unwrap();
+            std::fs::write(assets.join("plugin/sound.dll"), module("Base64")).unwrap();
+            std::fs::write(assets.join("other.dll"), module("other_build")).unwrap();
+        },
+    )
 }
 #[test]
 fn file_and_character_codecs() {
@@ -374,6 +398,43 @@ w.tasktrayEnable=0;
 sender.sendUserMessage(0x8a1f,0,0x207);
 if(events!="d0u0c1")throw new Exception("tray "+events);
 Debug.message("classic-ok");"#,
+    )
+}
+
+#[test]
+fn mouse_hook_runs_before_the_window_and_can_keep_a_button() {
+    use crysirror_core::service::buttons::{MOUSE_LEFT, MOUSE_RIGHT};
+    run_input(
+        r#"Plugins.link("mousehook.dll");
+var w=new Window(),events="";
+if(w.mouseDownHook||w.mouseUpHook||mbXButton1!=3||mbXButton2!=4)throw new Exception("defaults");
+w.hookMouseDown=function(x,y,b){events+="h"+b+"@"+x;return b==mbRight;};
+w.hookMouseUp=function(x,y,b){events+="never";};
+w.onMouseDown=function(x,y,b,s){events+="d"+b;};
+w.onMouseUp=function(x,y,b,s){
+	events+="u"+b;
+	if(b==mbRight)return;
+	if(events!="h1@5u1h0@5d0u0")throw new Exception(events);
+	Debug.message("classic-ok");
+};
+w.mouseDownHook=true;
+w.startMouseHook();
+w.visible=true;"#,
+        |_| {},
+        |n| {
+            let held = match n {
+                10..13 => MOUSE_RIGHT,
+                20..23 => MOUSE_LEFT,
+                _ => 0,
+            };
+            InputFrame {
+                buttons_down: held,
+                buttons_pressed: if matches!(n, 10 | 20) { held } else { 0 },
+                pointer_x: 5,
+                pointer_y: 6,
+                ..Default::default()
+            }
+        },
     )
 }
 

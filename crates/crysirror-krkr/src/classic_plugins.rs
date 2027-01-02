@@ -141,6 +141,7 @@ pub(crate) fn install(rt: &mut Rt, name: &str) -> Result<()> {
             }
         }
         "tasktray.dll" => tray(rt, global(rt, "Window")?),
+        "mousehook.dll" => mouse_hook(rt, global(rt, "Window")?),
         "htmlhelp.dll" => {
             let c = class(rt, "HtmlHelp");
             rt.register_object_native(c, "displayTopic", topic);
@@ -351,6 +352,51 @@ pub(crate) fn tray_pointer(
         }
     }
     Some((event, button))
+}
+
+const MOUSE_HOOKS: [(&str, &str, &str); 2] = [
+    ("mouseDownHook", "__mouseDownHook", "hookMouseDown"),
+    ("mouseUpHook", "__mouseUpHook", "hookMouseUp"),
+];
+fn mouse_hook(rt: &mut Rt, window: H) {
+    for (name, key, _) in MOUSE_HOOKS {
+        rt.register_object_native_property(
+            window,
+            name,
+            move |rt, t| {
+                let h = this_of(rt, t, name)?;
+                Ok(V::Integer(rt.object_member(h, key).is_truthy().into()))
+            },
+            move |rt, t, v| {
+                let h = this_of(rt, t, name)?;
+                rt.set_object_member(h, key, V::Integer(v.is_truthy().into()));
+                Ok(())
+            },
+        );
+    }
+    // The program installs its hook for the current HWND here. The window of
+    // this runtime keeps its identity, so there is nothing to renew.
+    rt.register_object_native(window, "startMouseHook", |rt: &mut Rt, t, _| {
+        this_of(rt, t, "startMouseHook")?;
+        Ok(V::Void)
+    });
+    rt.set_global_member("mbXButton1", V::Integer(3));
+    rt.set_global_member("mbXButton2", V::Integer(4));
+}
+/// Call `hookMouseDown`/`hookMouseUp` of the window before the engine handles
+/// the button. A true result keeps the message from the engine.
+pub(crate) fn mouse_hook_event(rt: &mut Rt, h: H, msg: i64, x: i64, y: i64) -> Result<bool> {
+    let (up, button) = match msg {
+        0x201 | 0x204 => (0, (msg - 0x201) / 3),
+        0x202 | 0x205 => (1, (msg - 0x202) / 3),
+        _ => return Ok(false),
+    };
+    let (_, key, event) = MOUSE_HOOKS[up];
+    if !rt.object_member(h, key).is_truthy() || !rt.has_object_member(h, event) {
+        return Ok(false);
+    }
+    let args = [x, y, button].map(V::Integer).to_vec();
+    Ok(rt.call_object_method(h, event, args)?.is_truthy())
 }
 
 fn tray(rt: &mut Rt, window: H) {
