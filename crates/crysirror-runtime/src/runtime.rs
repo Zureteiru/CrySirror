@@ -1418,7 +1418,12 @@ impl HostServices for SharedHost {
             ),
             Q::LayerSequencePreview{id,rate,fast}=>serde_json::to_value(self.engine.layers.sequence_preview(client,id,rate,fast).map_err(|e|Error::Io(e.to_string()))?),
             Q::LayerSequence(id)=>serde_json::to_value(self.engine.layers.sequence_status(client,id).map_err(|e|Error::Io(e.to_string()))?),
-            Q::Layer(id) => serde_json::to_value(self.engine.layers.get(client, id)),
+            // Players ask for several layers per frame, so this answer skips
+            // the detour over a JSON tree.
+            Q::Layer(id) => {
+                return serde_json::to_vec(&self.engine.layers.get(client, id))
+                    .map_err(|e| Error::Io(e.to_string()));
+            }
             Q::Canvas(id) => serde_json::to_value(self.engine.canvases.surface(client, id)),
             Q::CanvasPixel { id, point } => serde_json::to_value(
                 self.engine

@@ -1720,7 +1720,7 @@ impl QlieVm {
     /// group proxy beside the anchor mirrors only that geometry, so the
     /// anchor's own visibility/opacity/paint are not inherited.
     pub(super) fn anchor_proxy(&mut self, h: &mut dyn HostServices, anchor: &str) -> Result<u32> {
-        if let Some(proxy) = self.anchor_proxies.get(anchor) {
+        if let Some((proxy, _)) = self.anchor_proxies.get(anchor) {
             return Ok(*proxy);
         }
         if !self.objects[anchor].created {
@@ -1734,7 +1734,7 @@ impl QlieVm {
         let [w, height] = self.config.canvas;
         self.submit(h, json!({"layers":[{"op":"put","layer":{"id":proxy,"parent":parent,"rect":[a.position[0],a.position[1],w,height],"order":[a.position[2],0],"paint":{"kind":"group"}}},{"op":"set_depth","id":proxy,"depth":null}]}))?;
         self.objects.get_mut(anchor).unwrap().anchor_parent = Some(parent);
-        self.anchor_proxies.insert(anchor.into(), proxy);
+        self.anchor_proxies.insert(anchor.into(), (proxy, Vec::new()));
         Ok(proxy)
     }
     /// Copy each anchor's sampled rect/transform to its proxy this frame.
@@ -1743,7 +1743,8 @@ impl QlieVm {
     /// authority, C30): a priority migration cannot leave it on a stale group.
     pub(super) fn update_anchor_proxies(&mut self, h: &mut dyn HostServices) -> Result<()> {
         let mut commands = Vec::new();
-        for (anchor, proxy) in &self.anchor_proxies {
+        let mut proxies = std::mem::take(&mut self.anchor_proxies);
+        for (anchor, (proxy, shown)) in &mut proxies {
             // A retired anchor's proxy keeps its last sampled geometry.
             let Some(a) = self.objects.get(anchor).filter(|a| a.created) else {
                 continue;
@@ -1752,8 +1753,7 @@ impl QlieVm {
             let Ok(bytes) = h.query_engine(self.client, EngineQuery::Layer(layer)) else {
                 continue;
             };
-            let spec: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if spec.is_null() {
+            if bytes == b"null" {
                 continue;
             }
             // Reattach to the anchor's current camera so a priority migration
@@ -1766,11 +1766,16 @@ impl QlieVm {
                     o.anchor_parent = Some(parent);
                 }
             }
-            commands.push(json!({"op":"set_rect","id":proxy,"rect":spec["rect"]}));
-            if !spec["transform"].is_null() {
-                commands.push(json!({"op":"set_transform","id":proxy,"transform":spec["transform"]}));
+            if *shown != bytes {
+                let spec: serde_json::Value = serde_json::from_slice(&bytes)?;
+                commands.push(json!({"op":"set_rect","id":proxy,"rect":spec["rect"]}));
+                if !spec["transform"].is_null() {
+                    commands.push(json!({"op":"set_transform","id":proxy,"transform":spec["transform"]}));
+                }
+                *shown = bytes;
             }
         }
+        self.anchor_proxies = proxies;
         if !commands.is_empty() {
             self.submit(h, json!({"layers":commands}))?;
         }
@@ -2432,11 +2437,9 @@ impl QlieVm {
         let clock = self.capture_id(1);
         self.update_generators(h)?;
         if let Some(end) = self.animated_fade {
-            let clock: serde_json::Value =
-                serde_json::from_slice(&h.query_engine(self.client, EngineQuery::Layer(clock))?)?;
-            let time = clock["rect"][0]
-                .as_f64()
+            let time = super::render::layer_state(h, self.client, clock)?
                 .context("QLIE animated transition clock")?
+                .rect[0]
                 .max(0.) as u64;
             let o = self.objects.get_mut(&eff).unwrap();
             o.offset = time;
@@ -2446,10 +2449,9 @@ impl QlieVm {
             }
         }
         if self.mosaic.is_some() {
-            let clock: serde_json::Value = serde_json::from_slice(
-                &h.query_engine(self.client, EngineQuery::Layer(capture + 2))?,
-            )?;
-            let x = clock["rect"][0].as_f64().context("QLIE mosaic clock")?;
+            let x = super::render::layer_state(h, self.client, capture + 2)?
+                .context("QLIE mosaic clock")?
+                .rect[0];
             let p = ((x + 0.5) as i32).clamp(0, 255);
             let alpha = (255 * (255 - p - 112) / 32).clamp(0, 255);
             let cell = 2 * p.min(255 - p);
@@ -2474,11 +2476,9 @@ impl QlieVm {
             self.submit(h, json!({"layers":commands}))?;
         }
         if let Some((asset, power, fade_out)) = self.rule_fade.clone() {
-            let clock: serde_json::Value =
-                serde_json::from_slice(&h.query_engine(self.client, EngineQuery::Layer(clock))?)?;
-            let alpha = clock["rect"][0]
-                .as_f64()
-                .context("QLIE transition clock sample")? as f32;
+            let alpha = super::render::layer_state(h, self.client, clock)?
+                .context("QLIE transition clock sample")?
+                .rect[0];
             // A fade-out keeps its final (fully covering) mask.
             if alpha <= 0. && !fade_out {
                 self.submit(
