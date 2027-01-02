@@ -444,12 +444,16 @@ fn require_this(this_obj: Option<ObjectHandle>, name: &str) -> Result<ObjectHand
     this_obj.ok_or_else(|| TjsError::runtime(format!("{name} requires an object instance")))
 }
 
-/// Returns the index of the new element; `push` returns the new length.
+/// TJS2's `add` appends only the first argument and returns its index.
 fn array_add<H: TjsHost + 'static>(
     runtime: &mut Runtime<H>,
     this_obj: Option<ObjectHandle>,
-    args: Vec<Variant>,
+    mut args: Vec<Variant>,
 ) -> Result<Variant> {
+    if args.is_empty() {
+        return Err(TjsError::bad_param_count());
+    }
+    args.truncate(1);
     match array_push(runtime, this_obj, args)? {
         Variant::Integer(length) => Ok(Variant::Integer(length - 1)),
         other => Ok(other),
