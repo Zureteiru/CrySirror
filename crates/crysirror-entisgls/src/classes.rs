@@ -41,7 +41,12 @@ impl Reader<'_> {
         ensure!(n <= 262144, "excessive Cotopha item count");
         Ok(n)
     }
-    pub(crate) fn descriptor(&mut self, bits: u32, depth: u32) -> Result<DefaultValue> {
+    pub(crate) fn descriptor(
+        &mut self,
+        bits: u32,
+        depth: u32,
+        extended: bool,
+    ) -> Result<DefaultValue> {
         ensure!(depth <= 32, "Cotopha nesting limit");
         let ty = self.word()?;
         let int =
@@ -49,10 +54,15 @@ impl Reader<'_> {
         let item = match ty {
             0 => return Ok(DefaultValue::Instance(self.name()?)),
             1 | 8 | 18 if bits == 64 => {
+                if ty == 8 && !extended {
+                    // Older Cotopha images (e.g. EntisGLS 3 / koiiro) write
+                    // ECSPointerReference with no payload bytes.
+                    return Ok(DefaultValue::Reference);
+                }
                 if ty == 8 {
                     self.take(5)?;
                 }
-                let def = self.descriptor(bits, depth + 1)?;
+                let def = self.descriptor(bits, depth + 1, extended)?;
                 return Ok(if ty == 18 {
                     DefaultValue::Hash(Arc::new(def))
                 } else {
@@ -63,7 +73,7 @@ impl Reader<'_> {
                 let mut bounds = vec![];
                 let mut default = DefaultValue::Void;
                 if ty == 17 {
-                    default = self.descriptor(bits, depth + 1)?;
+                    default = self.descriptor(bits, depth + 1, extended)?;
                     let dims = self.word()?;
                     ensure!(dims <= 32, "Cotopha array dimensions");
                     for _ in 0..dims {
@@ -72,7 +82,7 @@ impl Reader<'_> {
                 }
                 let mut items = Vec::new();
                 for _ in 0..self.count()? {
-                    items.push(self.descriptor(bits, depth + 1)?);
+                    items.push(self.descriptor(bits, depth + 1, extended)?);
                 }
                 if let Some((&first, rest)) = bounds.split_first() {
                     for &bound in rest.iter().rev() {
@@ -87,6 +97,7 @@ impl Reader<'_> {
             4 => Value::Int(int(self)?),
             5 | 19 | 20 => Value::Real(f64::from_le_bytes(self.take(8)?.try_into()?)),
             6 => Value::Str(self.name()?),
+            7 if bits == 64 && !extended => Value::Int(int(self)?),
             7 if bits == 64 => {
                 let mask = int(self)?;
                 let n = int(self)?;
@@ -102,11 +113,11 @@ impl Reader<'_> {
         };
         Ok(DefaultValue::Scalar(item))
     }
-    fn type_info(&mut self) -> Result<DefaultValue> {
+    fn type_info(&mut self, extended: bool) -> Result<DefaultValue> {
         self.word()?;
-        self.descriptor(64, 0)
+        self.descriptor(64, 0, extended)
     }
-    pub fn classes(&mut self, code_len: usize) -> Result<Classes> {
+    pub fn classes(&mut self, code_len: usize, extended: bool) -> Result<Classes> {
         let mut names = vec![];
         let mut known = BTreeSet::new();
         for _ in 0..self.count()? {
@@ -146,16 +157,16 @@ impl Reader<'_> {
             };
             for _ in 0..self.count()? {
                 let field = self.name()?;
-                class.fields.push((field, self.type_info()?));
+                class.fields.push((field, self.type_info(extended)?));
             }
             for _ in 0..self.count()? {
                 self.word()?;
                 let method = self.name()?;
                 let _global = self.name()?;
-                self.type_info()?;
+                self.type_info(extended)?;
                 let argc = self.count()?;
                 for _ in 0..argc {
-                    self.type_info()?;
+                    self.type_info(extended)?;
                 }
                 let _owner = self.name()?;
                 let kind = self.word()?;

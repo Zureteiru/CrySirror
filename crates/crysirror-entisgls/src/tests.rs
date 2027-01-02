@@ -1505,3 +1505,47 @@ fn frontmost_form_button_is_drawn_and_hit_first_without_reversing_tab_order() ->
     assert_eq!(scene.command(win, true)?.unwrap().id.as_ref(), "back");
     Ok(())
 }
+
+#[test]
+fn compact_pointer_reference_and_integer_descriptors_parse() -> Result<()> {
+    let mut classes = Vec::new();
+    word(&mut classes, 1);
+    wide(&mut classes, "File");
+    word(&mut classes, 1 << 31);
+    wide(&mut classes, "File");
+    wide(&mut classes, "File");
+    // 0 bases, 0 casts, 1 field, 1 method.
+    for n in [0, 0, 1] {
+        word(&mut classes, n);
+    }
+    wide(&mut classes, "count");
+    word(&mut classes, 0);
+    word(&mut classes, 7);
+    classes.extend(9i64.to_le_bytes());
+    word(&mut classes, 1);
+    word(&mut classes, 0);
+    wide(&mut classes, "SelfRef");
+    wide(&mut classes, "");
+    // Return type: compact ECSPointerReference (ty = 8, zero payload bytes).
+    word(&mut classes, 0);
+    word(&mut classes, 8);
+    // Zero parameters, followed immediately by owner name "File" (UTF-16LE 0x0046).
+    word(&mut classes, 0);
+    wide(&mut classes, "File");
+    word(&mut classes, 1);
+    classes.extend([0; 20]);
+    word(&mut classes, u32::MAX);
+    classes.extend([0; 12]);
+    word(&mut classes, 0);
+    let mut file = csx(&[9, 0]);
+    rec(&mut file, b"classinf", &classes);
+    let mut globals = Vec::new();
+    word(&mut globals, 1);
+    wide(&mut globals, "ptr");
+    word(&mut globals, 8);
+    rec(&mut file, b"global  ", &globals);
+    let image = Image::parse(&file)?;
+    assert!(image.variables.classes.contains_key("File"));
+    assert_eq!(image.variables.slots[0], Value::Null);
+    Ok(())
+}
