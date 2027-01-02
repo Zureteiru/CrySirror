@@ -29,10 +29,16 @@ pub fn detect(bytes: &[u8]) -> Format {
 
 /// Load any supported chunk; source compiles in `dialect`.
 pub fn load_any(bytes: &[u8], chunkname: &str, dialect: Dialect) -> Result<Arc<Proto>> {
+    load_any_sjis(bytes, chunkname, dialect, false)
+}
+
+/// Load any supported chunk, optionally enabling Shift-JIS string lexing for
+/// non-UTF-8 source chunks.
+pub fn load_any_sjis(bytes: &[u8], chunkname: &str, dialect: Dialect, sjis: bool) -> Result<Arc<Proto>> {
     match detect(bytes) {
         Format::Lua53 => crate::chunk::load(bytes),
         Format::Lua51 => crate::lua51::load(bytes),
         Format::LuaJit => crate::luajit::load(bytes, chunkname),
-        Format::Source => crate::compile::compile(bytes, chunkname, dialect),
+        Format::Source => crate::compile::compile_sjis(bytes, chunkname, dialect, sjis),
     }
 }

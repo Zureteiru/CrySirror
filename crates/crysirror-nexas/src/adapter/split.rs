@@ -71,10 +71,119 @@ fn known(number: u16) -> Option<u16> {
         .map(|(first, old, _)| old + (number - first))
 }
 
+// The VER-1.00 header selects the 602-entry switch at 0x70c8f4
+// (timestamp 0x6736fa45). Translate to split numbers before applying SAME.
+// Each row is (first selector, first split selector, length).
+const VER100: &[(u16, u16, u16)] = &[
+    (0, 0, 3),
+    (4, 4, 2),
+    (23, 12, 2),
+    (29, 19, 2),
+    (35, 24, 2),
+    (41, 29, 2),
+    (44, 31, 1),
+    (71, 104, 2),
+    (87, 58, 8),
+    (102, 71, 12),
+    (116, 83, 3),
+    (120, 87, 2),
+    (127, 90, 1),
+    (130, 91, 1),
+    (136, 98, 1),
+    (137, 97, 1),
+    (145, 101, 3),
+    (153, 106, 2),
+    (156, 108, 1),
+    (175, 118, 7),
+    (213, 156, 2),
+    (221, 162, 1),
+    (232, 173, 5),
+    (241, 178, 1),
+    (251, 188, 1),
+    (257, 187, 1),
+    (275, 211, 1),
+    (279, 210, 1),
+    (287, 223, 4),
+    (294, 230, 1),
+    (373, 281, 3),
+    (378, 286, 4),
+    (382, 291, 1),
+    (384, 291, 1),
+    (387, 294, 1),
+    (392, 298, 4),
+    (401, 307, 1),
+    (409, 315, 1),
+    (411, 316, 1),
+    (426, 323, 1),
+    (431, 326, 1),
+    (476, 358, 1),
+    (498, 361, 14),
+    (513, 375, 3),
+    (526, 380, 1),
+    (527, 381, 1),
+    (540, 393, 5),
+];
+
+fn ver100(number: u16, args: &mut Vec<Argument>) -> Result<u16> {
+    // Plane setup uses visual -1 to clear the current background.
+    if number == 153 && integer::<5>(args)?[0] == -1 {
+        args.clear();
+        return Ok(107);
+    }
+    if number == 378 {
+        // Solid objects specify opposite corners, including offscreen origins.
+        let [_, x, y, right, bottom, ..] = integer::<13>(args)?;
+        args[3].value = right.checked_sub(x).context("solid width overflow")?;
+        args[4].value = bottom.checked_sub(y).context("solid height overflow")?;
+    }
+    if (537..=539).contains(&number) {
+        // The final sound option has no effect when clear.
+        let count = [6, 7, 9][usize::from(number - 537)];
+        ensure!(
+            args.len() == count && args.last() == Some(&Argument { tag: 0, value: 0 }),
+            "unsupported NeXAS sound options for function {number}"
+        );
+        args.pop();
+        return Ok(390 + (number - 537));
+    }
+    if number == 25 {
+        ensure!(args.len() == 2 && args[0].tag == 1, "bad save restriction");
+        integer::<1>(&args[1..])?;
+        args.pop();
+        return Ok(15);
+    }
+    if number == 3 {
+        ensure!(
+            args.len() == 8 && args[0].tag == 1,
+            "bad VER-1.00 movie request"
+        );
+        ensure!(
+            integer::<4>(&args[4..])? == [0; 4],
+            "unsupported VER-1.00 movie options"
+        );
+        integer::<3>(&args[1..4])?;
+        args.truncate(4);
+        return Ok(3);
+    }
+    if number == 386 {
+        // The extra final option is clear in the ordinary removal path.
+        let [_, _, option] = integer(args)?;
+        ensure!(option == 0, "unsupported NeXAS removal option {option}");
+        args.pop();
+        return Ok(293);
+    }
+    VER100
+        .iter()
+        .find(|(first, _, count)| (*first..first + count).contains(&number))
+        .map(|(first, split, _)| split + (number - first))
+        .with_context(|| format!("unsupported NeXAS VER-1.00 function {number}"))
+}
+
 /// Channel of the voices that a script plays by their file name.
 const VOICE: u32 = 82;
 
 pub(super) enum Call {
+    VisualSize(usize),
     Known(u16, Vec<Argument>),
     Value(i32),
     Text(Vec<u8>),
@@ -113,15 +222,82 @@ fn range(text: &[u8], [start, count]: [i32; 2]) -> std::ops::Range<usize> {
     start..start + offset(&text[start..], count)
 }
 
+// VER-1.00 reserves slot 1000 for a full-screen overlay.
+pub(super) fn valid_slot(modern: bool, id: i32) -> bool {
+    (0..512).contains(&id) || (modern && (512..=1000).contains(&id))
+}
+
+#[test]
+fn overlay_slot_is_versioned() {
+    assert!(valid_slot(true, 1000));
+    assert!(!valid_slot(false, 1000));
+    assert!(!valid_slot(true, -1));
+}
+
 /// A picture object without a picture.
 fn empty(s: &mut Session, slot: Argument, [x, y, flags]: [i32; 3]) -> Result<()> {
     let [id] = integer(&[slot])?;
-    ensure!((0..512).contains(&id), "bad sprite slot");
+    ensure!(valid_slot(s.script.renumbered, id), "bad sprite slot");
     let mut picture = Sprite::plain([x, y, 0, 0], serde_json::Value::Null, flags);
     picture.parts.clear();
     s.screen.sprites.insert(id, picture);
     s.sprite_sources.remove(&id);
     Ok(())
+}
+
+// The selected plane owns the visual, objects and atlas bindings. Move
+// these together so a temporary plane can reuse the same object numbers.
+fn plane_call(s: &mut Session, number: u16, args: &[Argument]) -> Result<Option<Call>> {
+    let value = match number {
+        // The plane initialization routine also centers an empty visual.
+        156 if s.screen.visual.is_none() => {
+            let [time, _, _, _, _, _] = integer(args)?;
+            ensure!(time == 0, "timed zoom without a visual");
+            s.screen.reset_zoom();
+            0
+        }
+        173 | 174 => {
+            integer::<0>(args)?;
+            return Ok(Some(Call::VisualSize(usize::from(number - 173))));
+        }
+        285 | 286 => {
+            integer::<0>(args)?;
+            s.screen.offset.offset[usize::from(number - 285)]
+        }
+        516 | 517 => {
+            let [id] = integer(args)?;
+            ensure!((0..=255).contains(&id), "invalid NeXAS plane {id}");
+            if number == 516 && id != s.plane {
+                let (screen, sources) = s.planes.remove(&id).unwrap_or_default();
+                s.planes.insert(
+                    s.plane,
+                    (
+                        std::mem::replace(&mut s.screen, screen),
+                        std::mem::replace(&mut s.sprite_sources, sources),
+                    ),
+                );
+                s.plane = id;
+            } else if number == 517 {
+                ensure!(id != s.plane, "cannot delete active NeXAS plane {id}");
+                s.planes.remove(&id);
+            }
+            0
+        }
+        520 => {
+            let [time, x, y, wait] = integer(args)?;
+            s.screen.pan.go(s.time, duration(time), [x, y], false)?;
+            if wait != 0 && s.screen.pan.moving() {
+                return Ok(Some(Call::Wait(Wait::Camera(282))));
+            }
+            0
+        }
+        522 => {
+            integer::<0>(args)?;
+            s.plane
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Call::Value(value)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,10 +310,20 @@ pub(super) fn call(
     mut args: Vec<Argument>,
     names: Names<'_>,
 ) -> Result<Call> {
-    ensure!(
-        !names.script.renumbered,
-        "the function numbers of NeXAS VER-1.00 are not known"
-    );
+    if names.script.renumbered {
+        if let Some(result) = plane_call(s, number, &args)? {
+            return Ok(result);
+        }
+        if number == 22 {
+            integer::<0>(&args)?;
+            return Ok(Call::Value(i32::from(s.window_flag)));
+        }
+    }
+    let number = if names.script.renumbered {
+        ver100(number, &mut args)?
+    } else {
+        number
+    };
     let a = &args[..];
     let word = |value| Argument { tag: 0, value };
     // The program goes on without a picture that no archive has.
@@ -164,7 +350,7 @@ pub(super) fn call(
                 let [group, first, cancel, save, time] = integer(&a[1..])?;
                 args = [group, first, cancel, time, save].map(word).into();
             }
-            87 => args.push(word(0)),
+            87 if !names.script.renumbered => args.push(word(0)),
             // The name of a button group was added.
             323 => {
                 ensure!(a.len() == 5, "bad picture button");
@@ -382,4 +568,137 @@ fn texts_are_counted_in_characters() {
     assert_eq!(&name[range(name, [0, 2])], b"\x89\x8d@");
     assert_eq!(range(name, [9, 9]), 5..5);
     assert_eq!(offset(b"\x81", 3), 1);
+}
+
+#[test]
+fn ver100_uses_its_own_dispatch_table() {
+    for (number, old) in [
+        (0, 0),
+        (5, 15),
+        (93, 22),
+        (136, 43),
+        (137, 42),
+        (145, 35),
+        (175, 186),
+        (213, 224),
+        (214, 225),
+        (221, 230),
+        (234, 242),
+        (275, 278),
+        (251, 255),
+        (526, 386),
+        (527, 388),
+        (257, 254),
+        (279, 277),
+        (498, 144),
+        (509, 155),
+        (87, 362),
+        (92, 367),
+        (104, 352),
+        (113, 361),
+        (127, 345),
+        (373, 68),
+        (382, 77),
+        (409, 100),
+        (431, 110),
+    ] {
+        assert_eq!(known(ver100(number, &mut vec![]).unwrap()), Some(old));
+    }
+    for n in [6, 601, 602, u16::MAX] {
+        assert!(
+            ver100(n, &mut vec![])
+                .unwrap_err()
+                .to_string()
+                .contains(&n.to_string())
+        );
+    }
+}
+
+#[test]
+fn ver100_removal_checks_the_extra_option() {
+    let mut args = [7, 1, 2].map(|value| Argument { tag: 0, value }).to_vec();
+    assert!(ver100(386, &mut args).is_err());
+    args[2].value = 0;
+    assert_eq!(known(ver100(386, &mut args).unwrap()), Some(78));
+    assert_eq!(integer::<2>(&args).unwrap(), [7, 1]);
+    assert!(ver100(386, &mut args).is_err());
+}
+
+#[test]
+fn ver100_movie_accepts_default_extra_options() {
+    let mut args = [0, 80, 0, 1, 0, 0, 0, 0]
+        .map(|value| Argument { tag: 0, value })
+        .to_vec();
+    args[0].tag = 1;
+    args[6].value = 1;
+    assert!(ver100(3, &mut args).is_err());
+    args[6].value = 0;
+    assert_eq!(ver100(3, &mut args).unwrap(), 3);
+    assert_eq!(integer::<3>(&args[1..]).unwrap(), [80, 0, 1]);
+    assert!(ver100(3, &mut args).is_err());
+}
+
+#[test]
+fn ver100_sound_and_save_options() {
+    for (number, count, split) in [(537, 6, 390), (538, 7, 391), (539, 9, 392), (25, 2, 15)] {
+        let mut args = vec![Argument { tag: 0, value: 0 }; count];
+        args[usize::from(matches!(number, 538 | 539))].tag = 1;
+        assert_eq!(ver100(number, &mut args).unwrap(), split);
+        assert_eq!(args.len(), count - 1);
+        assert!(ver100(number, &mut args).is_err());
+    }
+}
+
+#[test]
+fn ver100_solids_use_opposite_corners() {
+    let mut args = [0, 3, -12, 20, 0, 0, 0, 0, 0, 0, 100, 100, 100]
+        .map(|value| Argument { tag: 0, value })
+        .to_vec();
+    assert_eq!(known(ver100(378, &mut args).unwrap()), Some(73));
+    assert_eq!(integer::<4>(&args[1..5]).unwrap(), [3, -12, 17, 12]);
+    args[1].value = i32::MIN;
+    assert!(ver100(378, &mut args).is_err());
+}
+
+#[test]
+fn ver100_plane_state_and_queries() -> Result<()> {
+    let mut s = Session::default();
+    let word = |value| Argument { tag: 0, value };
+    assert!(matches!(
+        plane_call(&mut s, 156, &[0, 100, 100, 0, 0, 0].map(word))?,
+        Some(Call::Value(0))
+    ));
+    s.screen.visual = Some("first".into());
+    for n in 173..=174 {
+        assert!(
+            matches!(plane_call(&mut s,n,&[])?, Some(Call::VisualSize(i)) if i == usize::from(n-173))
+        );
+    }
+    s.screen.offset.offset = [8, 9];
+    for (n, expected) in [(285, 8), (286, 9)] {
+        assert!(matches!(plane_call(&mut s,n,&[])?,Some(Call::Value(v)) if v == expected));
+    }
+    plane_call(&mut s, 516, &[word(100)])?;
+    assert!(s.screen.visual.is_none());
+    assert!(matches!(
+        plane_call(&mut s, 522, &[])?,
+        Some(Call::Value(100))
+    ));
+    plane_call(&mut s, 520, &[0, 2, 3, 0].map(word))?;
+    assert_eq!(s.screen.pan.target(0), 2);
+    plane_call(&mut s, 516, &[word(0)])?;
+    assert_eq!(s.screen.visual.as_deref(), Some("first"));
+    plane_call(&mut s, 517, &[word(100)])?;
+    assert!(s.planes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ver100_clear_visual_sentinel() {
+    let mut args = [-1, 0, 100, 100, 100]
+        .map(|value| Argument { tag: 0, value })
+        .to_vec();
+    assert_eq!(known(ver100(153, &mut args).unwrap()), Some(175));
+    assert!(args.is_empty());
+    assert!(ver100(153, &mut args).is_err());
 }

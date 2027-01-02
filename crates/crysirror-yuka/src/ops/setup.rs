@@ -2,7 +2,7 @@
 //! What scripts register: modes, buttons, keys, fonts and defaults.
 use super::{Answer, Args, colour, flag, number};
 use crate::{
-    settings::{Area, Button, Font, Icon, Keys, Shortcut, SlotFont},
+    settings::{Area, Button, Font, Icon, Keys, Shortcut, SlotFont, mouse_trigger},
     vm::{Flow, Player, Swap},
 };
 
@@ -245,6 +245,7 @@ impl Player {
                         script: a.s(1),
                         area: area(a, 2),
                         keys: vec![],
+                        mouse: 0,
                         hover: op == "AreaSetMouseAreaScript",
                     };
                     settings.shortcuts.insert(a.n(0), shortcut);
@@ -272,6 +273,22 @@ impl Player {
                         script: a.s(1),
                         area: None,
                         keys: a.list(4),
+                        mouse: 0,
+                        hover: false,
+                    };
+                    settings.shortcuts.insert(a.n(0), shortcut);
+                } else {
+                    settings.shortcuts.remove(&a.n(0));
+                }
+                Flow::NONE
+            }
+            "AreaSetMouseInScript" => {
+                if count >= 3 {
+                    let shortcut = Shortcut {
+                        script: a.s(1),
+                        area: None,
+                        keys: vec![],
+                        mouse: mouse_trigger(a.n(2)),
                         hover: false,
                     };
                     settings.shortcuts.insert(a.n(0), shortcut);

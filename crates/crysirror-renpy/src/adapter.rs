@@ -28,7 +28,7 @@ use crysirror_tasks::{Task, TaskPool};
 use serde::Deserialize;
 use serde_json::{Value as J, json};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -137,7 +137,7 @@ struct Adapter {
     files: Option<Arc<ScopedFiles>>,
     session: Option<Session>,
     /// Layer ids put by the last frame, with their parents.
-    layers: std::collections::BTreeMap<u64, Option<u64>>,
+    layers: crysirror_scene::frame_changes::ShownLayers,
     audio: HostAudio,
     /// Image publications to report in the next tick.
     published: Vec<(u32, std::result::Result<String, String>)>,
@@ -242,48 +242,18 @@ impl Adapter {
         for d in out.diagnostics {
             self.note(d);
         }
-        if let Some(ops) = out.frame {
-            let mut ids = std::collections::BTreeMap::new();
-            for op in &ops {
-                if op["op"] == "put"
-                    && let Some(id) = op["layer"]["id"].as_u64()
-                {
-                    ids.insert(id, op["layer"]["parent"].as_u64());
-                }
-            }
-            // Removing a layer removes its subtree, so only the topmost
-            // layer of each vanished subtree is removed.
-            let gone: BTreeSet<u64> = self
-                .layers
-                .keys()
-                .filter(|id| !ids.contains_key(id))
-                .copied()
-                .collect();
-            let under_gone = |mut id: u64| {
-                while let Some(Some(p)) = self.layers.get(&id) {
-                    if gone.contains(p) {
-                        return true;
-                    }
-                    id = *p;
-                }
-                false
-            };
-            let mut layers: Vec<J> = gone
-                .iter()
-                .filter(|id| !under_gone(**id))
-                .map(|id| json!({"op": "remove", "id": id}))
-                .collect();
-            layers.extend(ops);
-            self.layers = ids;
+        if let Some(frame) = out.frame {
             if let Some(path) = std::env::var_os("CRYSIRROR_RENPY_DUMP_FRAME") {
-                let _ =
-                    std::fs::write(path, serde_json::to_vec_pretty(&layers).unwrap_or_default());
+                let _ = std::fs::write(path, serde_json::to_vec_pretty(&frame).unwrap_or_default());
             }
-            host.submit_engine(
-                self.client,
-                1,
-                json!({"layers": layers}).to_string().as_bytes(),
-            )?;
+            let layers = self.layers.changes(frame);
+            if !layers.is_empty() {
+                host.submit_engine(
+                    self.client,
+                    1,
+                    json!({"layers": layers}).to_string().as_bytes(),
+                )?;
+            }
         }
         if std::env::var_os("CRYSIRROR_RENPY_TRACE").is_some() {
             for c in &out.audio {

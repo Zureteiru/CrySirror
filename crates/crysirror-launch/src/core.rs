@@ -123,6 +123,8 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_sugarpot::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "nsystem"))]
     crysirror_nsystem::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "packdat"))]
+    crysirror_packdat::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "rscript"))]
     crysirror_rscript::register(&mut registry)?;
     #[cfg(any(console_engine = "all", console_engine = "n2system"))]

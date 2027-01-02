@@ -59,7 +59,7 @@ pub enum Builtin {
     TableConcat,
     TableSort,
     // stdlib_ext
-    NoOp, SetMetatable, GetMetatable, XPCall, Load, LoadString, Require, DoFile, CollectGarbage, SetFenv, GetFenv, Module,
+    NoOp, SetMetatable, GetMetatable, XPCall, Load, LoadString, Require, DoFile, CollectGarbage, SetFenv, GetFenv, PackageSeeAll, Module,
     CoCreate, CoResume, CoYield, CoStatusFn, CoWrap, CoWrapCall, CoRunning, CoIsYieldable,
     MathPow, MathLdexp, MathFrexp, MathLog10, MathAtan, MathAtan2, MathTan, MathAsin, MathAcos, MathSinh, MathCosh, MathTanh,
     MathDeg, MathRad, MathFmodCompat, TableGetn, TableMaxn, TableForeach, TableForeachi, TablePack,
@@ -1046,8 +1046,20 @@ fn format(lua: &Lua, args: &[Value]) -> Result<Vec<u8>> {
             }
             b'q' => {
                 let s = value.display_in(lua.dialect);
+                let use_sjis = lua.sjis && std::str::from_utf8(&s).is_err();
                 let mut text = vec![b'"'];
-                for b in s {
+                let mut i = 0;
+                while i < s.len() {
+                    let b = s[i];
+                    if use_sjis
+                        && ((0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b))
+                        && s.get(i + 1).is_some_and(|&n| matches!(n, 0x40..=0x7E | 0x80..=0xFC))
+                    {
+                        text.push(b);
+                        text.push(s[i + 1]);
+                        i += 2;
+                        continue;
+                    }
                     match b {
                         b'"' | b'\\' => text.extend([b'\\', b]),
                         // addquoted: a newline is escaped by a backslash.
@@ -1056,6 +1068,7 @@ fn format(lua: &Lua, args: &[Value]) -> Result<Vec<u8>> {
                         0 => text.extend(b"\\0"),
                         _ => text.push(b),
                     }
+                    i += 1;
                 }
                 text.push(b'"');
                 text

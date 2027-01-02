@@ -749,7 +749,7 @@ const JQUERY: &str = r##"
     $.setStorage = function (k, v) { global.localStorage.setItem(k, JSON.stringify(v)); };
     $.removeStorage = function (k) { global.localStorage.removeItem(k); };
     $.alert = function (m, f) { __tyrano_request("modal", { type: "alert", text: String(m), ok: cb(f), ng: 0 }); };
-    $.confirm = function (m, ok, ng) { __tyrano_request("modal", { type: "confirm", text: String(m), ok: cb(ok), ng: cb(ng) }); };
+    $.confirm = function (m, ok, ng) { __tyrano_request("modal", { type: "confirm", text: String(m), ok: cb(ok), ng: cb(ng), labels: __tyrano_dialog_labels() }); };
     $.prompt = function (m, f) { __tyrano_request("modal", { type: "prompt", text: String(m), ok: cb(f), ng: 0 }); };
     global.$ = global.jQuery = $;
     global.object = function (o) { function F() {} F.prototype = o; return new F(); };
@@ -792,6 +792,18 @@ function __tyrano_register_builtins(defs) {
         m.kag = TYRANO.kag;
         TYRANO.kag.ftag.master_tag[n] = m;
     });
+    var d = TYRANO.kag.ftag.master_tag.dialog_config;
+    if (d) { d.j_ok = __tyrano_label(); d.j_cancel = __tyrano_label(); }
+}
+// The buttons of the confirm box. The box exists only while it is open, so
+// the texts that a plug-in sets before its question are kept here.
+function __tyrano_label() {
+    var s = "";
+    return { text: function (v) { if (v === undefined) return s; s = String(v); return this; } };
+}
+function __tyrano_dialog_labels() {
+    var d = TYRANO.kag.ftag.master_tag.dialog_config;
+    return d && d.j_ok && d.j_ok.text() && d.j_cancel.text() ? [d.j_ok.text(), d.j_cancel.text()] : null;
 }
 TYRANO.kag.pushStack = function (n, v) { (TYRANO.kag.stat.stack[n] = TYRANO.kag.stat.stack[n] || []).push(v); };
 TYRANO.kag.popStack = function (n) { return (TYRANO.kag.stat.stack[n] || []).pop(); };
@@ -803,6 +815,24 @@ TYRANO.kag.getMessageInnerLayer = function () { return TYRANO.kag.layer.getLayer
 TYRANO.kag.getMessageOuterLayer = function () { return TYRANO.kag.layer.getLayer(TYRANO.kag.stat.current_layer || "message0", TYRANO.kag.stat.current_page || "fore").find(".message_outer"); };
 TYRANO.kag.getTag = function (n) { return tyrano.plugin.kag.tag[n]; };
 TYRANO.kag.playSound = function (s) { TYRANO.kag.ftag.startTag("playse", { storage: s, stop: "true" }); };
+// howler.js, which TyranoScript ships: plug-ins play a sound file with an object
+// of their own. Its volume is final, so the volume of the slot is taken out.
+// The length of the sound is not known here: `onend` runs at once.
+var Howl = function (o) { this._o = o || {}; this._v = this._o.volume == null ? 1 : +this._o.volume; this._buf = String(56 + Howl.count++ % 8); };
+Howl.count = 0;
+Howl.prototype = {
+    play: function () {
+        var o = this._o, src = String([].concat(o.src)[0]).replace(/^(\.\/)?data\/sound\//, "");
+        var slot = (parseFloat(TYRANO.kag.config.defaultSeVolume) || 100) / 100;
+        TYRANO.kag.ftag.startTag("playse", { storage: src, volume: String(Math.min(100, this._v * 100 / slot)), buf: this._buf, loop: o.loop ? "true" : "false", stop: "true" });
+        if (typeof o.onplay === "function") setTimeout(o.onplay, 0);
+        if (typeof o.onend === "function" && !o.loop) setTimeout(o.onend, 0);
+        return 1;
+    },
+    stop: function () { TYRANO.kag.ftag.startTag("stopse", { buf: this._buf, stop: "true" }); return this; },
+    volume: function (v) { if (v === undefined) return this._v; this._v = +v; return this; },
+    unload: function () {},
+};
 TYRANO.kag.weaklyStop = function () { __tyrano_request("stop_flag", { weak: true, on: true }); };
 TYRANO.kag.cancelWeakStop = function () { __tyrano_request("stop_flag", { weak: true, on: false }); };
 TYRANO.kag.stronglyStop = function () { __tyrano_request("stop_flag", { weak: false, on: true }); };

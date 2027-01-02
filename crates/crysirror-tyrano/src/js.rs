@@ -54,7 +54,7 @@ var TYRANO = { kag: {} };
     var kag = TYRANO.kag;
     kag.kag = kag;
     kag.tyrano = TYRANO;
-    kag.stat = { f: {}, mp: {}, stack: { if: [], call: [], macro: [] }, charas: {}, jcharas: {}, map_macro: {}, map_label: {}, font: {}, default_font: {} };
+    kag.stat = { f: {}, mp: {}, stack: { if: [], call: [], macro: [] }, charas: {}, jcharas: {}, map_macro: {}, map_label: {}, map_bgm_volume: {}, map_se_volume: {}, font: {}, default_font: {} };
     kag.variable = { sf: {}, tf: { system: { backlog: [] } } };
     kag.config = {};
     kag.tmp = {};
@@ -100,10 +100,13 @@ var navigator = { userAgent: "CrySirror", language: "ja" };
 var console = { log: function () { __tyrano_log(Array.prototype.join.call(arguments, " ")); } };
 console.error = console.log; console.warn = console.log; console.info = console.log; console.debug = console.log;
 var alert = function (m) { __tyrano_log("alert: " + m); };
+// Every script gets a new function. A direct eval leaves the names of its
+// `var`s in the compiled scope of the function around it, and a script that
+// runs again could not assign to them ("uninitialized binding").
 function __tyrano_eval(__s) {
-    var TG = TYRANO.kag;
-    var f = TG.stat.f, sf = TG.variable.sf, tf = TG.variable.tf, mp = TG.stat.mp;
-    eval(__s);
+    (0, eval)("(function (__s) { var TG = TYRANO.kag;" +
+        " var f = TG.stat.f, sf = TG.variable.sf, tf = TG.variable.tf, mp = TG.stat.mp;" +
+        " eval(__s); })")(__s);
 }
 function __tyrano_emb(__s) {
     var f = TYRANO.kag.stat.f, sf = TYRANO.kag.variable.sf, tf = TYRANO.kag.variable.tf, mp = TYRANO.kag.stat.mp;
@@ -394,6 +397,17 @@ impl Js {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_block_can_run_again() {
+        let mut js = Js::new().unwrap();
+        for n in 1..=3 {
+            js.eval_script("var again = (f.again || 0) + 1;
+f.again = again;").unwrap();
+            assert_eq!(js.emb_string("f.again"), n.to_string());
+        }
+        assert_eq!(js.emb_string("typeof again"), "undefined");
+    }
 
     #[test]
     fn variables_entities_and_conditions() {

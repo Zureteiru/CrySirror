@@ -145,6 +145,9 @@ pub(super) struct Video {
     ended: bool,
     #[serde(default)]
     key: Option<Key>,
+    /// Size on the screen in the scripts of the early releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extent: Option<[u32; 2]>,
     #[serde(skip)]
     work: KeyWork,
 }
@@ -358,7 +361,8 @@ impl Player {
                 }
             }
             if !v.shown && info.published_frames > 0 {
-                let [w, height] = info.size.context("movie frame missing dimensions")?;
+                let size = v.extent.or(info.size);
+                let [w, height] = size.context("movie frame missing dimensions")?;
                 let layer = objects::read(h, self.id, id)?;
                 ops.push(
                     json!({"op":"set_rect","id":id,"rect":[layer.rect[0],layer.rect[1],w,height]}),
@@ -400,6 +404,7 @@ impl Player {
         let id = self.s.layer_id(name)?;
         let media = id - 10;
         let mut key = None;
+        let mut extent = None;
         let (file, looping, hold) = match (op, args) {
             ("movieChromakey", [_, settings @ ..]) => {
                 let v = self.s.videos.get_mut(&id).context("missing movie")?;
@@ -417,10 +422,24 @@ impl Player {
                 self.picture(h, "empty", &[name, x, y, r], hidden, false)?;
                 (*file, args.len() == 6, false)
             }
+            (
+                "movie",
+                [_, file, x, y, r, w, height] | [_, file, x, y, r, w, height, "反復" | "repeat"],
+            ) => {
+                self.picture(h, "empty", &[name, x, y, r], hidden, false)?;
+                let size = [w.parse::<u32>()?, height.parse::<u32>()?];
+                ensure!(
+                    size.iter().all(|v| (1..=8192).contains(v)),
+                    "invalid movie size"
+                );
+                extent = Some(size);
+                (*file, args.len() == 8, false)
+            }
             ("setMovie", [_, file]) => {
                 let old = self.s.videos.get(&id).context("missing movie")?;
                 let settings = (old.looping, old.hold);
                 key = old.key;
+                extent = old.extent;
                 self.publish(
                     h,
                     json!([{"op":"set_paint","id":id,"paint":{"kind":"group"}}]),
@@ -493,6 +512,7 @@ impl Player {
                 shown: false,
                 ended: false,
                 key,
+                extent,
                 work: KeyWork::default(),
             },
         );

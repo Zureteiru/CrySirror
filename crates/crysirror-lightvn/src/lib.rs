@@ -18,6 +18,7 @@ mod objects;
 mod parallel;
 mod particles;
 mod platform;
+mod ruby;
 mod save;
 mod script;
 mod shaders;
@@ -167,6 +168,9 @@ struct State {
     destroy_at: BTreeMap<u32, u64>,
     letters: lettering::Lettering,
     continuation: Option<String>,
+    /// The last script line was text, so a line without a command extends it.
+    #[serde(default)]
+    text_run: bool,
     choices: choice::Choices,
     vars: BTreeMap<String, expr::Value>,
     heap: values::Heap,
@@ -261,6 +265,7 @@ impl State {
             destroy_at: Default::default(),
             letters: lettering::Lettering::new(c.canvas[1]),
             continuation: None,
+            text_run: false,
             choices: Default::default(),
             vars: BTreeMap::new(),
             heap: Default::default(),
@@ -411,11 +416,16 @@ impl Player {
                 }
             }
         }
-        for (name, v) in formals.into_iter().zip(
-            values
-                .into_iter()
-                .chain(std::iter::repeat(expr::Value::Undefined)),
-        ) {
+        // The early releases compare an absent argument with `''`.
+        let absent = if self.early() {
+            expr::Value::Text(String::new())
+        } else {
+            expr::Value::Undefined
+        };
+        for (name, v) in formals
+            .into_iter()
+            .zip(values.into_iter().chain(std::iter::repeat(absent)))
+        {
             let old = self.s.vars.insert(name.clone(), v);
             if self.s.at.locals.insert(name.clone())
                 && let Some(old) = old
@@ -874,6 +884,8 @@ impl Player {
     fn dispatch(&mut self, h: &mut dyn HostServices, line: &str) -> Result<()> {
         self.s.collect_heap(false)?;
         let source = line;
+        let quoted = script::double_quotes(line);
+        let line = &*quoted;
         let expanded;
         let mut allow_nested = false;
         let line = if self.s.at.disable_macros {
@@ -885,6 +897,9 @@ impl Player {
         };
         if self.request_slots(h, line, source)? {
             return Ok(());
+        }
+        if line.contains("vn_saveinfo") {
+            self.fill_slot_page()?;
         }
         if self.s.local_time.is_none()
             && line
@@ -1211,7 +1226,8 @@ impl Player {
                 (
                     "button" | "setButtonGroup" | "touchableRes" | "onTouchStart" | "onTouchExit"
                     | "touchStateForce" | "touchArea" | "touchAreaScreen" | "touchAlpha"
-                    | "highlight_if" | "touchFilterRange",
+                    | "highlight_if" | "touchFilterRange" | "btnsAllActive" | "btnsOnlyActive"
+                    | "btnsActiveStack" | "btnAliveRegion",
                     _,
                 ) => self.button(h, op, args, hidden)?,
                 ("scriptReadType", ["0" | "1"]) => self.s.display.freeze_read = args[0] == "1",
@@ -1227,7 +1243,7 @@ impl Player {
                     ],
                 ) => self.target_wait(h, args)?,
                 ("trackbar", _) => self.trackbar(h, args, hidden)?,
-                ("wait", [kind, _])
+                ("wait", [kind] | [kind, _])
                     if matches!(*kind, "ボタン選択" | "buttonSelect")
                         || dict.and_then(|d| d.option(kind)) == Some("buttonSelect") =>
                 {
@@ -1341,7 +1357,8 @@ impl Player {
                 ) => self.effect(h, op, args, hidden, synchronous)?,
                 (
                     "save" | "load" | "savedelete" | "quickSave" | "quickLoad"
-                    | "waitSaveDataFetch" | "saveTextMethod" | "noSaveRange" | "noSaveSSRange",
+                    | "waitSaveDataFetch" | "saveTextMethod" | "noSaveRange" | "noSaveSSRange"
+                    | "savedataPage",
                     _,
                 ) => self.save_control(h, op, args)?,
                 (
@@ -1582,7 +1599,8 @@ impl Player {
                 }
                 (
                     "keyDown" | "keyUp" | "keyPress" | "keyTriggerReset" | "keyTriggersActive"
-                    | "inputLock" | "scriptPrevent" | "scriptAllow" | "scriptAllowAll" | "timer",
+                    | "inputLock" | "scriptPrevent" | "scriptAllow" | "scriptAllowAll" | "timer"
+                    | "timerEnd",
                     _,
                 ) => self.s.events.control(op, args, h.now_ms())?,
                 ("continueRead", _) => {
@@ -1607,7 +1625,7 @@ impl Player {
                     self.s.stack.len() == n.parse::<usize>()?,
                     "unexpected script index"
                 ),
-                ("wait", ["続行禁止" | "noContinue" | "preventContinueRead"]) => {
+                ("wait", ["続行禁止" | "一般進入防止" | "noContinue" | "preventContinueRead"]) => {
                     self.s.events.blocked = true
                 }
                 ("wait", []) => self.s.click = true,
@@ -1647,6 +1665,12 @@ impl Player {
                 }
                 ("jump" | "finaljump" | "script", [_, ..]) => {
                     self.jump(op, args, line)?;
+                }
+                // The early releases read no second command from a line.
+                ("fadeout" | "fadein", [name, next, ..])
+                    if next.starts_with(['~', '～']) && self.early() =>
+                {
+                    return self.dispatch(h, &format!("~{op} {name}"));
                 }
                 ("fadeout" | "fadein", ["バックログ" | "backlog"]) => self.letter_command(
                     h,
@@ -1974,7 +1998,11 @@ impl Player {
             };
             let branch = chain.as_ref().and(self.s.at.condition);
             let position = self.s.at.pc;
-            self.execute(h, line)?;
+            if std::mem::take(&mut self.s.text_run) && self.bare_text(line) {
+                self.execute(h, &format!("-\"{line}"))?;
+            } else {
+                self.execute(h, line)?;
+            }
             if self.s.at.pc == position && self.s.at.condition.is_none() {
                 self.s.at.condition = branch;
             }

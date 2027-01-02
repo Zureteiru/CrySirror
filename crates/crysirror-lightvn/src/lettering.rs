@@ -5,6 +5,7 @@ use serde_json::Value as Json;
 #[path = "backlog.rs"]
 mod backlog;
 pub(super) use backlog::TableTask;
+use crysirror_core::service::{SimpleTextPlacement, TextMeasurement};
 use std::collections::BTreeSet;
 
 const WAIT_ICON: u32 = 6000;
@@ -202,6 +203,10 @@ impl Style {
             ("textDisallowEnd", [chars]) => self.extra.disallow_end = chars.to_string(),
             ("textFlowEffect", [n]) => self.extra.flow = n.parse::<u32>()?.min(8192),
             ("textRepeat", [b]) => self.extra.repeat = b.parse()?,
+            // The early releases give neither a place nor a radius.
+            ("textWaitIcon", [file]) => return self.set(op, &[file, "0", "0"]),
+            ("textShadow", ["1"]) => return self.set(op, &["1", "1", "0", "0", "0"]),
+            ("textShadow", ["1", r, g, b]) => return self.set(op, &["1", "1", r, g, b]),
             ("textWaitIcon", [file, x, y] | ["0" | "1", file, x, y]) => {
                 self.extra.wait_icon = if file.is_empty() {
                     None
@@ -274,6 +279,63 @@ impl Style {
         Ok(())
     }
 
+    /// Breaks each line at the width, between any two characters.
+    fn fold(&self, m: &dyn TextMeasurement, s: &str, width: f32) -> Result<String> {
+        let mut out = String::with_capacity(s.len() + 8);
+        for (n, line) in s.split('\n').enumerate() {
+            if n > 0 {
+                out.push('\n');
+            }
+            let placed = m.position_simple(&self.font, self.size, line)?;
+            if placed.len() != line.chars().count() {
+                out.push_str(line);
+                continue;
+            }
+            let end = m.measure_simple(&self.font, self.size.into(), line)?;
+            let (mut start, mut count) = (0., 0);
+            for (i, p) in placed.iter().enumerate() {
+                let right = placed.get(i + 1).map_or(end.advance, |p| p.baseline[0]);
+                let gaps = self.gap[0] as f32 * count as f32;
+                if count > 0 && right - start + gaps > width {
+                    out.push('\n');
+                    (start, count) = (p.baseline[0], 0);
+                }
+                out.push(p.character);
+                count += 1;
+            }
+        }
+        Ok(out)
+    }
+    fn place(
+        &self,
+        m: &dyn TextMeasurement,
+        s: &str,
+        [w, height]: [i32; 2],
+        window: bool,
+    ) -> Result<Vec<SimpleTextPlacement>> {
+        let bounds = [w as u32, height as u32];
+        if self.wrap {
+            return Ok(m.position_wrapped(&self.font, self.size, s, bounds)?);
+        }
+        // `textWordWrap false` keeps no words together. A text box still
+        // breaks its lines at the border.
+        let mut height = bounds[1];
+        let folded;
+        let s = if window {
+            folded = self.fold(m, s, w as f32)?;
+            height = height.max(folded.lines().count() as u32 * u32::from(self.size) * 2);
+            &folded
+        } else {
+            s
+        };
+        Ok(if s.contains(['\n', '\r', '\t']) {
+            let width = (4_000_000 / height.max(1)).clamp(bounds[0], 16384);
+            m.position_wrapped(&self.font, self.size, s, [width, height])?
+        } else {
+            m.position_simple(&self.font, self.size, s)?
+        })
+    }
+
     fn paint(
         &self,
         h: &mut dyn HostServices,
@@ -287,6 +349,8 @@ impl Style {
             s.len() <= 65536 && (1..=512).contains(&self.size),
             "invalid Light.vn text run"
         );
+        let (plain, marks) = ruby::split(s);
+        let s = &*plain;
         let speed = if flow && !self.extra.skip {
             self.speed
         } else {
@@ -312,7 +376,8 @@ impl Style {
                 && self.extra.disallow_end.is_empty()
                 && self.extra.disallow_start.is_empty()
                 && gradient.is_none()
-                && self.extra.dim.is_none())
+                && self.extra.dim.is_none()
+                && marks.is_empty())
         {
             return Ok(
                 json!({"kind":"text","font":self.font,"size":self.size,"text":s,"color":color}),
@@ -325,23 +390,7 @@ impl Style {
             [rect[2], rect[3]]
         };
         let measurement = h.text_measurement(client)?;
-        let placed = if self.wrap {
-            measurement.position_wrapped(&self.font, self.size, s, [w as u32, height as u32])?
-        } else {
-            if s.contains(['\n', '\r', '\t']) {
-                measurement.position_wrapped(
-                    &self.font,
-                    self.size,
-                    s,
-                    [
-                        (4_000_000 / (height as u32).max(1)).clamp(w as u32, 16384),
-                        height as u32,
-                    ],
-                )?
-            } else {
-                measurement.position_simple(&self.font, self.size, s)?
-            }
-        };
+        let placed = self.place(&*measurement, s, [w, height], flow)?;
         ensure!(placed.len() <= 8192, "styled text limit");
         let mut rows = placed
             .chunk_by(|a, b| a.baseline[1] == b.baseline[1])
@@ -394,6 +443,7 @@ impl Style {
         };
         let elapsed = h.now_ms().saturating_sub(self.extra.started);
         let mut glyphs = Vec::new();
+        let (mut count, mut marks, mut left) = (0, marks.into_iter().peekable(), 0.);
         for (row, line) in rows.iter().enumerate() {
             let mut offset = self.indent as f32 + if row > 0 { auto_indent } else { 0. };
             if self.align != 0 {
@@ -416,11 +466,15 @@ impl Style {
                         + row as f32 * f32::from(if self.line == 0 { self.size } else { self.line })
                 };
                 let y = y + row as f32 * self.gap[1] as f32;
-                let baseline = if vertical {
-                    [height as f32 - y, x + f32::from(self.size)]
-                } else {
-                    [x, y]
+                let at = |x: f32, y: f32, size: f32| {
+                    if vertical {
+                        [height as f32 - y, x + size]
+                    } else {
+                        [x, y]
+                    }
                 };
+                let size = f32::from(self.size);
+                let baseline = at(x, y, size);
                 let mut c = color;
                 if let Some((limit, alpha)) = self.extra.dim
                     && glyphs.len() < limit
@@ -436,6 +490,25 @@ impl Style {
                 glyphs.push(
                     json!({"character":p.character,"baseline":baseline,"style":style,"color":c}),
                 );
+                // A reading stands over the middle of its base.
+                if i == 0 || marks.peek().is_some_and(|m| m.base.start == count) {
+                    left = x;
+                }
+                count += 1;
+                if let Some(m) = marks.next_if(|m| m.base.end == count) {
+                    let base = p.character.to_string();
+                    let base = measurement.measure_simple(&self.font, size, &base)?;
+                    let small = size / 2.;
+                    let measure = |s: &str| measurement.measure_simple(&self.font, small, s);
+                    let mut pen =
+                        (left + x + base.advance - measure(&m.reading)?.advance).max(0.) / 2.;
+                    let y = y - base.ascent.min(size);
+                    for ch in m.reading.chars() {
+                        glyphs.push(json!({"character":ch,"baseline":at(pen, y, small),
+                            "size":small,"style":style,"color":c}));
+                        pen += measure(ch.encode_utf8(&mut [0; 4]))?.advance;
+                    }
+                }
             }
         }
         let reveal=(speed>0).then(||json!({"interval_ms":speed,"initial_visible":visible.min(glyphs.len()),"elapsed_ms":elapsed}));
@@ -450,7 +523,7 @@ impl Label {
         let metrics = h.text_measurement(id)?;
         let mut width = 0i32;
         let mut height = 0i32;
-        for line in self.content.lines() {
+        for line in ruby::split(&self.content).0.lines() {
             let e = metrics.measure_simple(&self.style.font, self.style.size.into(), line)?;
             width = width.max(e.advance.ceil() as i32);
             height = height.saturating_add(e.line_height.ceil() as i32);
@@ -667,12 +740,8 @@ impl Player {
         ];
         if !icon.fixed && !content.is_empty() {
             let measure = h.text_measurement(self.id)?;
-            let glyphs = measure.position_wrapped(
-                &style.font,
-                style.size,
-                content,
-                [rect[2] as u32, rect[3] as u32],
-            )?;
+            let (text, _) = ruby::split(content);
+            let glyphs = style.place(&*measure, &text, [rect[2], rect[3]], true)?;
             if let Some(last) = glyphs.last() {
                 let advance = measure
                     .measure_simple(&style.font, style.size.into(), &last.character.to_string())?
@@ -748,6 +817,25 @@ impl Player {
         Ok(())
     }
 
+    /// Whether a line has no command, as the further lines of a text block.
+    pub(super) fn bare_text(&self, line: &str) -> bool {
+        let mut words = line.split_whitespace();
+        let Some(token) = words.next().and_then(|s| s.split('(').next()) else {
+            return false;
+        };
+        let dict = self.dict.as_deref();
+        // `絵0` is the hidden form of `絵`.
+        let base = token.trim_end_matches(|c: char| c.is_ascii_digit());
+        !token.is_ascii()
+            && !token.starts_with(['~', '～', '.', '"', '-'])
+            && !words.next().is_some_and(|s| s.ends_with('='))
+            && [token, base].iter().all(|s| {
+                dict.is_none_or(|d| d.resolve(s).is_none())
+                    && script::command(dict, s) == *s
+                    && script::motion_command(dict, s).is_none()
+                    && self.s.macros.command_body(s).is_none()
+            })
+    }
     pub(super) fn line_text(
         &mut self,
         h: &mut dyn HostServices,
@@ -755,6 +843,7 @@ impl Player {
         append: bool,
         newline: bool,
     ) -> Result<()> {
+        self.s.text_run = true;
         let page_break = std::mem::take(&mut self.s.letters.reading.page_break);
         let append = append && !page_break;
         if !append && !page_break {
@@ -775,7 +864,7 @@ impl Player {
             String::new()
         };
         let existing = content.len();
-        let visible = content.chars().filter(|c| !c.is_control()).count();
+        let visible = ruby::drawn(&content);
         if newline || (append && existing != 0 && self.s.letters.auto_newline) {
             content.push('\n');
         }
@@ -794,17 +883,19 @@ impl Player {
             }
             let available = match h.text_measurement(self.id) {
                 Ok(m) => Some(
-                    m.position_wrapped(&l.style.font, l.style.size, &content, bounds)?
-                        .len(),
+                    m.position_wrapped(
+                        &l.style.font,
+                        l.style.size,
+                        &ruby::split(&content).0,
+                        bounds,
+                    )?
+                    .len(),
                 ),
                 Err(crysirror_core::Error::Unsupported(_)) => None,
                 Err(e) => return Err(e.into()),
             };
             if let Some(limit) = available
-                && let Some((cut, _)) = content
-                    .char_indices()
-                    .filter(|(_, c)| !c.is_control())
-                    .nth(limit)
+                && let Some(cut) = ruby::offset(&content, limit)
             {
                 ensure!(
                     cut > 0 || existing > 0,
@@ -821,7 +912,7 @@ impl Player {
             }
         }
         let now = h.now_ms();
-        let count = content.chars().filter(|c| !c.is_control()).count();
+        let count = ruby::drawn(&content);
         let reading = &mut self.s.letters.reading;
         let location = (self.s.at.file.clone(), self.s.at.pc);
         if !page_break {
@@ -938,9 +1029,17 @@ impl Player {
                     _ => bail!("invalid {op} operands"),
                 };
                 let [x, y, order] = [number(x)?, number(y)?, number(z)?];
+                // No size means up to the border of the screen.
+                for (size, at, canvas) in [(&mut w, x, 0), (&mut height, y, 1)] {
+                    if window && *size == 0 {
+                        *size = (self.c.canvas[canvas] as i32 - at).max(1);
+                    }
+                }
                 let mut style = self.s.letters.defaults.clone();
+                // The early releases have no expression in parentheses.
+                let plain = self.early();
                 let mut operand = |value: &str| -> Result<String> {
-                    if value.starts_with('(') && value.ends_with(')') {
+                    if !plain && value.starts_with('(') && value.ends_with(')') {
                         expr::eval(value, &mut self.s, h, self.id, dictionary.as_deref())?.display()
                     } else {
                         Ok(value.to_string())
@@ -971,6 +1070,8 @@ impl Player {
                                 | "忽略溢出"
                                 | "on_camera"
                                 | "カメラ付着"
+                                | "カメラ無視"
+                                | "nocamera"
                                 | "绑定视角"
                         )
                     {
@@ -990,7 +1091,8 @@ impl Player {
                         "ignoreOverflow" | "超過無視" | "忽略溢出" if window => {
                             style.extra.ignore_overflow = true
                         }
-                        "on_camera" | "カメラ付着" | "绑定视角" => {}
+                        "on_camera" | "カメラ付着" | "カメラ無視" | "nocamera" | "绑定视角" =>
+                            {}
                         "horizontal" | "vertical" | "横" | "縦" | "竖" if !window => {
                             style.set("textDir", &[&option])?
                         }
@@ -1065,7 +1167,11 @@ impl Player {
                 self.s.letters.active = Some(name.to_string());
             }
             ("textAutoWait", [n]) => {
-                let mode = n.parse()?;
+                let mode = match *n {
+                    "off" => 0,
+                    "on" => 1,
+                    n => n.parse()?,
+                };
                 ensure!(mode <= 2, "text wait mode");
                 self.s.letters.auto_wait = mode;
             }
@@ -1075,6 +1181,18 @@ impl Player {
             }
             ("restoreReadOnContinue", [b]) => self.s.letters.reading.keep = !b.parse::<bool>()?,
             ("textReadNormal", []) => self.s.letters.reading.normal(),
+            // One command of the early releases selects the mode. The same
+            // mode again returns to normal reading.
+            ("textProgress", ["0"]) => self.s.letters.reading.normal(),
+            ("textProgress", [v @ ("1" | "2")]) => {
+                let r = &self.s.letters.reading;
+                let (op, on) = match *v {
+                    "1" => ("textReadAuto", !r.auto),
+                    _ => ("textReadSkip", !r.skip),
+                };
+                let value = if on { "true" } else { "false" };
+                return self.letter_command(h, op, &[value], hidden);
+            }
             ("textReadVersion", [v @ ("0" | "1")]) => {
                 let r = &mut self.s.letters.reading;
                 r.version = v.parse()?;
@@ -1172,6 +1290,14 @@ impl Player {
     ) -> Result<()> {
         let key = target.unwrap_or("");
         match (op, a) {
+            ("textboxSkin", ["none"]) => {
+                if let Some(skin) = self.s.pictures.remove(&format!("{key}_skin")) {
+                    self.s.parents.remove(&skin.id);
+                    self.s.animations.remove(skin.id);
+                    self.publish(h, json!([{"op":"remove","id":skin.id}]))?;
+                }
+                return Ok(());
+            }
             ("textboxSkin", [file, x, y, scales @ ..]) if scales.len() <= 2 => {
                 let label = self
                     .s
@@ -1228,11 +1354,7 @@ impl Player {
         if matches!(op, "textClear" | "textPop") {
             self.s.letters.tables.forget(target);
         }
-        let count = self
-            .label_text(target)?
-            .chars()
-            .filter(|c| !c.is_control())
-            .count();
+        let count = ruby::drawn(self.label_text(target)?);
         let visible = if matches!(op, "textRedisplay" | "textRepeat") {
             0
         } else {
@@ -1276,6 +1398,9 @@ mod tests {
                 ascent: size,
                 descent: 0.,
             })
+        }
+        fn position_simple(&self, f: &str, n: u16, s: &str) -> Io<Vec<SimpleTextPlacement>> {
+            self.position_wrapped(f, n, s, [u32::MAX, u32::MAX])
         }
         fn position_wrapped(
             &self,
@@ -1410,6 +1535,66 @@ mod tests {
         p.letter_command(&mut h, "textPop", &["1"], false)?;
         assert_eq!(p.s.letters.labels["story"].content, "abcd");
         assert!(p.s.letters.valid(&p.s.pictures));
+        Ok(())
+    }
+    #[test]
+    fn a_line_without_a_command_extends_the_text() -> Result<()> {
+        let p = player()?;
+        for text in ["を意味するのだ。\\w", "まるで 宝石みたい」", "……でも（笑）"]
+        {
+            assert!(p.bare_text(text), "{text}");
+        }
+        for line in [
+            "",
+            "背景 bg.png",
+            "絵0 a b.png",
+            "好感度 += 1",
+            "~文字窓下段",
+            "goto a",
+        ] {
+            assert!(!p.bare_text(line), "{line}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_text_box_breaks_lines_and_draws_readings() -> Result<()> {
+        let mut p = player()?;
+        let mut h = Host::default();
+        let args = ["msg", "2", "4", "9", "60", "0", "default", "20"];
+        p.letter_command(&mut h, "textbox", &args, false)?;
+        assert_eq!(p.s.letters.labels["msg"].rect[3], p.c.canvas[1] as i32 - 4);
+        p.letter_command(&mut h, "textWordWrap", &["false"], false)?;
+        p.line_text(&mut h, "甲[乙丙]<あいう>丁\\w", false, false)?;
+        let drawn: Vec<(String, [f32; 2])> = h.ops[0]["paint"]["glyphs"]
+            .as_array()
+            .context("no glyph run")?
+            .iter()
+            .map(|g| {
+                Ok((
+                    serde_json::from_value(g["character"].clone())?,
+                    serde_json::from_value(g["baseline"].clone())?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let want = [
+            ("甲", [0., 20.]),
+            ("乙", [20., 20.]),
+            ("丙", [40., 20.]),
+            ("あ", [25., 0.]),
+            ("い", [35., 0.]),
+            ("う", [45., 0.]),
+            ("丁", [0., 40.]),
+        ];
+        assert_eq!(drawn, want.map(|(s, at)| (s.to_string(), at)));
+        // Short forms of the early releases.
+        for (op, arg) in [
+            ("textShadow", "1"),
+            ("textWaitIcon", "next.png"),
+            ("textAutoWait", "off"),
+            ("textboxSkin", "none"),
+        ] {
+            p.letter_command(&mut h, op, &[arg], false)?;
+        }
         Ok(())
     }
     #[test]

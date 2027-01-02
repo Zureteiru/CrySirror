@@ -3,7 +3,6 @@
 //! small helpers. The window has no menu bar here, so menus are handles whose
 //! items are never chosen.
 
-use super::files::Place;
 use super::{FAIL, NEXT, R, SLOTS, Table, Vm};
 
 #[derive(Default)]
@@ -177,8 +176,8 @@ pub fn register(t: &mut Table) {
             folder.push('\\');
         }
         if vm.vars.writes
-            && let Some(Place::Save(from)) = vm.place(&format!("{folder}{from}"))
-            && let Some(Place::Save(to)) = vm.place(&format!("{folder}{to}"))
+            && let Some(from) = vm.save_name(&format!("{folder}{from}"))
+            && let Some(to) = vm.save_name(&format!("{folder}{to}"))
             && let Some(data) = vm.host.read_save(&from)
             && vm.host.read_save(&to).is_none()
             && vm.host.write_save(&to, &data)

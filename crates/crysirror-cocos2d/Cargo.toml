@@ -17,6 +17,7 @@ crysirror-image.workspace = true
 crysirror-lua.workspace = true
 crysirror-resource.workspace = true
 crysirror-runtime.workspace = true
+crysirror-scene.workspace = true
 flate2 = "1.1"
 log = "0.4"
 quick-xml = "0.41"

@@ -2,6 +2,7 @@
 //! Light.vn UTF-8 scenario statements. Preserve physical line numbers and
 //! only dispatch an instruction when control reaches it.
 use super::*;
+use std::borrow::Cow;
 use std::ops::Range;
 
 pub(super) struct Script {
@@ -124,7 +125,17 @@ pub(super) fn chain(line: &str) -> Option<(&str, &str)> {
 }
 pub fn command<'a>(dict: Option<&'a Dictionary>, token: &'a str) -> &'a str {
     if let Some(key) = dict.and_then(|d| d.resolve(token)) {
-        return key;
+        // Older releases have other IDs for the same commands.
+        return match key {
+            "btnTouchArea" => "touchArea",
+            "btnFilterRange" => "touchFilterRange",
+            "onBtnTouch" => "onTouchStart",
+            "onBtnNotTouch" => "onTouchExit",
+            "btnBasicRes" => "touchableRes",
+            "keyTrigger" => "keyDown",
+            "sysButton" => "button",
+            _ => key,
+        };
     }
     match token {
         "バックログ設定" => "backlogConfig",
@@ -376,17 +387,48 @@ pub(super) fn quoted(line: &str, operand: &str) -> bool {
         })
 }
 
+/// The early releases also write an operand as `'text'` or `'text`. Gives the
+/// line with double quotes, which all later steps read.
+pub fn double_quotes(line: &str) -> Cow<'_, str> {
+    if !line.contains('\'') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    let (mut double, mut single, mut last) = (false, false, '\0');
+    for c in line.chars() {
+        match c {
+            '"' if single => out.push_str("\\\""),
+            '\'' if single || (!double && last.is_whitespace()) => {
+                single = !single;
+                out.push('"');
+            }
+            _ => {
+                double ^= c == '"' && last != '\\';
+                out.push(c);
+            }
+        }
+        last = c;
+    }
+    if single {
+        out.push('"');
+    }
+    Cow::Owned(out)
+}
+
 pub fn tokens(line: &str) -> Result<Vec<&str>> {
     let mut result = Vec::new();
     let mut line = line.trim_start();
     while !line.is_empty() && !line.starts_with("//") {
         ensure!(result.len() < 256, "argument limit");
         if let Some(s) = line.strip_prefix('"') {
-            let end = s
+            let Some((end, _)) = s
                 .match_indices('"')
                 .find(|(i, _)| s[..*i].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0)
-                .context("unterminated quoted argument")?
-                .0;
+            else {
+                // The last text of a command needs no closing quote.
+                result.push(s.trim_end());
+                break;
+            };
             let (arg, rest) = (&s[..end], &s[end + 1..]);
             if result
                 .last()
@@ -482,8 +524,20 @@ pub fn branch<'a>(
     dict: Option<&Dictionary>,
     args: &'a [&'a str],
 ) -> Result<&'a [&'a str]> {
-    let [condition, then @ ..] = args else {
-        bail!("invalid if statement")
+    let compare;
+    let (condition, then) = match args {
+        // The early releases have three operands, without parentheses.
+        [
+            a,
+            op @ ("==" | "!=" | "<" | "<=" | ">" | ">="),
+            b,
+            then @ ..,
+        ] => {
+            compare = format!("{a} {op} {b}");
+            (compare.as_str(), then)
+        }
+        [condition, then @ ..] => (*condition, then),
+        [] => bail!("invalid if statement"),
     };
     state.migrate_global_default(dict, condition, then);
     let pass = state.evaluate(host, client, dict, condition)? != 0;
@@ -498,6 +552,20 @@ pub fn branch<'a>(
         then.get(end + 1..).unwrap_or_default()
     })
 }
+#[test]
+fn single_quotes_hold_an_operand() {
+    for (line, want) in [
+        ("macro box 'script a.txt x'", "macro box \"script a.txt x\""),
+        ("text a 0 0 '{{_name}}", "text a 0 0 \"{{_name}}\""),
+        ("if _name == '' jump b", "if _name == \"\" jump b"),
+        ("text a 'say \"b\"'", "text a \"say \\\"b\\\"\""),
+        ("\"It is 'here' now", "\"It is 'here' now"),
+        ("isn't", "isn't"),
+    ] {
+        assert_eq!(double_quotes(line), want);
+    }
+}
+
 #[test]
 fn physical_lines_and_branches() -> Result<()> {
     let code = Script::parse(
@@ -525,6 +593,9 @@ fn physical_lines_and_branches() -> Result<()> {
         branch(&mut v, &mut Probe, ClientId(1), None, &args)?,
         ["jump", "a"]
     );
+    let args = tokens("x < 8 jump a 違ったら jump b")?;
+    let taken = branch(&mut v, &mut Probe, ClientId(1), None, &args)?;
+    assert_eq!(taken, ["jump", "b"]);
     assert!(assign(&mut v, &mut Probe, ClientId(1), &["x", "/=", "0"], None).is_err());
     Ok(())
 }

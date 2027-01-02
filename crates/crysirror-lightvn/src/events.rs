@@ -203,6 +203,9 @@ impl Events {
                 }
             }
             ("scriptAllowAll", []) => self.prevented.clear(),
+            ("timerEnd", [name]) => {
+                self.timers.remove(*name);
+            }
             ("timer", [name, ms, cmd @ ..]) => {
                 let ms = ms.parse::<u64>()?;
                 let (period, cmd) = match cmd {
@@ -218,7 +221,12 @@ impl Events {
                     Timer {
                         due: now.saturating_add(ms),
                         period,
-                        command: action(cmd)?,
+                        // A timer can also run out without a command.
+                        command: if cmd.is_empty() {
+                            String::new()
+                        } else {
+                            action(cmd)?
+                        },
                     },
                 );
                 ensure!(self.timers.len() <= 128, "timer limit");

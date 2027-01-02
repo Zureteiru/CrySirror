@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! SPM VER-2.00 frame geometry and motion directory. Parts refer to texture slots in
+//! SPM VER-2.00 and VER-2.02 frame geometry and motion directory. Parts refer to texture slots in
 //! the following directory. The shared layer renderer applies the crop.
 use anyhow::{Context, Result, ensure};
 
@@ -73,9 +73,12 @@ fn directory(p: &mut &[u8]) -> Result<Vec<Vec<(u64, usize)>>> {
 }
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<Sheet> {
+    let modern = bytes.starts_with(b"SPM VER-2.02\0");
     let mut p = bytes
         .strip_prefix(b"SPM VER-2.00\0")
+        .or_else(|| bytes.strip_prefix(b"SPM VER-2.02\0"))
         .context("unsupported NeXAS SPM version")?;
+    let part_size = if modern { 57 } else { 56 };
     let count = super::count(&mut p)?;
     ensure!(
         (1..=65536).contains(&count) && count <= p.len() / 44,
@@ -86,31 +89,67 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Sheet> {
         let n = super::count(&mut p)?;
         p = p.get(36..).context("short SPM frame")?;
         let regions = super::count(&mut p)?;
+        if modern {
+            ensure!(
+                regions == 0 && p.split_off(..1) == Some(&[0][..]),
+                "unsupported SPM 2.02 frame attributes"
+            );
+        }
         ensure!(regions <= p.len() / 28, "short SPM region array");
         p = &p[regions * 28..];
-        ensure!(n <= 4096 && n <= p.len() / 56, "invalid SPM part count");
+        ensure!(
+            n <= 4096 && n <= p.len() / part_size,
+            "invalid SPM part count"
+        );
         let mut parts = Vec::with_capacity(n);
         for _ in 0..n {
-            let raw = p.split_off(..56).context("short SPM part")?;
+            let raw = p.split_off(..part_size).context("short SPM part")?;
             let v = |i: usize| i32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap());
             let (x, y, w, h) = (v(1), v(2), v(5), v(6));
-            ensure!(
-                w > 0 && h > 0 && x.checked_add(w) == Some(v(3)) && y.checked_add(h) == Some(v(4)),
-                "invalid SPM rectangle"
-            );
             ensure!(
                 v(7) >= 0 && v(8) >= 0 && v(9) > v(7) && v(10) > v(8),
                 "invalid SPM crop"
             );
+            // Atlas packers can pad a crop beyond its logical bounds. In
+            // that case the stored size must agree with the texture crop.
+            let padded = x.checked_add(w) != Some(v(3)) || y.checked_add(h) != Some(v(4));
             ensure!(
-                (0..=256).contains(&v(12)) && v(13) == 0,
-                "unsupported SPM part attributes"
+                w > 0
+                    && h > 0
+                    && x.checked_add(w).is_some()
+                    && y.checked_add(h).is_some()
+                    && (!padded
+                        || (w == v(9) - v(7)
+                            && h == v(10) - v(8)
+                            && (x..=x + w).contains(&v(3))
+                            && (y..=y + h).contains(&v(4)))),
+                "invalid SPM rectangle"
             );
+            let alpha = if modern {
+                // The packed attribute byte precedes the opacity word.
+                // Default parts use zero in place of an explicit full opacity.
+                let level = u32::from_le_bytes(raw[49..53].try_into().unwrap());
+                ensure!(
+                    raw[48] == 0 && level <= 256 && raw[53..] == [0; 4],
+                    "unsupported SPM 2.02 part attributes"
+                );
+                if level == 0 { 1. } else { level as f32 / 256. }
+            } else {
+                ensure!(
+                    (0..=256).contains(&v(12)) && v(13) == 0,
+                    "unsupported SPM part attributes"
+                );
+                if padded && v(12) == 0 {
+                    1.
+                } else {
+                    v(12) as f32 / 256.
+                }
+            };
             parts.push(Part {
                 rect: [x, y, w, h],
                 source: [v(7) as u32, v(8) as u32, v(9) as u32, v(10) as u32],
                 texture: usize::try_from(v(0))?,
-                alpha: v(12) as f32 / 256.,
+                alpha,
             });
         }
         frames.push(parts);
@@ -153,6 +192,35 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Sheet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_sheet_with_empty_frame_and_two_parts() -> Result<()> {
+        let mut d = b"SPM VER-2.02\0".to_vec();
+        d.extend(2u32.to_le_bytes());
+        d.extend([0; 45]);
+        d.extend(2u32.to_le_bytes());
+        d.extend([0; 41]);
+        for alpha in [0u32, 128] {
+            for v in [0i32, -7, 0, 0, 5, 8, 5, 1, 0, 9, 5, 0] {
+                d.extend(v.to_le_bytes());
+            }
+            d.push(0);
+            d.extend(alpha.to_le_bytes());
+            d.extend([0; 4]);
+        }
+        d.extend(1u32.to_le_bytes());
+        d.extend(b"tile.png\0");
+        let sheet = parse(&d)?;
+        assert!(sheet.frames[0].is_empty());
+        assert_eq!(sheet.frames[1][0].alpha, 1.);
+        assert_eq!(sheet.frames[1][1].alpha, 0.5);
+        assert_eq!(sheet.frames[1][1].rect, [-7, 0, 8, 5]);
+        for end in 0..d.len() {
+            assert!(parse(&d[..end]).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn action_ordinals_have_independent_timing() -> Result<()> {
         let mut d = b"SPM VER-2.00\0".to_vec();
@@ -205,6 +273,9 @@ mod tests {
         for n in 0..d.len() {
             assert!(parse(&d[..n]).is_err());
         }
+        d[77..81].copy_from_slice(&8i32.to_le_bytes());
+        d[109..113].copy_from_slice(&0i32.to_le_bytes());
+        assert_eq!(parse(&d)?.frames[0][0].alpha, 1.);
         d[61..65].copy_from_slice(&1u32.to_le_bytes());
         assert!(parse(&d).is_err());
         Ok(())

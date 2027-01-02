@@ -184,8 +184,10 @@ impl Traversal<'_> {
         let mut seen=BTreeSet::new();
         while let Some(id)=next {
             ensure!(seen.insert(id) && seen.len()<=64, "QLIE collision ancestor hierarchy");
-            if let Some(node)=self.object.published_children.iter()
-                .find(|node|node["id"].as_u64()==Some(u64::from(id))) {
+            //`published_children[i]` is the layer with the id `children[i]`.
+            let published=self.object.children.iter().position(|child|*child==id)
+                .and_then(|index|self.object.published_children.get(index));
+            if let Some(node)=published.filter(|node|!node.is_null()) {
                 let rect:[f32;4]=serde_json::from_value(node["rect"].clone()).with_context(||format!("QLIE collision ancestor {id} of {:?}: {node}",self.object.asset))?;
                 let transform=if node["transform"].is_null(){Default::default()}
                     else{serde_json::from_value::<crysirror_scene::layer::SpriteTransform>(node["transform"].clone())?};
@@ -198,13 +200,10 @@ impl Traversal<'_> {
                 //`null` is the engine's "not applied" answer. A collision
                 //ancestor that is still being created this frame is tolerated
                 //by its caller; a genuinely absent one is a named failure.
-                let queried:Option<serde_json::Value>=serde_json::from_slice(
-                    &self.host.query_engine(self.client,EngineQuery::Layer(id))?)?;
+                let queried=layer_state(self.host,self.client,id)?;
                 let node=required_layer(queried,self.object_id,self.object.asset.as_deref().unwrap_or(""))?;
-                let rect:[f32;4]=serde_json::from_value(node["rect"].clone()).with_context(||format!("QLIE collision ancestor {id} of {:?}: {node}",self.object.asset))?;
-                let transform=if node["transform"].is_null(){Default::default()}
-                    else{serde_json::from_value::<crysirror_scene::layer::SpriteTransform>(node["transform"].clone())?};
-                next=node["parent"].as_u64().map(u32::try_from).transpose()?;
+                let (rect,transform)=(node.rect,node.transform.unwrap_or_default());
+                next=node.parent;
                 self.layer_frames.insert(id, (rect, transform.clone(), next));
                 nodes.push((rect,transform));
             }
@@ -1543,12 +1542,32 @@ fn sprite_quad(
 }
 /// An applied layer is required for collision ancestry. A layer the engine
 /// has not applied yet (`null`) is a call-site decision; here it is missing.
-fn required_layer(
-    node:Option<serde_json::Value>,
+fn required_layer<T>(
+    node:Option<T>,
     object:&str,
     asset:&str,
-)->Result<serde_json::Value> {
+)->Result<T> {
     node.with_context(||format!("QLIE collision layer absent for object {object}, asset {asset}"))
+}
+/// The properties of an engine layer that the work of each frame reads.
+#[derive(serde::Deserialize)]
+pub(super) struct LayerState {
+    pub(super) rect:[f32;4],
+    #[serde(default)]
+    transform:Option<crysirror_scene::layer::SpriteTransform>,
+    #[serde(default)]
+    parent:Option<u32>,
+    #[serde(default)]
+    filter:Option<LayerMultiply>,
+}
+#[derive(serde::Deserialize)]
+struct LayerMultiply {
+    #[serde(default)]
+    multiply:Option<[f32;3]>,
+}
+/// One applied layer, or `None` while the engine does not have it.
+pub(super) fn layer_state(h:&mut dyn HostServices,client:ClientId,id:u32)->Result<Option<LayerState>> {
+    Ok(serde_json::from_slice(&h.query_engine(client,EngineQuery::Layer(id))?)?)
 }
 /// What one object publishes as its collision table this frame. A native
 /// table is complete and synchronous, so an unready member keeps the last
@@ -3705,9 +3724,14 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
     let ds_pointer = vm.effective_display_space_pointer();
     let ds_suppress_widgets = vm.display_space.suppress_left_until_release;
     // 6B1E04 updates objects with pri > 0, then 0, then < 0, each in list order.
+    // Most entries of the table are array slots without a created object.
     let mut order: Vec<(u8, String)> = vm
         .objects
         .iter()
+        .filter(|(_, o)| {
+            o.thread == vm.host_thread
+                && (o.created || o.ui_registered || !o.audio_tickets.is_empty())
+        })
         .map(|(id, o)| {
             let pri = o
                 .properties
@@ -3722,9 +3746,6 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
     let mut layer_frames: BTreeMap<u32, CachedLayerFrame> = BTreeMap::new();
     for (_, object_id) in &order {
         let o = vm.objects.get_mut(object_id).unwrap();
-        if o.thread != vm.host_thread {
-            continue;
-        }
         let paused = o.thread == ThreadKind::Game && frozen_game_ms.is_some();
         let now = if paused {
             frozen_game_ms.unwrap().max(o.started)
@@ -3782,15 +3803,8 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
             continue;
         }
         if o.properties.contains_key("col") {
-            let layer: serde_json::Value =
-                serde_json::from_slice(&h.query_engine(vm.client, EngineQuery::Layer(o.layer))?)?;
-            let multiply: [f32; 3] = layer["filter"]["multiply"]
-                .as_array()
-                .map(|values| {
-                    std::array::from_fn(|i| {
-                        values.get(i).and_then(|v| v.as_f64()).unwrap_or(1.) as f32
-                    })
-                })
+            let multiply = layer_state(h, vm.client, o.layer)?
+                .and_then(|layer| layer.filter?.multiply)
                 .unwrap_or([1.; 3]);
             o.colour = Some(multiply.map(|v| (v * 255.).clamp(0., 255.) as u8));
             if let Some(message) = o.message.as_ref().filter(|m| m.created) {

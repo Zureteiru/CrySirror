@@ -653,9 +653,12 @@ impl<'bc, 'rt, H: TjsHost + 'static> Vm<'bc, 'rt, H> {
                 } else {
                     value
                 };
+                // `CreateNew` calls the constructor as a member of the class
+                // object (`FuncCall(0, Name, ...)`, `tjsInterCodeExec.cpp:3228`),
+                // so a field with the name of the class does not hide it.
                 if run_constructor
                     && !class_name.is_empty()
-                    && let Some(constructor) = self.runtime.heap[instance.0].get_raw(&class_name)
+                    && let Some(constructor) = self.runtime.heap[class_handle.0].get_raw(&class_name)
                     && !matches!(constructor, Variant::Void)
                 {
                     match self.call_value(

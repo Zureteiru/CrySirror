@@ -25,6 +25,7 @@ pub mod ikura_gan;
 pub mod images_c;
 pub mod images_d;
 mod legacy;
+pub mod tyrano;
 pub use legacy::decode_cotopha_context;
 pub mod livemaker;
 pub mod minori;
@@ -54,6 +55,7 @@ pub fn register(registry: &mut crysirror_resource::FormatRegistry) -> anyhow::Re
     registry.register(std::sync::Arc::new(Nscripter::nsa()))?;
     registry.register(std::sync::Arc::new(Xp3))?;
     registry.register(std::sync::Arc::new(livemaker::Vf))?;
+    registry.register(std::sync::Arc::new(tyrano::Package))?;
     registry.register(std::sync::Arc::new(whale::Whale))?;
     for format in legacy::formats() {
         registry.register(std::sync::Arc::new(LegacyFormat(format)))?;

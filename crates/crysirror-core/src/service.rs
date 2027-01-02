@@ -2402,6 +2402,16 @@ pub trait HostServices: FileSystem {
     fn query_engine(&mut self, _client: ClientId, _query: EngineQuery) -> Result<Vec<u8>> {
         Err(crate::Error::Unsupported("engine state query"))
     }
+    /// The answer of `query_engine` as the engine's own value. A host that runs
+    /// in the process of the engine can give it, and no JSON text is written and
+    /// read again. `None` sends the caller to `query_engine`.
+    fn query_engine_value(
+        &mut self,
+        _client: ClientId,
+        _query: &EngineQuery,
+    ) -> Result<Option<alloc::boxed::Box<dyn core::any::Any>>> {
+        Ok(None)
+    }
     fn image_size(&mut self, _client: ClientId, _asset: &str) -> Result<[u32; 2]> {
         Err(crate::Error::Unsupported("engine image metadata"))
     }

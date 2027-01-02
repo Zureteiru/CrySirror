@@ -133,7 +133,7 @@ impl Dictionary {
     fn insert(&mut self, node: Node<'_, '_>) -> Result<()> {
         let forms = node.children().filter(|n| n.has_tag_name("explanation"));
         let (category, id) = match (node.attribute("cmd"), node.attribute("name")) {
-            (Some(""), None) => {
+            (Some(""), _) => {
                 // New and continued text use punctuation instead of a name.
                 let marker = forms
                     .clone()
@@ -144,10 +144,11 @@ impl Dictionary {
                     .context("Light.vn missing text marker")?;
                 (Category::TextMarker, marker)
             }
-            (Some(id), None) => (Category::Command, id.trim()),
+            // Early dictionaries write the spelling here, not in the help text.
+            (Some(id), _) => (Category::Command, id.trim()),
             (None, Some(name)) if name.starts_with("--[") && name.ends_with("]--") => return Ok(()),
             (None, Some(name)) => (Category::Function, name.trim()),
-            _ => anyhow::bail!("Light.vn expected cmd or name on Command"),
+            (None, None) => anyhow::bail!("Light.vn expected cmd or name on Command"),
         };
         ensure!(
             (1..=MAX_ID_BYTES).contains(&id.len()) && !id.contains(char::is_whitespace),
@@ -171,6 +172,7 @@ impl Dictionary {
                 .context("Light.vn missing language")?;
             let spelling = form
                 .attribute("name")
+                .or(node.attribute("name"))
                 .context("Light.vn missing spelling")?
                 .trim();
             if category != Category::TextMarker {
@@ -252,6 +254,22 @@ mod tests {
         );
         assert_eq!(dict.get("-\"").unwrap().category, Category::TextMarker);
         assert_eq!(dict.get("cg").unwrap().signatures[1].syntax, "cg (a (b))");
+        Ok(())
+    }
+
+    #[test]
+    fn early_dictionaries_name_the_command_itself() -> Result<()> {
+        let dict = Dictionary::parse(
+            "<ScriptStrings><Commands>
+            <Command name=\"--[images]--\"/>
+            <Command cmd=\"cg\" name=\"絵\"><explanation lang=\"Jap\" syntax=\"絵 [a]\"/></Command>
+            <Command cmd=\"\" name=\"続く文章\"><explanation lang=\"Jap\" syntax=\"-&quot;[a]\"/></Command>
+        </Commands></ScriptStrings>"
+                .as_bytes(),
+        )?;
+        assert_eq!(dict.len(), 2);
+        assert_eq!(dict.resolve("絵"), Some("cg"));
+        assert_eq!(dict.get("-\"").unwrap().category, Category::TextMarker);
         Ok(())
     }
 

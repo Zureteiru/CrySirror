@@ -122,6 +122,7 @@ members = [
     "crates/crysirror-entisgls",
     "crates/crysirror-sugarpot",
     "crates/crysirror-nsystem",
+    "crates/crysirror-packdat",
     "crates/crysirror-n2system",
     "crates/crysirror-malie",
     "crates/crysirror-luca",
@@ -219,6 +220,7 @@ crysirror-entisgls = { path = "crates/crysirror-entisgls" }
 crysirror-nexas = { path = "crates/crysirror-nexas" }
 crysirror-sugarpot = { path = "crates/crysirror-sugarpot" }
 crysirror-nsystem = { path = "crates/crysirror-nsystem" }
+crysirror-packdat = { path = "crates/crysirror-packdat" }
 crysirror-n2system = { path = "crates/crysirror-n2system" }
 crysirror-squirrel = { path = "crates/crysirror-squirrel" }
 crysirror-malie = { path = "crates/crysirror-malie" }

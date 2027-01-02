@@ -2,11 +2,18 @@
 //! Owner-scoped externally clocked incremental channel queues. Unlike a
 //! normalized tween these retain velocity, activation, bank and loop state.
 use super::motion::MotionProperty;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use crysirror_core::{
+    service::{EngineQuery, HostServices},
+    state::ClientId,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 const MAX_CHANNELS: usize = 128;
@@ -271,6 +278,21 @@ pub struct SequenceStatus {
     pub complete: bool,
 }
 impl SequenceStatus {
+    /// The state of the sequence of a layer, if it has one.
+    pub fn query(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        layer: u32,
+    ) -> Result<Option<Self>> {
+        let query = EngineQuery::LayerSequence(layer);
+        if let Some(value) = host.query_engine_value(client, &query)? {
+            return match value.downcast() {
+                Ok(status) => Ok(*status),
+                Err(_) => bail!("sequence state has another type"),
+            };
+        }
+        Ok(serde_json::from_slice(&host.query_engine(client, query)?)?)
+    }
     /// Whether this channel is owned by a retained zero-divisor or explicitly
     /// IEEE-enabled linear record.
     /// Nonfinite transport/restore is allowed only with this explicit provenance;
@@ -408,7 +430,9 @@ struct Actor {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Sequences {
-    clients: BTreeMap<u32, BTreeMap<u32, Actor>>,
+    /// Shared with the undo state of a batch: a batch copies and checks only
+    /// the actors that it changes.
+    clients: Arc<BTreeMap<u32, BTreeMap<u32, Arc<Actor>>>>,
 }
 fn finite(values: &[f32]) -> bool {
     values.iter().all(|v| v.is_finite())
@@ -1168,7 +1192,7 @@ impl Sequences {
             },
         };
         let samples = actor.samples()?;
-        self.clients.entry(client).or_default().insert(id, actor);
+        Arc::make_mut(&mut self.clients).entry(client).or_default().insert(id, Arc::new(actor));
         Ok(samples)
     }
     pub(super) fn operate(
@@ -1177,11 +1201,12 @@ impl Sequences {
         id: u32,
         operation: SequenceOperation,
     ) -> Result<Vec<(u32, BindingTarget, f32)>> {
-        let actor = self
-            .clients
-            .get_mut(&client)
-            .and_then(|c| c.get_mut(&id))
-            .context("sequence actor missing")?;
+        let actor = Arc::make_mut(
+            Arc::make_mut(&mut self.clients)
+                .get_mut(&client)
+                .and_then(|c| c.get_mut(&id))
+                .context("sequence actor missing")?,
+        );
         match operation {
             SequenceOperation::RestoreControl {
                 state,
@@ -1465,7 +1490,7 @@ impl Sequences {
             .clients
             .get(&client)
             .and_then(|actors| actors.get(&id))
-            .cloned()
+            .map(|actor| Actor::clone(actor))
         else {
             return Ok(None);
         };
@@ -1503,32 +1528,44 @@ impl Sequences {
         Some(self.clients.get(&client)?.get(&id)?.status.clone())
     }
     pub(super) fn cancel_owner(&mut self, client: u32, id: u32) {
-        if let Some(actors) = self.clients.get_mut(&client) {
-            actors.remove(&id);
+        if self.clients.get(&client).is_some_and(|actors| actors.contains_key(&id)) {
+            Arc::make_mut(&mut self.clients).get_mut(&client).unwrap().remove(&id);
         }
     }
     pub(super) fn cancel(&mut self, client: u32, removed: &BTreeSet<u32>) {
-        if let Some(actors) = self.clients.get_mut(&client) {
-            actors.retain(|id, actor| {
-                !removed.contains(id)
-                    && actor
-                        .spec
-                        .bindings
-                        .iter()
-                        .all(|b| !removed.contains(&b.layer))
-            });
+        let keeps = |id: &u32, actor: &Actor| {
+            !removed.contains(id) && actor.spec.bindings.iter().all(|b| !removed.contains(&b.layer))
+        };
+        if self.clients.get(&client).is_some_and(|actors| !actors.iter().all(|(id, actor)| keeps(id, actor))) {
+            Arc::make_mut(&mut self.clients).get_mut(&client).unwrap().retain(|id, actor| keeps(id, actor));
         }
     }
     pub(super) fn validate(&self, exists: impl Fn(u32, u32) -> bool) -> Result<()> {
-        for (client, actors) in &self.clients {
+        self.validate_except(exists, |_, _, _| false)
+    }
+    /// Check what a batch changed since the `valid` state. `removed` tells that
+    /// the batch also removed layers.
+    pub(super) fn validate_changes(&self, valid: &Self, removed: bool, exists: impl Fn(u32, u32) -> bool) -> Result<()> {
+        if !removed && Arc::ptr_eq(&self.clients, &valid.clients) {
+            return Ok(());
+        }
+        self.validate_except(exists, |client, id, actor| {
+            valid.clients.get(&client).and_then(|actors| actors.get(&id)).is_some_and(|old| Arc::ptr_eq(old, actor))
+        })
+    }
+    fn validate_except(&self, exists: impl Fn(u32, u32) -> bool, unchanged: impl Fn(u32, u32, &Arc<Actor>) -> bool) -> Result<()> {
+        for (client, actors) in self.clients.iter() {
             ensure!(actors.len() <= 2048, "sequence actor budget");
             for (id, actor) in actors {
                 ensure!(exists(*client, *id), "sequence owner layer missing");
-                actor.spec.validate()?;
                 ensure!(
                     actor.spec.bindings.iter().all(|b| exists(*client, b.layer)),
                     "sequence bound layer missing"
                 );
+                if unchanged(*client, *id, actor) {
+                    continue;
+                }
+                actor.spec.validate()?;
                 ensure!(
                     actor.status.values.len() == actor.spec.values.len()
                         && actor.status.retained.len() == actor.spec.values.len()
@@ -1649,6 +1686,29 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+    #[test]
+    fn a_batch_checks_only_the_sequences_that_it_changed() {
+        let mut sequences = setup();
+        sequences.begin(7, 2, sequences.clients[&7][&1].spec.clone()).unwrap();
+        let broken = |id| {
+            let mut state = sequences.clone();
+            Arc::make_mut(Arc::make_mut(&mut state.clients).get_mut(&7).unwrap().get_mut(&id).unwrap()).status.generation = 0;
+            state
+        };
+        // An actor that the last state already had is not checked again.
+        let valid = broken(1);
+        let mut next = valid.clone();
+        next.validate_changes(&valid, false, |_, _| false).unwrap();
+        next.cancel_owner(7, 3);
+        assert!(Arc::ptr_eq(&next.clients, &valid.clients));
+        next.operate(7, 2, SequenceOperation::Enqueue { lane: 0, bank: None, track: linear(8., false) }).unwrap();
+        next.validate_changes(&valid, false, |_, _| true).unwrap();
+        assert!(valid.status(7, 2).unwrap().lanes.is_empty());
+        // A changed actor and a removed layer still are.
+        assert!(broken(2).validate_changes(&sequences, false, |_, _| true).is_err());
+        assert!(valid.validate_changes(&valid, true, |_, id| id != 2).is_err());
+        assert!(valid.validate(|_, _| true).is_err());
     }
     #[test]
     fn dependency_preview_is_scoped_and_never_commits_the_owner_tick() {
@@ -2136,10 +2196,10 @@ mod tests {
 
 impl Sequences {
     pub(super) fn retain_checkpoint_scope(&mut self, client:u32, ids:&BTreeSet<u32>) {
-        self.clients.retain(|owner,layers| {if *owner!=client{return false} layers.retain(|id,_|ids.contains(id));!layers.is_empty()});
+        Arc::make_mut(&mut self.clients).retain(|owner,layers| {if *owner!=client{return false} layers.retain(|id,_|ids.contains(id));!layers.is_empty()});
     }
     pub(super) fn restore_checkpoint_scope(&mut self, client:u32, removed:&BTreeSet<u32>, saved:&Self) {
-        if let Some(owner)=self.clients.get_mut(&client){owner.retain(|id,_|!removed.contains(id));}
-        if let Some(owner)=saved.clients.get(&client){self.clients.entry(client).or_default().extend(owner.clone());}
+        if let Some(owner)=Arc::make_mut(&mut self.clients).get_mut(&client){owner.retain(|id,_|!removed.contains(id));}
+        if let Some(owner)=saved.clients.get(&client){Arc::make_mut(&mut self.clients).entry(client).or_default().extend(owner.clone());}
     }
 }

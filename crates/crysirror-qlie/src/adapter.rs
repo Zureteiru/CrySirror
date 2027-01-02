@@ -344,8 +344,9 @@ pub struct QlieVm {
     /// Native `\ds` pointer-proximity display-space gate and touch wake/collapse
     /// latch (see `thread::DisplaySpaceState`).
     display_space: thread::DisplaySpaceState,
-    /// Anchor object id -> proxy layer carrying only its transform (5D1644).
-    anchor_proxies: BTreeMap<String, u32>,
+    /// Anchor object id -> proxy layer carrying only its transform (5D1644),
+    /// and the state of the anchor's layer that the proxy shows.
+    anchor_proxies: BTreeMap<String, (u32, Vec<u8>)>,
     /// Transformed (filtered) sound preparation: ticket and owning object.
     audio_resource: Option<(u64, String)>,
     /// Running 6B9010 case-10 mosaic transition (its priority).

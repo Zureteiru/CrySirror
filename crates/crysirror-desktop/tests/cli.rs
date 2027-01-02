@@ -20,6 +20,28 @@ fn player_executable_has_an_application_icon() {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn player_starts_without_a_sidecar_manifest() {
+    // A manifest beside the build output could otherwise mask a loader failure.
+    let dir = tempfile::tempdir().unwrap();
+    let player = dir.path().join("crysirror.exe");
+    let built = env!("CARGO_BIN_EXE_crysirror");
+    if std::fs::hard_link(built, &player).is_err() {
+        std::fs::copy(built, &player).unwrap();
+    }
+    let output = Command::new(player)
+        .current_dir(dir.path())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        concat!("crysirror ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
 fn fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desktop/project.json")
 }
@@ -56,7 +78,7 @@ fn inspection_reports_only_actually_registered_native_vms() {
         "circus", "cm3d2", "cmvs", "cocos2d", "com3d2", "crysirror-script-v1", "entisgds", "entisgls",
         "exhibit", "flash", "illusion", "kid", "krkr", "leaf", "livemaker", "luca", "mages",
         "majiro", "malie", "minori", "n2system", "naughty-dog", "nexas", "nscripter", "nsystem",
-        "pasture", "qlie", "reallive", "renpy", "rfvp", "rgss", "rmmv", "rpg2k", "rscript",
+        "packdat", "pasture", "qlie", "reallive", "renpy", "rfvp", "rgss", "rmmv", "rpg2k", "rscript",
         "siglus", "silky", "softpal", "srpgstudio", "sugarpot", "system-nnn", "system3",
         "system35", "system4", "tyrano", "unity", "vnm", "willplus", "wolf", "yuris",
         "yuris-ys119", "yuris-yst",

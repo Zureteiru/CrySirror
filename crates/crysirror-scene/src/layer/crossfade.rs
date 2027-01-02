@@ -188,10 +188,6 @@ impl LayerSystem {
                 let b = owner
                     .get(&fade.source)
                     .context("crossfade source missing")?;
-                ensure!(
-                    a.rect[2..] == b.rect[2..],
-                    "crossfade needs equally sized roots"
-                );
                 let aa = descendants(owner, *id);
                 let bb = descendants(owner, fade.source);
                 ensure!(
@@ -264,13 +260,9 @@ impl LayerSystem {
                 .crossfade(ClientId(client), id)
                 .context("crossfade missing")?;
             let a = owner.get(&id).context("crossfade destination removed")?;
-            let b = owner
-                .get(&fade.source)
-                .context("crossfade source removed")?;
-            ensure!(
-                a.rect[2..] == b.rect[2..],
-                "crossfade geometry changed incompatibly"
-            );
+            // The sizes are equal at the start. A script can load a picture
+            // into a root later; both inputs are whole canvas frames here.
+            ensure!(owner.contains_key(&fade.source), "crossfade source removed");
             let aa = descendants(owner, id);
             let bb = descendants(owner, fade.source);
             let nested: Vec<(u32, u32)> = fades
@@ -553,14 +545,6 @@ mod tests {
                 "{field}"
             );
         }
-        let mut changed = node(3, None, 3);
-        changed.rect[2] = 9.;
-        assert!(
-            layers
-                .apply_batch(ClientId(1), &[LayerCommand::Put { layer: changed }])
-                .is_err()
-        );
-        assert_eq!(layers.get(ClientId(1), 3).unwrap().rect[2], 8.);
         let mut child = node(2, Some(1), 1);
         child.blend = Blend::Multiply;
         assert!(
@@ -587,6 +571,37 @@ mod tests {
             .unwrap();
         assert!(layers.crossfade(ClientId(1), 1).is_none());
         layers.frame([32, 32]).unwrap();
+    }
+    #[test]
+    fn a_root_can_change_its_size_during_the_crossfade() {
+        let mut layers = fixture();
+        begin(&mut layers);
+        for id in [3, 1] {
+            let mut changed = node(id, None, id as i32);
+            changed.rect[2] = 9.;
+            layers
+                .apply_batch(ClientId(1), &[LayerCommand::Put { layer: changed }])
+                .unwrap();
+            assert!(layers.crossfade(ClientId(1), 1).is_some());
+            let frame = layers.frame([32, 32]).unwrap();
+            assert_eq!(frame.iter().filter(|p| p.composite.is_some()).count(), 1);
+        }
+        // A new crossfade still needs equal sizes.
+        let mut layers = fixture();
+        let mut changed = node(3, None, 3);
+        changed.rect[2] = 9.;
+        let begin = LayerCommand::BeginCrossfade {
+            id: 1,
+            source: 3,
+            duration_ms: 1000,
+            rule: None,
+            external: false,
+        };
+        assert!(
+            layers
+                .apply_batch(ClientId(1), &[LayerCommand::Put { layer: changed }, begin])
+                .is_err()
+        );
     }
     #[test]
     fn crossfade_rejects_interleaved_external_layers_and_enforces_global_budget() {

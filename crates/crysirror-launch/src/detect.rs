@@ -39,6 +39,7 @@ mod entisgls;
 mod nexas;
 mod sugarpot;
 mod nsystem;
+mod packdat;
 mod n2system;
 mod malie;
 mod rscript;
@@ -401,6 +402,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = nexas::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = packdat::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = malie::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = n2system::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = rscript::detect(dir,&names,&name)? {return Ok(plan);}

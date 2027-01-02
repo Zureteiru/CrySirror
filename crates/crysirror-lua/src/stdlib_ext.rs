@@ -121,6 +121,10 @@ pub fn open(lua: &mut Lua) {
     let _ = lua.set_field(package, "preload", Value::Table(preload));
     let _ = lua.set_field(package, "path", Value::str("?.lua;?/init.lua"));
     let _ = lua.set_field(package, "cpath", Value::str(""));
+    if lua.dialect != Dialect::Lua53 {
+        let f = lua.builtin(PackageSeeAll, vec![]);
+        let _ = lua.set_field(package, "seeall", f);
+    }
     lua.set_global("package", Value::Table(package)).expect("globals");
     let globals = lua.globals;
     let _ = lua.set_global("_G", Value::Table(globals));
@@ -202,7 +206,7 @@ pub fn call(lua: &mut Lua, host: &mut dyn Host, id: Builtin, state: &[Value], ar
                 Value::Str(s) => String::from_utf8_lossy(&s).into_owned(),
                 _ => String::from_utf8_lossy(&source).into_owned(),
             };
-            let proto = match crate::loader::load_any(&source, &name, lua.dialect) {
+            let proto = match crate::loader::load_any_sjis(&source, &name, lua.dialect, lua.sjis) {
                 Ok(p) => p,
                 Err(e) => return Ok(vec![Value::Nil, error_value(&e)]),
             };
@@ -280,7 +284,8 @@ pub fn call(lua: &mut Lua, host: &mut dyn Host, id: Builtin, state: &[Value], ar
             vec![env.unwrap_or(Value::Table(lua.globals))]
         }
         Module => {
-            // Lua 5.1 module(name, ...): package.loaded[name] = table, set as globals path.
+            // Lua 5.1 module(name, ...): package.loaded[name] = table, set as globals path
+            // and as the environment of the running chunk.
             let name = String::from_utf8_lossy(arg(&args, 0).as_bytes().context("bad argument #1 to 'module'")?).into_owned();
             let loaded = lua.loaded;
             let existing = lua.table(loaded)?.get_str(&name);
@@ -308,6 +313,17 @@ pub fn call(lua: &mut Lua, host: &mut dyn Host, id: Builtin, state: &[Value], ar
             for opt in args.iter().skip(1) {
                 lua.call(opt, vec![Value::Table(module)], host)?;
             }
+            lua.set_running_env(Value::Table(module));
+            vec![]
+        }
+        PackageSeeAll => {
+            let Value::Table(module) = arg(&args, 0) else { bail!("bad argument #1 to 'seeall' (table expected)") };
+            let meta = match lua.table(module)?.meta {
+                Some(meta) => meta,
+                None => lua.new_table(),
+            };
+            lua.table_mut(module)?.meta = Some(meta);
+            lua.set_field(meta, "__index", Value::Table(lua.globals))?;
             vec![]
         }
         CoCreate => {

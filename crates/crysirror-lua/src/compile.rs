@@ -37,6 +37,7 @@ struct Lexer<'a> {
     src: &'a [u8],
     at: usize,
     line: i32,
+    sjis: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -177,6 +178,14 @@ impl<'a> Lexer<'a> {
                         _ => bail!("invalid escape sequence '\\{}'", e as char),
                     }
                     self.at += 1;
+                }
+                _ if self.sjis
+                    && ((0x81..=0x9F).contains(&c) || (0xE0..=0xFC).contains(&c))
+                    && matches!(self.peek(1), 0x40..=0x7E | 0x80..=0xFC) =>
+                {
+                    out.push(c);
+                    out.push(self.peek(1));
+                    self.at += 2;
                 }
                 _ => {
                     out.push(c);
@@ -1901,6 +1910,12 @@ fn fb(x: usize) -> u32 {
 
 /// Compile `source` (`chunkname` like luaL_loadbuffer: `@file` or `=name`).
 pub fn compile(source: &[u8], chunkname: &str, dialect: Dialect) -> Result<Arc<Proto>> {
+    compile_sjis(source, chunkname, dialect, false)
+}
+
+/// Compile `source`, optionally treating Shift-JIS 2-byte characters inside
+/// string literals as indivisible (so a `0x5C` trail byte is not an escape).
+pub fn compile_sjis(source: &[u8], chunkname: &str, dialect: Dialect, sjis: bool) -> Result<Arc<Proto>> {
     let mut source = source;
     if source.starts_with(b"\xef\xbb\xbf") {
         source = &source[3..];
@@ -1910,10 +1925,11 @@ pub fn compile(source: &[u8], chunkname: &str, dialect: Dialect) -> Result<Arc<P
         let end = source.iter().position(|b| *b == b'\n').unwrap_or(source.len());
         let mut owned = vec![b' '; end];
         owned.extend_from_slice(&source[end..]);
-        return compile(&owned, chunkname, dialect);
+        return compile_sjis(&owned, chunkname, dialect, sjis);
     }
+    let use_sjis = sjis && std::str::from_utf8(source).is_err();
     let name = crate::interp::short_source(Some(chunkname.as_bytes()));
-    let lex = Lexer { src: source, at: 0, line: 1 };
+    let lex = Lexer { src: source, at: 0, line: 1, sjis: use_sjis };
     let mut p = Parser { lex, tok: Tok::Eof, line: 1, ahead: None, dialect, vararg_stack: vec![false] };
     let body = (|| {
         p.advance()?;

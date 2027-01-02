@@ -6,7 +6,30 @@ use crysirror_runtime::Runtime;
 #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
 mod debug_speed;
 
+// WASAPI can request more than a frame at startup. Leave room for that
+// initial pull and a synchronous window/surface change before the next mix.
+#[cfg(all(windows, feature = "audio"))]
+const START_FRAMES: usize = crysirror_audio::pcm_output::OUTPUT_RATE as usize * 60 / 1000;
+
+#[cfg(all(windows, feature = "audio"))]
+fn startup_buffer(pending: &mut bool, frames: &[[f32; 2]]) -> Option<Vec<[f32; 2]>> {
+    // Match PcmOutput's lazy open. Silent projects must stay device-free.
+    if !*pending || !frames.iter().flatten().any(|s| s.is_finite() && *s != 0.) {
+        return None;
+    }
+    *pending = false;
+    if frames.len() >= START_FRAMES {
+        return None;
+    }
+    let mut buffer = Vec::with_capacity(START_FRAMES);
+    buffer.resize(START_FRAMES - frames.len(), [0.; 2]);
+    buffer.extend_from_slice(frames);
+    Some(buffer)
+}
+
 pub struct Audio {
+    #[cfg(all(windows, feature = "audio"))]
+    buffer_start: bool,
     muted: bool,
     scene_audio: crysirror_audio::scene::SceneAudio,
     mixer: crysirror_audio::mixer::Mixer,
@@ -51,6 +74,8 @@ impl Audio {
     pub fn new(muted: bool) -> Self {
         Self {
             muted,
+            #[cfg(all(windows, feature = "audio"))]
+            buffer_start: false,
             scene_audio: Default::default(),
             mixer: crysirror_audio::mixer::Mixer::new(crysirror_audio::mixer::MixerConfig {
                 max_voices: crysirror_core::state::Limits::default().voice_count,
@@ -76,6 +101,13 @@ impl Audio {
             capture: None,
         }
     }
+
+    #[cfg(all(windows, feature = "audio"))]
+    pub(crate) fn with_startup_buffer(mut self, enabled: bool) -> Self {
+        self.buffer_start = enabled;
+        self
+    }
+
     #[cfg(all(test, feature = "audio"))]
     pub(crate) fn with_output(output: crysirror_audio::pcm_output::PcmOutput) -> Self {
         let mut audio = Self::new(false);
@@ -318,6 +350,12 @@ impl Audio {
             }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             let frames = self.speed.device_frames(frames);
+            // Prime the physical device after speed conversion. Resizing never
+            // re-arms this buffer or alters already mixed samples.
+            #[cfg(windows)]
+            let startup = startup_buffer(&mut self.buffer_start, frames);
+            #[cfg(windows)]
+            let frames = startup.as_deref().unwrap_or(frames);
             // A device can disappear between the tick's poll and this submit;
             // keep the session alive and go silent instead of failing the VM.
             match self.mixer_output.submit(frames) {
@@ -361,6 +399,63 @@ fn mix_pcm(first: &[[f32; 2]], second: &[[f32; 2]]) -> Result<Vec<[f32; 2]>> {
 #[cfg(test)]
 mod tests {
     use super::mix_pcm;
+
+    #[cfg(all(windows, feature = "audio"))]
+    #[test]
+    fn only_short_audible_live_starts_need_padding() {
+        let mut pending = true;
+        assert!(super::startup_buffer(&mut pending, &[[f32::NAN, 0.]]).is_none());
+        assert!(pending);
+        let full = vec![[0.25; 2]; super::START_FRAMES];
+        assert!(super::startup_buffer(&mut pending, &full).is_none());
+        assert!(!pending);
+        assert!(super::startup_buffer(&mut pending, &full[..1]).is_none());
+    }
+
+    #[cfg(all(windows, feature = "audio"))]
+    #[test]
+    fn live_start_survives_a_device_pull_and_resize_without_repeated_padding() {
+        use crysirror_audio::pcm_output::{
+            OpenedOutput, OutputConsumer, OutputFormat, OutputSignals, OutputStream, PcmOutput,
+        };
+        struct Stream;
+        impl OutputStream for Stream {}
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output = PcmOutput::with_backend(move |consumer: OutputConsumer, _: OutputSignals| {
+            tx.send(consumer.configure(48_000, 2)?)?;
+            OpenedOutput::new(
+                OutputFormat {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    sample_format: "f32".into(),
+                },
+                Stream,
+            )
+        });
+        let mut audio = super::Audio::with_output(output).with_startup_buffer(true);
+        let first = [0.25, -0.25];
+        let next = [0.75, -0.75];
+        audio.sync_mixed(&[[0.; 2]; 288], false, 0).unwrap();
+        assert!(audio.mixer_output.opening_interval(std::time::Instant::now()).is_none());
+        // Initial 6 ms mix, 22 ms first device pull, then a 38 ms resize.
+        audio.sync_mixed(&[first; 288], false, 0).unwrap();
+        let mut consumer = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let mut samples = vec![1.; (22 + 38) * 48 * 2];
+        let (pull, rest) = samples.split_at_mut(22 * 48 * 2);
+        consumer.fill(pull, |s| s).unwrap();
+        consumer.fill(rest, |s| s).unwrap();
+        assert_eq!(audio.mixer_output.status().underrun_frames, 0);
+        let (lead, pcm) = samples.split_at(samples.len() - 288 * 2);
+        assert!(lead.iter().all(|&s| s == 0.));
+        assert!(pcm.chunks_exact(2).all(|frame| frame == first));
+        audio.sync_mixed(&[next; 480], false, 0).unwrap();
+        assert_eq!(audio.mixer_output.status().queued_frames, 480);
+        audio.sync_mixed(&[first], false, 1).unwrap();
+        let mut out = [0.; 2];
+        consumer.fill(&mut out, |s| s).unwrap();
+        assert_eq!(out, first);
+    }
+
     #[cfg(feature = "audio")]
     #[test]
     fn async_device_failure_does_not_abort_or_poison_following_frames() {

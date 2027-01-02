@@ -89,6 +89,7 @@ enum Wait {
     },
     Visual(u16),
     Camera(u16),
+    VisualSize(usize, Task<[u32; 2]>),
     Picture(i32, String, [i32; 2], i32, screen::Paint, Task<[u32; 2]>),
 
     Time(u64),
@@ -166,6 +167,10 @@ struct Session {
     music: [music::Track; 2],
     config: Option<String>,
     screen: Screen,
+    #[serde(default)]
+    plane: i32,
+    #[serde(default)]
+    planes: BTreeMap<i32, (Screen, BTreeMap<i32, SpriteSource>)>,
     #[serde(skip)]
     sheets: BTreeMap<String, Atlas>,
     #[serde(skip)]
@@ -703,6 +708,12 @@ impl Adapter {
                     info.phase
                 );
             }
+            Wait::VisualSize(axis, task) => {
+                let Some(size) = task.try_take()? else {
+                    return Ok(false);
+                };
+                value = i32::try_from(size[*axis])?;
+            }
             Wait::Picture(id, path, [x, y], flags, paint, task) => {
                 let Some([w, h]) = task.try_take()? else {
                     return Ok(false);
@@ -1101,6 +1112,21 @@ impl Adapter {
                             s.machine.complete_text(text)?;
                             continue;
                         }
+                        split::Call::VisualSize(axis) => {
+                            let Some(path) = s.screen.visual.clone() else {
+                                s.machine.complete(0)?;
+                                continue;
+                            };
+                            let meta = host.image_metadata(client)?;
+                            s.wait = Some(Wait::VisualSize(
+                                axis,
+                                self.pool.spawn(move |cancel| {
+                                    cancel.check()?;
+                                    Ok(meta.size(&path)?)
+                                })?,
+                            ));
+                            break;
+                        }
                         split::Call::Wait(wait) => {
                             s.wait = Some(wait);
                             break;
@@ -1234,7 +1260,9 @@ impl Adapter {
                     let name = filename(names, a[0])?;
                     ensure!(
                         !name.contains(['/', '\\', ':'])
-                            && name.to_ascii_lowercase().ends_with(".mpg"),
+                            && (name.to_ascii_lowercase().ends_with(".mpg")
+                                || (script.renumbered
+                                    && name.to_ascii_lowercase().ends_with(".wmv"))),
                         "invalid NeXAS movie name"
                     );
                     let [volume, mode] = integer(&a[1..])?;
@@ -1527,20 +1555,28 @@ impl Adapter {
                             integer(&a[2..])?,
                         )
                     } else {
-                        ensure!(a.len() == 10, "bad visual picture arguments");
+                        let plain = script.renumbered && issued == 382;
+                        ensure!(
+                            a.len() == if plain { 9 } else { 10 },
+                            "bad visual picture arguments"
+                        );
                         let [id, index] = integer(&a[..2])?;
                         let base = assets
                             .visuals
                             .get(index as usize)
                             .context("invalid visual")?;
-                        let prefix = filename(names, a[2])?;
+                        let (prefix, tail) = if plain {
+                            (String::new(), &a[2..])
+                        } else {
+                            (filename(names, a[2])?, &a[3..])
+                        };
                         (
                             id,
                             assets.path("visual", &format!("{prefix}{base}"))?,
-                            integer(&a[3..])?,
+                            integer(tail)?,
                         )
                     };
-                    ensure!((0..512).contains(&id), "bad sprite slot");
+                    ensure!(split::valid_slot(script.renumbered, id), "bad sprite slot");
                     let paint = screen::Paint::parse(mode, r, g, b)?;
                     let meta = host.image_metadata(client)?;
                     let key = path.clone();
@@ -1553,7 +1589,7 @@ impl Adapter {
                 69 | 70 => {
                     ensure!(a.len() == if op == 69 { 6 } else { 7 }, "bad SPM arguments");
                     let [id] = integer(&a[..1])?;
-                    ensure!((0..512).contains(&id), "bad sprite slot");
+                    ensure!(split::valid_slot(script.renumbered, id), "bad sprite slot");
                     let name = filename(names, a[1])?;
                     let [frame, phase, x, y, flags] = if op == 70 {
                         integer(&a[2..])?
@@ -1704,7 +1740,7 @@ impl Adapter {
                 }
                 133..=141 => {
                     let [id] = integer(a)?;
-                    ensure!((0..512).contains(&id), "invalid picture query");
+                    ensure!(split::valid_slot(script.renumbered, id), "invalid picture query");
                     value = if op == 133 {
                         s.sprite_sources
                             .get(&id)
@@ -1745,7 +1781,7 @@ impl Adapter {
                 142 => {
                     // 0x43e859 compares slot +0x60 against the unused value -1.
                     let [id] = integer(a)?;
-                    ensure!((0..512).contains(&id), "invalid picture query");
+                    ensure!(split::valid_slot(script.renumbered, id), "invalid picture query");
                     value = i32::from(s.screen.sprites.get(&id).is_some_and(|sp| !sp.remove));
                 }
                 144 => {
@@ -2397,6 +2433,9 @@ impl Adapter {
                         name.truncate(name.len() - 4);
                         name.push_str(".bin");
                     }
+                    if script.renumbered && !name.contains('.') {
+                        name.push_str(".bin");
+                    }
                     ensure!(s.returns.len() < 16, "NeXAS return stack overflow");
                     let path = assets.path("script", &name)?;
                     let storage = host.storage(client)?;
@@ -2622,6 +2661,7 @@ impl VmAdapter for Adapter {
                     | Wait::Saving(_)
                     | Wait::Loading(_)
                     | Wait::Rule { .. }
+                    | Wait::VisualSize(..)
                     | Wait::Picture(..)
                     | Wait::Script { .. }
                     | Wait::Stand(..)

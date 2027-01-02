@@ -125,8 +125,13 @@ variables, calls and loops, sprites and sprite animation, ruby, selections,
 buttons, menus, backlog, skip/auto, audio and movies. Loose files take precedence
 over archives; numbered NSA patches take precedence over the base archive.
 
+`system.lua` of NScripter 2.8 and newer runs in the built-in Lua interpreter:
+`luasub` commands, `luacall` events and the `NS*` functions. Archives of the NS2
+format are mounted when no NSA archive is present. `exec_dll` and `setlayer`
+support a fixed list of plug-ins and never load a DLL.
+
 Saves created by CrySirror are not interchangeable with original NScripter
-`.dat` save files. Native DLL calls, Lua execution and `drawsp3` are unavailable.
+`.dat` save files. Unknown plug-in messages and `drawsp3` are unavailable.
 
 ## Circus
 
@@ -219,6 +224,16 @@ background music, sound, voice, movies, screen fades and the H-scene gallery.
 Settings, global flags and read-history files use their original formats.
 Save-slot restoration is unavailable. Other games using similar LiLiM/AOS2
 containers may use a different scenario language.
+
+## PACKDAT (SYSTEM-epsilon)
+
+Supports the command records of `script.dat` in the seven-bank `PACKDAT.` layout
+(800x600) as used by one trial. Features include surfaces with pan, scroll and
+partial copies, sequence tracks, positioned captions, ruby text, choices,
+music, voice, sound effects, save and load.
+
+The face atlas rectangles are known for one program file. Unknown commands stop
+the game with the script name and the byte offset.
 
 ## N-System
 

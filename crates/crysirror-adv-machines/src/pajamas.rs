@@ -1404,26 +1404,20 @@ impl Script {
         Ok(self)
     }
 
-    // Only index sidecars actually referenced by ordinary layer loads.
-    // A compiled definition, even an intentionally empty one, wins.
+    // Index sidecar .def stems referenced by filename.dat (layers, buttons,
+    // scrollbars, windows, marks). A compiled definition, even an intentionally
+    // empty one, wins.
     pub fn layer_definitions(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut names = std::collections::BTreeSet::new();
-        for (i, &start) in self.starts.iter().enumerate() {
-            if !start {
-                continue;
-            }
-            let skip = match word(&self.code, i * 4)? {
-                0x04000004 => 8,
-                0x06000003 | 0x06010003 => 4,
-                _ => continue,
-            };
-            let Ok(name) = self.file(word(&self.code, i * 4 + skip)?) else {
-                continue;
-            };
-            let key = name.to_ascii_lowercase();
-            if !key.contains('.') && !self.defs.contains_key(&key) {
-                ensure!(names.len() < 65536, "too many layer names");
-                names.insert(key);
+        if self.files.len() >= 16 {
+            let count = word(&self.files, 12)?;
+            for id in 1..=count {
+                let name = self.file(id)?;
+                let key = name.to_ascii_lowercase();
+                if !key.is_empty() && !key.contains('.') && !self.defs.contains_key(&key) {
+                    ensure!(names.len() < 65536, "too many layer names");
+                    names.insert(key);
+                }
             }
         }
         Ok(names)
@@ -1504,8 +1498,16 @@ impl Script {
         }
         let kind = field("type").unwrap_or("normal").to_ascii_lowercase();
         ensure!(
-            matches!(kind.as_str(), "background" | "normal" | "window" | "filter")
-                || (button && kind == "button"),
+            matches!(
+                kind.as_str(),
+                "background"
+                    | "normal"
+                    | "character"
+                    | "charactor"
+                    | "window"
+                    | "filter"
+                    | "selectwindow"
+            ) || (button && matches!(kind.as_str(), "button" | "button2")),
             "unsupported PJADV graphic type {kind} in {name}"
         );
         if button && let Some(entry) = s.pj.groups.entries.get_mut(&slot) {
@@ -1564,7 +1566,9 @@ impl Script {
                 .context("graphic lost its sprite")?
                 .crop = Some(r);
         }
-        if !button && kind == "normal" && let Some(anim) = field("anime")
+        if !button
+            && matches!(kind.as_str(), "normal" | "character" | "charactor")
+            && let Some(anim) = field("anime")
             && anim.to_ascii_lowercase().ends_with(".anm")
         {
             self.bind_object_anim(s, slot, anim, body)?;

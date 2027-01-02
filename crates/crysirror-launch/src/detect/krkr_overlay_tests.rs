@@ -143,7 +143,7 @@ fn selected_launcher_loads_plain_xp3_members_before_the_base() {
     let (base_log, _) = run(&base, path);
     assert_eq!(base_log.matches("base-message").count(), 2, "{base_log}");
     assert!(base_log.contains("base-fallback"), "{base_log}");
-    assert!(base_log.contains("binary-member 10"), "{base_log}");
+    assert!(base_log.contains("binary-member, 10"), "{base_log}");
     assert!(!base_log.contains("overlay-message"), "{base_log}");
 
     let patched = detect_source_with_entry(&dir, Some("launcher.exe")).unwrap();
@@ -154,8 +154,8 @@ fn selected_launcher_loads_plain_xp3_members_before_the_base() {
         "base-fallback",
         "overlay-arc",
         "overlay-archive",
-        "psb-exists 1",
-        "binary-member 20",
+        "psb-exists, 1",
+        "binary-member, 20",
     ] {
         assert!(patched_log.contains(marker), "{patched_log}");
     }

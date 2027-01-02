@@ -26,6 +26,7 @@ pub mod projection;
 pub mod primitive_scene;
 pub mod depth_stencil;
 pub mod easing;
+pub mod frame_changes;
 pub mod named_wipe;
 pub mod vertex_animation;
 pub mod raycast;
@@ -213,21 +214,22 @@ impl EngineSystems {
         // UI owns modal input before native routes see it. The staged update
         // keeps both the UI decision and journal admission atomic.
         self.preflight_input(input, canvas)?;
-        let mut staged = self.clone();
-        staged.ui.advance_motions(delta_ms);
-        let (actions, consumed) = staged.ui.tick(input, canvas)?;
+        // The layer tick cannot fail, so the layer tree needs no copy.
+        let (mut ui, mut routes, mut world) = (self.ui.clone(), self.input_routes.clone(), self.world.clone());
+        ui.advance_motions(delta_ms);
+        let (actions, consumed) = ui.tick(input, canvas)?;
         if consumed {
-            staged.input_routes.admit_ui_frame(delta_ms, input)?;
+            routes.admit_ui_frame(delta_ms, input)?;
         } else {
-            staged.input_routes.admit_frame(delta_ms, input)?;
+            routes.admit_frame(delta_ms, input)?;
         }
-        let consumed = consumed || staged.input_routes.active();
+        let consumed = consumed || routes.active();
         for (client, commands) in actions {
-            staged.world.apply_batch(ClientId(client), &commands)?;
+            world.apply_batch(ClientId(client), &commands)?;
         }
-        staged.world.tick_with(delta_ms, step)?;
-        staged.layers.tick(delta_ms);
-        *self = staged;
+        world.tick_with(delta_ms, step)?;
+        (self.ui, self.input_routes, self.world) = (ui, routes, world);
+        self.layers.tick(delta_ms);
         Ok(consumed)
     }
     pub fn frame(&self, canvas: [u32; 2]) -> Result<Vec<Primitive>> {

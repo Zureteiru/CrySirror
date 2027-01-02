@@ -22,4 +22,5 @@ crysirror-text.workspace = true
 crysirror-translation.workspace = true
 crysirror-vfx.workspace = true
 crysirror-runtime.workspace = true
+crysirror-scene.workspace = true
 serde_json.workspace = true

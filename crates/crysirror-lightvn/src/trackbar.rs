@@ -118,6 +118,22 @@ impl Player {
             ["横" | "horizontal", other @ ..] => (false, other),
             _ => (false, more),
         };
+        // The early releases name the sound kind and give no range.
+        let short;
+        let more = match more {
+            [length, var, knob] if image(knob) => {
+                let var = match *var {
+                    "master_vol" => "vn_sysMasterVolume",
+                    "bgm" | "背景音" => "vn_sysBgmVolume",
+                    "soundEffect" | "効果音" => "vn_sysSfxVolume",
+                    "voice" | "ボイス" => "vn_sysVoiceVolume",
+                    var => var,
+                };
+                short = [*length, var, "0", "100", *knob];
+                &short[..]
+            }
+            _ => more,
+        };
         let [length, var, lo, hi, tail @ ..] = more else {
             bail!("invalid Light.vn trackbar range")
         };
@@ -129,9 +145,19 @@ impl Player {
         }
         while matches!(
             tail.first(),
-            Some(&("カメラ付着" | "on_camera" | "透明無視" | "ignoreTrans"))
+            Some(
+                &("カメラ付着"
+                    | "カメラ無視"
+                    | "nocamera"
+                    | "on_camera"
+                    | "透明無視"
+                    | "ignoreTrans")
+            )
         ) {
-            if matches!(tail[0], "カメラ付着" | "on_camera") {
+            if matches!(
+                tail[0],
+                "カメラ付着" | "カメラ無視" | "nocamera" | "on_camera"
+            ) {
                 view = camera::View::Fixed;
             }
             tail = &tail[1..];

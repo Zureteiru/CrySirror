@@ -80,7 +80,7 @@ impl QlieVm {
         self.clear_gesture_guide(h)?;
         self.cancel_pending_nested_replace(h)?;
         self.reset_display_space_state();
-        for (_, layer) in std::mem::take(&mut self.anchor_proxies) {
+        for (_, (layer, _)) in std::mem::take(&mut self.anchor_proxies) {
             self.remove_layer_if_present(h, layer)?;
         }
         let mut layers = Vec::new();

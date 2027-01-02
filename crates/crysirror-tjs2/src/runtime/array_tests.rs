@@ -689,3 +689,41 @@ fn old_arrays_retain_deleted_class_values_until_collected() {
     rt.collect_garbage(&[Variant::Object(fresh)]);
     assert!(!rt.object_valid(value));
 }
+
+#[test]
+fn add_returns_the_index_and_push_the_length() {
+    // `tjsArray.cpp:860` and `:874`. Scripts use the index directly, as in
+    // `with(list[list.add(new Layer(window, parent))])`.
+    let mut runtime = Runtime::with_host(StorageHost::with(&[]));
+    assert_eq!(
+        run(
+            &mut runtime,
+            "var a = []; return a.add(5) + \":\" + a.add(6) + \":\" + a.push(7) + \":\" + a.count;",
+        ),
+        Variant::String("0:1:3:3".to_string())
+    );
+}
+
+#[test]
+fn add_requires_an_argument() {
+    let mut runtime = Runtime::with_host(StorageHost::with(&[]));
+    let error = failure(&mut runtime, "var a = [10]; a.add();");
+    assert_eq!(error.kind, TjsErrorKind::BadParamCount);
+}
+
+#[test]
+fn add_uses_only_the_first_argument_while_push_appends_all() {
+    let mut runtime = Runtime::with_host(StorageHost::with(&[]));
+    assert_eq!(
+        run(
+            &mut runtime,
+            r#"
+            var a = [10];
+            var index = a.add(20, 30);
+            var length = a.push(40, 50);
+            return index + ":" + length + ":" + a.join(",");
+            "#,
+        ),
+        Variant::String("1:4:10,20,40,50".to_string())
+    );
+}

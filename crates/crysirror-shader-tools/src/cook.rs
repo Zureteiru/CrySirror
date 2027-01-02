@@ -96,6 +96,7 @@ fn compile(out: &Path, hash: &str, module: &naga::Module, module_info: &naga::va
     let values = constants.iter().map(|(k, bits)| (k.clone(), f64::from_bits(*bits))).collect();
     let (specialized, _) = naga::back::pipeline_constants::process_overrides(module, module_info, Some((ep.stage, &ep.name)), &values)?;
     let mut single = specialized.into_owned();
+    small_arrays_to_uniforms(&mut single);
     naga::compact::compact(&mut single, naga::compact::KeepUnused::No);
     let aliases = super::combined::split(&mut single)?;
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&single)?;
@@ -140,6 +141,7 @@ fn compile(out: &Path, hash: &str, module: &naga::Module, module_info: &naga::va
     let pipeline = glsl::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone(), multiview: None };
     let mut text = String::new();
     let reflection = glsl::Writer::new(&mut text, &single, &info, &options, &pipeline, Default::default())?.write()?;
+    let text = without_early_return(text);
     let text = exact_remainders(text);
     let mut textures = Vec::new();
     let mut used_slots = BTreeMap::new();
@@ -180,6 +182,51 @@ fn compile(out: &Path, hash: &str, module: &naga::Module, module_info: &naga::va
         "entry": ep.name, "stage": stage, "file": dksh, "constants": constants,
         "uniforms": uniforms, "storage": storage, "textures": textures, "images": images,
     }))
+}
+
+/// uam can lose the last block of `main` when `main` has an early `return`. The
+/// return address is then the first instruction, and the shader starts again
+/// with the registers of its first run. uam inlines every other function and
+/// removes its returns, so `main` only calls the entry function here.
+fn without_early_return(text: String) -> String {
+    const MAIN: &str = "void main() {";
+    match text.split_once(MAIN) {
+        // naga always ends `main` with a `return;`.
+        Some((head, body)) if body.matches("return;").count() > 1 => {
+            format!("{head}void entry_function() {{{body}\n{MAIN}\n    entry_function();\n}}\n")
+        }
+        _ => text,
+    }
+}
+
+/// Read-only arrays that fit a uniform buffer, by their WGSL name. The layer
+/// filters are 144 bytes each, so 455 of them fit.
+const SMALL_ARRAYS: &[&str] = &["filters"];
+const UNIFORM_BYTES: u32 = 64 * 1024;
+
+/// Bind `SMALL_ARRAYS` as uniform buffers. UAM reads storage buffers through
+/// global addresses; in the long fragment entries of the quad shader the GPU
+/// then reads from a wrong address and stops with a page fault. A uniform read
+/// has no address register, is faster, and is zero outside the bound range.
+fn small_arrays_to_uniforms(module: &mut naga::Module) {
+    let arrays: Vec<_> = module
+        .global_variables
+        .iter()
+        .filter(|(_, g)| matches!(g.space, naga::AddressSpace::Storage { access } if access == naga::StorageAccess::LOAD))
+        .filter(|(_, g)| g.name.as_deref().is_some_and(|name| SMALL_ARRAYS.contains(&name)))
+        .filter_map(|(handle, g)| match module.types[g.ty].inner {
+            naga::TypeInner::Array { base, size: naga::ArraySize::Dynamic, stride } => Some((handle, base, stride)),
+            _ => None,
+        })
+        .collect();
+    for (handle, base, stride) in arrays {
+        let Some(count) = std::num::NonZeroU32::new(UNIFORM_BYTES / stride) else { continue };
+        let inner = naga::TypeInner::Array { base, size: naga::ArraySize::Constant(count), stride };
+        let ty = module.types.insert(naga::Type { name: None, inner }, naga::Span::UNDEFINED);
+        let global = module.global_variables.get_mut(handle);
+        global.ty = ty;
+        global.space = naga::AddressSpace::Uniform;
+    }
 }
 
 /// uam turns an integer `a % b` into a float division and an `IMAD`, and it
@@ -255,6 +302,61 @@ fn unbalanced(chars: impl Iterator<Item = (usize, char)>, open: char, close: cha
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn fragment(body: &str) -> String {
+        let source = format!("@fragment fn fs(@location(0) a: vec4<f32>) -> @location(0) vec4<f32> {{ {body} }}");
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let options = glsl::Options { version: glsl::Version::Desktop(460), ..Default::default() };
+        let pipeline =
+            glsl::PipelineOptions { shader_stage: naga::ShaderStage::Fragment, entry_point: "fs".into(), multiview: None };
+        let mut text = String::new();
+        glsl::Writer::new(&mut text, &module, &info, &options, &pipeline, Default::default()).unwrap().write().unwrap();
+        without_early_return(text)
+    }
+
+    #[test]
+    fn main_never_returns_early() {
+        let early = fragment("if a.x > 0.5 { return a * 2.0; } return a;");
+        let (head, main) = early.split_once("void main() {").unwrap();
+        assert!(head.contains("void entry_function() {"), "{early}");
+        assert_eq!(head.matches("return;").count(), 2, "{early}");
+        assert_eq!(main.trim(), "entry_function();\n}");
+        naga::front::glsl::Frontend::default()
+            .parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &early.replace("#version 460 core", "#version 450 core"))
+            .unwrap();
+        let single = fragment("return a;");
+        assert!(!single.contains("entry_function"), "{single}");
+    }
+
+    #[test]
+    fn a_small_read_only_array_becomes_a_uniform_buffer() {
+        let source = "
+            struct Filter { color: vec4<f32>, scale: vec4<f32> }
+            @group(0) @binding(0) var<storage, read> filters: array<Filter>;
+            @group(0) @binding(1) var<storage, read> others: array<Filter>;
+            @fragment fn main(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4<f32> {
+                let f = filters[i];
+                return f.color * f.scale + others[i].color;
+            }";
+        let mut module = naga::front::wgsl::parse_str(source).unwrap();
+        small_arrays_to_uniforms(&mut module);
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let space = |name: &str| module.global_variables.iter().find(|(_, g)| g.name.as_deref() == Some(name)).unwrap().1.space;
+        assert_eq!(space("filters"), naga::AddressSpace::Uniform);
+        assert!(matches!(space("others"), naga::AddressSpace::Storage { .. }));
+        let options = glsl::Options { version: glsl::Version::Desktop(460), ..Default::default() };
+        let pipeline = glsl::PipelineOptions { shader_stage: naga::ShaderStage::Fragment, entry_point: "main".into(), multiview: None };
+        let mut text = String::new();
+        glsl::Writer::new(&mut text, &module, &info, &options, &pipeline, Default::default()).unwrap().write().unwrap();
+        assert!(text.contains("uniform") && text.contains("[2048]"), "{text}");
+    }
+
     #[test]
     fn remainders_become_a_function() {
         let text = "#version 460\nvoid main() {\n    ivec2 p = (((pixel % size) + size) % size);\n    uint q = (n % 4u);\n    uint r = (f(n) % 3u);\n}\n";
