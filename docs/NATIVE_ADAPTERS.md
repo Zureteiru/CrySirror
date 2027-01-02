@@ -225,6 +225,16 @@ Settings, global flags and read-history files use their original formats.
 Save-slot restoration is unavailable. Other games using similar LiLiM/AOS2
 containers may use a different scenario language.
 
+## PACKDAT (SYSTEM-epsilon)
+
+Supports the command records of `script.dat` in the seven-bank `PACKDAT.` layout
+(800x600) as used by one trial. Features include surfaces with pan, scroll and
+partial copies, sequence tracks, positioned captions, ruby text, choices,
+music, voice, sound effects, save and load.
+
+The face atlas rectangles are known for one program file. Unknown commands stop
+the game with the script name and the byte offset.
+
 ## N-System
 
 Supports the 2015 *A Kiss For The Petals - The New Generation!* build (HANANYU.EXE).
