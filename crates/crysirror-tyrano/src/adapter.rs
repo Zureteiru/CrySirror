@@ -16,6 +16,7 @@ use crysirror_core::{
 };
 use crysirror_runtime::{AdapterRegistry, model::ClientSpec, runtime::VmFactory};
 use serde::Deserialize;
+use crysirror_scene::frame_changes::ShownLayers;
 use serde_json::{Value as J, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -90,7 +91,7 @@ impl VmFactory for Factory {
         let config: Config = serde_json::from_value(spec.config.clone())?;
         anyhow::ensure!(config.canvas.iter().all(|s| (64..=8192).contains(s)), "TyranoScript canvas size");
         Profiles::builtin().select(&config.version)?;
-        Ok(Box::new(Adapter { client, config, session: None, preparing: None, halted: false, awaiting: false, layers: BTreeMap::new(), log: VecDeque::new(), audio_tickets: BTreeMap::new(), playing: BTreeSet::new(), movies: BTreeSet::new(), surfaces: Vec::new(), text_session: None, models: BTreeMap::new() }))
+        Ok(Box::new(Adapter { client, config, session: None, preparing: None, halted: false, awaiting: false, layers: ShownLayers::default(), log: VecDeque::new(), audio_tickets: BTreeMap::new(), playing: BTreeSet::new(), movies: BTreeSet::new(), surfaces: Vec::new(), text_session: None, models: BTreeMap::new() }))
     }
 }
 
@@ -111,7 +112,7 @@ struct Adapter {
     preparing: Option<Receiver<std::result::Result<Files, String>>>,
     halted: bool,
     awaiting: bool,
-    layers: BTreeMap<u64, Option<u64>>,
+    layers: ShownLayers,
     log: VecDeque<String>,
     audio_tickets: BTreeMap<u32, u64>,
     playing: BTreeSet<u32>,
@@ -370,32 +371,14 @@ impl Adapter {
             }
             self.log.push_back(l);
         }
-        if let Some(ops) = out.layers {
-            let mut ids = BTreeMap::new();
-            for op in &ops {
-                if let Some(id) = op["layer"]["id"].as_u64() {
-                    ids.insert(id, op["layer"]["parent"].as_u64());
-                }
-            }
-            let gone: BTreeSet<u64> = self.layers.keys().filter(|id| !ids.contains_key(id)).copied().collect();
-            let under_gone = |mut id: u64| {
-                while let Some(Some(p)) = self.layers.get(&id) {
-                    if gone.contains(p) {
-                        return true;
-                    }
-                    id = *p;
-                }
-                false
-            };
-            let mut layers: Vec<J> = gone.iter().filter(|id| !under_gone(**id)).map(|id| json!({"op": "remove", "id": id})).collect();
-            layers.extend(ops);
-            self.layers = ids;
+        let layers = out.layers.map_or_else(Vec::new, |frame| {
             if let Some(path) = std::env::var_os("CRYSIRROR_TYRANO_DUMP_FRAME") {
-                let _ = std::fs::write(path, serde_json::to_vec_pretty(&layers).unwrap_or_default());
+                let _ = std::fs::write(path, serde_json::to_vec_pretty(&frame).unwrap_or_default());
             }
+            self.layers.changes(frame)
+        });
+        if !layers.is_empty() || !world.is_empty() {
             host.submit_engine(self.client, 1, json!({"layers": layers, "world": world}).to_string().as_bytes())?;
-        } else if !world.is_empty() {
-            host.submit_engine(self.client, 1, json!({"world": world}).to_string().as_bytes())?;
         }
         for id in releases {
             if let Some(p) = self.models.remove(&id) {

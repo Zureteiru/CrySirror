@@ -26,6 +26,7 @@ pub mod projection;
 pub mod primitive_scene;
 pub mod depth_stencil;
 pub mod easing;
+pub mod frame_changes;
 pub mod named_wipe;
 pub mod vertex_animation;
 pub mod raycast;

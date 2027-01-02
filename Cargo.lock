@@ -2812,6 +2812,7 @@ dependencies = [
  "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
+ "crysirror-scene",
  "flate2",
  "log",
  "quick-xml 0.41.0",

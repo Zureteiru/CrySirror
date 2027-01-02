@@ -17,6 +17,7 @@ use crysirror_core::{
 };
 use crysirror_runtime::{AdapterRegistry, model::ClientSpec, runtime::VmFactory};
 use serde::Deserialize;
+use crysirror_scene::frame_changes::ShownLayers;
 use serde_json::{Value as J, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -112,7 +113,7 @@ impl VmFactory for Factory {
             preparing: None,
             halted: false,
             awaiting: false,
-            layers: BTreeMap::new(),
+            layers: ShownLayers::default(),
             log: VecDeque::new(),
             audio_tickets: BTreeMap::new(),
             playing: BTreeSet::new(),
@@ -141,7 +142,7 @@ struct Adapter {
     preparing: Option<Receiver<Prepared>>,
     halted: bool,
     awaiting: bool,
-    layers: BTreeMap<u64, Option<u64>>,
+    layers: ShownLayers,
     log: VecDeque<String>,
     audio_tickets: BTreeMap<u32, u64>,
     playing: BTreeSet<u32>,
@@ -397,30 +398,14 @@ impl Adapter {
         for l in out.log {
             self.note(l);
         }
-        if let Some(ops) = out.layers {
-            let mut ids = BTreeMap::new();
-            for op in &ops {
-                if let Some(id) = op["layer"]["id"].as_u64() {
-                    ids.insert(id, op["layer"]["parent"].as_u64());
-                }
-            }
-            let gone: BTreeSet<u64> = self.layers.keys().filter(|id| !ids.contains_key(id)).copied().collect();
-            let under_gone = |mut id: u64| {
-                while let Some(Some(p)) = self.layers.get(&id) {
-                    if gone.contains(p) {
-                        return true;
-                    }
-                    id = *p;
-                }
-                false
-            };
-            let mut layers: Vec<J> = gone.iter().filter(|id| !under_gone(**id)).map(|id| json!({"op": "remove", "id": id})).collect();
-            layers.extend(ops);
-            self.layers = ids;
+        if let Some(frame) = out.layers {
             if let Some(path) = std::env::var_os("CRYSIRROR_COCOS2D_DUMP_FRAME") {
-                let _ = std::fs::write(path, serde_json::to_vec_pretty(&layers).unwrap_or_default());
+                let _ = std::fs::write(path, serde_json::to_vec_pretty(&frame).unwrap_or_default());
             }
-            host.submit_engine(self.client, 1, json!({"layers": layers}).to_string().as_bytes())?;
+            let layers = self.layers.changes(frame);
+            if !layers.is_empty() {
+                host.submit_engine(self.client, 1, json!({"layers": layers}).to_string().as_bytes())?;
+            }
         }
         for c in out.audio {
             if let Err(e) = self.audio(host, c) {
