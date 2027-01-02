@@ -957,6 +957,9 @@ impl Vm {
                 let mut done = Vec::new();
                 if d["hide"].as_bool() == Some(true) {
                     done.push(crate::anim::Done::Hide(id));
+                    // jQuery restores the faded property of the hidden
+                    // element, so that a later show() is visible.
+                    done.push(crate::anim::Done::Opacity(id, self.dom.node(id).style.opacity));
                 }
                 if let Some(cb) = d["cb"].as_u64().filter(|c| *c > 0) {
                     done.push(crate::anim::Done::Js(cb));
