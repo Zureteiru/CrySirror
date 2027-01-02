@@ -1703,7 +1703,8 @@ impl UiSystem {
         if let Some(id)=key_target.filter(|_|self.pointer_window_focused!=Some(false)) {
             let previous=self.key_event_down.get(&(id.owner,id.id)).copied().unwrap_or(0);
             let pressed=pressed_edges;
-            let released=previous&!frame.buttons_down;
+            // A short tap can go down and up between two frames.
+            let released=(previous|pressed)&!frame.buttons_down;
             self.key_held_since.retain(|(owner,widget,bit),_|*owner==id.owner&&*widget==id.id&&frame.buttons_down&(1u64<<bit)!=0);
             for bit in 0..64u8 {if frame.buttons_down&(1u64<<bit)!=0 {self.key_held_since.entry((id.owner,id.id,bit)).or_insert(self.key_event_clock);}}
             for binding in &self.clients[&id.owner][&id.id].spec.key_events {
