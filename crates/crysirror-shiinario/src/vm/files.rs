@@ -126,6 +126,15 @@ impl Vm {
         (!path.contains(':')).then(|| Place::Game(path.into()))
     }
 
+    /// The name of a file that the scripts write. Older versions write beside
+    /// the game: a path without a folder of its own leads to the saves too.
+    pub(crate) fn save_name(&self, path: &str) -> Option<String> {
+        self.place(path).map(|place| match place {
+            Place::Save(name) => name,
+            Place::Game(name) => file_name(&name).into(),
+        })
+    }
+
     pub(crate) fn read_archive(&mut self, name: &str) -> Option<Arc<[u8]>> {
         self.host.read_file(name)
     }
@@ -134,7 +143,10 @@ impl Vm {
         match self.place(path)? {
             Place::Save(name) => self.host.read_save(&name).map(Into::into),
             Place::Game(name) => {
-                self.host.read_file(&name).or_else(|| self.host.read_loose(&name))
+                let host = &mut self.host;
+                host.read_file(&name)
+                    .or_else(|| host.read_save(file_name(&name)).map(Into::into))
+                    .or_else(|| host.read_loose(&name))
             }
         }
     }
@@ -142,7 +154,10 @@ impl Vm {
         match self.place(path)? {
             Place::Save(name) => self.host.read_save(&name).map(|d| d.len() as u64),
             Place::Game(name) => {
-                self.host.file_size(&name).or_else(|| self.host.loose_size(&name))
+                let host = &mut self.host;
+                host.file_size(&name)
+                    .or_else(|| host.read_save(file_name(&name)).map(|d| d.len() as u64))
+                    .or_else(|| host.loose_size(&name))
             }
         }
     }
@@ -151,10 +166,7 @@ impl Vm {
         if !self.vars.writes {
             return true;
         }
-        match self.place(path) {
-            Some(Place::Save(name)) => self.host.write_save(&name, data),
-            _ => false,
-        }
+        self.save_name(path).is_some_and(|name| self.host.write_save(&name, data))
     }
     /// The save folder and the folders in it are always there.
     fn is_save_folder(path: &str) -> bool {
@@ -350,7 +362,7 @@ pub fn register(t: &mut Table) {
     t.on(0x013b, |vm, c, i| vm.write_flags(c, i, &SYSTEM));
     t.on(0x0123, |vm, c, i| {
         let path = vm.text(c, i, 0)? + &vm.text(c, i, 1)?;
-        if let Some(Place::Save(name)) = vm.place(&path)
+        if let Some(name) = vm.save_name(&path)
             && vm.vars.writes
         {
             vm.host.delete_save(&name);
