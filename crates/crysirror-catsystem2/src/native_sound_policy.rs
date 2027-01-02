@@ -340,7 +340,8 @@ impl SoundPolicy {
                     "CatSystem2 SOUNDGROUP unsupported native byte encoding/extent");
                 let group=SoundGroup{id,label:label.into_bytes(),kind:kind.into_bytes(),
                     minimum:number(d,node,"min",u32::MAX)?,maximum:number(d,node,"max",u32::MAX)?};
-                ensure!(groups.insert(id,group).is_none(),"CatSystem2 duplicate SOUNDGROUP id requires reviewed native collision policy");
+                //6D8954 inserts into a std::map: the first row with an id stays.
+                groups.entry(id).or_insert(group);
             }
         }
         let mut count = 0;
@@ -610,8 +611,9 @@ mod group_tests {
         assert_eq!((unset.minimum,unset.maximum),(u32::MAX,u32::MAX));
         assert_eq!(policy.diagnostics()["sound_groups"][0]["id"],2);
         assert_eq!(policy.controls().unwrap().len(),1);
-        let duplicate=XmlDocument::parse(br#"<document><SOUNDGROUP><a><id>1</id></a><b><id>1</id></b></SOUNDGROUP></document>"#).unwrap();
-        assert!(SoundPolicy::parse(&duplicate).unwrap_err().to_string().contains("collision policy"));
+        let duplicate=XmlDocument::parse(br#"<document><SOUNDGROUP><a><id>1</id><label>bgm</label></a><b><id>1</id><label>bgm2</label></b></SOUNDGROUP></document>"#).unwrap();
+        let policy=SoundPolicy::parse(&duplicate).unwrap();
+        assert_eq!(policy.sound_group_by_id(1).unwrap().label,b"bgm");assert!(policy.sound_group(b"bgm2").is_none());
     }
 }
 
