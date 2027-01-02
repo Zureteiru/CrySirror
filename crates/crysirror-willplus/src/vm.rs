@@ -45,7 +45,9 @@ use crysirror_core::{
     state::ClientId,
     vm::VmYield,
 };
+use crate::frame::{FrameLayer, FramePaint, Published};
 use crysirror_image::pna::Pna;
+use crysirror_scene::layer::PositionedGlyph;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -326,9 +328,7 @@ pub struct Machine {
     tunnel_loaded: bool,
     uploads: BTreeMap<(String, i32), (String, [u32; 2])>,
     next_upload: u32,
-    published: BTreeSet<u32>,
-    /// Parent of each published layer (ids are reassigned between flushes).
-    parents: BTreeMap<u32, u64>,
+    published: Published,
     pub(crate) dirty: bool,
     /// State at the start of the current line/choice (what a save stores).
     pub(crate) checkpoint: Option<Box<State>>,
@@ -512,8 +512,7 @@ impl Machine {
             tunnel_loaded: false,
             uploads: BTreeMap::new(),
             next_upload: 0x5800_0000,
-            published: BTreeSet::new(),
-            parents: BTreeMap::new(),
+            published: Published::default(),
             dirty: true,
             checkpoint: None,
             checkpoint_text: String::new(),
@@ -739,53 +738,25 @@ impl Machine {
             return Ok(());
         }
         let shake = self.shake(host.now_ms());
-        let mut ops = vec![json!({"op":"put","layer":{"id":ROOT,"rect":[shake[0],shake[1],CANVAS[0],CANVAS[1]],"order":[0,0],"paint":{"kind":"solid","color":[0,0,0,255]}}})];
-        let mut live = BTreeSet::from([ROOT]);
-        let layers: Vec<(String, Layer)> = self.state.layers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let order = self.state.order.clone();
-        for (name, layer) in layers {
-            let root = 0x5710_0000 + layer.id * 64;
-            self.scene_layer(host, &name, &layer, &order, root, ROOT, shake, &mut ops, &mut live)?;
-        }
-        self.flush_system(host, &mut ops, &mut live)?;
-        flatten_order(&mut ops);
-        //A put does not move an existing layer to another parent, so an id
-        //reused under a different parent is removed and created afresh.
-        let mut parents = BTreeMap::new();
-        for op in &ops {
-            if let Some(id) = op["layer"]["id"].as_u64() {
-                parents.insert(id as u32, op["layer"]["parent"].as_u64().unwrap_or(u64::MAX));
-            }
-        }
-        let mut removes: Vec<u32> = self.published.difference(&live).copied().collect();
-        removes.extend(parents.iter().filter(|(id, parent)| self.parents.get(id).is_some_and(|old| old != *parent)).map(|(id, _)| *id));
-        removes.sort_unstable();
-        removes.dedup();
-        //Children first: removing a parent also drops its subtree.
-        let depth = |mut id: u32| {
-            let mut n = 0;
-            while let Some(parent) = self.parents.get(&id) {
-                n += 1;
-                id = *parent as u32;
-                if n > 64 {
-                    break;
-                }
-            }
-            n
-        };
-        removes.sort_by_key(|id| std::cmp::Reverse(depth(*id)));
-        ops.splice(0..0, removes.into_iter().map(|id| json!({"op":"remove","id":id})));
-        self.parents = parents;
-        host.submit_engine(self.client, 1, &serde_json::to_vec(&json!({"layers":ops}))?)?;
-        self.published = live;
+        let mut out = vec![FrameLayer::new(ROOT, None, [shake[0], shake[1], CANVAS[0], CANVAS[1]], [0, 0], FramePaint::Solid([0, 0, 0, 255]))];
+        // A flush may set `dirty` again for the next frame.
         self.dirty = false;
+        let layers = std::mem::take(&mut self.state.layers);
+        let order = self.state.order.clone();
+        let result = layers.iter().try_for_each(|(name, layer)| {
+            self.scene_layer(host, name, layer, &order, 0x5710_0000 + layer.id * 64, ROOT, shake, &mut out)
+        });
+        self.state.layers = layers;
+        result?;
+        self.flush_system(host, &mut out)?;
+        self.published.submit(host, self.client, out)?;
         Ok(())
     }
 
     ///Ops for one WS2 layer under `parent` (ids root..root+63). `shake` is
     ///the screen quake offset the parent already carries.
     #[allow(clippy::too_many_arguments)]
-    fn scene_layer(&mut self, host: &mut dyn HostServices, name: &str, layer: &Layer, order: &[String], root: u32, parent: u32, shake: [f32; 2], ops: &mut Vec<Json>, live: &mut BTreeSet<u32>) -> Result<()> {
+    fn scene_layer(&mut self, host: &mut dyn HostServices, name: &str, layer: &Layer, order: &[String], root: u32, parent: u32, shake: [f32; 2], out: &mut Vec<FrameLayer>) -> Result<()> {
             let mut leaves: Vec<(String, [u32; 2], [i32; 2])> = Vec::new();
             match &layer.source {
                 Source::Image(path) => {
@@ -820,32 +791,23 @@ impl Machine {
             //0x40 mask: a screen-space image (white shows, black hides) in
             //the client coverage plane around this layer's draws only.
             if let Some(mask) = &layer.mask {
-                ops.push(json!({"op":"put","layer":{"id":root + 62,"parent":parent,"rect":[0,0,CANVAS[0],CANVAS[1]],"order":[rank,0],
-                    "paint":{"kind":"coverage_write","paint":{"kind":"image","asset":mask}}}}));
-                ops.push(json!({"op":"put","layer":{"id":root + 63,"parent":parent,"rect":[0,0,CANVAS[0],CANVAS[1]],"order":[rank,2],
-                    "paint":{"kind":"coverage_reset","value":255}}}));
-                live.insert(root + 62);
-                live.insert(root + 63);
+                out.push(FrameLayer::new(root + 62, Some(parent), [0., 0., CANVAS[0], CANVAS[1]], [rank, 0], FramePaint::Coverage(mask.clone())));
+                out.push(FrameLayer::new(root + 63, Some(parent), [0., 0., CANVAS[0], CANVAS[1]], [rank, 2], FramePaint::CoverageReset));
             }
-            let mut base = json!({
-                "id":root,"parent":parent,"rect":[layer.position[0]+layer.offset[0]-sx,layer.position[1]+layer.offset[1]-sy,extent[0],extent[1]],
-                "order":[rank,1],"opacity":a,"paint":{"kind":"solid","color":[0,0,0,0]},
-                "transform":{"scale_x":layer.scale[0],"scale_y":layer.scale[1],"rotate":layer.rotation[2].to_radians(),
-                    "pivot_x":extent[0] as f32/2.,"pivot_y":extent[1] as f32/2.}});
-            //0x42 additive: the layer's leaves compose additively.
-            if layer.attributes.contains(&ATTRIBUTE_ADDITIVE) {
-                base["blend"] = json!("add");
-            }
-            //0x46 group 10 clip: layer-local [x, y, w, h].
-            if let Some([x, y, w, h]) = layer.clip {
-                base["clip"] = json!([x, y, w, h]);
-            }
-            //0x46 group 11 source crop: layer-local [x, y, w, h].
-            if let Some([x, y, w, h]) = layer.source_crop {
-                base["source_crop"] = json!([x, y, w, h]);
-            }
-            ops.push(json!({"op":"put","layer":base}));
-            live.insert(root);
+            let size = extent.map(|v| v as f32);
+            let rect = [layer.position[0] + layer.offset[0] - sx, layer.position[1] + layer.offset[1] - sy, size[0], size[1]];
+            out.push(FrameLayer {
+                opacity: a,
+                scale: [layer.scale[0], layer.scale[1]],
+                rotate: layer.rotation[2].to_radians(),
+                pivot: [size[0] / 2., size[1] / 2.],
+                //0x42 additive: the layer's leaves compose additively.
+                additive: layer.attributes.contains(&ATTRIBUTE_ADDITIVE),
+                //0x46 group 10 clip and group 11 source crop: layer-local [x, y, w, h].
+                clip: layer.clip,
+                source_crop: layer.source_crop,
+                ..FrameLayer::new(root, Some(parent), rect, [rank, 1], FramePaint::Solid([0; 4]))
+            });
             if let Source::Streaks { seed, count, speed, length, start, slant, color, region, .. } = &layer.source {
                 let [ox, oy, w, h] = region.map_or([0., 0., CANVAS[0], CANVAS[1]], |[x, y, w, h]| [x, y, w, h]);
                 let field = crysirror_vfx::streaks::StreakField { seed: *seed, count: *count, area: [w.max(1.), h.max(1.)], speed: *speed, slant: *slant, length: *length };
@@ -856,25 +818,18 @@ impl Machine {
                 for (n, streak) in field.at(host.now_ms().saturating_sub(*start)).into_iter().enumerate() {
                     let id = base + n as u32;
                     let alpha = (streak.opacity * 160.) as u8;
-                    ops.push(json!({"op":"put","layer":{"id":id,"parent":root,"rect":[streak.from[0]+ox,streak.from[1]+oy,1.5,streak.to[1]-streak.from[1]],
-                        "order":[n as i32,0],"transform":{"rotate":-(streak.to[0]-streak.from[0]).atan2(streak.to[1]-streak.from[1]),"pivot_x":0,"pivot_y":0},
-                        "paint":{"kind":"solid","color":[r,g,b,alpha]}}}));
-                    live.insert(id);
+                    let rect = [streak.from[0] + ox, streak.from[1] + oy, 1.5, streak.to[1] - streak.from[1]];
+                    out.push(FrameLayer {
+                        rotate: -(streak.to[0] - streak.from[0]).atan2(streak.to[1] - streak.from[1]),
+                        ..FrameLayer::new(id, Some(root), rect, [n as i32, 0], FramePaint::Solid([r, g, b, alpha]))
+                    });
                 }
             }
-            let tone_filter = self.state.screen_tone.map(|tone| match tone {
-                21 => json!({"mono": 1.0, "color_rate": 0.35, "color": [0.44, 0.26, 0.08]}),
-                _ => json!({"mono": 0.6}),
-            });
-            for (n, (path, size, offset)) in leaves.into_iter().enumerate() {
-                let id = root + 1 + n as u32;
-                let mut leaf = json!({"id":id,"parent":root,"rect":[offset[0],offset[1],size[0],size[1]],
-                    "order":[n as i32,0],"paint":{"kind":"image","asset":path,"tint":[r,g,b,255]}});
-                if let Some(filter) = &tone_filter {
-                    leaf["filter"] = filter.clone();
-                }
-                ops.push(json!({"op":"put","layer":leaf}));
-                live.insert(id);
+            for (n, (asset, size, offset)) in leaves.into_iter().enumerate() {
+                let rect = [offset[0] as f32, offset[1] as f32, size[0] as f32, size[1] as f32];
+                let paint = FramePaint::Image { asset, tint: [r, g, b, 255] };
+                let leaf = FrameLayer::new(root + 1 + n as u32, Some(root), rect, [n as i32, 0], paint);
+                out.push(FrameLayer { tone: self.state.screen_tone.map(i32::from), ..leaf });
             }
         Ok(())
     }
@@ -887,7 +842,7 @@ impl Machine {
     }
 
     ///Compose `cclass.lua_Layers` sets above the scene (add order = stacking).
-    fn flush_system(&mut self, host: &mut dyn HostServices, ops: &mut Vec<Json>, live: &mut BTreeSet<u32>) -> Result<()> {
+    fn flush_system(&mut self, host: &mut dyn HostServices, out: &mut Vec<FrameLayer>) -> Result<()> {
         use crate::layers::Kind;
         let mut sets = self.state.ui.sets.clone();
         if let Some(overlay) = &self.state.ui.overlay {
@@ -904,8 +859,7 @@ impl Machine {
         if sets.is_empty() {
             return Ok(());
         }
-        ops.push(json!({"op":"put","layer":{"id":SYSTEM_ROOT,"parent":ROOT,"rect":[0,0,CANVAS[0],CANVAS[1]],"order":[20000,0],"paint":{"kind":"solid","color":[0,0,0,0]}}}));
-        live.insert(SYSTEM_ROOT);
+        out.push(FrameLayer::new(SYSTEM_ROOT, Some(ROOT), [0., 0., CANVAS[0], CANVAS[1]], [20000, 0], FramePaint::Solid([0; 4])));
         for (n, set) in sets.iter().enumerate() {
             let alpha = (set.opacity.clamp(0., 1.) * 255.).round() as u8;
             if alpha == 0 {
@@ -915,8 +869,7 @@ impl Machine {
             if std::env::var_os("WILLPLUS_SET_TRACE").is_some() {
                 eprintln!("WILLPLUS set {n} {} group={group:#x} alpha={alpha} items={:?}", set.name, set.items.iter().filter(|i| i.visible).map(|i| &i.key).collect::<Vec<_>>());
             }
-            ops.push(json!({"op":"put","layer":{"id":group,"parent":SYSTEM_ROOT,"rect":[0,0,CANVAS[0],CANVAS[1]],"order":[n as i32,0],"opacity":alpha,"paint":{"kind":"solid","color":[0,0,0,0]}}}));
-            live.insert(group);
+            out.push(FrameLayer { opacity: alpha, ..FrameLayer::new(group, Some(SYSTEM_ROOT), [0., 0., CANVAS[0], CANVAS[1]], [n as i32, 0], FramePaint::Solid([0; 4])) });
             for (m, item) in set.items.iter().enumerate() {
                 if !item.visible {
                     continue;
@@ -925,10 +878,12 @@ impl Machine {
                 let tint = |c: [f64; 4]| -> [u8; 4] { c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8) };
                 let item_id = id();
                 let [ix, iy] = [p.pos[0], p.pos[1]];
-                let base = json!({"id":item_id,"parent":group,"rect":[ix,iy,CANVAS[0],CANVAS[1]],"order":[m as i32,0],"opacity":tint(p.color)[3],
-                    "transform":{"scale_x":p.scale[0],"scale_y":p.scale[1],"rotate":p.rotate[2].to_radians()},"paint":{"kind":"solid","color":[0,0,0,0]}});
-                ops.push(json!({"op":"put","layer":base}));
-                live.insert(item_id);
+                out.push(FrameLayer {
+                    opacity: tint(p.color)[3],
+                    scale: [p.scale[0] as f32, p.scale[1] as f32],
+                    rotate: p.rotate[2].to_radians() as f32,
+                    ..FrameLayer::new(item_id, Some(group), [ix as f32, iy as f32, CANVAS[0], CANVAS[1]], [m as i32, 0], FramePaint::Solid([0; 4]))
+                });
                 let mut leaves: Vec<(String, [u32; 2], [f64; 2], [u8; 4])> = Vec::new();
                 match &item.kind {
                     Kind::Std { path } => {
@@ -969,12 +924,9 @@ impl Machine {
                             };
                             let glyphs = layout_glyphs(&body, g.width(), g.font, 0., 0)?;
                             let leaf = id();
-                            let mut paint = json!({"kind":"glyph_run","font":"default","size":g.font,"color":color,"glyphs":glyphs});
-                            if let Some(edge) = edge {
-                                paint["outline"] = json!({"radius":1,"color":edge,"kernel":"square"});
-                            }
-                            ops.push(json!({"op":"put","layer":{"id":leaf,"parent":item_id,"rect":[g.margins[0],g.margins[1] + row as f64 * g.pitch,g.width(),g.pitch],"order":[row as i32,0],"paint":paint}}));
-                            live.insert(leaf);
+                            let rect = [g.margins[0], g.margins[1] + row as f64 * g.pitch, g.width(), g.pitch].map(|v| v as f32);
+                            let paint = FramePaint::Glyphs { glyphs, size: g.font as f32, color, outline: edge };
+                            out.push(FrameLayer::new(leaf, Some(item_id), rect, [row as i32, 0], paint));
                         }
                     }
                     Kind::Thumbnail { .. } | Kind::Preview { .. } | Kind::LogPreview { .. } => {
@@ -989,9 +941,12 @@ impl Machine {
                         };
                         if let Some((layers, order)) = scene {
                             let group = id();
-                            ops.push(json!({"op":"put","layer":{"id":group,"parent":item_id,"rect":[0,0,CANVAS[0],CANVAS[1]],"order":[0,0],"viewport_clip":[ix,iy,size[0],size[1]],
-                                "transform":{"scale_x":size[0] / f64::from(CANVAS[0]),"scale_y":size[1] / f64::from(CANVAS[1]),"pivot_x":0,"pivot_y":0},"paint":{"kind":"solid","color":[0,0,0,255]}}}));
-                            live.insert(group);
+                            let view = [ix, iy, size[0], size[1]].map(|v| v as f32);
+                            out.push(FrameLayer {
+                                viewport_clip: Some(view),
+                                scale: [view[2] / CANVAS[0], view[3] / CANVAS[1]],
+                                ..FrameLayer::new(group, Some(item_id), [0., 0., CANVAS[0], CANVAS[1]], [0, 0], FramePaint::Solid([0, 0, 0, 255]))
+                            });
                             let mut base = 0x5b00_0000 + (group & 0xff) * 0x10000;
                             for (name, layer) in &layers {
                                 //0x42 snapshot-excluded layers stay out of the
@@ -999,7 +954,7 @@ impl Machine {
                                 if layer.attributes.contains(&ATTRIBUTE_SNAPSHOT_EXCLUDED) {
                                     continue;
                                 }
-                                self.scene_layer(host, name, layer, &order, base, group, [0.; 2], ops, live)?;
+                                self.scene_layer(host, name, layer, &order, base, group, [0.; 2], out)?;
                                 base += 64;
                             }
                         }
@@ -1038,11 +993,10 @@ impl Machine {
                             let mut glyphs = layout_glyphs(&body, width, px, *line, align)?;
                             if centred {
                                 let height = (size[1] - margins[1] - margins[3]).max(1.);
-                                let lines = glyphs.iter().filter_map(|g| g["baseline"][1].as_f64()).fold(0f64, f64::max) + px / 8.;
+                                let lines = glyphs.iter().map(|g| f64::from(g.baseline[1])).fold(0f64, f64::max) + px / 8.;
                                 let shift = ((height - lines) / 2.).max(0.).round();
                                 for g in &mut glyphs {
-                                    let y = g["baseline"][1].as_f64().unwrap_or(0.);
-                                    g["baseline"][1] = json!(y + shift);
+                                    g.baseline[1] += shift as f32;
                                 }
                             }
                             if !rubies.is_empty() {
@@ -1053,24 +1007,21 @@ impl Machine {
                                 self.dirty = true;
                             }
                             let leaf = id();
-                            let mut paint = json!({"kind":"glyph_run","font":"default","size":px.clamp(4., 200.),"color":fill,"glyphs":&glyphs[..shown]});
-                            if let Some(edge) = outline {
-                                paint["outline"] = json!({"radius":1,"color":edge,"kernel":"square"});
-                            }
-                            let op = json!({"op":"put","layer":{"id":leaf,"parent":item_id,"rect":[margins[0],margins[1],width,(size[1]-margins[1]-margins[3]).max(1.)],"order":[0,0],"paint":paint}});
+                            glyphs.truncate(shown);
+                            let rect = [margins[0], margins[1], width, (size[1] - margins[1] - margins[3]).max(1.)].map(|v| v as f32);
                             if std::env::var_os("WILLPLUS_TEXT_TRACE").is_some() {
-                                eprintln!("WILLPLUS text {}/{} shown={} start={} interval={} now={} {}", set.name, item.key, self.state.msg.shown, self.state.msg.start, self.state.msg.interval, host.now_ms(), op);
+                                eprintln!("WILLPLUS text {}/{} shown={} start={} interval={} now={} {rect:?}", set.name, item.key, self.state.msg.shown, self.state.msg.start, self.state.msg.interval, host.now_ms());
                             }
-                            ops.push(op);
-                            live.insert(leaf);
+                            let paint = FramePaint::Glyphs { glyphs, size: px.clamp(4., 200.) as f32, color: fill, outline };
+                            out.push(FrameLayer::new(leaf, Some(item_id), rect, [0, 0], paint));
                         }
                     }
                 }
                 for (k, (asset, size, offset, c)) in leaves.into_iter().enumerate() {
                     let leaf = id();
-                    ops.push(json!({"op":"put","layer":{"id":leaf,"parent":item_id,"rect":[offset[0],offset[1],size[0],size[1]],"order":[k as i32,0],"opacity":c[3],
-                        "paint":{"kind":"image","asset":asset,"tint":[c[0],c[1],c[2],255]}}}));
-                    live.insert(leaf);
+                    let rect = [offset[0] as f32, offset[1] as f32, size[0] as f32, size[1] as f32];
+                    let paint = FramePaint::Image { asset, tint: [c[0], c[1], c[2], 255] };
+                    out.push(FrameLayer { opacity: c[3], ..FrameLayer::new(leaf, Some(item_id), rect, [k as i32, 0], paint) });
                 }
             }
         }
@@ -2690,7 +2641,7 @@ pub(crate) fn ruby_spans(text: &str) -> (String, Vec<(usize, usize, String)>) {
 
 ///Insert each span's reading (half size, centred over its base glyphs,
 ///above the line) after the span's last base glyph.
-pub(crate) fn with_ruby(glyphs: Vec<Json>, spans: &[(usize, usize, String)], size: f64) -> Vec<Json> {
+pub(crate) fn with_ruby(glyphs: Vec<PositionedGlyph>, spans: &[(usize, usize, String)], size: f64) -> Vec<PositionedGlyph> {
     let mut out = Vec::with_capacity(glyphs.len() + spans.len() * 4);
     let small = (size / 2.).round().max(4.);
     for (n, glyph) in glyphs.iter().enumerate() {
@@ -2703,45 +2654,34 @@ pub(crate) fn with_ruby(glyphs: Vec<Json>, spans: &[(usize, usize, String)], siz
                 continue;
             }
             let base = &glyphs[first..end];
-            let left = base.first().and_then(|g| g["baseline"][0].as_f64()).unwrap_or(0.);
-            let right = base.last().and_then(|g| g["baseline"][0].as_f64()).unwrap_or(left) + size;
-            let y = base.first().and_then(|g| g["baseline"][1].as_f64()).unwrap_or(0.) - size;
+            let left = base.first().map_or(0., |g| f64::from(g.baseline[0]));
+            let right = base.last().map_or(left, |g| f64::from(g.baseline[0])) + size;
+            let y = base.first().map_or(0., |g| f64::from(g.baseline[1])) - size;
             let count = chars.len() as f64;
             let pitch = ((right - left) / count.max(1.)).min(small * 1.5);
             let start = left + ((right - left) - pitch * count) / 2.;
             for (k, c) in chars.into_iter().enumerate() {
-                out.push(json!({"character":c.to_string(),"baseline":[start + pitch * k as f64 + (pitch - small) / 2., y + small / 8.],"size":small}));
+                out.push(positioned(c, [start + pitch * k as f64 + (pitch - small) / 2., y + small / 8.], Some(small as f32)));
             }
         }
     }
     out
 }
 
-///Layer `order` is one flat [major, minor] space (parents are not sorting
-///fences), so the tree's sibling orders become a depth-first rank.
-fn flatten_order(ops: &mut [Json]) {
-    let mut children: BTreeMap<u64, Vec<(i64, i64, u64, usize)>> = BTreeMap::new();
-    let mut roots = Vec::new();
-    for (at, op) in ops.iter().enumerate() {
-        let layer = &op["layer"];
-        let Some(id) = layer["id"].as_u64() else { continue };
-        let key = (layer["order"][0].as_i64().unwrap_or(0), layer["order"][1].as_i64().unwrap_or(0), id, at);
-        match layer["parent"].as_u64() {
-            Some(parent) => children.entry(parent).or_default().push(key),
-            None => roots.push(key),
-        }
-    }
-    let mut rank = 0i32;
-    let mut stack: Vec<(i64, i64, u64, usize)> = Vec::new();
-    roots.sort();
-    stack.extend(roots.into_iter().rev());
-    while let Some((_, _, id, at)) = stack.pop() {
-        ops[at]["layer"]["order"] = json!([0, rank]);
-        rank += 1;
-        if let Some(mut list) = children.remove(&id) {
-            list.sort();
-            stack.extend(list.into_iter().rev());
-        }
+fn positioned(character: char, baseline: [f64; 2], size: Option<f32>) -> PositionedGlyph {
+    PositionedGlyph {
+        style: None,
+        font: None,
+        crop: None,
+        character,
+        baseline: baseline.map(|v| v as f32),
+        size,
+        color: None,
+        bold: None,
+        horizontal_scale: None,
+        font_width: None,
+        cell_width: None,
+        image: None,
     }
 }
 
@@ -2754,7 +2694,7 @@ pub(crate) fn rgba(v: u32) -> [u8; 4] {
 ///Cell layout of a text layer: full-width cells of `size`, half-width ASCII,
 ///line pitch `size * (1 + line_margin)`, kinsoku on closing punctuation;
 ///`align` 1 centres and 2 right-aligns each line within `width`.
-pub(crate) fn layout_glyphs(text: &str, width: f64, size: f64, line_margin: f64, align: u8) -> Result<Vec<Json>> {
+pub(crate) fn layout_glyphs(text: &str, width: f64, size: f64, line_margin: f64, align: u8) -> Result<Vec<PositionedGlyph>> {
     use crysirror_text::grid::{layout_cells, CellCursor, CellLayoutOptions};
     let px = size.round().clamp(1., 512.) as i32;
     let options = CellLayoutOptions {
@@ -2790,7 +2730,7 @@ pub(crate) fn layout_glyphs(text: &str, width: f64, size: f64, line_margin: f64,
                 2 => width as i32 - row,
                 _ => 0,
             };
-            json!({"character":g.character.to_string(),"baseline":[g.position[0] + shift, g.position[1] + px * 7 / 8]})
+            positioned(g.character, [f64::from(g.position[0] + shift), f64::from(g.position[1] + px * 7 / 8)], None)
         })
         .collect())
 }
@@ -2867,19 +2807,6 @@ mod tests {
         let (plain, spans) = ruby_spans("{表示:ひょうじ}の\n{漢字:かんじ}");
         assert_eq!(plain, "表示の\n漢字");
         assert_eq!(spans, vec![(0, 2, "ひょうじ".to_owned()), (3, 5, "かんじ".to_owned())]);
-    }
-    #[test]
-    fn flat_order_follows_the_tree_depth_first() {
-        let mut ops = vec![
-            json!({"op":"put","layer":{"id":1,"order":[0,0]}}),
-            json!({"op":"put","layer":{"id":10,"parent":1,"order":[5,0]}}),
-            json!({"op":"put","layer":{"id":11,"parent":10,"order":[9,0]}}),
-            json!({"op":"put","layer":{"id":20,"parent":1,"order":[2,0]}}),
-            json!({"op":"put","layer":{"id":21,"parent":20,"order":[99,0]}}),
-        ];
-        flatten_order(&mut ops);
-        let rank = |id: u64| ops.iter().find(|o| o["layer"]["id"] == id).unwrap()["layer"]["order"][1].as_i64().unwrap();
-        assert!(rank(1) < rank(20) && rank(20) < rank(21) && rank(21) < rank(10) && rank(10) < rank(11));
     }
     #[test]
     fn colours_are_rgba_dwords() {
@@ -3268,28 +3195,14 @@ end
             (3, 5, "\u{0008}".to_owned()),
         ]);
         let glyphs = layout_glyphs(&plain, 400., 24., 0., 0).unwrap();
-        let base_chars: Vec<&str> = glyphs
-            .iter()
-            .filter_map(|g| g["character"].as_str())
-            .collect();
-        assert_eq!(base_chars, vec!["A", "B", "E", "F", "G"]);
+        let base_chars: String = glyphs.iter().map(|g| g.character).collect();
+        assert_eq!(base_chars, "ABEFG");
         let with = with_ruby(glyphs, &spans, 24.);
-        let out_chars: Vec<&str> = with
-            .iter()
-            .filter_map(|g| g["character"].as_str())
-            .collect();
-        assert_eq!(out_chars, vec!["A", "B", "c", "d", "E", "F", "G"]);
-        assert!(
-            out_chars
-                .iter()
-                .all(|s| s.chars().all(|c| !c.is_control()))
-        );
+        let out_chars: String = with.iter().map(|g| g.character).collect();
+        assert_eq!(out_chars, "ABcdEFG");
         assert!(layout_glyphs("\u{0008}", 400., 24., 0., 0).unwrap().is_empty());
         let line_only = layout_glyphs("\u{0008}\u{0000}\u{0007}X\r\n", 400., 24., 0., 0).unwrap();
-        let line_chars: Vec<&str> = line_only
-            .iter()
-            .filter_map(|g| g["character"].as_str())
-            .collect();
-        assert_eq!(line_chars, vec!["X"]);
+        let line_chars: String = line_only.iter().map(|g| g.character).collect();
+        assert_eq!(line_chars, "X");
     }
 }

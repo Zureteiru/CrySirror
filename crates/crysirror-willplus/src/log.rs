@@ -44,8 +44,7 @@ pub fn wrap(text: &str, width: f64, size: f64) -> Result<Vec<String>> {
     let glyphs = crate::vm::layout_glyphs(text, width, size, 0., 0)?;
     let mut rows: BTreeMap<i64, String> = BTreeMap::new();
     for g in glyphs {
-        let y = g["baseline"][1].as_i64().unwrap_or(0);
-        rows.entry(y).or_default().push_str(g["character"].as_str().unwrap_or(""));
+        rows.entry(g.baseline[1] as i64).or_default().push(g.character);
     }
     Ok(rows.into_values().collect())
 }
