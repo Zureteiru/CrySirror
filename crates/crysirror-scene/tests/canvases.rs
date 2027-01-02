@@ -61,7 +61,7 @@ fn setup() -> (CanvasSystem, LayerSystem) {
 }
 
 #[test]
-fn rebuilding_both_crossfade_roots_validates_the_complete_canvas_batch() {
+fn rebuilding_the_crossfade_roots_keeps_the_crossfade() {
     use crysirror_scene::layer::LayerCommand;
 
     let client = ClientId(1);
@@ -78,10 +78,11 @@ fn rebuilding_both_crossfade_roots_validates_the_complete_canvas_batch() {
     assert_eq!(layers.get(client, 7).unwrap().rect[2], 12.);
     assert_eq!(layers.get(client, 8).unwrap().rect[2], 12.);
 
-    let before = (to_value(&canvases).unwrap(), to_value(&layers).unwrap());
-    let error = canvases.apply_batch(client, &[resize(1, 14)], &mut layers).unwrap_err();
-    assert!(error.to_string().contains("equally sized roots"));
-    assert_eq!((to_value(&canvases).unwrap(), to_value(&layers).unwrap()), before);
+    // A script can rebuild the roots in two batches.
+    canvases.apply_batch(client, &[resize(1, 14)], &mut layers).unwrap();
+    assert_eq!(layers.get(client, 7).unwrap().rect[2], 14.);
+    assert_eq!(layers.get(client, 8).unwrap().rect[2], 12.);
+    assert!(layers.crossfade(client, 7).is_some());
 }
 #[test]
 fn copies_are_independent_snapshots_and_roundtrip() {
